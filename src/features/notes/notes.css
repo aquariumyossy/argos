@@ -1,5 +1,6 @@
 @import "../preview/markdownBody.css";
 
+/* Text is rem (or em of a rem parent) so the document font size scales this window. */
 .notes {
   display: grid;
   grid-template-columns: 220px 5px minmax(0, 1fr);

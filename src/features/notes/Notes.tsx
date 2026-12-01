@@ -39,6 +39,7 @@ import {
   type NoteTask,
 } from "./noteTasks";
 import { noteHeadings, scrollTextareaToOffset, type NoteHeading } from "./noteToc";
+import { useWindowFontSize } from "../settings/windowFontSize";
 import "./notes.css";
 
 const SIDEBAR_MIN = 160;
@@ -333,6 +334,7 @@ function IconSettings() {
 }
 
 export default function Notes() {
+  const fontSize = useWindowFontSize();
   const [notes, setNotes] = useState<NoteRow[]>([]);
   const [active, setActive] = useState<NoteRow | null>(null);
   const [items, setItems] = useState<NoteItemRow[]>([]);
@@ -1382,6 +1384,7 @@ export default function Notes() {
         .filter(Boolean)
         .join(" ")}
       style={{
+        fontSize: `${fontSize}px`,
         gridTemplateColumns: `${sidebarWidth}px 5px minmax(0, 1fr)`,
       }}
     >

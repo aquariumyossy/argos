@@ -3,6 +3,8 @@ import {
   INITIAL_PROMPTS,
   SAVED_PROMPTS_KEY,
   SAVED_PROMPTS_SEEDED_KEY,
+  SAVED_PROMPTS_SEED_VERSION,
+  SAVED_PROMPTS_SEED_VERSION_KEY,
   forgetSavedPrompt,
   loadSavedPrompts,
   needsReplaceConfirm,
@@ -30,6 +32,7 @@ describe("saved prompts", () => {
       },
     });
     localStorage.setItem(SAVED_PROMPTS_SEEDED_KEY, "1");
+    localStorage.setItem(SAVED_PROMPTS_SEED_VERSION_KEY, String(SAVED_PROMPTS_SEED_VERSION));
   });
 
   afterEach(() => {
@@ -186,21 +189,28 @@ describe("saved prompts", () => {
     expect(needsReplaceConfirm("別の下書き", "本文")).toBe(true);
   });
 
-  it("seeds the four initial prompts once and does not put a deleted one back", () => {
+  it("seeds the initial prompts once and does not put a deleted one back", () => {
     localStorage.removeItem(SAVED_PROMPTS_SEEDED_KEY);
+    localStorage.removeItem(SAVED_PROMPTS_SEED_VERSION_KEY);
     expect(loadSavedPrompts()).toEqual(
       INITIAL_PROMPTS.map((spec) => prompt(spec.id, spec.title, spec.body, 0)),
     );
     expect(localStorage.getItem(SAVED_PROMPTS_SEEDED_KEY)).toBe("1");
+    expect(localStorage.getItem(SAVED_PROMPTS_SEED_VERSION_KEY)).toBe(
+      String(SAVED_PROMPTS_SEED_VERSION),
+    );
     forgetSavedPrompt(INITIAL_PROMPTS[0].id);
     expect(loadSavedPrompts().map((row) => row.id)).toEqual(
       INITIAL_PROMPTS.slice(1).map((spec) => spec.id),
     );
-    expect(loadSavedPrompts().map((row) => row.title)).toEqual(["要点", "要件事実", "時系列"]);
+    expect(loadSavedPrompts().map((row) => row.title)).toEqual(
+      INITIAL_PROMPTS.slice(1).map((spec) => spec.title),
+    );
   });
 
-  it("keeps prompts the user already saved when the initial four are added", () => {
+  it("keeps prompts the user already saved when the initial prompts are added", () => {
     localStorage.removeItem(SAVED_PROMPTS_SEEDED_KEY);
+    localStorage.removeItem(SAVED_PROMPTS_SEED_VERSION_KEY);
     localStorage.setItem(
       SAVED_PROMPTS_KEY,
       JSON.stringify([
@@ -210,10 +220,10 @@ describe("saved prompts", () => {
       ]),
     );
     const loaded = loadSavedPrompts();
-    expect(loaded.slice(0, 3)).toEqual(
+    expect(loaded.slice(0, INITIAL_PROMPTS.length - 1)).toEqual(
       INITIAL_PROMPTS.slice(1).map((spec) => prompt(spec.id, spec.title, spec.body, 0)),
     );
-    expect(loaded.slice(3)).toEqual([
+    expect(loaded.slice(INITIAL_PROMPTS.length - 1)).toEqual([
       prompt("u2", "後", "後の本文", 6),
       prompt("u1", "先", "先の本文", 5),
       prompt("copy", "写し", INITIAL_PROMPTS[0].body, 4),
@@ -269,13 +279,13 @@ describe("saved prompts", () => {
     expect(localStorage.getItem(SAVED_PROMPTS_SEEDED_KEY)).toBeNull();
   });
 
-  it("does not drop a saved prompt to make room for the initial four", () => {
+  it("does not drop a saved prompt to make room for the initial prompts", () => {
     const users = Array.from({ length: 80 }, (_, index) =>
       prompt(`u${index}`, `名${index}`, `本文${index}`, index + 1),
     );
     localStorage.setItem(SAVED_PROMPTS_KEY, JSON.stringify(users));
     localStorage.removeItem(SAVED_PROMPTS_SEEDED_KEY);
-    expect(loadSavedPrompts().slice(4)).toEqual(users);
+    expect(loadSavedPrompts().slice(INITIAL_PROMPTS.length)).toEqual(users);
     expect(rememberSavedPrompt({ id: "new", title: "追加", body: "追加の本文", now: 100 })).toEqual({
       ok: true,
       prompts: [
@@ -309,6 +319,7 @@ describe("saved prompts", () => {
         prompt(INITIAL_PROMPTS[0].id, "短い要約", "書き換えた要約", 9),
         prompt(INITIAL_PROMPTS[2].id, INITIAL_PROMPTS[2].title, INITIAL_PROMPTS[2].body, 0),
         prompt(INITIAL_PROMPTS[3].id, INITIAL_PROMPTS[3].title, INITIAL_PROMPTS[3].body, 0),
+        prompt(INITIAL_PROMPTS[4].id, INITIAL_PROMPTS[4].title, INITIAL_PROMPTS[4].body, 0),
         prompt("u2", "後", "後の本文", 6),
         prompt("u1", "先", "先の本文", 5),
         prompt("copy", "写し", "写しの本文", 4),
@@ -319,6 +330,7 @@ describe("saved prompts", () => {
       prompt(INITIAL_PROMPTS[0].id, "要約", INITIAL_PROMPTS[0].body, 11),
       prompt(INITIAL_PROMPTS[2].id, INITIAL_PROMPTS[2].title, INITIAL_PROMPTS[2].body, 0),
       prompt(INITIAL_PROMPTS[3].id, INITIAL_PROMPTS[3].title, INITIAL_PROMPTS[3].body, 0),
+      prompt(INITIAL_PROMPTS[4].id, INITIAL_PROMPTS[4].title, INITIAL_PROMPTS[4].body, 0),
       prompt("u2", "後", "後の本文", 6),
       prompt("u1", "先", "先の本文", 5),
       prompt("copy", "写し", "写しの本文", 4),
@@ -346,9 +358,109 @@ describe("saved prompts", () => {
       prompt("u1", "先", "先の本文", 5),
       prompt(INITIAL_PROMPTS[1].id, INITIAL_PROMPTS[1].title, INITIAL_PROMPTS[1].body, 11),
       prompt(INITIAL_PROMPTS[3].id, INITIAL_PROMPTS[3].title, INITIAL_PROMPTS[3].body, 11),
+      prompt(INITIAL_PROMPTS[4].id, INITIAL_PROMPTS[4].title, INITIAL_PROMPTS[4].body, 11),
     ]);
     expect(restoreSavedPrompts(12).filter((row) => row.body === INITIAL_PROMPTS[0].body)).toEqual([
       prompt("copy", "写し", INITIAL_PROMPTS[0].body, 4),
     ]);
+  });
+
+  it("describes reusing a past Word or Excel template without naming a person", () => {
+    const spec = INITIAL_PROMPTS.find((row) => row.title === "過去書式で作成");
+    expect(spec?.id).toBe("argos.prompt.past-template");
+    expect(spec?.version).toBe(2);
+    const body = spec?.body ?? "";
+    expect(body).toContain("インデックスを検索");
+    expect(body).toContain("原本は上書きせず");
+    expect(body).toContain("別のファイル名");
+    expect(body).toContain("新しい文書を作ってください");
+    expect(body).toContain("複製元のファイル名");
+    expect(body).toContain("入れ替えた項目");
+    expect(body).toContain("ヘッダー");
+    expect(body).toContain("フッター");
+    expect(body).toContain("利用者");
+    expect(body).not.toMatch(/吉田|秀平/);
+  });
+
+  it("adds 過去書式で作成 to an unmodified initial list", () => {
+    localStorage.setItem(SAVED_PROMPTS_SEED_VERSION_KEY, "1");
+    const originals = INITIAL_PROMPTS.filter((spec) => spec.version === 1).map((spec) =>
+      prompt(spec.id, spec.title, spec.body, 0),
+    );
+    localStorage.setItem(SAVED_PROMPTS_KEY, JSON.stringify(originals));
+    expect(loadSavedPrompts().map((row) => row.title)).toEqual(
+      INITIAL_PROMPTS.map((spec) => spec.title),
+    );
+    expect(localStorage.getItem(SAVED_PROMPTS_SEED_VERSION_KEY)).toBe(
+      String(SAVED_PROMPTS_SEED_VERSION),
+    );
+    expect(loadSavedPrompts().map((row) => row.id)).toEqual(INITIAL_PROMPTS.map((spec) => spec.id));
+  });
+
+  it("adds the new default without rewriting prompts the user changed or restoring ones they deleted", () => {
+    localStorage.setItem(SAVED_PROMPTS_SEED_VERSION_KEY, "1");
+    const summary = INITIAL_PROMPTS[0];
+    const points = INITIAL_PROMPTS[1];
+    const facts = INITIAL_PROMPTS[2];
+    const timeline = INITIAL_PROMPTS[3];
+    const past = INITIAL_PROMPTS[4];
+    localStorage.setItem(
+      SAVED_PROMPTS_KEY,
+      JSON.stringify([
+        prompt(summary.id, "短い要約", "書き換えた要約", 3),
+        prompt("u1", "自分用", "自分の本文", 4),
+        prompt(facts.id, facts.title, facts.body, 0),
+        prompt(timeline.id, timeline.title, timeline.body, 0),
+      ]),
+    );
+    const loaded = loadSavedPrompts();
+    expect(loaded.map((row) => row.id)).toEqual([
+      summary.id,
+      "u1",
+      facts.id,
+      timeline.id,
+      past.id,
+    ]);
+    expect(loaded[0]).toEqual(prompt(summary.id, "短い要約", "書き換えた要約", 3));
+    expect(loaded.find((row) => row.id === past.id)?.body).toBe(past.body);
+    expect(loaded.some((row) => row.id === points.id)).toBe(false);
+    expect(loadSavedPrompts()).toEqual(loaded);
+
+    localStorage.setItem(SAVED_PROMPTS_SEED_VERSION_KEY, "1");
+    localStorage.setItem(
+      SAVED_PROMPTS_KEY,
+      JSON.stringify([
+        prompt("copy", "写し", past.body, 2),
+        prompt(summary.id, summary.title, summary.body, 0),
+      ]),
+    );
+    const again = loadSavedPrompts();
+    expect(again.filter((row) => row.body === past.body)).toEqual([
+      prompt("copy", "写し", past.body, 2),
+    ]);
+    expect(again.some((row) => row.id === past.id)).toBe(false);
+    expect(again.some((row) => row.id === points.id)).toBe(false);
+  });
+
+  it("restores 過去書式で作成 after it was removed, and leaves a prompt the user saved", () => {
+    localStorage.setItem(SAVED_PROMPTS_SEED_VERSION_KEY, "1");
+    const originals = INITIAL_PROMPTS.filter((spec) => spec.version === 1).map((spec) =>
+      prompt(spec.id, spec.title, spec.body, 0),
+    );
+    localStorage.setItem(
+      SAVED_PROMPTS_KEY,
+      JSON.stringify([...originals, prompt("u1", "自分用", "自分の本文", 5)]),
+    );
+    const past = INITIAL_PROMPTS[4];
+    expect(loadSavedPrompts().some((row) => row.id === past.id)).toBe(true);
+    expect(forgetSavedPrompt(past.id).some((row) => row.id === past.id)).toBe(false);
+    expect(loadSavedPrompts().some((row) => row.id === past.id)).toBe(false);
+    const restored = restoreSavedPrompts(9);
+    expect(restored.find((row) => row.id === past.id)).toEqual(
+      prompt(past.id, past.title, past.body, 9),
+    );
+    expect(restored.find((row) => row.id === "u1")).toEqual(
+      prompt("u1", "自分用", "自分の本文", 5),
+    );
   });
 });

@@ -295,7 +295,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
               <button
                 type="button"
                 className="chat-btn"
-                title="要約・要点・要件事実・時系列を元の文に戻します。自分で保存したプロンプトはそのままです。"
+                title="要約・要点・要件事実・時系列・過去書式で作成を元の文に戻します。自分で保存したプロンプトはそのままです。"
                 onClick={restoreDefaults}
               >
                 初期状態に戻す
