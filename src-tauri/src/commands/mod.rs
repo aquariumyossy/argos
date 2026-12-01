@@ -177,6 +177,8 @@ pub fn update_settings(
     state: State<'_, Arc<AppState>>,
     mut settings: Settings,
 ) -> Result<Settings, String> {
+    settings.max_results = crate::db::clamp_max_results(settings.max_results);
+    settings.font_size = crate::db::clamp_font_size(settings.font_size);
     settings.popup_width = settings.popup_width.clamp(320, 1200);
     settings.popup_height = settings.popup_height.clamp(280, 1000);
     if !matches!(

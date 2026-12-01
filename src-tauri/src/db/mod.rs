@@ -141,6 +141,21 @@ pub fn clamp_context_tokens(tokens: u32) -> u32 {
     tokens.clamp(MIN_LLM_CONTEXT_TOKENS, MAX_LLM_CONTEXT_TOKENS)
 }
 
+pub const DEFAULT_FONT_SIZE: u32 = 14;
+pub const MIN_FONT_SIZE: u32 = 11;
+pub const MAX_FONT_SIZE: u32 = 24;
+pub const DEFAULT_MAX_RESULTS: usize = 10;
+pub const MIN_MAX_RESULTS: usize = 1;
+pub const MAX_MAX_RESULTS: usize = 50;
+
+pub fn clamp_font_size(value: u32) -> u32 {
+    value.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+}
+
+pub fn clamp_max_results(value: usize) -> usize {
+    value.clamp(MIN_MAX_RESULTS, MAX_MAX_RESULTS)
+}
+
 /// Custom character caps keep the same amount of text (1.6 characters a token).
 /// The old default is the new token default, not 80,000 / 1.6.
 /// 8, 16, 32, or 0 (unlimited). Anything else is the default of 8.
@@ -166,8 +181,8 @@ impl Default for Settings {
         Self {
             shortcut: "Ctrl+Alt+A".into(),
             notes_shortcut: "Ctrl+Alt+N".into(),
-            max_results: 10,
-            font_size: 14,
+            max_results: DEFAULT_MAX_RESULTS,
+            font_size: DEFAULT_FONT_SIZE,
             index_interval_secs: 3600,
             autostart: false,
             popup_width: 640,
@@ -1499,8 +1514,20 @@ impl Db {
                 match row.0.as_str() {
                     "shortcut" => s.shortcut = row.1,
                     "notes_shortcut" => s.notes_shortcut = row.1,
-                    "max_results" => s.max_results = row.1.parse().unwrap_or(10),
-                    "font_size" => s.font_size = row.1.parse().unwrap_or(14),
+                    "max_results" => {
+                        s.max_results = row
+                            .1
+                            .parse()
+                            .map(clamp_max_results)
+                            .unwrap_or(DEFAULT_MAX_RESULTS)
+                    }
+                    "font_size" => {
+                        s.font_size = row
+                            .1
+                            .parse()
+                            .map(clamp_font_size)
+                            .unwrap_or(DEFAULT_FONT_SIZE)
+                    }
                     "index_interval_secs" => s.index_interval_secs = row.1.parse().unwrap_or(3600),
                     "autostart" => s.autostart = row.1 == "1" || row.1 == "true",
                     "popup_width" => s.popup_width = row.1.parse().unwrap_or(640),
@@ -7519,6 +7546,35 @@ mod folder_index_status_tests {
         saved.office_revision_author = "審査太郎".into();
         db.save_settings(&saved).unwrap();
         assert_eq!(db.load_settings().office_revision_author, "審査太郎");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_size_and_max_results_load_inside_bounds() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let db = Db::open(&path).unwrap();
+
+        put_settings(&db, &[("font_size", "99"), ("max_results", "0")]);
+        let high = db.load_settings();
+        assert_eq!(high.font_size, MAX_FONT_SIZE);
+        assert_eq!(high.max_results, MIN_MAX_RESULTS);
+
+        put_settings(&db, &[("font_size", "3"), ("max_results", "80")]);
+        let low = db.load_settings();
+        assert_eq!(low.font_size, MIN_FONT_SIZE);
+        assert_eq!(low.max_results, MAX_MAX_RESULTS);
+
+        put_settings(&db, &[("font_size", "16"), ("max_results", "30")]);
+        let kept = db.load_settings();
+        assert_eq!(kept.font_size, 16);
+        assert_eq!(kept.max_results, 30);
+
+        put_settings(&db, &[("font_size", "nope"), ("max_results", "nope")]);
+        let fallback = db.load_settings();
+        assert_eq!(fallback.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(fallback.max_results, DEFAULT_MAX_RESULTS);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

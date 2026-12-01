@@ -12,6 +12,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { SettingsNumberInput } from "./SettingsNumberInput";
+import {
+  applyNumberDrafts,
+  clampSettingsData,
+  type SettingsNumberKey,
+} from "./settingsNumber";
 import "./settings.css";
 
 type CalendarIcalFeed = {
@@ -419,7 +425,7 @@ function normalizeSettings(s: SettingsData): SettingsData {
     s.llmWebSearchTopK = Math.min(8, Math.max(1, Math.round(s.llmWebSearchTopK)));
   }
   if (typeof s.officeRevisionAuthor !== "string") s.officeRevisionAuthor = "";
-  return s;
+  return clampSettingsData(s);
 }
 
 /** Wait for AppState to be managed; startup can race the hidden main WebView. */
@@ -493,6 +499,8 @@ export default function Settings() {
   );
   const [mailIndexedCount, setMailIndexedCount] = useState(0);
   const settingsRef = useRef<SettingsData | null>(null);
+  const numberDraftsRef = useRef<Partial<Record<SettingsNumberKey, string>>>({});
+  const [numberEpoch, setNumberEpoch] = useState(0);
   const bootstrappingRef = useRef(false);
 
   useEffect(() => {
@@ -987,11 +995,45 @@ export default function Settings() {
     });
   }
 
+  function commitNumberField(field: SettingsNumberKey, value: number) {
+    delete numberDraftsRef.current[field];
+    const base = settingsRef.current;
+    if (!base || base[field] === value) return;
+    const next = { ...base, [field]: value };
+    settingsRef.current = next;
+    setSettings(next);
+  }
+
+  function renderNumberInput(field: SettingsNumberKey) {
+    if (!settings) return null;
+    return (
+      <SettingsNumberInput
+        field={field}
+        value={settings[field]}
+        draftsRef={numberDraftsRef}
+        epoch={numberEpoch}
+        onCommit={commitNumberField}
+      />
+    );
+  }
+
   async function saveSettings() {
-    if (!settings) return;
-    const saved = await invoke<SettingsData>("update_settings", { settings });
-    setSettings(saved);
-    setMessage("設定を保存しました（ショートカット変更はすぐに反映されます）");
+    const base = settingsRef.current;
+    if (!base) return;
+    const next = normalizeSettings(applyNumberDrafts(base, numberDraftsRef.current));
+    numberDraftsRef.current = {};
+    settingsRef.current = next;
+    setSettings(next);
+    setNumberEpoch((n) => n + 1);
+    try {
+      const saved = await invoke<SettingsData>("update_settings", { settings: next });
+      const normalized = normalizeSettings(saved);
+      settingsRef.current = normalized;
+      setSettings(normalized);
+      setMessage("設定を保存しました（ショートカット変更はすぐに反映されます）");
+    } catch (e) {
+      setMessage(`失敗: ${formatInvokeError(e)}`);
+    }
   }
 
   async function addFolder() {
@@ -2297,35 +2339,11 @@ export default function Settings() {
             </label>
             <label>
               同期対象の期間（日）
-              <input
-                type="number"
-                min={1}
-                max={3650}
-                value={settings?.mailDaysBack ?? 730}
-                onChange={(e) =>
-                  settings &&
-                  setSettings({
-                    ...settings,
-                    mailDaysBack: Number(e.target.value) || 730,
-                  })
-                }
-              />
+              {renderNumberInput("mailDaysBack")}
             </label>
             <label>
               自動同期間隔（秒・0 で手動のみ）
-              <input
-                type="number"
-                min={0}
-                step={60}
-                value={settings?.mailSyncIntervalSecs ?? 3600}
-                onChange={(e) =>
-                  settings &&
-                  setSettings({
-                    ...settings,
-                    mailSyncIntervalSecs: Number(e.target.value) || 0,
-                  })
-                }
-              />
+              {renderNumberInput("mailSyncIntervalSecs")}
             </label>
             <label className="check">
               <input
@@ -2493,51 +2511,15 @@ export default function Settings() {
             </label>
             <label>
               過去（日）
-              <input
-                type="number"
-                min={0}
-                max={365}
-                value={settings?.calendarDaysBack ?? 7}
-                onChange={(e) =>
-                  settings &&
-                  setSettings({
-                    ...settings,
-                    calendarDaysBack: Number(e.target.value) || 0,
-                  })
-                }
-              />
+              {renderNumberInput("calendarDaysBack")}
             </label>
             <label>
               未来（日）
-              <input
-                type="number"
-                min={1}
-                max={365}
-                value={settings?.calendarDaysAhead ?? 60}
-                onChange={(e) =>
-                  settings &&
-                  setSettings({
-                    ...settings,
-                    calendarDaysAhead: Number(e.target.value) || 60,
-                  })
-                }
-              />
+              {renderNumberInput("calendarDaysAhead")}
             </label>
             <label>
               自動同期間隔（秒・0 で手動のみ）
-              <input
-                type="number"
-                min={0}
-                step={60}
-                value={settings?.calendarSyncIntervalSecs ?? 3600}
-                onChange={(e) =>
-                  settings &&
-                  setSettings({
-                    ...settings,
-                    calendarSyncIntervalSecs: Number(e.target.value) || 0,
-                  })
-                }
-              />
+              {renderNumberInput("calendarSyncIntervalSecs")}
             </label>
             <div className="row">
               <button type="button" onClick={() => void saveSettings()}>
@@ -2900,60 +2882,22 @@ export default function Settings() {
             <label>
               <span className="field-label">検索結果表示数</span>
               <span className="field-leader" aria-hidden="true" />
-              <input
-                type="number"
-                min={1}
-                max={50}
-                value={settings.maxResults}
-                onChange={(e) =>
-                  setSettings({ ...settings, maxResults: Number(e.target.value) || 10 })
-                }
-              />
+              {renderNumberInput("maxResults")}
             </label>
             <label>
               <span className="field-label">フォントサイズ</span>
               <span className="field-leader" aria-hidden="true" />
-              <input
-                type="number"
-                min={11}
-                max={24}
-                value={settings.fontSize}
-                onChange={(e) =>
-                  setSettings({ ...settings, fontSize: Number(e.target.value) || 14 })
-                }
-              />
+              {renderNumberInput("fontSize")}
             </label>
             <label>
               <span className="field-label">検索ポップアップの初期幅（px）</span>
               <span className="field-leader" aria-hidden="true" />
-              <input
-                type="number"
-                min={320}
-                max={1200}
-                value={settings.popupWidth}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    popupWidth: Number(e.target.value) || 640,
-                  })
-                }
-              />
+              {renderNumberInput("popupWidth")}
             </label>
             <label>
               <span className="field-label">検索ポップアップの初期高さ（px）</span>
               <span className="field-leader" aria-hidden="true" />
-              <input
-                type="number"
-                min={280}
-                max={1000}
-                value={settings.popupHeight}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    popupHeight: Number(e.target.value) || 520,
-                  })
-                }
-              />
+              {renderNumberInput("popupHeight")}
             </label>
             <label>
               <span className="field-label">検索ポップアップの出現位置</span>
@@ -3125,18 +3069,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">タイムアウト（ミリ秒）</span>
                 <span className="field-leader" aria-hidden="true" />
-                <input
-                  type="number"
-                  min={5000}
-                  max={600000}
-                  value={settings.llmTimeoutMs}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      llmTimeoutMs: Number(e.target.value) || 120000,
-                    })
-                  }
-                />
+                {renderNumberInput("llmTimeoutMs")}
               </label>
               <p className="field-hint">
                 トークンが止まってから切る待ち時間です。思考中でも流れている限り待ちます。
@@ -3201,18 +3134,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">コンテキスト上限（トークン）</span>
                 <span className="field-leader" aria-hidden="true" />
-                <input
-                  type="number"
-                  min={16384}
-                  max={1048576}
-                  value={settings.llmMaxContextTokens}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      llmMaxContextTokens: Number(e.target.value) || 131072,
-                    })
-                  }
-                />
+                {renderNumberInput("llmMaxContextTokens")}
               </label>
               <p className="field-hint">
                 出典と会話履歴を合わせた送信量の目安です。日本語はおおよそ 1.6 文字で 1 トークンです。サーバのコンテキスト長より小さくしてください。
@@ -3220,21 +3142,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">インデックス検索の件数</span>
                 <span className="field-leader" aria-hidden="true" />
-                <input
-                  type="number"
-                  min={1}
-                  max={16}
-                  value={settings.llmSearchTopK}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      llmSearchTopK: Math.min(
-                        16,
-                        Math.max(1, Number(e.target.value) || 4),
-                      ),
-                    })
-                  }
-                />
+                {renderNumberInput("llmSearchTopK")}
               </label>
               <p className="field-hint">
                 モデルがインデックス検索ツールを使うときのファイル件数です（1〜16）。1ファイルから最大3段落まで返すため、実際の段落数はこれより多くなります。検索窓から手動で送るときは関係ありません。
@@ -3257,18 +3165,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">SearXNG タイムアウト（ミリ秒）</span>
                 <span className="field-leader" aria-hidden="true" />
-                <input
-                  type="number"
-                  min={5000}
-                  max={30000}
-                  value={settings.searxngTimeoutMs}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      searxngTimeoutMs: Number(e.target.value) || 8000,
-                    })
-                  }
-                />
+                {renderNumberInput("searxngTimeoutMs")}
               </label>
               <p className="field-hint">
                 SearXNG と、メッセージに貼った URL や read_url のページ取得の待ち時間です。
@@ -3276,21 +3173,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">ウェブ検索の件数</span>
                 <span className="field-leader" aria-hidden="true" />
-                <input
-                  type="number"
-                  min={1}
-                  max={8}
-                  value={settings.llmWebSearchTopK}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      llmWebSearchTopK: Math.min(
-                        8,
-                        Math.max(1, Number(e.target.value) || 5),
-                      ),
-                    })
-                  }
-                />
+                {renderNumberInput("llmWebSearchTopK")}
               </label>
               <p className="field-hint">
                 チャットでウェブ検索がオンのとき、公開ウェブの件数です（1〜8）。インデックス検索もオンなら、その検索と同じ語の結果に添えます。ヒットはスニペットです。本文が必要ならモデルが read_url します。メッセージに貼った URL はトグルなしで本文を取ります。
@@ -3386,18 +3269,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">ポート</span>
                 <span className="field-leader" aria-hidden="true" />
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={settings.remoteServerPort}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      remoteServerPort: Number(e.target.value) || 17890,
-                    })
-                  }
-                />
+                {renderNumberInput("remoteServerPort")}
               </label>
               <label>
                 <span className="field-label">共有トークン</span>
@@ -3489,18 +3361,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">タイムアウト（ms）</span>
                 <span className="field-leader" aria-hidden="true" />
-                <input
-                  type="number"
-                  min={500}
-                  max={60000}
-                  value={settings.remoteTimeoutMs}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      remoteTimeoutMs: Number(e.target.value) || 3000,
-                    })
-                  }
-                />
+                {renderNumberInput("remoteTimeoutMs")}
               </label>
             </div>
             <div className="row">

@@ -42,6 +42,7 @@ import {
 import { loadShotSeed } from "./popupShot";
 import { openPreview } from "../preview/openPreview";
 import { IconPreview } from "../preview/previewIcons";
+import { useWindowFontSize } from "../settings/windowFontSize";
 import type {
   ParagraphHit,
   PreviewRescopePayload,
@@ -386,6 +387,7 @@ type RelatedEvent = {
 };
 
 export default function Popup() {
+  const fontSize = useWindowFontSize();
   const [shotSeed] = useState(() => loadShotSeed());
   const [query, setQuery] = useState(shotSeed?.query ?? "");
   const [hits, setHits] = useState<SearchHit[]>(shotSeed?.hits ?? []);
@@ -1619,7 +1621,7 @@ export default function Popup() {
   });
 
   return (
-    <div className="popup">
+    <div className="popup" style={{ fontSize: `${fontSize}px` }}>
       {resizeEdges.map(({ dir, className }) => (
         <div
           key={dir}

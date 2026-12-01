@@ -64,7 +64,7 @@ describe("PromptLibrary", () => {
     expect(screen.getByText("要約")).toBeTruthy();
   });
 
-  it("shows an empty library after every prompt is deleted, and restore brings the initial four back", () => {
+  it("shows an empty library after every prompt is deleted, and restore brings the initial prompts back", () => {
     openLibrary();
     for (const spec of INITIAL_PROMPTS) {
       fireEvent.click(screen.getByRole("button", { name: `${spec.title} を削除` }));
