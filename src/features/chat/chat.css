@@ -677,6 +677,50 @@ body.md-col-resizing {
   cursor: default;
 }
 
+.chat-msg.process {
+  align-self: stretch;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.chat-process,
+.chat-search-results {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.chat-process summary,
+.chat-search-results summary {
+  cursor: pointer;
+}
+
+.chat-process-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.chat-process-steps .chat-thinking {
+  margin: 0;
+}
+
+.chat-process-steps .chat-thinking-body {
+  max-height: 16em;
+  overflow: auto;
+}
+
+.chat-process-aside {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.chat-search-results .chat-msg-cites {
+  max-height: 16em;
+  overflow: auto;
+}
+
 .chat-thinking {
   margin: 0 0 10px;
   color: var(--muted);

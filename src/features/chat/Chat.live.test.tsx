@@ -721,7 +721,7 @@ describe("scroll follow during generation", () => {
       },
     ];
     render(<Chat />);
-    const summary = await screen.findByText("思考");
+    const summary = await screen.findByText("処理の過程（思考 1回）");
     const log = document.querySelector(".chat-log");
     if (!(log instanceof HTMLElement)) throw new Error("chat log missing");
     const box = installLogGeometry(log, { scrollHeight: 800, clientHeight: 120 });
@@ -751,7 +751,7 @@ describe("scroll follow during generation", () => {
       },
     ];
     render(<Chat />);
-    const summary = await screen.findByText("思考");
+    const summary = await screen.findByText("処理の過程（思考 1回）");
     const log = document.querySelector(".chat-log");
     if (!(log instanceof HTMLElement)) throw new Error("chat log missing");
     const box = installLogGeometry(log, { scrollHeight: 1200, clientHeight: 405 });
@@ -859,7 +859,7 @@ describe("scroll follow during generation", () => {
     expect(jump()).toBeNull();
 
     const parked = log.scrollTop;
-    fireEvent.click(screen.getByText("思考"));
+    fireEvent.click(screen.getByText("処理の過程（思考 1回）"));
     contentHeight = 560;
     box.setScrollHeight(560);
     notifyElementResize(content);
@@ -942,7 +942,7 @@ describe("scroll follow during generation", () => {
     const { log, box } = await startPinnedLog();
     const parked = log.scrollTop;
     notifyLogResize();
-    fireEvent.click(screen.getByText("思考"));
+    fireEvent.click(screen.getByText("処理の過程（思考 1回）"));
     box.setScrollHeight(box.scrollHeight() + 426);
     const content = log.querySelector(".chat-log-content");
     if (!(content instanceof HTMLElement)) throw new Error("log content missing");
@@ -968,7 +968,7 @@ describe("scroll follow during generation", () => {
     ];
     const { log, box } = await startPinnedLog();
     expect(log.classList.contains("chat-log-no-anchor")).toBe(false);
-    fireEvent.click(screen.getByText("思考"));
+    fireEvent.click(screen.getByText("処理の過程（思考 1回）"));
     box.resize({ scrollHeight: 1200 });
     await act(async () => {});
     expect(jump()).toBeTruthy();
@@ -978,7 +978,7 @@ describe("scroll follow during generation", () => {
     expect(jump()).toBeNull();
     expect(log.classList.contains("chat-log-no-anchor")).toBe(false);
 
-    fireEvent.click(screen.getByText("思考"));
+    fireEvent.click(screen.getByText("処理の過程（思考 1回）"));
     box.resize({ scrollHeight: 800 });
     expect(800 - log.scrollTop - 120).toBe(0);
     expect(jump()).toBeTruthy();
@@ -1018,7 +1018,7 @@ describe("scroll follow during generation", () => {
       },
     ];
     const { log } = await startPinnedLog();
-    fireEvent.click(screen.getByText("思考"));
+    fireEvent.click(screen.getByText("処理の過程（思考 1回）"));
     await act(async () => {});
     expect(log.classList.contains("chat-log-no-anchor")).toBe(true);
     expect(jump()).toBeTruthy();
@@ -1092,7 +1092,7 @@ describe("finished answer stays put", () => {
   async function openThinkingAwayFromBottom() {
     messagesA = [originalUser, finishedAnswer];
     render(<Chat />);
-    const summary = await screen.findByText("思考");
+    const summary = await screen.findByText("処理の過程（思考 1回）");
     await screen.findByRole("button", { name: "図" });
     const log = document.querySelector(".chat-log");
     if (!(log instanceof HTMLElement)) throw new Error("chat log missing");

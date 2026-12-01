@@ -14,6 +14,7 @@ const live = (threadId: string, stream = ""): LiveGeneration => ({
   thinking: "",
   toolHint: "",
   status: "",
+  steps: [],
 });
 
 describe("stream routing", () => {
@@ -32,29 +33,35 @@ describe("stream routing", () => {
     expect(next.stream).toBe("途中の続き");
   });
 
-  it("resets and records reasoning or tool hints only for that thread", () => {
+  it("tucks a finished thought when a tool starts and keeps it across reset", () => {
     const withThought = applyChatDelta(live("thread-a"), {
       threadId: "thread-a",
       kind: "reasoning",
       text: "考え",
     });
     expect(withThought.thinking).toBe("考え");
+    expect(withThought.steps).toEqual([]);
     const withTool = applyChatDelta(withThought, {
       threadId: "thread-a",
       kind: "tool",
       text: "search_index…",
     });
     expect(withTool.toolHint).toBe("search_index…");
-    expect(withTool.thinking).toBe("考え");
+    expect(withTool.thinking).toBe("");
+    expect(withTool.steps).toEqual([{ kind: "thinking", text: "考え" }]);
     const reset = applyChatDelta(withTool, {
       threadId: "thread-a",
       kind: "reset",
       text: "",
     });
-    expect(reset).toEqual(live("thread-a"));
+    expect(reset.stream).toBe("");
+    expect(reset.thinking).toBe("");
+    expect(reset.toolHint).toBe("");
+    expect(reset.status).toBe("");
+    expect(reset.steps).toEqual([{ kind: "thinking", text: "考え" }]);
   });
 
-  it("clears a partial answer and shows the retry status", () => {
+  it("keeps completed rounds and clears only the partial answer", () => {
     const partial = applyChatDelta(
       applyChatDelta(live("thread-a", "途中まで"), {
         threadId: "thread-a",
@@ -68,7 +75,13 @@ describe("stream routing", () => {
       kind: "reset",
       text: "",
     });
-    expect(cleared).toEqual(live("thread-a"));
+    expect(cleared.stream).toBe("");
+    expect(cleared.thinking).toBe("");
+    expect(cleared.toolHint).toBe("");
+    expect(cleared.steps).toEqual([
+      { kind: "thinking", text: "考え" },
+      { kind: "aside", text: "途中まで" },
+    ]);
     const retrying = applyChatDelta(cleared, {
       threadId: "thread-a",
       kind: "status",
@@ -83,6 +96,51 @@ describe("stream routing", () => {
     });
     expect(again.stream).toBe("新しい答え");
     expect(again.status).toBe("");
+  });
+
+  it("collapses each finished round and shows only the active tool", () => {
+    let state = live("thread-a");
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "reasoning",
+      text: "まず探す",
+    });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "tool",
+      text: "search_index…",
+    });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "tool",
+      text: "read_unit…",
+    });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "reasoning",
+      text: "編集する",
+    });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "tool",
+      text: "edit_office…",
+    });
+    expect(state.thinking).toBe("");
+    expect(state.stream).toBe("");
+    expect(state.toolHint).toBe("edit_office…");
+    expect(state.steps).toEqual([
+      { kind: "thinking", text: "まず探す" },
+      { kind: "tool", text: "search_index…" },
+      { kind: "tool", text: "read_unit…" },
+      { kind: "thinking", text: "編集する" },
+    ]);
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      text: "保存しました [1]",
+    });
+    expect(state.toolHint).toBe("");
+    expect(state.stream).toBe("保存しました [1]");
+    expect(state.steps[state.steps.length - 1]).toEqual({ kind: "tool", text: "edit_office…" });
   });
 
   it("keeps a summary status out of the answer stream", () => {
