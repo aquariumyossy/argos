@@ -56,7 +56,7 @@ const assistant = {
   id: "a1",
   threadId: thread.id,
   role: "assistant",
-  content: "解除できるのは重大な不履行のときです。",
+  content: "解除できるのは重大な不履行のときです。[1]",
   createdAt: 3,
 };
 

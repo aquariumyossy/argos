@@ -45,6 +45,19 @@ import {
   shouldFollowScrollToBottom,
   type LiveGeneration,
 } from "./chatLive";
+import {
+  countLiveSteps,
+  danglingSearchSources,
+  isDiscoveredSearchSource,
+  isNoteSource,
+  layoutTranscript,
+  liveActivityLabel,
+  liveProcessEntries,
+  planSearchBadges,
+  sourcesForFinishedAnswer,
+  toolCallNames,
+} from "./chatReadability";
+import { ProcessDisclosure, SearchResultDisclosure } from "./chatTranscript";
 import { answerCompletenessLabel } from "./answerCompleteness";
 import { noticeFromSend, SummaryAfterMessage } from "./conversationSummary";
 import {
@@ -319,10 +332,6 @@ function sourceCanExpand(s: LlmSourceRow): boolean {
   return true;
 }
 
-function isNoteSource(s: { kind?: string; path: string }): boolean {
-  return (s.kind ?? "").toLowerCase() === "note" || s.path.trim().startsWith("note:");
-}
-
 function noteIdOf(s: { path: string }): string {
   const path = s.path.trim();
   return path.startsWith("note:") ? path.slice("note:".length) : "";
@@ -555,26 +564,6 @@ function ForeignReplyFoot({
   );
 }
 
-function toolCallNames(raw: string | undefined): string[] {
-  const text = (raw ?? "").trim();
-  if (!text) return [];
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .map((item) => {
-        if (!item || typeof item !== "object") return "";
-        const row = item as { name?: unknown; function?: { name?: unknown } };
-        if (typeof row.function?.name === "string") return row.function.name;
-        if (typeof row.name === "string") return row.name;
-        return "";
-      })
-      .filter((name) => name.trim().length > 0);
-  } catch {
-    return [];
-  }
-}
-
 function thinkingBudgetLabel(status: ThinkingBudgetStatus): string {
   if (status.state === "set" && typeof status.tokens === "number" && status.tokens > 0) {
     return `思考の上限 ${status.tokens.toLocaleString()} トークン`;
@@ -715,6 +704,7 @@ export default function Chat() {
   const [listQuery, setListQuery] = useState("");
   const [contentHitIds, setContentHitIds] = useState<string[] | null>(null);
   const [previewEpoch, setPreviewEpoch] = useState(0);
+  const [searchMemory, setSearchMemory] = useState<Record<string, LlmSourceRow[]>>({});
   const listRef = useRef<HTMLDivElement | null>(null);
   const logContentRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -724,6 +714,7 @@ export default function Chat() {
   const ocrBusyRef = useRef(false);
   const attachingRef = useRef(false);
   const liveRef = useRef<LiveGeneration | null>(null);
+  const searchSeenRef = useRef(new Map<string, Map<string, LlmSourceRow>>());
   const pendingThreadId = useRef<string | null>(null);
   const contentEpoch = useRef(0);
   const chatHiddenRef = useRef(false);
@@ -1091,19 +1082,61 @@ export default function Chat() {
   const thinking = viewingLive?.thinking ?? "";
   const toolHint = viewingLive?.toolHint ?? "";
   const status = viewingLive?.status ?? "";
+  const liveSteps = viewingLive?.steps ?? [];
+  const liveStepCounts = countLiveSteps(liveSteps);
+  const activityLabel = liveActivityLabel({ thinking, toolHint, steps: liveSteps });
   const showLive =
     !!viewingLive &&
     (busy ||
       stream.length > 0 ||
       thinking.length > 0 ||
       toolHint.length > 0 ||
-      status.length > 0);
+      status.length > 0 ||
+      liveSteps.length > 0);
   showLiveRef.current = showLive;
   useEffect(() => {
     if (showLive) return;
     listRef.current?.classList.remove("chat-log-no-anchor");
   }, [showLive]);
+  useEffect(() => {
+    if (!busy) return;
+    const threadId = live?.threadId;
+    if (!threadId || active?.id !== threadId) return;
+    let bucket = searchSeenRef.current.get(threadId);
+    if (!bucket) {
+      bucket = new Map();
+      searchSeenRef.current.set(threadId, bucket);
+    }
+    for (const source of sources) {
+      if (source.threadId !== threadId) continue;
+      if (!isDiscoveredSearchSource(source)) continue;
+      if ((source.citedAssistantMessageId ?? "").trim()) continue;
+      bucket.set(source.id, source);
+    }
+  }, [active?.id, busy, live?.threadId, sources]);
   const officeCards = useMemo(() => officeCardsByMessage(messages), [messages]);
+  const transcript = useMemo(() => layoutTranscript(messages), [messages]);
+  const renderedMessageIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of transcript) {
+      if (item.kind === "message") ids.add(item.message.id);
+    }
+    return ids;
+  }, [transcript]);
+  const lastAnswerId = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message.role === "assistant" && message.kind !== "notice") return message.id;
+    }
+    return "";
+  }, [messages]);
+  const rememberedSearchIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const rows of Object.values(searchMemory)) {
+      for (const row of rows) ids.add(row.id);
+    }
+    return ids;
+  }, [searchMemory]);
   const generatingThreadId = busy ? (live?.threadId ?? null) : null;
   const onGeneratingThread = !!generatingThreadId && active?.id === generatingThreadId;
   const inputLocked = shortcutInputLocked(attaching, onGeneratingThread);
@@ -1344,7 +1377,7 @@ export default function Chat() {
 
   useEffect(() => {
     scrollLog();
-  }, [messages, stream, thinking, toolHint, showLive, scrollLog]);
+  }, [messages, stream, thinking, toolHint, liveSteps.length, showLive, scrollLog]);
 
   const indexSearch = active?.searchEnabled !== false;
   const meter = useChatContextMeter({
@@ -1376,14 +1409,24 @@ export default function Chat() {
     [pendingSources],
   );
 
-  const liveCiteGroups = useMemo(
-    () => groupSources(liveCites),
+  const liveSearchPlan = useMemo(
+    () => planSearchBadges(liveCites, { streaming: true }),
     [liveCites],
   );
 
+  const liveVisibleGroups = useMemo(
+    () => groupSources(liveSearchPlan.visible),
+    [liveSearchPlan],
+  );
+
+  const liveCollapsedGroups = useMemo(
+    () => groupSources(liveSearchPlan.collapsed),
+    [liveSearchPlan],
+  );
+
   const liveCiteInfo = useMemo(
-    () => openableCitesFromGroups(liveCiteGroups),
-    [liveCiteGroups],
+    () => openableCitesFromGroups(groupSources(liveCites)),
+    [liveCites],
   );
 
   const nearBudget = meter.warn;
@@ -1844,6 +1887,15 @@ export default function Chat() {
     };
   }, [attachFiles]);
 
+  function rememberSearchHits(threadId: string, msgs: LlmMessageRow[]) {
+    const bucket = searchSeenRef.current.get(threadId);
+    const snap = bucket ? [...bucket.values()] : [];
+    searchSeenRef.current.delete(threadId);
+    const user = [...msgs].reverse().find((row) => row.role === "user");
+    if (!user || snap.length === 0) return;
+    setSearchMemory((prev) => ({ ...prev, [user.id]: snap }));
+  }
+
   function publishBanner(threadId: string, banner: ThreadBanner) {
     if (activeIdRef.current === threadId) {
       heldBanners.current.delete(threadId);
@@ -1870,6 +1922,7 @@ export default function Chat() {
   async function send(raw?: string, source: "draft" | "resend" = "draft") {
     const text = (source === "draft" ? draft : (raw ?? "")).trim();
     if (!text || blocked) return;
+    searchSeenRef.current.clear();
     busyRef.current = true;
     setBusy(true);
     setError("");
@@ -1900,6 +1953,7 @@ export default function Chat() {
       thinking: "",
       toolHint: "",
       status: "",
+      steps: [],
     };
     liveRef.current = started;
     setLive(started);
@@ -1937,6 +1991,7 @@ export default function Chat() {
         invoke<LlmMessageRow[]>("llm_list_messages", { threadId: finishedId }),
         invoke<LlmSourceRow[]>("llm_list_sources", { threadId: finishedId }),
       ]);
+      rememberSearchHits(finishedId, msgs);
       for (const w of result.noteWrites ?? []) {
         if (w.noteId) await loadNoteReview(w.noteId);
       }
@@ -1969,6 +2024,7 @@ export default function Chat() {
           const msgs = await invoke<LlmMessageRow[]>("llm_list_messages", {
             threadId: originId,
           });
+          rememberSearchHits(originId, msgs);
           if (activeIdRef.current === originId) {
             contentEpoch.current += 1;
             setMessages(msgs);
@@ -2395,68 +2451,155 @@ export default function Chat() {
               検索やノートの「チャット」から出典を送るか、ファイルを添付して会話できます。出典なしでも、設定の「ローカルLLM」に接続して会話できます。足りない資料はモデルがインデックスを検索することもあります。
             </p>
           ) : (
-            messages.map((m, index) => {
-              const cites =
-                m.role === "assistant" ? citedForMessage(sources, m.id) : [];
-              const citeGroups = groupSources(cites);
-              const citeInfo = openableCitesFromGroups(citeGroups);
-              const calls = toolCallNames(m.toolCalls);
-              const office =
-                m.role === "tool" ? editOfficeFileLink(m.toolName, m.content) : null;
+            transcript.map((item, itemIndex) => {
+              if (item.kind === "process") {
+                const leftovers: string[] = [];
+                const files: { kind: "docx" | "xlsx" | "html"; name: string; sourceName?: string }[] = [];
+                const seenFiles = new Set<string>();
+                for (const id of item.artifactMessageIds) {
+                  const message = messages.find((row) => row.id === id);
+                  if (message?.role === "tool") {
+                    const office = editOfficeFileLink(message.toolName, message.content);
+                    if (office) leftovers.push(...office.leftovers);
+                  }
+                  for (const file of officeCards.get(id) ?? []) {
+                    if (seenFiles.has(file.name)) continue;
+                    seenFiles.add(file.name);
+                    files.push(file);
+                  }
+                }
+                const summaryIds: string[] = [];
+                const seenSummary = new Set<string>();
+                for (const entry of item.entries) {
+                  if (renderedMessageIds.has(entry.messageId) || seenSummary.has(entry.messageId)) {
+                    continue;
+                  }
+                  seenSummary.add(entry.messageId);
+                  summaryIds.push(entry.messageId);
+                }
+                for (const id of item.artifactMessageIds) {
+                  if (renderedMessageIds.has(id) || seenSummary.has(id)) continue;
+                  seenSummary.add(id);
+                  summaryIds.push(id);
+                }
+                const turnHeld = searchMemory[item.userId] ?? [];
+                const showTurnSearch = !item.hasAnswer && turnHeld.length > 0;
+                const turnPlan = showTurnSearch
+                  ? planSearchBadges(turnHeld, { streaming: false, answerText: "" })
+                  : null;
+                const turnCollapsed = turnPlan ? groupSources(turnPlan.collapsed) : [];
+                return (
+                  <Fragment key={`process:${item.userId}:${itemIndex}`}>
+                    <article className="chat-msg process">
+                      <ProcessDisclosure
+                        thinkingCount={item.thinkingCount}
+                        toolCount={item.toolCount}
+                        entries={item.entries}
+                      />
+                      {leftovers.length > 0 ? (
+                        <div className="chat-office-out">
+                          <div className="chat-office-left">
+                            {leftovers.map((line, index) => (
+                              <div key={`${index}:${line}`}>{line}</div>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+                      {files.length > 0 ? (
+                        <OfficeFileCards files={files} onOpen={openSavedFile} />
+                      ) : null}
+                      {files.length > 0 ? (
+                        <HtmlPreviews
+                          files={files}
+                          resetKey={previewEpoch}
+                          onExpand={(name) => void openHtmlLarge(name)}
+                        />
+                      ) : null}
+                      {turnCollapsed.length > 0 ? (
+                        <SearchResultDisclosure count={turnCollapsed.length}>
+                          {turnCollapsed.map((g) => (
+                            <CiteChip
+                              key={g.key}
+                              source={g.representative}
+                              citeNo={g.citeNo}
+                              label={chipLabel(g.representative)}
+                              onOpen={(s) => void openSource(s)}
+                            />
+                          ))}
+                        </SearchResultDisclosure>
+                      ) : null}
+                    </article>
+                    {summaryIds.map((id) => (
+                      <SummaryAfterMessage
+                        key={id}
+                        messageId={id}
+                        throughId={active?.summaryThroughId ?? ""}
+                        summary={active?.summary ?? ""}
+                      />
+                    ))}
+                  </Fragment>
+                );
+              }
+              const m = item.message;
+              const index = messages.findIndex((row) => row.id === m.id);
               const isNotice = m.kind === "notice";
+              const cited =
+                m.role === "assistant" && !isNotice ? citedForMessage(sources, m.id) : [];
+              const pool =
+                m.role === "assistant" && !isNotice
+                  ? sourcesForFinishedAnswer({
+                      cited,
+                      held: item.isAnswer ? (searchMemory[item.userId] ?? []) : [],
+                      uncitedInThread: danglingSearchSources(sources),
+                      rememberedIds: rememberedSearchIds,
+                      includeDangling: item.isAnswer && !showLive && m.id === lastAnswerId,
+                    })
+                  : [];
+              const searchPlan =
+                m.role === "assistant" && !isNotice
+                  ? planSearchBadges(pool, { streaming: false, answerText: m.content })
+                  : { visible: [] as LlmSourceRow[], collapsed: [] as LlmSourceRow[] };
+              const visibleGroups = groupSources(searchPlan.visible);
+              const collapsedGroups = groupSources(searchPlan.collapsed);
+              const citeInfo = openableCitesFromGroups(
+                groupSources([...searchPlan.visible, ...searchPlan.collapsed]),
+              );
+              const calls = toolCallNames(m.toolCalls);
               const completeness =
                 m.role === "assistant" && !isNotice ? answerCompletenessLabel(m.kind) : "";
               const officeFile = isNotice ? parseOfficeFileNotice(m.content) : null;
               const cards = officeCards.get(m.id) ?? [];
+              const showArticle =
+                m.role === "user" ||
+                isNotice ||
+                m.content.trim().length > 0 ||
+                cards.length > 0 ||
+                visibleGroups.length > 0 ||
+                collapsedGroups.length > 0 ||
+                (!item.suppressProcess && (m.reasoning ?? "").trim().length > 0) ||
+                (!item.suppressProcess && calls.length > 0);
               const roleClass =
                 m.role === "user"
                   ? "chat-msg user"
-                  : m.role === "tool"
-                    ? "chat-msg tool"
-                    : isNotice
-                      ? "chat-msg assistant notice"
-                      : "chat-msg assistant";
+                  : isNotice
+                    ? "chat-msg assistant notice"
+                    : "chat-msg assistant";
               return (
                 <Fragment key={m.id}>
+                {showArticle ? (
                 <article className={roleClass}>
-                  {m.role === "assistant" && (m.reasoning ?? "").trim() ? (
+                  {m.role === "assistant" && !item.suppressProcess && (m.reasoning ?? "").trim() ? (
                     <details className="chat-thinking">
                       <summary>思考</summary>
                       <div className="chat-thinking-body">{m.reasoning}</div>
                     </details>
                   ) : null}
-                  {m.role === "tool" ? (
-                    <>
-                      <details className="chat-thinking">
-                        <summary>{(m.toolName ?? "").trim() || "操作"} の結果</summary>
-                        <div className="chat-thinking-body">{m.content}</div>
-                      </details>
-                      {office && (cards.length > 0 || office.leftovers.length > 0) ? (
-                        <div className="chat-office-out">
-                          {office.leftovers.length > 0 ? (
-                            <div className="chat-office-left">
-                              {office.leftovers.map((line, index) => (
-                                <div key={`${index}:${line}`}>{line}</div>
-                              ))}
-                            </div>
-                          ) : null}
-                          {cards.length > 0 ? (
-                            <OfficeFileCards files={cards} onOpen={openSavedFile} />
-                          ) : null}
-                          <HtmlPreviews
-                            files={cards}
-                            resetKey={previewEpoch}
-                            onExpand={(name) => void openHtmlLarge(name)}
-                          />
-                        </div>
-                      ) : null}
-                    </>
-                  ) : m.role === "assistant" ? (
+                  {m.role === "assistant" ? (
                     <>
                       {completeness ? (
                         <p className="chat-answer-flag">{completeness}</p>
                       ) : null}
-                      {calls.length > 0 ? (
+                      {!item.suppressProcess && calls.length > 0 ? (
                         <p className="chat-tool-hint">{calls.join("、")}</p>
                       ) : null}
                       {officeFile ? (
@@ -2517,9 +2660,9 @@ export default function Chat() {
                       </button>
                     </div>
                   ) : null}
-                  {citeGroups.length > 0 ? (
+                  {visibleGroups.length > 0 ? (
                     <div className="chat-msg-cites" aria-label="出典">
-                      {citeGroups.map((g) => (
+                      {visibleGroups.map((g) => (
                         <CiteChip
                           key={g.key}
                           source={g.representative}
@@ -2529,6 +2672,19 @@ export default function Chat() {
                         />
                       ))}
                     </div>
+                  ) : null}
+                  {collapsedGroups.length > 0 ? (
+                    <SearchResultDisclosure count={collapsedGroups.length}>
+                      {collapsedGroups.map((g) => (
+                        <CiteChip
+                          key={g.key}
+                          source={g.representative}
+                          citeNo={g.citeNo}
+                          label={chipLabel(g.representative)}
+                          onOpen={(s) => void openSource(s)}
+                        />
+                      ))}
+                    </SearchResultDisclosure>
                   ) : null}
                   {m.role === "assistant" && !isNotice && m.content.trim() ? (
                     <div className="chat-msg-actions">
@@ -2543,6 +2699,7 @@ export default function Chat() {
                     </div>
                   ) : null}
                 </article>
+                ) : null}
                 <SummaryAfterMessage
                   messageId={m.id}
                   throughId={active?.summaryThroughId ?? ""}
@@ -2554,13 +2711,21 @@ export default function Chat() {
           )}
           {showLive ? (
             <article className="chat-msg assistant streaming" ref={setLiveMessageEl}>
+              {liveSteps.length > 0 ? (
+                <ProcessDisclosure
+                  thinkingCount={liveStepCounts.thinking}
+                  toolCount={liveStepCounts.tools}
+                  entries={liveProcessEntries(liveSteps)}
+                />
+              ) : null}
               {status ? <p className="chat-tool-hint">{status}</p> : null}
-              {toolHint ? <p className="chat-tool-hint">{toolHint}</p> : null}
-              {thinking ? (
+              {thinking.trim() ? (
                 <details className="chat-thinking">
-                  <summary>{busy ? "思考中（表示する）" : "思考"}</summary>
+                  <summary>{activityLabel || (busy ? "思考中（表示する）" : "思考")}</summary>
                   <div className="chat-thinking-body">{thinking}</div>
                 </details>
+              ) : activityLabel && !status ? (
+                <p className="chat-tool-hint">{activityLabel}</p>
               ) : null}
               <AssistantBody
                 text={stream || (!thinking && !toolHint && !status ? "生成中…" : "")}
@@ -2578,9 +2743,9 @@ export default function Chat() {
               {streamNotice ? (
                 <p className="chat-foreign-notice">{streamNotice}</p>
               ) : null}
-              {liveCiteGroups.length > 0 ? (
+              {liveVisibleGroups.length > 0 ? (
                 <div className="chat-msg-cites" aria-label="今回の出典">
-                  {liveCiteGroups.map((g) => (
+                  {liveVisibleGroups.map((g) => (
                     <CiteChip
                       key={g.key}
                       source={g.representative}
@@ -2590,6 +2755,19 @@ export default function Chat() {
                     />
                   ))}
                 </div>
+              ) : null}
+              {liveCollapsedGroups.length > 0 ? (
+                <SearchResultDisclosure count={liveCollapsedGroups.length}>
+                  {liveCollapsedGroups.map((g) => (
+                    <CiteChip
+                      key={g.key}
+                      source={g.representative}
+                      citeNo={g.citeNo}
+                      label={chipLabel(g.representative)}
+                      onOpen={(s) => void openSource(s)}
+                    />
+                  ))}
+                </SearchResultDisclosure>
               ) : null}
             </article>
           ) : null}

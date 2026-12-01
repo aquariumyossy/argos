@@ -1,9 +1,16 @@
+export type LiveStep = {
+  kind: "thinking" | "tool" | "aside";
+  text: string;
+};
+
 export type LiveGeneration = {
   threadId: string;
   stream: string;
   thinking: string;
   toolHint: string;
   status: string;
+  /** Completed rounds. The active thinking or tool stays in the fields above. */
+  steps: LiveStep[];
 };
 
 export type ChatDelta = {
@@ -12,27 +19,80 @@ export type ChatDelta = {
   kind?: string;
 };
 
-/** Append a streamed delta only when it belongs to the generation already running. */
+function pushStep(steps: LiveStep[], step: LiveStep): LiveStep[] {
+  return [...steps, step];
+}
+
+/**
+ * Append a streamed delta only when it belongs to the generation already running.
+ * A finished thinking round or tool call moves into `steps` so the screen can
+ * keep just the active step. Reset drops the partial attempt and keeps steps.
+ */
 export function applyChatDelta(live: LiveGeneration, delta: ChatDelta): LiveGeneration {
   if (delta.threadId !== live.threadId) return live;
   const kind = delta.kind ?? "content";
+  const steps = live.steps ?? [];
   if (kind === "reset") {
-    return { ...live, stream: "", thinking: "", toolHint: "", status: "" };
+    return { ...live, stream: "", thinking: "", toolHint: "", status: "", steps };
   }
   if (kind === "reasoning") {
-    return { ...live, status: "", thinking: live.thinking + delta.text };
-  }
-  if (kind === "tool") {
+    let next = steps;
+    let toolHint = live.toolHint;
+    if (toolHint.trim()) {
+      next = pushStep(next, { kind: "tool", text: toolHint });
+      toolHint = "";
+    }
     return {
       ...live,
       status: "",
-      toolHint: delta.text || "インデックスを検索しています…",
+      steps: next,
+      toolHint,
+      thinking: live.thinking + delta.text,
+    };
+  }
+  if (kind === "tool") {
+    const hint = delta.text.trim() || "インデックスを検索しています…";
+    let next = steps;
+    if (live.toolHint.trim() && live.toolHint !== hint) {
+      next = pushStep(next, { kind: "tool", text: live.toolHint });
+    }
+    if (live.thinking.trim()) {
+      next = pushStep(next, { kind: "thinking", text: live.thinking });
+    }
+    if (live.stream.trim()) {
+      next = pushStep(next, { kind: "aside", text: live.stream });
+    }
+    return {
+      ...live,
+      status: "",
+      steps: next,
+      thinking: "",
+      stream: "",
+      toolHint: hint,
     };
   }
   if (kind === "status") {
-    return { ...live, status: delta.text };
+    return { ...live, status: delta.text, steps };
   }
-  return { ...live, status: "", stream: live.stream + delta.text };
+  let next = steps;
+  let thinking = live.thinking;
+  let toolHint = live.toolHint;
+  if (toolHint.trim()) {
+    next = pushStep(next, { kind: "tool", text: toolHint });
+    toolHint = "";
+  }
+  if (thinking.trim()) {
+    next = pushStep(next, { kind: "thinking", text: thinking });
+    thinking = "";
+  }
+  return {
+    ...live,
+    status: "",
+    steps: next,
+    thinking,
+    toolHint,
+    stream: live.stream + delta.text,
+  };
 }
 
 /** Subpixel rounding still counts as the bottom. Anything larger is scrolled up. */
