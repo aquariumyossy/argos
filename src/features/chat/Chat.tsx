@@ -2,6 +2,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,8 +22,10 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import ChatScopePicker from "./ChatScopePicker";
 import ChatNotePicker from "./ChatNotePicker";
 import PromptLibrary from "./PromptLibrary";
+import { applyComposerHeight } from "./composerSize";
 import { isImeEnter } from "./imeEnter";
 import { AssistantBody } from "./AssistantBody";
+import { ANSWER_DISCLOSURE_ATTR } from "./answerSections";
 import {
   foreignCharNoticeForAssistant,
   hanMapNote,
@@ -759,6 +762,20 @@ export default function Chat() {
     attachingRef.current = attaching;
   }, [attaching]);
 
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (el) applyComposerHeight(el);
+  }, [draft]);
+
+  useEffect(() => {
+    const onResize = () => {
+      const el = textareaRef.current;
+      if (el) applyComposerHeight(el);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   const focusComposer = useCallback(() => {
     const el = textareaRef.current;
     if (!el || el.disabled) return false;
@@ -1225,12 +1242,19 @@ export default function Chat() {
       const live = liveMessageRef.current;
       return !live || !live.contains(details);
     };
-    // Click is synchronous, before the details box grows. Toggle is the same
-    // open/close for keyboard; both must pause before ResizeObserver can pin.
+    // Click is synchronous, before the section or details box grows. Toggle is
+    // the keyboard path for <details>. Section buttons fire click for pointer
+    // and keyboard. Either must pause before ResizeObserver can pin.
     const onClick = (event: MouseEvent) => {
       if (!showLiveRef.current || !followRef.current) return;
       const target = event.target;
       if (!(target instanceof Element)) return;
+      const disclosure = target.closest(`[${ANSWER_DISCLOSURE_ATTR}]`);
+      if (disclosure) {
+        const live = liveMessageRef.current;
+        if (!live || !live.contains(disclosure)) pauseFollow();
+        return;
+      }
       const summary = target.closest("summary");
       if (!summary || !outsideLiveDetails(summary.closest("details"))) return;
       pauseFollow();

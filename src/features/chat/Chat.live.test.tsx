@@ -561,6 +561,49 @@ describe("scroll follow during generation", () => {
     return { log, box };
   }
 
+  function earlierLongAnswer() {
+    return (
+      "冒頭の結論です。\n\n## 検討\n検討の本文です。\n\n## 根拠\n根拠の本文です。\n" +
+      "あ".repeat(400)
+    );
+  }
+
+  async function startPinnedLongAnswer() {
+    messagesA = [
+      originalUser,
+      {
+        id: "m-old",
+        threadId: "thread-a",
+        role: "assistant",
+        content: earlierLongAnswer(),
+        createdAt: 2,
+      },
+    ];
+    const pinned = await startPinnedLog();
+    expect(screen.getByText(/冒頭の結論です/)).toBeTruthy();
+    expect(screen.queryByText(/検討の本文です/)).toBeNull();
+    expect(screen.queryByText(/根拠の本文です/)).toBeNull();
+    return pinned;
+  }
+
+  async function expectSectionOpenStaysPut(
+    log: HTMLElement,
+    box: ReturnType<typeof installLogGeometry>,
+    parked: number,
+  ) {
+    box.setScrollHeight(box.scrollHeight() + 426);
+    const content = log.querySelector(".chat-log-content");
+    if (!(content instanceof HTMLElement)) throw new Error("log content missing");
+    notifyContentResize(content, box.scrollHeight());
+    await act(async () => {});
+    expect(log.scrollTop).toBe(parked);
+    expect(log.classList.contains("chat-log-no-anchor")).toBe(true);
+    expect(jump()).toBeTruthy();
+    await emitDelta("thread-a", "次のトークン");
+    expect(log.scrollTop).toBe(parked);
+    expect(jump()).toBeTruthy();
+  }
+
   it("stops following when scrolled up, resumes at the bottom, and the button jumps back", async () => {
     const { log, box } = await startPinnedLog();
     const bottom = box.maxTop();
@@ -925,6 +968,29 @@ describe("scroll follow during generation", () => {
     await emitDelta("thread-a", "狭い");
     expect(log.scrollTop).toBe(box.maxTop());
     expect(jump()).toBeNull();
+  });
+
+  it("stops following when an earlier answer section is opened during generation", async () => {
+    const { log, box } = await startPinnedLongAnswer();
+    const parked = log.scrollTop;
+    notifyLogResize();
+    const toggle = screen.getByRole("button", { name: "検討 開く" });
+    const title = toggle.querySelector(".chat-section-title");
+    if (!(title instanceof HTMLElement)) throw new Error("section title missing");
+    fireEvent.click(title);
+    expect(screen.getByText(/検討の本文です/)).toBeTruthy();
+    expect(screen.queryByText(/根拠の本文です/)).toBeNull();
+    await expectSectionOpenStaysPut(log, box, parked);
+  });
+
+  it("stops following when expand-all is used on an earlier answer during generation", async () => {
+    const { log, box } = await startPinnedLongAnswer();
+    const parked = log.scrollTop;
+    notifyLogResize();
+    fireEvent.click(screen.getByRole("button", { name: "すべて開く" }));
+    expect(screen.getByText(/検討の本文です/)).toBeTruthy();
+    expect(screen.getByText(/根拠の本文です/)).toBeTruthy();
+    await expectSectionOpenStaysPut(log, box, parked);
   });
 
   it("keeps an earlier heading in place when its thinking is opened during generation", async () => {

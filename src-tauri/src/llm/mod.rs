@@ -2456,6 +2456,29 @@ mod tests {
     }
 
     #[test]
+    fn long_answer_lead_stays_on_the_default_prompt_only() {
+        let sentence = crate::db::LLM_LONG_ANSWER_SENTENCE;
+        let def = system_for_request(&Settings::default());
+        assert_eq!(def.matches(sentence).count(), 1, "{def}");
+        assert!(def.contains("まず冒頭に結論と主な理由を簡潔にまとめ"));
+
+        let mut custom = Settings::default();
+        custom.llm_system_prompt = "事務所の独自ルールだけを守ってください。".into();
+        let sys = system_for_request(&custom);
+        assert!(sys.contains("事務所の独自ルール"));
+        assert!(
+            !sys.contains(sentence),
+            "a custom prompt is not given the long-answer sentence: {sys}"
+        );
+
+        let mut already = Settings::default();
+        already.llm_system_prompt = format!("事務所の独自ルール。\n{sentence}");
+        let kept = system_for_request(&already);
+        assert_eq!(kept.matches(sentence).count(), 1, "{kept}");
+        assert!(kept.contains("事務所の独自ルール"));
+    }
+
+    #[test]
     fn custom_prompt_is_not_rewritten_with_the_new_rules() {
         let mut s = Settings::default();
         s.llm_system_prompt = "事務所の独自ルールだけを守ってください。".into();
