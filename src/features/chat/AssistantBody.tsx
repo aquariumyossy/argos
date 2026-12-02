@@ -1,4 +1,23 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  COLLAPSE_ALL_LABEL,
+  EXPAND_ALL_LABEL,
+  SECTION_CLOSE_LABEL,
+  SECTION_OPEN_LABEL,
+  planLongAnswer,
+  sectionToggleName,
+  type AnswerPart,
+  type AnswerRegion,
+  type SectionRegion,
+} from "./answerSections";
 import {
   parseChoiceLines,
   renderAssistantMdHtml,
@@ -247,6 +266,160 @@ function BlockView({
   return <FenceFallback text={block.text} />;
 }
 
+type BlockHandlers = {
+  citeNos: ReadonlySet<number>;
+  onCite: (n: number) => void;
+  onChoice: (text: string) => void;
+  choicesDisabled?: boolean;
+  onLayout?: () => void;
+};
+
+function RegionParts({
+  parts,
+  showProse,
+  citeNos,
+  onCite,
+  onChoice,
+  choicesDisabled,
+  onLayout,
+}: {
+  parts: AnswerPart[];
+  showProse: boolean;
+} & BlockHandlers) {
+  return (
+    <>
+      {parts.map((part, index) => {
+        if (part.kind === "choices") {
+          return (
+            <BlockView
+              key={`c-${index}`}
+              block={part.block}
+              citeNos={citeNos}
+              onCite={onCite}
+              onChoice={onChoice}
+              choicesDisabled={choicesDisabled}
+              onLayout={onLayout}
+            />
+          );
+        }
+        if (!showProse) return null;
+        return (
+          <div key={`p-${index}`} className="chat-section-prose">
+            {part.blocks.map((block, blockIndex) => (
+              <BlockView
+                key={blockIndex}
+                block={block}
+                citeNos={citeNos}
+                onCite={onCite}
+                onChoice={onChoice}
+                choicesDisabled={choicesDisabled}
+                onLayout={onLayout}
+              />
+            ))}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+function CollapsibleAnswer({
+  regions,
+  citeNos,
+  onCite,
+  onChoice,
+  choicesDisabled,
+  onLayout,
+}: { regions: AnswerRegion[] } & BlockHandlers) {
+  const sections = regions.filter((region): region is SectionRegion => region.kind === "section");
+  const signature = sections.map((section) => `${section.level}\u0000${section.title}`).join("\n");
+  const [stored, setStored] = useState<{
+    signature: string;
+    overrides: Array<boolean | undefined>;
+  }>({ signature, overrides: [] });
+  if (stored.signature !== signature) {
+    setStored({ signature, overrides: [] });
+  }
+  const overrides = stored.signature === signature ? stored.overrides : [];
+
+  const isOpen = (index: number) => {
+    const value = overrides[index];
+    return value === undefined ? sections[index]!.defaultOpen : value;
+  };
+  const allOpen = sections.every((_, index) => isOpen(index));
+  const setAll = (open: boolean) => {
+    setStored({ signature, overrides: sections.map(() => open) });
+  };
+  const toggle = (index: number) => {
+    const next = sections.map((_, i) => isOpen(i));
+    next[index] = !next[index];
+    setStored({ signature, overrides: next });
+  };
+
+  let toolsPlaced = false;
+  return (
+    <>
+      {regions.map((region, index) => {
+        if (region.kind === "intro") {
+          return (
+            <RegionParts
+              key={`intro-${index}`}
+              parts={region.parts}
+              showProse
+              citeNos={citeNos}
+              onCite={onCite}
+              onChoice={onChoice}
+              choicesDisabled={choicesDisabled}
+              onLayout={onLayout}
+            />
+          );
+        }
+        const sectionIndex = sections.indexOf(region);
+        const open = isOpen(sectionIndex);
+        const section = (
+          <section className="chat-section">
+            <button
+              type="button"
+              className="chat-section-toggle"
+              aria-expanded={open}
+              aria-label={sectionToggleName(region.title, open)}
+              onClick={() => toggle(sectionIndex)}
+            >
+              <span className="chat-section-title">
+                <HanMarked text={region.title} />
+              </span>{" "}
+              <span className="chat-section-state">
+                {open ? SECTION_CLOSE_LABEL : SECTION_OPEN_LABEL}
+              </span>
+            </button>
+            <RegionParts
+              parts={region.parts}
+              showProse={open}
+              citeNos={citeNos}
+              onCite={onCite}
+              onChoice={onChoice}
+              choicesDisabled={choicesDisabled}
+              onLayout={onLayout}
+            />
+          </section>
+        );
+        if (toolsPlaced) return <Fragment key={`sec-${index}`}>{section}</Fragment>;
+        toolsPlaced = true;
+        return (
+          <Fragment key={`sec-${index}`}>
+            <div className="chat-answer-tools">
+              <button type="button" className="chat-tpl" onClick={() => setAll(!allOpen)}>
+                {allOpen ? COLLAPSE_ALL_LABEL : EXPAND_ALL_LABEL}
+              </button>
+            </div>
+            {section}
+          </Fragment>
+        );
+      })}
+    </>
+  );
+}
+
 export function AssistantBody({
   text,
   citeNos,
@@ -289,21 +462,39 @@ export function AssistantBody({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [shown, fixKey],
   );
-  const blocks = useMemo(() => splitAssistantBlocks(marked), [marked]);
+  const plan = useMemo(
+    () => planLongAnswer(marked, { streaming: !!streaming, length: shown.length }),
+    [marked, shown.length, streaming],
+  );
+  const blocks = useMemo(
+    () => (plan.collapsible ? [] : splitAssistantBlocks(marked)),
+    [marked, plan.collapsible],
+  );
 
   return (
     <div className="chat-msg-body md-body md-body--hierarchy">
-      {blocks.map((block, i) => (
-        <BlockView
-          key={i}
-          block={block}
+      {plan.collapsible ? (
+        <CollapsibleAnswer
+          regions={plan.regions}
           citeNos={citeNos}
           onCite={onCite}
           onChoice={onChoice}
           choicesDisabled={choicesDisabled}
           onLayout={onLayout}
         />
-      ))}
+      ) : (
+        blocks.map((block, i) => (
+          <BlockView
+            key={i}
+            block={block}
+            citeNos={citeNos}
+            onCite={onCite}
+            onChoice={onChoice}
+            choicesDisabled={choicesDisabled}
+            onLayout={onLayout}
+          />
+        ))
+      )}
       {showCaret ? <span className="chat-caret" /> : null}
     </div>
   );

@@ -2,6 +2,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,6 +22,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import ChatScopePicker from "./ChatScopePicker";
 import ChatNotePicker from "./ChatNotePicker";
 import PromptLibrary from "./PromptLibrary";
+import { applyComposerHeight } from "./composerSize";
 import { isImeEnter } from "./imeEnter";
 import { AssistantBody } from "./AssistantBody";
 import {
@@ -758,6 +760,20 @@ export default function Chat() {
   useEffect(() => {
     attachingRef.current = attaching;
   }, [attaching]);
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (el) applyComposerHeight(el);
+  }, [draft]);
+
+  useEffect(() => {
+    const onResize = () => {
+      const el = textareaRef.current;
+      if (el) applyComposerHeight(el);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const focusComposer = useCallback(() => {
     const el = textareaRef.current;

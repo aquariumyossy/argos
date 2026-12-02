@@ -677,6 +677,66 @@ body.md-col-resizing {
   cursor: default;
 }
 
+.chat-answer-tools {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0.35em 0 0.15em;
+}
+
+.chat-section {
+  margin: 0.15em 0 0.45em;
+}
+
+.chat-section-toggle {
+  display: flex;
+  width: 100%;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0.85em 0 0.15em;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  font-size: 1.05em;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-section-title {
+  min-width: 0;
+}
+
+.chat-section-title::after {
+  content: "";
+  display: block;
+  width: 2.2em;
+  height: 2px;
+  margin-top: 0.28em;
+  background: var(--accent);
+  opacity: 0.4;
+}
+
+.chat-section-state {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.78em;
+  font-weight: 500;
+}
+
+.chat-section-toggle:hover .chat-section-state,
+.chat-section-toggle:focus-visible .chat-section-state {
+  color: var(--accent);
+}
+
+.chat-section-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .chat-msg.process {
   align-self: stretch;
   color: var(--muted);
@@ -1659,6 +1719,7 @@ body.md-col-resizing {
 
 .chat-composer-row {
   display: flex;
+  align-items: flex-end;
   gap: 10px;
 }
 
@@ -1671,6 +1732,8 @@ body.md-col-resizing {
   background: var(--bg-elevated);
   color: inherit;
   font: inherit;
+  overflow-y: hidden;
+  max-height: min(35vh, 240px);
 }
 
 .chat-composer-actions {
