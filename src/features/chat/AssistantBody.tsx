@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  ANSWER_DISCLOSURE_ATTR,
   COLLAPSE_ALL_LABEL,
   EXPAND_ALL_LABEL,
   SECTION_CLOSE_LABEL,
@@ -381,6 +382,7 @@ function CollapsibleAnswer({
             <button
               type="button"
               className="chat-section-toggle"
+              {...{ [ANSWER_DISCLOSURE_ATTR]: "" }}
               aria-expanded={open}
               aria-label={sectionToggleName(region.title, open)}
               onClick={() => toggle(sectionIndex)}
@@ -408,7 +410,12 @@ function CollapsibleAnswer({
         return (
           <Fragment key={`sec-${index}`}>
             <div className="chat-answer-tools">
-              <button type="button" className="chat-tpl" onClick={() => setAll(!allOpen)}>
+              <button
+                type="button"
+                className="chat-tpl"
+                {...{ [ANSWER_DISCLOSURE_ATTR]: "" }}
+                onClick={() => setAll(!allOpen)}
+              >
                 {allOpen ? COLLAPSE_ALL_LABEL : EXPAND_ALL_LABEL}
               </button>
             </div>

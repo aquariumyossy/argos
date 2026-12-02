@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantBody } from "./AssistantBody";
 import {
+  ANSWER_DISCLOSURE_ATTR,
   planLongAnswer,
   type LongAnswerPlan,
   type SectionRegion,
@@ -86,6 +87,55 @@ describe("planLongAnswer", () => {
   it("treats a leading blank line as heading-first", () => {
     const plan = planLongAnswer(withLength(`\n\n${headingFirst}`, 400));
     expect(sectionsOf(plan).map((section) => section.defaultOpen)).toEqual([true, false]);
+  });
+
+  it("keeps the first section open when the lead-in is only headings, blanks, or rules", () => {
+    const tails = "## 結論\n最初の結論本文です。\n\n## 理由\n理由本文は閉じる。\n";
+    const leads = [
+      "# 調査結果",
+      "# 調査結果\n\n---",
+      "# 調査結果\n\n***",
+      "# 調査結果\n\n___",
+      "# 調査結果\n\n### 注",
+      "---",
+      "***",
+      "___",
+      "- - -",
+      "  * * *",
+      "\n\n# 調査結果\n\n",
+    ];
+    for (const lead of leads) {
+      const plan = planLongAnswer(withLength(`${lead}\n\n${tails}`, 400));
+      expect(
+        sectionsOf(plan).map((section) => [section.title, section.defaultOpen]),
+        lead,
+      ).toEqual([
+        ["結論", true],
+        ["理由", false],
+      ]);
+      if (!plan.collapsible) throw new Error(lead);
+      expect(plan.regions[0]?.kind, lead).toBe("intro");
+    }
+  });
+
+  it("closes every section when any prose precedes the split headings", () => {
+    const tails = "## 結論\n最初の結論本文です。\n\n## 理由\n理由本文は閉じる。\n";
+    const leads = [
+      "# 調査結果\n\n補足の本文です。",
+      "# 調査結果\n\n- 項目",
+      "# 調査結果\n\n```\ncode\n```",
+      "--- 注",
+      "***注***",
+    ];
+    for (const lead of leads) {
+      const plan = planLongAnswer(withLength(`${lead}\n\n${tails}`, 400));
+      expect(
+        sectionsOf(plan).map((section) => section.defaultOpen),
+        lead,
+      ).toEqual([false, false]);
+      if (!plan.collapsible) throw new Error(lead);
+      expect(plan.regions[0]?.kind, lead).toBe("intro");
+    }
   });
 
   it("nests subheadings inside the primary section and keeps a lone title visible", () => {
@@ -350,5 +400,33 @@ describe("AssistantBody progressive disclosure", () => {
     expect(screen.getByRole("button", { name: "詳細 開く" }).getAttribute("aria-expanded")).toBe(
       "false",
     );
+  });
+
+  it("keeps the conclusion open when the intro is only a title", () => {
+    renderAnswer(
+      withLength(
+        `# 調査結果
+
+## 結論
+最初の結論本文です。
+
+## 理由
+理由本文は閉じる。
+`,
+        400,
+      ),
+    );
+    expect(screen.getByRole("heading", { name: "調査結果" })).toBeTruthy();
+    expect(screen.getByText(/最初の結論本文です/)).toBeTruthy();
+    expect(screen.queryByText(/理由本文は閉じる/)).toBeNull();
+    expect(screen.getByRole("button", { name: "結論 たたむ" }).getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "理由 開く" }).getAttribute("aria-expanded")).toBe(
+      "false",
+    );
+    for (const name of ["結論 たたむ", "理由 開く", "すべて開く"]) {
+      expect(screen.getByRole("button", { name }).hasAttribute(ANSWER_DISCLOSURE_ATTR)).toBe(true);
+    }
   });
 });

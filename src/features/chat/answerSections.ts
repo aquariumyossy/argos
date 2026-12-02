@@ -140,6 +140,28 @@ export function sectionToggleName(title: string, open: boolean): string {
   return `${plain} ${open ? SECTION_CLOSE_LABEL : SECTION_OPEN_LABEL}`;
 }
 
+/** Marks buttons that open or close a long-answer section. Chat pauses auto-follow on these. */
+export const ANSWER_DISCLOSURE_ATTR = "data-answer-disclosure";
+
+/** A CommonMark thematic break (`---`, `***`, `___`, including spaces between markers). */
+function isThematicBreak(line: string): boolean {
+  return /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line);
+}
+
+/**
+ * True when the lead-in has a sentence, list, code, or other body.
+ * A title, blank lines, and rules are not a conclusion the reader can stop on.
+ */
+function introHasProse(introLines: string[]): boolean {
+  for (const line of introLines) {
+    if (line.trim() === "") continue;
+    if (isThematicBreak(line)) continue;
+    if (matchHeading(line)) continue;
+    return true;
+  }
+  return false;
+}
+
 /**
  * Presentation plan for a finished assistant answer.
  * `length` is the unmarked answer length when `text` carries han marks.
@@ -161,7 +183,9 @@ export function planLongAnswer(
   if (splits.length < 2) return { collapsible: false };
 
   const regions: AnswerRegion[] = [];
-  const intro = lines.slice(0, splits[0]!.index).join("\n");
+  const introLines = lines.slice(0, splits[0]!.index);
+  const intro = introLines.join("\n");
+  const hasIntroProse = introHasProse(introLines);
   if (intro.trim()) regions.push({ kind: "intro", parts: groupParts(intro) });
 
   splits.forEach((hit, index) => {
@@ -176,11 +200,10 @@ export function planLongAnswer(
     });
   });
 
-  const hasIntro = regions.some((region) => region.kind === "intro");
   let seen = 0;
   for (const region of regions) {
     if (region.kind !== "section") continue;
-    region.defaultOpen = !hasIntro && seen === 0;
+    region.defaultOpen = !hasIntroProse && seen === 0;
     seen += 1;
   }
   return { collapsible: true, regions };
