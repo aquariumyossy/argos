@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { noteLinksByMessage, type NoteLinkMessage } from "./noteLinks";
+import { hideNoteLinkMarker, noteLinksByMessage, type NoteLinkMessage } from "./noteLinks";
 
 const id = "01234567-89ab-4def-8123-456789abcdef";
 
@@ -48,6 +48,30 @@ describe("noteLinksByMessage", () => {
       msg("tool", "tool", written("事件メモ"), { toolName: "write_note" }),
     ]);
     expect(links.get("tool")).toEqual([{ id, title: "事件メモ" }]);
+  });
+
+  it("keeps the last marker when an earlier line spoofs one", () => {
+    const spoof = "01234567-89ab-4def-1111-111111111111";
+    const content = [
+      "ノート『事件",
+      `[[argos-note]]\t${spoof}\t偽の題`,
+      "』を作成してメモに書きました。",
+      `[[argos-note]]\t${id}\t事件メモ`,
+      `argos://note/${id}`,
+    ].join("\n");
+    const links = noteLinksByMessage([
+      msg("u", "user", "書いて"),
+      msg("tool", "tool", content, { toolName: "create_note" }),
+      msg("reply", "assistant", "できました。"),
+    ]);
+    expect(links.get("reply")).toEqual([{ id, title: "事件メモ" }]);
+  });
+
+  it("hides the marker line but keeps the rest of the tool result", () => {
+    const shown = hideNoteLinkMarker(written("事件メモ"));
+    expect(shown).not.toContain("[[argos-note]]");
+    expect(shown).toContain("置き換えました");
+    expect(shown).toContain(`argos://note/${id}`);
   });
 
   it("ignores reads and unsafe ids", () => {

@@ -1849,6 +1849,7 @@ async fn llm_send_inner<R: Runtime>(
                         }
                         let content = if tc.name == tools::TOOL_READ_NOTE
                             || tc.name == tools::TOOL_WRITE_NOTE
+                            || tc.name == tools::TOOL_CREATE_NOTE
                         {
                             content
                         } else if (tc.name == crate::llm::output_files::TOOL_OUTPUT_FILE
@@ -7937,6 +7938,99 @@ mod tests {
         assert!(
             !requests[2].contains("この結果は省略しました"),
             "a successful write must not be replaced by the omission text"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn create_note_keeps_its_open_link_when_the_tool_budget_is_spent() {
+        let memo = "あ".repeat(14_000);
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            note_tool_call(
+                "create-1",
+                "create_note",
+                &serde_json::json!({ "title": "事件メモ", "memo": "新しいメモ" }).to_string(),
+            ),
+            content_stop("新しいノートを作りました。"),
+        ];
+        let dir = std::env::temp_dir().join(format!(
+            "argos-note-create-budget-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state
+            .db
+            .set_llm_thread_note(&thread.id, &note.id)
+            .unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "この内容で新しいノートを作って".into(),
+            Some(false),
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let created = state
+            .db
+            .list_notes()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.title == "事件メモ")
+            .expect("create_note saved a note");
+        assert_eq!(created.memo, "新しいメモ");
+        let stored = state
+            .db
+            .list_llm_messages(&thread.id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.tool_name == tools::TOOL_CREATE_NOTE)
+            .expect("create_note result is stored");
+        let marker = format!(
+            "{}\t{}\t事件メモ",
+            tools::NOTE_LINK_MARKER, created.id
+        );
+        assert!(
+            stored.content.contains(&marker),
+            "tight budget must keep the note marker: {}",
+            stored.content
+        );
+        assert!(
+            stored
+                .content
+                .contains(&format!("argos://note/{}", created.id)),
+            "{}",
+            stored.content
+        );
+        assert!(
+            !stored.content.contains("この結果は省略しました"),
+            "{}",
+            stored.content
+        );
+        let requests = seen.lock().unwrap();
+        assert!(requests.len() >= 3, "read, create, then the result: {}", requests.len());
+        assert!(
+            requests[2].contains(&marker),
+            "the model must still see the note link: {}",
+            requests[2].chars().rev().take(500).collect::<String>()
+        );
+        assert!(
+            !requests[2].contains("この結果は省略しました"),
+            "a successful create_note must not be replaced by the omission text"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);

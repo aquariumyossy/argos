@@ -89,14 +89,24 @@ function noteLinkFromMessage(message: NoteLinkMessage): NoteLink | null {
   const tool = (message.toolName ?? "").trim();
   if (message.role !== "tool") return null;
   if (tool !== "create_note" && tool !== "write_note") return null;
+  let found: NoteLink | null = null;
   for (const raw of message.content.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line.startsWith(`${NOTE_LINK_MARKER}\t`)) continue;
     const parts = line.split("\t");
     const id = noteIdFromArgosHref(`argos://note/${parts[1]?.trim() ?? ""}`);
-    if (!id) return null;
-    const title = parts.slice(2).join("\t").trim() || "無題";
-    return { id, title };
+    if (!id) continue;
+    const title = parts.slice(2).join("\t").replace(/[\r\n]/g, "").trim() || "無題";
+    found = { id, title };
   }
-  return null;
+  return found;
+}
+
+/** Drop the internal marker from tool text shown in the process details. */
+export function hideNoteLinkMarker(content: string): string {
+  return content
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith(`${NOTE_LINK_MARKER}\t`))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n");
 }

@@ -42,6 +42,8 @@ vi.mock("mermaid", () => ({
   },
 }));
 
+const summaryNoteId = "01234567-89ab-4def-8123-456789abcdef";
+
 const thread = {
   id: "thread-a",
   title: "契約の相談",
@@ -50,6 +52,26 @@ const thread = {
   sortOrder: 0,
   createdAt: 1,
   updatedAt: 2,
+};
+
+const otherThread = {
+  id: "thread-b",
+  title: "別の相談",
+  pathPrefix: "",
+  noteId: "",
+  sortOrder: 1,
+  createdAt: 3,
+  updatedAt: 3,
+};
+
+const freshThread = {
+  id: "thread-c",
+  title: "",
+  pathPrefix: "",
+  noteId: "",
+  sortOrder: 2,
+  createdAt: 4,
+  updatedAt: 4,
 };
 
 const assistant = {
@@ -62,7 +84,7 @@ const assistant = {
 
 beforeEach(() => {
   mockInvoke.mockReset();
-  mockInvoke.mockImplementation(async (cmd: string) => {
+  mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string }) => {
     switch (cmd) {
       case "is_app_ready":
         return true;
@@ -76,9 +98,13 @@ beforeEach(() => {
       case "llm_thinking_budget":
         return { state: "unset" };
       case "llm_list_threads":
-        return [thread];
+        return [thread, otherThread];
       case "llm_get_active_thread":
         return thread;
+      case "llm_set_active_thread":
+        return args?.id === otherThread.id ? otherThread : thread;
+      case "llm_create_thread":
+        return freshThread;
       case "llm_list_messages":
         return [
           {
@@ -126,7 +152,7 @@ beforeEach(() => {
           note: { id: "note-new", title: "無題のノート" },
         };
       case "summarize_chat_to_note":
-        return { note: { id: "note-1", title: "事件メモ" } };
+        return { note: { id: summaryNoteId, title: "事件メモ" } };
       default:
         return null;
     }
@@ -161,5 +187,41 @@ describe("chat note memory", () => {
       "append_note_memo",
       expect.anything(),
     );
+  });
+
+  it("opens the summarized note from the notice and clears that notice", async () => {
+    render(<Chat />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "ここまでの会話を要約してノートへ" }),
+    );
+    const menus = await screen.findAllByRole("menuitem", { name: "新しいノート" });
+    fireEvent.click(menus[menus.length - 1]);
+    const open = await screen.findByRole("button", { name: "ノートを開く" });
+    expect(screen.getByText(/ノート『事件メモ』に要約を書きました/)).toBeTruthy();
+
+    fireEvent.click(open);
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("set_active_note", { id: summaryNoteId });
+      expect(mockInvoke).toHaveBeenCalledWith("show_notes_window");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "別の相談" }));
+    await vi.waitFor(() => {
+      expect(screen.queryByRole("button", { name: "ノートを開く" })).toBeNull();
+    });
+    expect(screen.queryByText(/に要約を書きました/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "契約の相談" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "ここまでの会話を要約してノートへ" }),
+    );
+    const again = await screen.findAllByRole("menuitem", { name: "新しいノート" });
+    fireEvent.click(again[again.length - 1]);
+    await screen.findByRole("button", { name: "ノートを開く" });
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    await vi.waitFor(() => {
+      expect(screen.queryByRole("button", { name: "ノートを開く" })).toBeNull();
+    });
+    expect(screen.queryByText(/に要約を書きました/)).toBeNull();
   });
 });

@@ -683,6 +683,11 @@ export default function Chat() {
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [summaryNoteId, setSummaryNoteId] = useState("");
+  function setChatNotice(text: string, noteId = "") {
+    setNotice(text);
+    setSummaryNoteId(noteId);
+  }
   const [busy, setBusy] = useState(false);
   const [ocrBusy, setOcrBusy] = useState(false);
   const [attaching, setAttaching] = useState(false);
@@ -1448,12 +1453,12 @@ export default function Chat() {
       if (!applied && !held) return;
       if (held) {
         setError(held.error);
-        setNotice(held.notice);
+        setChatNotice(held.notice);
         if (held.restoreDraft) setDraft(held.restoreDraft);
         return;
       }
       setError("");
-      setNotice("");
+      setChatNotice("");
     } catch (e) {
       if (activeIdRef.current === id) {
         activeIdRef.current = prev;
@@ -1479,7 +1484,7 @@ export default function Chat() {
       setLive(null);
       pinFollow();
       setError("");
-      setNotice("");
+      setChatNotice("");
       textareaRef.current?.focus();
     } catch (e) {
       setError(formatInvokeError(e));
@@ -1569,7 +1574,7 @@ export default function Chat() {
     if (!active || summarizing) return;
     setSummarizing(true);
     setError("");
-    setNotice("会話を要約しています…");
+    setChatNotice("会話を要約しています…");
     try {
       const result = await invoke<{ note: { id: string; title: string } }>(
         "summarize_chat_to_note",
@@ -1579,11 +1584,12 @@ export default function Chat() {
           throughMessageId,
         },
       );
-      setNotice(
+      setChatNotice(
         `ノート『${result.note.title.trim() || "無題のノート"}』に要約を書きました`,
+        result.note.id,
       );
     } catch (e) {
-      setNotice("");
+      setChatNotice("");
       setError(formatInvokeError(e));
     } finally {
       setSummarizing(false);
@@ -1674,7 +1680,7 @@ export default function Chat() {
   async function toggleSourceGrain(s: LlmSourceRow) {
     if (blocked || !sourceCanExpand(s)) return;
     setError("");
-    setNotice("");
+    setChatNotice("");
     try {
       if (isFileGrain(s)) {
         const result = await invoke<LlmGrainResult>("llm_set_source_grain", {
@@ -1706,7 +1712,7 @@ export default function Chat() {
       });
       setSources(result.sources);
       if (result.removed > 0) {
-        setNotice(
+        setChatNotice(
           result.removed === 1
             ? "同じファイルの他の段落を外して全文にしました。"
             : `同じファイルの段落 ${result.removed} 件を外して全文にしました。`,
@@ -1738,7 +1744,7 @@ export default function Chat() {
       return;
     }
     setError("");
-    setNotice("");
+    setChatNotice("");
     setAttaching(true);
     try {
       const result = await invoke<LlmAttachFilesResult>("llm_attach_files", {
@@ -1754,7 +1760,7 @@ export default function Chat() {
       setSources(result.sources);
       const follow = attachFollowup(result);
       if (follow.error) setError(follow.error);
-      if (follow.notice) setNotice(follow.notice);
+      if (follow.notice) setChatNotice(follow.notice);
     } catch (e) {
       setError(formatInvokeError(e));
     } finally {
@@ -1772,12 +1778,12 @@ export default function Chat() {
         ocrBusyRef.current || attachingRef.current,
       );
       if (blocked) {
-        setNotice("");
+        setChatNotice("");
         setError(blocked);
         return;
       }
       setError("");
-      setNotice("");
+      setChatNotice("");
       setAttaching(true);
       const problems: string[] = [];
       let last: LlmAttachFilesResult | null = null;
@@ -1824,7 +1830,7 @@ export default function Chat() {
           });
           setSources(attached.sources);
           const follow = attachFollowup({ ...attached, errors: [] });
-          if (follow.notice) setNotice(follow.notice);
+          if (follow.notice) setChatNotice(follow.notice);
         }
         if (problems.length) setError(problems.join("\n"));
         setAttaching(false);
@@ -1893,7 +1899,7 @@ export default function Chat() {
     if (activeIdRef.current === threadId) {
       heldBanners.current.delete(threadId);
       setError(banner.error);
-      setNotice(banner.notice);
+      setChatNotice(banner.notice);
       if (banner.restoreDraft) setDraft(banner.restoreDraft);
       return;
     }
@@ -1919,7 +1925,7 @@ export default function Chat() {
     busyRef.current = true;
     setBusy(true);
     setError("");
-    setNotice("");
+    setChatNotice("");
     if (source === "draft") setDraft("");
     pinFollow();
     let thread: LlmThreadRow;
@@ -2791,7 +2797,23 @@ export default function Chat() {
         ) : null}
         </div>
         {error ? <p className="chat-error">{error}</p> : null}
-        {notice ? <p className="chat-notice">{notice}</p> : null}
+        {notice ? (
+          <p className="chat-notice">
+            {notice}
+            {summaryNoteId ? (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  className="chat-notice-undo"
+                  onClick={() => void openNote(summaryNoteId)}
+                >
+                  ノートを開く
+                </button>
+              </>
+            ) : null}
+          </p>
+        ) : null}
         <form
           className={dropActive ? "chat-composer drop-active" : "chat-composer"}
           onSubmit={(e) => {

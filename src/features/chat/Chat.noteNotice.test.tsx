@@ -165,6 +165,8 @@ describe("chat note open button", () => {
       expect(mockInvoke).toHaveBeenCalledWith("set_active_note", { id: noteId });
     });
     expect(document.querySelector('a[href^="argos:"]')).toBeNull();
+    expect(screen.queryByText(/\[\[argos-note\]\]/)).toBeNull();
+    expect(screen.getByText(/置き換えました/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "新規" }));
     await vi.waitFor(() => {
