@@ -8023,8 +8023,10 @@ mod tests {
         );
         let requests = seen.lock().unwrap();
         assert!(requests.len() >= 3, "read, create, then the result: {}", requests.len());
+        // The recorded body is JSON, so the marker's tabs are escaped as `\t`.
+        let marker_in_json = marker.replace('\t', "\\t");
         assert!(
-            requests[2].contains(&marker),
+            requests[2].contains(&marker_in_json),
             "the model must still see the note link: {}",
             requests[2].chars().rev().take(500).collect::<String>()
         );
