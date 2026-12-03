@@ -1360,6 +1360,10 @@ mod tests {
         .unwrap_err();
         assert!(clash.contains("既にあります"), "{clash}");
         assert!(clash.contains("既存のファイル名"), "{clash}");
+        assert!(
+            clash.contains("overwrite が true のときだけ置き換えます"),
+            "{clash}"
+        );
         assert!(clash.contains("既存.docx"), "{clash}");
         assert_eq!(fs::read(dir.join("メモ.docx")).unwrap(), original);
         assert_eq!(fs::read(dir.join("既存.docx")).unwrap(), existing);
@@ -1457,6 +1461,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("開かれている"), "{err}");
+        assert!(
+            err.contains("開かれていて失敗したときはどちらも動かしません"),
+            "{err}"
+        );
         assert_eq!(fs::read(dir.join("メモ.docx")).unwrap(), memo);
         assert_eq!(fs::read(dir.join("先.docx")).unwrap(), prior);
         let names: Vec<_> = fs::read_dir(&dir)

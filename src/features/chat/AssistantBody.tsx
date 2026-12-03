@@ -20,6 +20,7 @@ import {
   type SectionRegion,
 } from "./answerSections";
 import {
+  noteIdFromArgosHref,
   parseChoiceLines,
   renderAssistantMdHtml,
   splitAssistantBlocks,
@@ -152,10 +153,12 @@ function MdHtml({
   text,
   citeNos,
   onCite,
+  onOpenNote,
 }: {
   text: string;
   citeNos: ReadonlySet<number>;
   onCite: (n: number) => void;
+  onOpenNote?: (id: string) => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const citeKey = [...citeNos].sort((a, b) => a - b).join(",");
@@ -182,6 +185,13 @@ function MdHtml({
       ref={rootRef}
       dangerouslySetInnerHTML={htmlProp}
       onClick={(e) => {
+        const note = (e.target as HTMLElement).closest("button.md-note-link");
+        if (note instanceof HTMLButtonElement) {
+          e.preventDefault();
+          const id = noteIdFromArgosHref(`argos://note/${note.dataset.argosNote ?? ""}`);
+          if (id) onOpenNote?.(id);
+          return;
+        }
         const btn = (e.target as HTMLElement).closest("button.md-cite");
         if (!(btn instanceof HTMLButtonElement)) return;
         const n = Number(btn.dataset.cite);
@@ -226,6 +236,7 @@ function BlockView({
   block,
   citeNos,
   onCite,
+  onOpenNote,
   onChoice,
   choicesDisabled,
   onLayout,
@@ -233,12 +244,15 @@ function BlockView({
   block: AssistantBlock;
   citeNos: ReadonlySet<number>;
   onCite: (n: number) => void;
+  onOpenNote?: (id: string) => void;
   onChoice: (text: string) => void;
   choicesDisabled?: boolean;
   onLayout?: () => void;
 }) {
   if (block.type === "md") {
-    return <MdHtml text={block.text} citeNos={citeNos} onCite={onCite} />;
+    return (
+      <MdHtml text={block.text} citeNos={citeNos} onCite={onCite} onOpenNote={onOpenNote} />
+    );
   }
   if (block.type === "mermaid") {
     if (!block.closed) return <FenceFallback text={block.text} />;
@@ -270,6 +284,7 @@ function BlockView({
 type BlockHandlers = {
   citeNos: ReadonlySet<number>;
   onCite: (n: number) => void;
+  onOpenNote?: (id: string) => void;
   onChoice: (text: string) => void;
   choicesDisabled?: boolean;
   onLayout?: () => void;
@@ -280,6 +295,7 @@ function RegionParts({
   showProse,
   citeNos,
   onCite,
+  onOpenNote,
   onChoice,
   choicesDisabled,
   onLayout,
@@ -297,6 +313,7 @@ function RegionParts({
               block={part.block}
               citeNos={citeNos}
               onCite={onCite}
+              onOpenNote={onOpenNote}
               onChoice={onChoice}
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
@@ -312,6 +329,7 @@ function RegionParts({
                 block={block}
                 citeNos={citeNos}
                 onCite={onCite}
+                onOpenNote={onOpenNote}
                 onChoice={onChoice}
                 choicesDisabled={choicesDisabled}
                 onLayout={onLayout}
@@ -328,6 +346,7 @@ function CollapsibleAnswer({
   regions,
   citeNos,
   onCite,
+  onOpenNote,
   onChoice,
   choicesDisabled,
   onLayout,
@@ -369,6 +388,7 @@ function CollapsibleAnswer({
               showProse
               citeNos={citeNos}
               onCite={onCite}
+              onOpenNote={onOpenNote}
               onChoice={onChoice}
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
@@ -399,6 +419,7 @@ function CollapsibleAnswer({
               showProse={open}
               citeNos={citeNos}
               onCite={onCite}
+              onOpenNote={onOpenNote}
               onChoice={onChoice}
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
@@ -431,6 +452,7 @@ export function AssistantBody({
   text,
   citeNos,
   onCite,
+  onOpenNote,
   onChoice,
   choicesDisabled,
   streaming,
@@ -441,6 +463,7 @@ export function AssistantBody({
   text: string;
   citeNos: ReadonlySet<number>;
   onCite: (n: number) => void;
+  onOpenNote?: (id: string) => void;
   onChoice: (text: string) => void;
   choicesDisabled?: boolean;
   streaming?: boolean;
@@ -485,6 +508,7 @@ export function AssistantBody({
           regions={plan.regions}
           citeNos={citeNos}
           onCite={onCite}
+          onOpenNote={onOpenNote}
           onChoice={onChoice}
           choicesDisabled={choicesDisabled}
           onLayout={onLayout}
@@ -496,6 +520,7 @@ export function AssistantBody({
             block={block}
             citeNos={citeNos}
             onCite={onCite}
+            onOpenNote={onOpenNote}
             onChoice={onChoice}
             choicesDisabled={choicesDisabled}
             onLayout={onLayout}

@@ -34,6 +34,15 @@ pub const OFFICE_MARKER: &str = "[[argos-office]]";
 const OVERWRITE_LINE: &str = "前回の編集済みファイルに上書きした";
 /// Shown when that file is open, so the edit is saved as a new file instead.
 const OPEN_FILE_LINE: &str = "前回のファイルが開かれていたため、新しいファイルに保存した";
+const OPEN_FILE_NEXT: &str =
+    "上書きできないときは、新しいファイルを保存する。続きはこのファイル名を filename に渡してください。";
+const MISS_RETRY: &str = "ファイルは保存していません。直前の呼び出しが対象にした同じファイル（元の添付、または filename に渡した出力ファイル）に対して呼び直してください。";
+const LEFTOVER_NEXT: &str = "残った箇所は、前回の出力ファイル名を filename に渡して続きを編集する。そのファイルがこの会話の編集結果なら、前回の編集済みファイルに上書きする。";
+const VARIANT_RULE: &str = "残った旧文字列には場所が付いています。別表記は、同じ語・名前の表記だと判断したものだけを、その文字列のまま別の find にする。署名欄の「甲\u{3000}\u{3000}\u{3000}乙」や、日付と語にまたがる「日\u{3000}本」のように別の文脈のものは送らない。";
+const UNREACHABLE_RULE: &str =
+    "「このツールでは変更できない場所」にある文字列は、次の find にしないでください。";
+const NAME_CONFLICT_RULE: &str = "同名があるときは何も書かず、既存のファイル名を返しています。overwrite が true のときだけ置き換えます。overwrite は利用者が同意したときだけにしてください。";
+const LOCKED_RULE: &str = "開かれていて失敗したときはどちらも動かしません。";
 const EDIT_MARK: &str = "_編集済み（";
 const RENAME_ATTEMPTS: u32 = 3;
 const RENAME_PAUSE: Duration = Duration::from_millis(150);
@@ -375,6 +384,8 @@ pub(crate) fn edit_path_mode_as(
             message.push('\n');
             message.push_str(note.trim_end());
         }
+        message.push('\n');
+        message.push_str(MISS_RETRY);
         return Err(message);
     }
     fs::create_dir_all(output_dir).map_err(|err| format!("出力フォルダを作れません（{err}）。"))?;
@@ -910,6 +921,8 @@ fn format_report(
         SaveNotice::Opened => {
             out.push_str(OPEN_FILE_LINE);
             out.push('\n');
+            out.push_str(OPEN_FILE_NEXT);
+            out.push('\n');
         }
         SaveNotice::New => {}
     }
@@ -971,6 +984,19 @@ fn format_report(
         }
         out.push_str(note);
         if !note.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if !leftovers.is_empty() {
+        out.push_str(LEFTOVER_NEXT);
+        out.push('\n');
+        out.push_str(VARIANT_RULE);
+        out.push('\n');
+        if leftovers
+            .iter()
+            .any(|item| item.location.contains(UNREACHABLE))
+        {
+            out.push_str(UNREACHABLE_RULE);
             out.push('\n');
         }
     }
@@ -1646,8 +1672,7 @@ fn explicit_save(
     let same = exists && same_file(&dest, read_path);
     let allow_inplace = same && chain_overwrite;
     if exists && !allow_inplace && !arg_bool(args.get("overwrite")) {
-        let names = crate::llm::create_office::output_document_names(output_dir);
-        return Err(crate::llm::create_office::name_taken_message(&name, &names));
+        return Err(edit_name_taken(output_dir, &name));
     }
     Ok(Some(ExplicitSave {
         filename: name,
@@ -1686,18 +1711,10 @@ fn place_explicit(
     let exists = dest.exists();
     let same = exists && same_file(&dest, src);
     if exists && !same && !save.replaced_existing {
-        let names = crate::llm::create_office::output_document_names(output_dir);
-        return Err(crate::llm::create_office::name_taken_message(
-            &save.filename,
-            &names,
-        ));
+        return Err(edit_name_taken(output_dir, &save.filename));
     }
     if exists && same && !save.allow_inplace && !save.replaced_existing {
-        let names = crate::llm::create_office::output_document_names(output_dir);
-        return Err(crate::llm::create_office::name_taken_message(
-            &save.filename,
-            &names,
-        ));
+        return Err(edit_name_taken(output_dir, &save.filename));
     }
     match write_zip(&dest, entries) {
         Ok(()) => Ok((
@@ -1713,10 +1730,22 @@ fn place_explicit(
     }
 }
 
+fn edit_name_taken(output_dir: &Path, name: &str) -> String {
+    let names = crate::llm::create_office::output_document_names(output_dir);
+    let mut message = crate::llm::create_office::name_taken_message(name, &names);
+    if !message.ends_with('\n') {
+        message.push('\n');
+    }
+    message.push_str(NAME_CONFLICT_RULE);
+    message
+}
+
 fn explicit_place_error(message: &str) -> String {
     eprintln!("argos: explicit save failed: {message}");
     if crate::llm::create_office::message_is_sharing_or_lock(message) {
-        "別のアプリ（Word や Excel など）で開かれている可能性があります。閉じてから、もう一度試してください。元のファイルはそのままです。".into()
+        format!(
+            "別のアプリ（Word や Excel など）で開かれている可能性があります。閉じてから、もう一度試してください。元のファイルはそのままです。\n{LOCKED_RULE}"
+        )
     } else {
         "保存しませんでした。元のファイルはそのままです。".into()
     }

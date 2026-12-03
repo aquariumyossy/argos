@@ -42,6 +42,8 @@ vi.mock("mermaid", () => ({
   },
 }));
 
+const noteId = "01234567-89ab-4def-8123-456789abcdef";
+
 const thread = {
   id: "thread-a",
   title: "契約の相談",
@@ -52,17 +54,46 @@ const thread = {
   updatedAt: 2,
 };
 
-const review = {
-  noteId: "note-1",
-  noteTitle: "事件メモ",
-  hasReview: true,
-  base: "元\n",
-  memo: "新しい\n",
-  baseLen: 2,
-  memoLen: 4,
-  hunks: [{ gapBefore: 0, lines: [{ kind: "del", text: "元" }, { kind: "add", text: "新しい" }] }],
-  heavyDelete: false,
+const freshThread = {
+  id: "thread-b",
+  title: "",
+  pathPrefix: "",
+  noteId: "",
+  sortOrder: 1,
+  createdAt: 3,
+  updatedAt: 3,
 };
+
+const toolContent = [
+  "ノート『事件メモ』のメモ全体を置き換えました。id=" + noteId + "。反映済みです。",
+  `[[argos-note]]\t${noteId}\t事件メモ`,
+  `argos://note/${noteId}`,
+].join("\n");
+
+const messages = [
+  {
+    id: "m1",
+    threadId: thread.id,
+    role: "user",
+    content: "メモして",
+    createdAt: 1,
+  },
+  {
+    id: "t1",
+    threadId: thread.id,
+    role: "tool",
+    toolName: "write_note",
+    content: toolContent,
+    createdAt: 2,
+  },
+  {
+    id: "a1",
+    threadId: thread.id,
+    role: "assistant",
+    content: `書きました。[事件メモ](argos://note/${noteId})`,
+    createdAt: 3,
+  },
+];
 
 beforeEach(() => {
   mockInvoke.mockReset();
@@ -84,15 +115,7 @@ beforeEach(() => {
       case "llm_get_active_thread":
         return thread;
       case "llm_list_messages":
-        return [
-          {
-            id: "m1",
-            threadId: thread.id,
-            role: "user",
-            content: "最初の質問",
-            createdAt: 1,
-          },
-        ];
+        return messages;
       case "llm_list_sources":
         return [];
       case "llm_context_meter":
@@ -100,7 +123,19 @@ beforeEach(() => {
       case "consume_chat_shortcut_focus":
         return false;
       case "get_note_review":
-        return review;
+        return {
+          noteId: "note-1",
+          noteTitle: "事件メモ",
+          hasReview: true,
+          base: "元\n",
+          memo: "新しい\n",
+          baseLen: 2,
+          memoLen: 4,
+          hunks: [],
+          heavyDelete: false,
+        };
+      case "llm_create_thread":
+        return freshThread;
       default:
         return null;
     }
@@ -111,22 +146,30 @@ afterEach(() => {
   cleanup();
 });
 
-describe("chat note update notice", () => {
-  it("shows only the update notice and the open button", async () => {
+describe("chat note open button", () => {
+  it("opens the written note from the answer and drops it when a new chat starts", async () => {
     render(<Chat />);
-    const notice = await screen.findByText(/ノート『事件メモ』を更新しました/);
-    const row = notice.closest("p");
-    const labels = [...(row?.querySelectorAll("button") ?? [])].map((button) => button.textContent);
-    expect(labels).toEqual(["ノートで開く"]);
-    expect(screen.queryByRole("button", { name: "すべて戻す" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "すべて確定" })).toBeNull();
-    expect(screen.queryByText("チャットがメモを更新しました")).toBeNull();
-    expect(document.querySelector(".notes-inline-add, .notes-diff-add")).toBeNull();
+    const open = await screen.findByRole("button", { name: "ノート『事件メモ』を開く" });
+    expect(screen.queryByText(/を更新しました/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "ノートで開く" })).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalledWith("get_note_review", expect.anything());
 
-    fireEvent.click(screen.getByRole("button", { name: "ノートで開く" }));
+    fireEvent.click(open);
     await vi.waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith("set_active_note", { id: "note-1" });
+      expect(mockInvoke).toHaveBeenCalledWith("set_active_note", { id: noteId });
       expect(mockInvoke).toHaveBeenCalledWith("show_notes_window");
     });
+
+    fireEvent.click(screen.getByRole("button", { name: "事件メモ" }));
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("set_active_note", { id: noteId });
+    });
+    expect(document.querySelector('a[href^="argos:"]')).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    await vi.waitFor(() => {
+      expect(screen.queryByRole("button", { name: "ノート『事件メモ』を開く" })).toBeNull();
+    });
+    expect(screen.queryByText(/を更新しました/)).toBeNull();
   });
 });

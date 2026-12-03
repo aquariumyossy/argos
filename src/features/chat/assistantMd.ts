@@ -20,6 +20,19 @@ function escapeHtml(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
+const NOTE_ID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/** A note id from `argos://note/<uuid>`. Anything else is not opened. */
+export function noteIdFromArgosHref(href: string): string | null {
+  const raw = href.trim();
+  const match = /^argos:\/\/note\/([^/?#\\\s]+)$/i.exec(raw);
+  if (!match) return null;
+  const id = match[1] ?? "";
+  if (!NOTE_ID_RE.test(id) || id.includes("..")) return null;
+  return id.toLowerCase();
+}
+
 function isSafeHref(href: string): boolean {
   const t = href.trim().toLowerCase();
   return t.startsWith("https://") || t.startsWith("http://");
@@ -37,6 +50,11 @@ const chatMarked = new Marked({
     },
     link(this, { href, title, tokens }) {
       const inner = this.parser.parseInline(tokens);
+      const noteId = noteIdFromArgosHref(href);
+      if (noteId) {
+        const t = title ? ` title="${escapeHtml(title)}"` : "";
+        return `<button type="button" class="md-note-link" data-argos-note="${escapeHtml(noteId)}"${t}>${inner}</button>`;
+      }
       if (!isSafeHref(href)) return inner;
       const t = title ? ` title="${escapeHtml(title)}"` : "";
       return `<a href="${escapeHtml(href)}"${t} rel="noreferrer noopener" target="_blank">${inner}</a>`;

@@ -253,6 +253,13 @@ pub fn system_for_request(settings: &Settings) -> String {
         }
         s.push_str(LLM_JA_HINT);
     }
+    let calendar = tools::format_calendar_system_line_for(tools::calendar_data_ready(
+        settings.calendar_enabled,
+        &settings.calendar_last_sync_at,
+    ));
+    if !calendar.is_empty() && !s.contains(calendar.trim()) {
+        s.push_str(&calendar);
+    }
     s
 }
 
@@ -2575,6 +2582,32 @@ mod tests {
             !summary.contains(LLM_JA_SENTINEL),
             "summary prompt must not carry the writing hint: {summary}"
         );
+    }
+
+    #[test]
+    fn calendar_line_is_added_only_when_synced_events_can_be_listed() {
+        let off = system_for_request(&Settings::default());
+        assert!(!off.contains("list_calendar"), "{off}");
+        let mut enabled = Settings::default();
+        enabled.calendar_enabled = true;
+        assert!(!system_for_request(&enabled).contains("list_calendar"));
+        enabled.calendar_last_sync_at = "2026-12-01T00:00:00Z".into();
+        let on = system_for_request(&enabled);
+        assert_eq!(on.matches("list_calendar").count(), 1, "{on}");
+        let again = system_for_request(&Settings {
+            llm_system_prompt: on,
+            calendar_enabled: true,
+            calendar_last_sync_at: enabled.calendar_last_sync_at.clone(),
+            ..Settings::default()
+        });
+        assert_eq!(again.matches("list_calendar").count(), 1, "{again}");
+        let disabled = system_for_request(&Settings {
+            llm_system_prompt: "短く。".into(),
+            calendar_enabled: false,
+            calendar_last_sync_at: "2026-12-01T00:00:00Z".into(),
+            ..Settings::default()
+        });
+        assert!(!disabled.contains("list_calendar"), "{disabled}");
     }
 
     #[test]

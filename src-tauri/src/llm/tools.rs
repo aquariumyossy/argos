@@ -190,7 +190,14 @@ pub fn tools_schema(
     remote_only: bool,
     look_image: bool,
 ) -> Value {
-    tools_schema_with(web_search, remote_index, remote_only, look_image, true)
+    tools_schema_with(
+        web_search,
+        remote_index,
+        remote_only,
+        look_image,
+        true,
+        true,
+    )
 }
 
 /// `write_note` alone. One follow-up call may offer only this after a full
@@ -215,12 +222,14 @@ pub fn write_note_only_schema() -> Value {
 
 /// `index_search` is the per-thread flag. When it is false, `search_index` is left out.
 /// Web search then uses one `search_web` tool instead of the `search_index` sidecar.
+/// `calendar` is true only when `list_calendar` can return synced events.
 pub fn tools_schema_with(
     web_search: bool,
     remote_index: bool,
     remote_only: bool,
     look_image: bool,
     index_search: bool,
+    calendar: bool,
 ) -> Value {
     let mut search_desc = if remote_only && web_search {
         "別PCの共有ファイルだけを検索する。このPCのファイルとメールは対象外。ウェブ検索が有効なときは同じ語で公開ウェブも同時に検索する。添付出典で足りるときは呼ばない。\
@@ -313,7 +322,8 @@ pub fn tools_schema_with(
                 }
             }
         }));
-    tools.push(json!({
+    if calendar {
+        tools.push(json!({
             "type": "function",
             "function": {
                 "name": TOOL_LIST_CALENDAR,
@@ -328,6 +338,7 @@ pub fn tools_schema_with(
                 }
             }
         }));
+    }
     tools.push(json!({
             "type": "function",
             "function": {
@@ -495,7 +506,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_EDIT_OFFICE,
-            "description": "添付の .docx / .xlsx、または出力フォルダにある .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、その編集済みファイルに上書きする。前回のファイルが開かれていて上書きできないときは、新しいファイルを保存する。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。書式・表・フォントは残す。編集は1回の呼び出しにすべて入れる。結果が「見つかりませんでした」でファイルが保存されていないときは、直前の呼び出しが対象にした同じファイル（元の添付、または filename に渡した出力ファイル）に対して呼び直す。残った箇所は、前回の出力ファイル名を filename に渡して続きを編集する。そのファイルがこの会話の編集結果なら、前回の編集済みファイルに上書きする。new_filename を渡すとその名前で保存する。拡張子は変えない。同名があるときは何も書かず既存のファイル名を返す。overwrite が true のときだけ置き換える。開かれていて失敗したときはどちらも動かさない。.doc と .xls は対象外。検索フォルダは編集できない。replacements は全文置換。Word は本文・ヘッダー・フッター・脚注・文末脚注・テキストボックス・図形・コメント・変更履歴の文字（複数ランを含む）。tracked を true にすると Word は変更履歴（削除と挿入）にする。comment があればその箇所にコメントを付ける。変更履歴とコメントの作成者は設定の名前で、空なら Argos。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。題名など他のプロパティは置換の対象。渡さなければ元のまま。今の値は添付の出典と output_file の read に出る。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel では tracked と comment は使えず、文字だけ置換したと結果に書く。グラフと SmartArt は変更できない。Excel は数値のセルも置換できる。桁区切りと円記号と全角数字を無視し、セル全体が一致したときだけ数値のまま書く。計算式の入ったセルは変えない。paragraphs は match を含む段落（Excel はセル）を text にする。cite_no は出典 [n]。添付が1件なら省略できる。出力フォルダは filename にファイル名だけ。パスは渡さない。filename があるときは同名の添付や別の cite_no より優先する。別ファイルなら編集しない。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。残った旧文字列は結果に場所が付く。結果の別表記は、同じ語・名前の表記だと判断したものだけを、その文字列のまま別の find にする。署名欄の「甲　　　乙」や、日付と語にまたがる「日　本」のように別の文脈のものは送らない。「このツールでは変更できない場所」も送らない。保存したファイル名を答えに書く。",
+            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。書式・表・フォントは残す。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -859,12 +870,18 @@ pub fn format_calendar_system_line() -> String {
     "\n予定・期日・会議・今日・今週・明日は list_calendar を使う。".into()
 }
 
-pub fn format_calendar_system_line_for(index_search: bool) -> String {
-    if index_search {
+/// Empty when `list_calendar` is not offered. The schema uses the same flag.
+pub fn format_calendar_system_line_for(calendar: bool) -> String {
+    if calendar {
         format_calendar_system_line()
     } else {
-        "\n予定・期日・会議・今日・今週・明日は list_calendar を使う。".into()
+        String::new()
     }
+}
+
+/// Synced events exist only when the calendar is on and a sync has finished.
+pub fn calendar_data_ready(enabled: bool, last_sync_at: &str) -> bool {
+    enabled && !last_sync_at.trim().is_empty()
 }
 
 pub fn format_search_date_system_line(mail_days_back: u32) -> String {
@@ -1498,14 +1515,66 @@ pub fn format_thread_scope_system_line(raw: &str) -> Option<String> {
     ))
 }
 
-pub fn format_note_target_system_line(title: &str, memo: &str) -> String {
+pub fn format_note_target_system_line(id: &str, title: &str, memo: &str) -> String {
     let heads = crate::notes_md::outline(memo);
     let outline = if heads.is_empty() {
         "見出しはまだありません。".to_string()
     } else {
         format!("見出し: {}。", heads.join("、"))
     };
-    format!("\n対象ノートは「{title}」。{outline}")
+    let link = argos_note_link(id)
+        .map(|link| format!("リンク: {link}。"))
+        .unwrap_or_default();
+    format!("\n対象ノートは「{title}」。{outline}{link}")
+}
+
+/// `argos://note/<uuid>`. Rejects anything that is not a note id.
+pub fn argos_note_link(id: &str) -> Option<String> {
+    let id = id.trim();
+    if !note_id_is_safe(id) {
+        return None;
+    }
+    Some(format!("argos://note/{id}"))
+}
+
+pub fn note_id_is_safe(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            *byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+/// Marker the chat uses to place 「ノート『題名』を開く」 under the answer.
+pub const NOTE_LINK_MARKER: &str = "[[argos-note]]";
+
+fn append_written_note_link(content: &mut String, id: &str, title: &str) {
+    let Some(link) = argos_note_link(id) else {
+        return;
+    };
+    let title = title.replace(['\t', '\r', '\n'], " ");
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(NOTE_LINK_MARKER);
+    content.push('\t');
+    content.push_str(id.trim());
+    content.push('\t');
+    content.push_str(&title);
+    content.push('\n');
+    content.push_str(&link);
+}
+
+fn note_link_suffix(id: &str) -> String {
+    argos_note_link(id)
+        .map(|link| format!("\n{link}"))
+        .unwrap_or_default()
 }
 
 fn scope_display(scope: &str) -> String {
@@ -1861,13 +1930,14 @@ fn tool_list_notes(state: &AppState, thread_id: &str, args: &Value) -> ToolExec 
         return match state.db.list_notes() {
             Ok(list) if list.is_empty() => ToolExec::text("ノートはありません。"),
             Ok(list) => {
-                let mut lines = vec!["id\t題名\tupdated_at".to_string()];
+                let mut lines = vec!["id\t題名\tupdated_at\tリンク".to_string()];
                 for n in list {
                     lines.push(format!(
-                        "{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}",
                         n.id,
                         n.title.replace(['\t', '\n'], " "),
-                        n.updated_at
+                        n.updated_at,
+                        argos_note_link(&n.id).unwrap_or_default()
                     ));
                 }
                 ToolExec::text(lines.join("\n"))
@@ -1916,9 +1986,10 @@ fn tool_list_notes(state: &AppState, thread_id: &str, args: &Value) -> ToolExec 
     content.push_str("使ったノートは出典番号 [n] を付けてください。\n");
     for hit in &hits {
         content.push_str(&format!(
-            "note_id={}\t{}\n",
+            "note_id={}\t{}\t{}\n",
             hit.id,
-            hit.title.replace(['\t', '\n'], " ")
+            hit.title.replace(['\t', '\n'], " "),
+            argos_note_link(&hit.id).unwrap_or_default()
         ));
     }
     if extra {
@@ -2146,10 +2217,11 @@ fn tool_read_note(state: &AppState, thread_id: &str, args: &Value) -> ToolExec {
     } else {
         format!("見出し: {}", outline.join("、"))
     };
-    let mut head = format!(
-        "ノート『{}』\nnote_id:{}\n{outline_line}\n文字数: {chars}",
-        note.title, note.id
-    );
+    let mut head = format!("ノート『{}』\nnote_id:{}", note.title, note.id);
+    head.push_str(&note_link_suffix(&note.id));
+    head.push('\n');
+    head.push_str(&outline_line);
+    head.push_str(&format!("\n文字数: {chars}"));
     if let Some(hint) = crate::notes_md::note_split_hint(chars) {
         head.push('\n');
         head.push_str(hint);
@@ -2244,11 +2316,13 @@ fn tool_create_note(state: &AppState, thread_id: &str, args: &Value) -> ToolExec
             let hint = crate::notes_md::note_split_hint(note.memo.chars().count())
                 .map(|line| format!("\n{line}"))
                 .unwrap_or_default();
+            let mut content = format!(
+                "ノート『{}』を作成してメモに書きました。id={}。反映済みです。履歴に残っています。{keeps}{hint}",
+                note.title, note.id
+            );
+            append_written_note_link(&mut content, &note.id, &note.title);
             ToolExec {
-                content: format!(
-                    "ノート『{}』を作成してメモに書きました。id={}。反映済みです。履歴に残っています。{keeps}{hint}",
-                    note.title, note.id
-                ),
+                content,
                 consumed: Vec::new(),
                 saved_file: None, wrote_note_id: Some(note.id), removed_keep_keys: Vec::new(),
             }
@@ -2338,10 +2412,11 @@ fn tool_write_note(
             let hint = crate::notes_md::note_split_hint(note.memo.chars().count())
                 .map(|line| format!("\n{line}"))
                 .unwrap_or_default();
-            let content = format!(
+            let mut content = format!(
                 "ノート『{}』のメモ全体を置き換えました。id={}。反映済みです。履歴に残っています。{removed}{keeps}{hint}",
                 note.title, note.id
             );
+            append_written_note_link(&mut content, &note.id, &note.title);
             ToolExec {
                 content,
                 consumed: Vec::new(),
@@ -5888,75 +5963,49 @@ mod tests {
 
     #[test]
     fn edit_office_is_offered_and_counts_as_a_round() {
-        let schema = tools_schema(false, false, false, false).to_string();
-        assert!(schema.contains(TOOL_EDIT_OFFICE), "{schema}");
+        let schema = tools_schema(false, false, false, false);
+        let desc = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == TOOL_EDIT_OFFICE)
+            .unwrap()["function"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(desc.chars().count() <= 766, "{}", desc.chars().count());
         assert!(tools_schema(false, false, false, true)
             .to_string()
             .contains(TOOL_EDIT_OFFICE));
-        assert!(
-            schema.contains("編集の確認は取らない。ただし overwrite は利用者が同意したときだけ"),
-            "{schema}"
-        );
-        assert!(schema.contains("変更履歴"), "{schema}");
-        assert!(schema.contains("tracked"), "{schema}");
-        assert!(schema.contains("comment"), "{schema}");
-        assert!(schema.contains("Argos"), "{schema}");
-        assert!(schema.contains("dc:creator"), "{schema}");
-        assert!(schema.contains("cp:lastModifiedBy"), "{schema}");
-        assert!(schema.contains("clear_creator"), "{schema}");
-        assert!(schema.contains("clear_last_modified_by"), "{schema}");
-        assert!(
-            schema.contains(crate::office_edit::LLM_DOC_AUTHOR_SENTINEL),
-            "{schema}"
-        );
-        assert!(
-            schema.contains("チャットで利用者に聞いてください"),
-            "{schema}"
-        );
-        assert!(schema.contains("この2項目は変えない"), "{schema}");
-        assert!(
-            schema.contains("Excel では tracked と comment は使えず"),
-            "{schema}"
-        );
-        assert!(schema.contains("数値のセルも置換できる"), "{schema}");
-        assert!(schema.contains("計算式の入ったセルは変えない"), "{schema}");
-        assert!(
-            schema.contains("前回の出力ファイル名を filename に渡して続きを編集する"),
-            "{schema}"
-        );
-        assert!(
-            schema.contains("前回の編集済みファイルに上書きする"),
-            "{schema}"
-        );
-        assert!(schema.contains("元の添付は変えない"), "{schema}");
-        assert!(schema.contains("元のファイル名を渡しても"), "{schema}");
-        assert!(schema.contains("fresh"), "{schema}");
-        assert!(
-            schema.contains("最初の編集は新しいファイルを保存"),
-            "{schema}"
-        );
-        assert!(
-            schema.contains("上書きできないときは、新しいファイルを保存する"),
-            "{schema}"
-        );
-        assert!(schema.contains("見つかりませんでした"), "{schema}");
-        assert!(
-            schema.contains("直前の呼び出しが対象にした同じファイル"),
-            "{schema}"
-        );
-        assert!(schema.contains("filename に渡した出力ファイル"), "{schema}");
-        assert!(!schema.contains("同じ元の添付に対して呼び直す"), "{schema}");
-        assert!(
-            schema.contains("同じ語・名前の表記だと判断したものだけ"),
-            "{schema}"
-        );
-        assert!(
-            schema.contains("このツールでは変更できない場所"),
-            "{schema}"
-        );
-        assert!(schema.contains("甲"), "{schema}");
-        assert!(schema.contains("日　本"), "{schema}");
-        assert!(!schema.contains("前回の出力には重ねない"), "{schema}");
+        assert!(desc.contains("編集の確認は取らない。ただし overwrite は利用者が同意したときだけ"));
+        assert!(desc.contains("dc:creator"));
+        assert!(desc.contains("cp:lastModifiedBy"));
+        assert!(desc.contains("clear_creator"));
+        assert!(desc.contains("clear_last_modified_by"));
+        assert!(desc.contains(crate::office_edit::LLM_DOC_AUTHOR_SENTINEL));
+        assert!(desc.contains("チャットで利用者に聞いてください"));
+        assert!(desc.contains("この2項目は変えない"));
+        assert!(desc.contains("数値のセルも置換できる"));
+        assert!(desc.contains("計算式の入ったセルは変えない"));
+        assert!(desc.contains("前回の編集済みファイルに上書きする"));
+        assert!(desc.contains("元の添付は変えない"));
+        assert!(desc.contains("元のファイル名を渡しても"));
+        assert!(desc.contains("fresh"));
+        assert!(desc.contains("最初の編集は新しいファイルを保存"));
+        assert!(desc.contains("1回の呼び出しにすべて入れる"));
+        assert!(!desc.contains("Excel では tracked と comment は使えず"));
+        assert!(!desc.contains("前回の出力ファイル名を filename に渡して続きを編集する"));
+        assert!(!desc.contains("上書きできないときは、新しいファイルを保存する"));
+        assert!(!desc.contains("見つかりませんでした"));
+        assert!(!desc.contains("直前の呼び出しが対象にした同じファイル"));
+        assert!(!desc.contains("同じ語・名前の表記だと判断したものだけ"));
+        assert!(!desc.contains("このツールでは変更できない場所"));
+        assert!(!desc.contains("甲"));
+        assert!(!desc.contains("日　本"));
+        assert!(!desc.contains("前回の出力には重ねない"));
+        let schema_text = schema.to_string();
+        assert!(schema_text.contains("変更履歴"), "{schema_text}");
+        assert!(schema_text.contains("tracked"), "{schema_text}");
+        assert!(schema_text.contains("comment"), "{schema_text}");
         assert!(counts_toward_tool_round(&[TOOL_EDIT_OFFICE]));
         assert!(!counts_toward_tool_round(&[TOOL_LAW]));
     }
@@ -5981,7 +6030,7 @@ mod tests {
         ] {
             assert_eq!(
                 tools_schema(args.0, args.1, args.2, args.3),
-                tools_schema_with(args.0, args.1, args.2, args.3, true),
+                tools_schema_with(args.0, args.1, args.2, args.3, true, true),
                 "index on must keep the previous schema"
             );
         }
@@ -6004,10 +6053,10 @@ mod tests {
 
     #[test]
     fn search_tools_follow_the_four_toggle_combinations() {
-        let both = tools_schema_with(true, false, false, false, true);
-        let index_only = tools_schema_with(false, false, false, false, true);
-        let web_only = tools_schema_with(true, false, false, false, false);
-        let neither = tools_schema_with(false, false, false, false, false);
+        let both = tools_schema_with(true, false, false, false, true, true);
+        let index_only = tools_schema_with(false, false, false, false, true, true);
+        let web_only = tools_schema_with(true, false, false, false, false, true);
+        let neither = tools_schema_with(false, false, false, false, false, true);
         let both_names = tool_names(&both);
         let index_names = tool_names(&index_only);
         let web_names = tool_names(&web_only);
@@ -6059,7 +6108,8 @@ mod tests {
         let only_web_line = format_web_only_system_line();
         assert!(!only_web_line.contains("search_index"));
         assert!(only_web_line.contains("search_web で検索します"));
-        assert!(!format_calendar_system_line_for(false).contains("search_index"));
+        assert!(format_calendar_system_line_for(false).is_empty());
+        assert!(!format_calendar_system_line().contains("search_index"));
         assert!(counts_toward_tool_round(&[TOOL_SEARCH_WEB]));
 
         let mut custom = "事務所のルールだけ。".to_string();
@@ -6076,5 +6126,59 @@ mod tests {
         assert!(!current.contains("インデックスを検索するツールがあります"));
         assert!(current.contains("出典ブロックがあるときは"));
         assert!(current.contains(INDEX_SEARCH_OFF_SENTENCE));
+    }
+
+    #[test]
+    fn list_calendar_schema_stays_in_sync_with_its_system_line() {
+        for index in [false, true] {
+            for web in [false, true] {
+                for calendar in [false, true] {
+                    let schema = tools_schema_with(web, false, false, false, index, calendar);
+                    let names = tool_names(&schema);
+                    let line = format_calendar_system_line_for(calendar);
+                    let offered = names.iter().any(|name| name == TOOL_LIST_CALENDAR);
+                    assert_eq!(offered, calendar, "index={index} web={web} names={names:?}");
+                    assert_eq!(line.contains("list_calendar"), calendar, "{line}");
+                    if calendar {
+                        assert_eq!(line, format_calendar_system_line());
+                        assert!(schema
+                            .to_string()
+                            .contains("予定・期日・会議・今日・今週・明日はこちらを使う"));
+                    } else {
+                        assert!(line.is_empty());
+                        assert!(!schema.to_string().contains(TOOL_LIST_CALENDAR));
+                    }
+                    assert_eq!(names.iter().any(|name| name == TOOL_SEARCH), index);
+                    assert_eq!(
+                        names.iter().any(|name| name == TOOL_SEARCH_WEB),
+                        web && !index
+                    );
+                    assert_eq!(names.iter().any(|name| name == TOOL_READ_URL), web);
+                    assert_eq!(
+                        names.iter().any(|name| name == TOOL_COPY_INDEXED_OFFICE),
+                        index
+                    );
+                    assert!(names.iter().any(|name| name == TOOL_LIST_NOTES));
+                    assert!(names.iter().any(|name| name == TOOL_READ));
+                    assert!(!line.contains("search_index"));
+                }
+            }
+        }
+        assert!(!calendar_data_ready(false, ""));
+        assert!(!calendar_data_ready(false, "2026-12-01T00:00:00Z"));
+        assert!(!calendar_data_ready(true, "   "));
+        assert!(calendar_data_ready(true, "2026-12-01T00:00:00Z"));
+        let id = "01234567-89ab-4def-8123-456789abcdef";
+        assert_eq!(
+            argos_note_link(id).as_deref(),
+            Some("argos://note/01234567-89ab-4def-8123-456789abcdef")
+        );
+        assert!(argos_note_link("n1").is_none());
+        assert!(argos_note_link("../secret").is_none());
+        assert!(argos_note_link(&format!("{id}/extra")).is_none());
+        let line = format_note_target_system_line(id, "準備書面", "## 請求\n本文");
+        assert!(line.contains("対象ノートは「準備書面」"));
+        assert!(line.contains("argos://note/01234567-89ab-4def-8123-456789abcdef"));
+        assert!(!format_note_target_system_line("n1", "準備書面", "").contains("argos://"));
     }
 }

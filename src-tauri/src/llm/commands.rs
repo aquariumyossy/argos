@@ -888,6 +888,7 @@ fn plan_chat_request(
     };
     if let Some(note) = &bound_note {
         system.push_str(&tools::format_note_target_system_line(
+            &note.id,
             &note.title,
             &note.memo,
         ));
@@ -900,7 +901,10 @@ fn plan_chat_request(
             system.push_str(&crate::llm::indexed_office::format_system_line());
         }
     }
-    system.push_str(&tools::format_calendar_system_line_for(index_search));
+    let calendar = tools::calendar_data_ready(
+        settings.calendar_enabled,
+        &settings.calendar_last_sync_at,
+    );
     let web_search = web_search && !settings.searxng_url.trim().is_empty();
     if web_search && index_search {
         system.push_str(&tools::format_web_search_system_line());
@@ -926,6 +930,7 @@ fn plan_chat_request(
         remote_only,
         look_image,
         index_search,
+        calendar,
     );
     let schema_tokens = tool_schema_tokens(&tools_schema);
     let full_limit = settings.llm_max_context_tokens as usize;
@@ -5346,7 +5351,8 @@ mod tests {
         let thread = state.db.get_llm_thread(&created.id).unwrap().unwrap();
         let note = state.db.get_note(&note.id).unwrap().unwrap();
         let scope = tools::format_thread_scope_system_line(&thread.path_prefix).unwrap();
-        let note_line = tools::format_note_target_system_line(&note.title, &note.memo);
+        let note_line =
+            tools::format_note_target_system_line(&note.id, &note.title, &note.memo);
         assert!(baseline
             .system
             .contains("事務所の独自ルールだけを守ってください。"));
@@ -5356,9 +5362,12 @@ mod tests {
         assert!(baseline
             .system
             .contains(tools::format_search_date_system_line(45).trim()));
-        assert!(baseline
-            .system
-            .contains(tools::format_calendar_system_line().trim()));
+        assert!(
+            !baseline
+                .system
+                .contains(tools::format_calendar_system_line().trim()),
+            "calendar is off and unsynced, so the line is not counted"
+        );
         assert!(baseline.system.contains("生のHTMLは書かないでください"));
         assert!(baseline
             .system
@@ -5517,6 +5526,7 @@ mod tests {
         llm::append_diagram_hint(&mut expected, question);
         expected.push_str(&tools::format_thread_scope_system_line(&thread.path_prefix).unwrap());
         expected.push_str(&tools::format_note_target_system_line(
+            &note.id,
             &note.title,
             &note.memo,
         ));
@@ -5524,7 +5534,6 @@ mod tests {
             settings.mail_days_back,
         ));
         expected.push_str(&crate::llm::indexed_office::format_system_line());
-        expected.push_str(&tools::format_calendar_system_line());
         expected.push_str(&tools::format_web_search_system_line());
 
         let both = plan_chat_request(&state, &settings, &thread, question, true, &sources, None);
@@ -5532,7 +5541,7 @@ mod tests {
         assert!(both.web_search);
         assert_eq!(
             both.tools_schema,
-            tools::tools_schema(true, false, false, false)
+            tools::tools_schema_with(true, false, false, false, true, false)
         );
         assert!(schema_names(&both.tools_schema).contains(&tools::TOOL_SEARCH.to_string()));
         assert!(!schema_names(&both.tools_schema).contains(&tools::TOOL_SEARCH_WEB.to_string()));
@@ -5545,7 +5554,7 @@ mod tests {
             .contains("インデックスを検索するツールがあります"));
         assert_eq!(
             index_only.tools_schema,
-            tools::tools_schema(false, false, false, false)
+            tools::tools_schema_with(false, false, false, false, true, false)
         );
 
         state.db.set_llm_thread_search(&created.id, false).unwrap();
@@ -5570,7 +5579,9 @@ mod tests {
                 .position(|name| name == tools::TOOL_SEARCH)
                 .unwrap();
             names[at] = tools::TOOL_SEARCH_WEB.to_string();
-            names.retain(|name| name != tools::TOOL_COPY_INDEXED_OFFICE);
+            names.retain(|name| {
+                name != tools::TOOL_COPY_INDEXED_OFFICE && name != tools::TOOL_LIST_CALENDAR
+            });
             names
         });
         assert!(!web_only.tools_schema.to_string().contains("search_index"));
@@ -5682,6 +5693,76 @@ mod tests {
             std::collections::HashSet::new(),
         );
         (hold, recovered)
+    }
+
+    #[test]
+    fn list_calendar_offer_matches_the_system_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-calendar-gate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 9, 8);
+        let thread = state.db.create_llm_thread("予定", true).unwrap();
+        let question = "今日の予定は";
+        let sources = Vec::new();
+        let offered = |plan: &ChatRequestPlan| {
+            (
+                plan.system.contains("list_calendar"),
+                schema_names(&plan.tools_schema)
+                    .iter()
+                    .any(|name| name == tools::TOOL_LIST_CALENDAR),
+            )
+        };
+        let plan_now = |state: &std::sync::Arc<crate::state::AppState>, thread: &LlmThreadRow| {
+            let settings = state.settings.read().clone();
+            plan_chat_request(state, &settings, thread, question, false, &sources, None)
+        };
+        let off = plan_now(&state, &thread);
+        assert_eq!(offered(&off), (false, false), "{}", off.system);
+        assert!(schema_names(&off.tools_schema).contains(&tools::TOOL_SEARCH.to_string()));
+        {
+            let mut settings = state.settings.write();
+            settings.calendar_enabled = true;
+            settings.calendar_last_sync_at.clear();
+        }
+        let unsynced = plan_now(&state, &thread);
+        assert_eq!(offered(&unsynced), (false, false), "{}", unsynced.system);
+        {
+            let mut settings = state.settings.write();
+            settings.calendar_enabled = true;
+            settings.calendar_last_sync_at = "2026-12-01T00:00:00Z".into();
+        }
+        let ready = plan_now(&state, &thread);
+        assert_eq!(offered(&ready), (true, true), "{}", ready.system);
+        assert!(ready
+            .system
+            .contains(tools::format_calendar_system_line().trim()));
+        assert_eq!(
+            ready.system.matches("list_calendar").count(),
+            1,
+            "{}",
+            ready.system
+        );
+        assert!(schema_names(&ready.tools_schema).contains(&tools::TOOL_SEARCH.to_string()));
+        assert!(!schema_names(&ready.tools_schema).contains(&tools::TOOL_SEARCH_WEB.to_string()));
+        state.db.set_llm_thread_search(&thread.id, false).unwrap();
+        let thread = state.db.get_llm_thread(&thread.id).unwrap().unwrap();
+        let index_off = plan_now(&state, &thread);
+        assert_eq!(offered(&index_off), (true, true), "{}", index_off.system);
+        assert!(!schema_names(&index_off.tools_schema).contains(&tools::TOOL_SEARCH.to_string()));
+        assert!(!schema_names(&index_off.tools_schema).contains(&tools::TOOL_SEARCH_WEB.to_string()));
+        assert!(!index_off.system.contains("search_index"), "{}", index_off.system);
+        {
+            let mut settings = state.settings.write();
+            settings.calendar_enabled = false;
+        }
+        let disabled = plan_now(&state, &thread);
+        assert_eq!(offered(&disabled), (false, false), "{}", disabled.system);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7297,6 +7378,15 @@ mod tests {
         let first_memo = "## 3.\n一度目\n### 3-1\n子";
         let first = write_note(&state, &thread.id, first_memo, &ready);
         assert!(first.wrote_note_id.is_some(), "{}", first.content);
+        let wrote_id = first.wrote_note_id.clone().unwrap();
+        assert!(
+            first
+                .content
+                .contains(&format!("argos://note/{wrote_id}")),
+            "{}",
+            first.content
+        );
+        assert!(first.content.contains(tools::NOTE_LINK_MARKER), "{}", first.content);
         assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, first_memo);
 
         let written = state.db.get_note(&note.id).unwrap().unwrap();

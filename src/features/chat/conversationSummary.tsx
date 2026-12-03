@@ -55,10 +55,12 @@ export function SummaryAfterMessage({
   messageId,
   throughId,
   summary,
+  onOpenNote,
 }: {
   messageId: string;
   throughId: string;
   summary: string;
+  onOpenNote?: (id: string) => void;
 }) {
   const text = summary.trim();
   if (!text || messageId !== throughId.trim()) return null;
@@ -69,6 +71,7 @@ export function SummaryAfterMessage({
         text={text}
         citeNos={NO_CITES}
         onCite={() => {}}
+        onOpenNote={onOpenNote}
         onChoice={() => {}}
       />
     </details>
