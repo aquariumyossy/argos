@@ -36,6 +36,9 @@ import {
   recentUserText,
 } from "./japaneseHan";
 import { OfficeFileCards } from "./OfficeFileCard";
+import { NoteOpenCards } from "./NoteOpenCard";
+import { noteIdFromArgosHref } from "./assistantMd";
+import { noteLinksByMessage } from "./noteLinks";
 import { HtmlPreviews } from "./HtmlPreview";
 import { officeCardsByMessage } from "./officeCards";
 import { parseOfficeFileNotice } from "./officeFile";
@@ -79,7 +82,6 @@ import {
   pastedImageTypeError,
 } from "./pasteImage";
 import NoteDestPicker from "../notes/NoteDestPicker";
-import type { NoteReview } from "../notes/noteReview";
 import { openPreview } from "../preview/openPreview";
 import { highlightText } from "../search/highlightText";
 import {
@@ -214,7 +216,6 @@ type LlmSendResult = {
   thinkingBudgetState?: string;
   thinkingBudgetTokens?: number | null;
   warning?: string | null;
-  noteWrites?: { noteId: string; title: string; hasReview: boolean }[];
 };
 
 type LlmChatDelta = {
@@ -682,6 +683,11 @@ export default function Chat() {
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [summaryNoteId, setSummaryNoteId] = useState("");
+  function setChatNotice(text: string, noteId = "") {
+    setNotice(text);
+    setSummaryNoteId(noteId);
+  }
   const [busy, setBusy] = useState(false);
   const [ocrBusy, setOcrBusy] = useState(false);
   const [attaching, setAttaching] = useState(false);
@@ -689,7 +695,6 @@ export default function Chat() {
   const [live, setLive] = useState<LiveGeneration | null>(null);
   const [followBottom, setFollowBottom] = useState(true);
   const [detailsHold, setDetailsHold] = useState(false);
-  const [noteReviews, setNoteReviews] = useState<NoteReview[]>([]);
   const [summarizing, setSummarizing] = useState(false);
   const [fontSize, setFontSize] = useState(14);
   const [maxContextTokens, setMaxContextTokens] = useState(131_072);
@@ -789,30 +794,12 @@ export default function Chat() {
     return landed;
   }, []);
 
-  const loadNoteReview = useCallback(async (noteId: string | undefined) => {
-    const id = (noteId ?? "").trim();
-    if (!id) return;
-    try {
-      const row = await invoke<NoteReview | null>("get_note_review", {
-        noteId: id,
-      });
-      setNoteReviews((prev) => {
-        const rest = prev.filter((r) => r.noteId !== id);
-        if (row && row.hasReview) return [...rest, row];
-        return rest;
-      });
-    } catch {
-      setNoteReviews((prev) => prev.filter((r) => r.noteId !== id));
-    }
-  }, []);
-
   const loadThreadContent = useCallback(async (thread: LlmThreadRow | null): Promise<boolean> => {
     const epoch = ++contentEpoch.current;
     if (!thread) {
       if (contentEpoch.current !== epoch) return false;
       setMessages([]);
       setSources([]);
-      setNoteReviews([]);
       return true;
     }
     const [msgs, srcs] = await Promise.all([
@@ -822,13 +809,8 @@ export default function Chat() {
     if (contentEpoch.current !== epoch) return false;
     setMessages(msgs);
     setSources(srcs);
-    setNoteReviews([]);
-    if (thread.noteId) {
-      await loadNoteReview(thread.noteId);
-      if (contentEpoch.current !== epoch) return false;
-    }
     return true;
-  }, [loadNoteReview]);
+  }, []);
 
   const loadThreads = useCallback(async () => {
     const list = await invoke<LlmThreadRow[]>("llm_list_threads");
@@ -1013,7 +995,6 @@ export default function Chat() {
     let unlistenError: (() => void) | undefined;
     let unlistenSources: (() => void) | undefined;
     let unlistenOcr: (() => void) | undefined;
-    let unlistenReview: (() => void) | undefined;
     void listen<LlmChatDelta>("llm-chat-delta", (event) => {
       const current = liveRef.current;
       if (!current || event.payload.threadId !== current.threadId) return;
@@ -1076,20 +1057,13 @@ export default function Chat() {
     }).then((fn) => {
       unlistenOcr = fn;
     });
-    void listen<{ noteId?: string }>("llm-note-review", (event) => {
-      const nid = event.payload?.noteId ?? "";
-      if (nid) void loadNoteReview(nid);
-    }).then((fn) => {
-      unlistenReview = fn;
-    });
     return () => {
       unlistenDelta?.();
       unlistenError?.();
       unlistenSources?.();
       unlistenOcr?.();
-      unlistenReview?.();
     };
-  }, [loadThreads, loadNoteReview]);
+  }, [loadThreads]);
 
   const viewingLive = live && active?.id === live.threadId ? live : null;
   const stream = viewingLive?.stream ?? "";
@@ -1132,6 +1106,7 @@ export default function Chat() {
     }
   }, [active?.id, busy, live?.threadId, sources]);
   const officeCards = useMemo(() => officeCardsByMessage(messages), [messages]);
+  const noteLinks = useMemo(() => noteLinksByMessage(messages), [messages]);
   const transcript = useMemo(() => layoutTranscript(messages), [messages]);
   const renderedMessageIds = useMemo(() => {
     const ids = new Set<string>();
@@ -1478,12 +1453,12 @@ export default function Chat() {
       if (!applied && !held) return;
       if (held) {
         setError(held.error);
-        setNotice(held.notice);
+        setChatNotice(held.notice);
         if (held.restoreDraft) setDraft(held.restoreDraft);
         return;
       }
       setError("");
-      setNotice("");
+      setChatNotice("");
     } catch (e) {
       if (activeIdRef.current === id) {
         activeIdRef.current = prev;
@@ -1509,7 +1484,7 @@ export default function Chat() {
       setLive(null);
       pinFollow();
       setError("");
-      setNotice("");
+      setChatNotice("");
       textareaRef.current?.focus();
     } catch (e) {
       setError(formatInvokeError(e));
@@ -1577,8 +1552,7 @@ export default function Chat() {
   const applyThreadNote = useCallback((t: LlmThreadRow) => {
     setThreads((prev) => prev.map((x) => (x.id === t.id ? { ...x, ...t } : x)));
     setActive((prev) => (prev?.id === t.id ? { ...prev, ...t } : prev));
-    if (t.noteId) void loadNoteReview(t.noteId);
-  }, [loadNoteReview]);
+  }, []);
 
   async function toggleIndexSearch() {
     if (busy || !active) return;
@@ -1600,7 +1574,7 @@ export default function Chat() {
     if (!active || summarizing) return;
     setSummarizing(true);
     setError("");
-    setNotice("会話を要約しています…");
+    setChatNotice("会話を要約しています…");
     try {
       const result = await invoke<{ note: { id: string; title: string } }>(
         "summarize_chat_to_note",
@@ -1610,23 +1584,24 @@ export default function Chat() {
           throughMessageId,
         },
       );
-      setNotice(
+      setChatNotice(
         `ノート『${result.note.title.trim() || "無題のノート"}』に要約を書きました`,
+        result.note.id,
       );
-      if (result.note.id) void loadNoteReview(result.note.id);
     } catch (e) {
-      setNotice("");
+      setChatNotice("");
       setError(formatInvokeError(e));
     } finally {
       setSummarizing(false);
     }
   }
 
-  async function openReviewedNote(noteId: string) {
+  async function openNote(noteId: string) {
+    const id = noteIdFromArgosHref(`argos://note/${noteId}`);
+    if (!id) return;
     try {
-      await invoke("set_active_note", { id: noteId });
+      await invoke("set_active_note", { id });
       await invoke("show_notes_window");
-      setNoteReviews((prev) => prev.filter((r) => r.noteId !== noteId));
     } catch (e) {
       setError(formatInvokeError(e));
     }
@@ -1705,7 +1680,7 @@ export default function Chat() {
   async function toggleSourceGrain(s: LlmSourceRow) {
     if (blocked || !sourceCanExpand(s)) return;
     setError("");
-    setNotice("");
+    setChatNotice("");
     try {
       if (isFileGrain(s)) {
         const result = await invoke<LlmGrainResult>("llm_set_source_grain", {
@@ -1737,7 +1712,7 @@ export default function Chat() {
       });
       setSources(result.sources);
       if (result.removed > 0) {
-        setNotice(
+        setChatNotice(
           result.removed === 1
             ? "同じファイルの他の段落を外して全文にしました。"
             : `同じファイルの段落 ${result.removed} 件を外して全文にしました。`,
@@ -1769,7 +1744,7 @@ export default function Chat() {
       return;
     }
     setError("");
-    setNotice("");
+    setChatNotice("");
     setAttaching(true);
     try {
       const result = await invoke<LlmAttachFilesResult>("llm_attach_files", {
@@ -1785,7 +1760,7 @@ export default function Chat() {
       setSources(result.sources);
       const follow = attachFollowup(result);
       if (follow.error) setError(follow.error);
-      if (follow.notice) setNotice(follow.notice);
+      if (follow.notice) setChatNotice(follow.notice);
     } catch (e) {
       setError(formatInvokeError(e));
     } finally {
@@ -1803,12 +1778,12 @@ export default function Chat() {
         ocrBusyRef.current || attachingRef.current,
       );
       if (blocked) {
-        setNotice("");
+        setChatNotice("");
         setError(blocked);
         return;
       }
       setError("");
-      setNotice("");
+      setChatNotice("");
       setAttaching(true);
       const problems: string[] = [];
       let last: LlmAttachFilesResult | null = null;
@@ -1855,7 +1830,7 @@ export default function Chat() {
           });
           setSources(attached.sources);
           const follow = attachFollowup({ ...attached, errors: [] });
-          if (follow.notice) setNotice(follow.notice);
+          if (follow.notice) setChatNotice(follow.notice);
         }
         if (problems.length) setError(problems.join("\n"));
         setAttaching(false);
@@ -1924,7 +1899,7 @@ export default function Chat() {
     if (activeIdRef.current === threadId) {
       heldBanners.current.delete(threadId);
       setError(banner.error);
-      setNotice(banner.notice);
+      setChatNotice(banner.notice);
       if (banner.restoreDraft) setDraft(banner.restoreDraft);
       return;
     }
@@ -1950,7 +1925,7 @@ export default function Chat() {
     busyRef.current = true;
     setBusy(true);
     setError("");
-    setNotice("");
+    setChatNotice("");
     if (source === "draft") setDraft("");
     pinFollow();
     let thread: LlmThreadRow;
@@ -2016,10 +1991,6 @@ export default function Chat() {
         invoke<LlmSourceRow[]>("llm_list_sources", { threadId: finishedId }),
       ]);
       rememberSearchHits(finishedId, msgs);
-      for (const w of result.noteWrites ?? []) {
-        if (w.noteId) await loadNoteReview(w.noteId);
-      }
-      if (result.thread.noteId) await loadNoteReview(result.thread.noteId);
       if (activeIdRef.current === finishedId) {
         contentEpoch.current += 1;
         setActive(result.thread);
@@ -2480,6 +2451,8 @@ export default function Chat() {
                 const leftovers: string[] = [];
                 const files: { kind: "docx" | "xlsx" | "html"; name: string; sourceName?: string }[] = [];
                 const seenFiles = new Set<string>();
+                const notes: { id: string; title: string }[] = [];
+                const seenNotes = new Set<string>();
                 for (const id of item.artifactMessageIds) {
                   const message = messages.find((row) => row.id === id);
                   if (message?.role === "tool") {
@@ -2490,6 +2463,11 @@ export default function Chat() {
                     if (seenFiles.has(file.name)) continue;
                     seenFiles.add(file.name);
                     files.push(file);
+                  }
+                  for (const note of noteLinks.get(id) ?? []) {
+                    if (seenNotes.has(note.id)) continue;
+                    seenNotes.add(note.id);
+                    notes.push(note);
                   }
                 }
                 const summaryIds: string[] = [];
@@ -2532,6 +2510,9 @@ export default function Chat() {
                       {files.length > 0 ? (
                         <OfficeFileCards files={files} onOpen={openSavedFile} />
                       ) : null}
+                      {notes.length > 0 ? (
+                        <NoteOpenCards notes={notes} onOpen={(id) => void openNote(id)} />
+                      ) : null}
                       {files.length > 0 ? (
                         <HtmlPreviews
                           files={files}
@@ -2559,6 +2540,7 @@ export default function Chat() {
                         messageId={id}
                         throughId={active?.summaryThroughId ?? ""}
                         summary={active?.summary ?? ""}
+                        onOpenNote={(noteId) => void openNote(noteId)}
                       />
                     ))}
                   </Fragment>
@@ -2593,11 +2575,13 @@ export default function Chat() {
                 m.role === "assistant" && !isNotice ? answerCompletenessLabel(m.kind) : "";
               const officeFile = isNotice ? parseOfficeFileNotice(m.content) : null;
               const cards = officeCards.get(m.id) ?? [];
+              const notes = noteLinks.get(m.id) ?? [];
               const showArticle =
                 m.role === "user" ||
                 isNotice ||
                 m.content.trim().length > 0 ||
                 cards.length > 0 ||
+                notes.length > 0 ||
                 visibleGroups.length > 0 ||
                 collapsedGroups.length > 0 ||
                 (!item.suppressProcess && (m.reasoning ?? "").trim().length > 0) ||
@@ -2639,6 +2623,7 @@ export default function Chat() {
                             const s = citeInfo.byNo.get(n);
                             if (s) void openSource(s);
                           }}
+                          onOpenNote={(id) => void openNote(id)}
                           onChoice={applyTemplate}
                           choicesDisabled={blocked}
                           onLayout={scrollAfterLayout}
@@ -2655,6 +2640,9 @@ export default function Chat() {
                       )}
                       {cards.length > 0 ? (
                         <OfficeFileCards files={cards} onOpen={openSavedFile} />
+                      ) : null}
+                      {notes.length > 0 ? (
+                        <NoteOpenCards notes={notes} onOpen={(id) => void openNote(id)} />
                       ) : null}
                       <HtmlPreviews
                         files={cards}
@@ -2728,6 +2716,7 @@ export default function Chat() {
                   messageId={m.id}
                   throughId={active?.summaryThroughId ?? ""}
                   summary={active?.summary ?? ""}
+                  onOpenNote={(noteId) => void openNote(noteId)}
                 />
                 </Fragment>
               );
@@ -2758,6 +2747,7 @@ export default function Chat() {
                   const s = liveCiteInfo.byNo.get(n);
                   if (s) void openSource(s);
                 }}
+                onOpenNote={(id) => void openNote(id)}
                 onChoice={applyTemplate}
                 choicesDisabled
                 streaming={!!stream}
@@ -2807,20 +2797,23 @@ export default function Chat() {
         ) : null}
         </div>
         {error ? <p className="chat-error">{error}</p> : null}
-        {noteReviews.map((r) => (
-          <p key={r.noteId} className="chat-notice">
-            ノート『{r.noteTitle.trim() || "無題"}』を更新しました
-            {" "}
-            <button
-              type="button"
-              className="chat-notice-undo"
-              onClick={() => void openReviewedNote(r.noteId)}
-            >
-              ノートで開く
-            </button>
+        {notice ? (
+          <p className="chat-notice">
+            {notice}
+            {summaryNoteId ? (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  className="chat-notice-undo"
+                  onClick={() => void openNote(summaryNoteId)}
+                >
+                  ノートを開く
+                </button>
+              </>
+            ) : null}
           </p>
-        ))}
-        {notice ? <p className="chat-notice">{notice}</p> : null}
+        ) : null}
         <form
           className={dropActive ? "chat-composer drop-active" : "chat-composer"}
           onSubmit={(e) => {

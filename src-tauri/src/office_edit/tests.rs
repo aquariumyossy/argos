@@ -1162,6 +1162,11 @@ fn a_total_miss_names_the_exact_string_in_an_unreachable_part() {
     .unwrap_err();
     assert_eq!(fs::read(&src).unwrap(), before);
     assert!(err.contains("見つかりませんでした"), "{err}");
+    assert!(
+        err.contains("直前の呼び出しが対象にした同じファイル"),
+        "{err}"
+    );
+    assert!(err.contains("filename に渡した出力ファイル"), "{err}");
     assert_eq!(pasteable_near(&err, "\u{2003}"), "山田\u{2003}太郎");
     assert_eq!(whitespace_note_follows(&err, "山田\u{2003}太郎"), "※U+2003");
     // The chart's exact "山田太郎" is a compact match of the spaced find too.
@@ -1795,6 +1800,13 @@ fn an_open_edited_file_is_left_and_a_new_file_is_saved() {
         edited
             .report
             .contains("前回のファイルが開かれていたため、新しいファイルに保存した"),
+        "{}",
+        edited.report
+    );
+    assert!(
+        edited
+            .report
+            .contains("上書きできないときは、新しいファイルを保存する"),
         "{}",
         edited.report
     );
@@ -2640,6 +2652,15 @@ fn text_box_whitespace_follows_body_rules_and_reports_the_source_bytes() {
         "※全角空白"
     );
     assert!(!edited.report.contains("このツールでは変更できない場所"));
+    assert!(
+        edited
+            .report
+            .contains("同じ語・名前の表記だと判断したものだけ"),
+        "{}",
+        edited.report
+    );
+    assert!(edited.report.contains("甲\u{3000}\u{3000}\u{3000}乙"), "{}", edited.report);
+    assert!(edited.report.contains("日\u{3000}本"), "{}", edited.report);
     let _ = fs::remove_dir_all(&dir);
 }
 

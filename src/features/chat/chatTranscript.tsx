@@ -4,6 +4,7 @@ import {
   searchDisclosureLabel,
   type ProcessEntry,
 } from "./chatReadability";
+import { hideNoteLinkMarker } from "./noteLinks";
 
 export function ProcessDisclosure({
   thinkingCount,
@@ -42,13 +43,14 @@ function ProcessStep({ entry }: { entry: ProcessEntry }) {
   if (entry.type === "aside") {
     return <p className="chat-process-aside">{entry.text}</p>;
   }
-  if (!entry.content.trim()) {
+  const content = hideNoteLinkMarker(entry.content);
+  if (!content.trim()) {
     return <p className="chat-tool-hint">{entry.name}</p>;
   }
   return (
     <details className="chat-thinking">
       <summary>{entry.name} の結果</summary>
-      <div className="chat-thinking-body">{entry.content}</div>
+      <div className="chat-thinking-body">{content}</div>
     </details>
   );
 }

@@ -243,3 +243,19 @@
 .md-cite:hover {
   border-color: var(--accent);
 }
+
+.md-note-link {
+  display: inline;
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md-note-link:hover {
+  filter: brightness(1.08);
+}
