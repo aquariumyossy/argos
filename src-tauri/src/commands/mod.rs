@@ -634,9 +634,15 @@ pub async fn office_layout_preview(
 }
 
 /// Let the sandboxed HTML preview read one indexed .html / .htm file.
+///
+/// Canonicalizing a path on a slow or disconnected drive must not run on the UI thread.
 #[tauri::command]
-pub fn register_indexed_html_preview(path: String) -> Result<IndexedHtmlTicket, String> {
-    let token = crate::html_preview::register_indexed_html(std::path::Path::new(&path))?;
+pub async fn register_indexed_html_preview(path: String) -> Result<IndexedHtmlTicket, String> {
+    let token = tauri::async_runtime::spawn_blocking(move || {
+        crate::html_preview::register_indexed_html(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(IndexedHtmlTicket { token })
 }
 

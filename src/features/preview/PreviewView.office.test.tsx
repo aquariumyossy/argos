@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PreviewView from "./PreviewView";
 import type { OfficePreview } from "./officePreview";
@@ -18,27 +18,68 @@ const word: OfficePreview = {
   sheets: [],
 };
 
+const book: OfficePreview = {
+  kind: "xlsx",
+  partial: false,
+  notice: null,
+  limitNotice: "先頭の2000行のみ表示しています",
+  blocks: [],
+  sheets: [
+    {
+      name: "一覧",
+      colWidthsPx: [80],
+      rows: [[{ text: "項目", colspan: 1, rowspan: 1, covered: false }]],
+    },
+    {
+      name: "別紙",
+      colWidthsPx: [80],
+      rows: [[{ text: "備考", colspan: 1, rowspan: 1, covered: false }]],
+    },
+  ],
+};
+
+function unit(id: string, path: string, previewText: string, page?: number) {
+  return {
+    id,
+    title: "文書",
+    snippet: "",
+    path,
+    score: 1,
+    source: "local",
+    previewText,
+    page,
+  };
+}
+
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async (cmd: string) => {
+  invoke: vi.fn(async (cmd: string, args?: { path?: string }) => {
+    const path = args?.path ?? "";
     if (cmd === "get_settings") return { fontSize: 14 };
     if (cmd === "preview_file") {
+      if (path.endsWith(".xlsx")) {
+        return {
+          units: [
+            unit("s1", path, "一覧\n項目", 1),
+            unit("s2", path, "別紙\n備考", 2),
+          ],
+          excerpt: false,
+          matchIds: ["s1", "s2"],
+        };
+      }
+      if (path.endsWith(".html")) {
+        return {
+          units: [unit("h1", path, "HTMLの本文")],
+          excerpt: false,
+          matchIds: ["h1"],
+        };
+      }
       return {
-        units: [
-          {
-            id: "u1",
-            title: "契約",
-            snippet: "",
-            path: "C:/docs/契約.docx",
-            score: 1,
-            source: "local",
-            previewText: "プレーンな抜粋",
-          },
-        ],
+        units: [unit("u1", path, "プレーンな抜粋")],
         excerpt: true,
         matchIds: ["u1"],
       };
     }
-    if (cmd === "office_layout_preview") return word;
+    if (cmd === "office_layout_preview") return path.endsWith(".xlsx") ? book : word;
     if (cmd === "register_indexed_html_preview") return { token: "tok en" };
     return null;
   }),
@@ -105,6 +146,40 @@ describe("rendered preview for indexed files", () => {
     expect(screen.getByText("外部の画像・スタイル・スクリプトは読み込みません")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Wordで開く" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Excelで開く" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "テキストで表示" }));
+    expect(await screen.findByText("HTMLの本文")).toBeTruthy();
+    expect(screen.queryByTitle("HTMLのプレビュー")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "HTMLで表示" }));
+    expect(await screen.findByTitle("HTMLのプレビュー")).toBeTruthy();
+  });
+
+  it("moves between Excel hits and can fall back to the text view", async () => {
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/表.xlsx",
+          title: "表",
+          query: "備考",
+        }}
+      />,
+    );
+    expect(await screen.findByRole("tab", { name: "一覧" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "一覧" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    expect(screen.getByText("先頭の2000行のみ表示しています")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "次のマッチ" }));
+    expect(screen.getByRole("tab", { name: "別紙" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    expect(screen.getAllByText("備考").length).toBeGreaterThan(0);
+    expect(screen.getByText("←→ マッチへ移動 · Esc で閉じる")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "テキストで表示" }));
+    expect(await screen.findByText(/別紙/)).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "別紙" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "レイアウトで表示" }));
+    expect(await screen.findByRole("tab", { name: "別紙" })).toBeTruthy();
   });
 
   it("keeps a remote hit on the text excerpt", async () => {

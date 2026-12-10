@@ -358,6 +358,10 @@
   cursor: default;
 }
 
+.preview-excerpt-note .preview-open-app {
+  margin-left: 8px;
+}
+
 .office-doc {
   background: #d7d3c8;
   padding: 16px 12px 28px;

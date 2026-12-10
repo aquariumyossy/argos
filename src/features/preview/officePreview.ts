@@ -37,12 +37,16 @@ export type SheetPreview = {
   name: string;
   colWidthsPx: number[];
   rows: SheetCell[][];
+  /** The sheet could not be read. An empty grid is not an empty sheet. */
+  readError?: boolean;
 };
 
 export type OfficePreview = {
   kind: "docx" | "xlsx";
   partial: boolean;
   notice: string | null;
+  /** Shown when rows, columns, or blocks were cut off. */
+  limitNotice?: string | null;
   blocks: DocBlock[];
   sheets: SheetPreview[];
 };
@@ -65,6 +69,28 @@ export function officeAppLabel(path: string): "Wordで開く" | "Excelで開く"
 export function isIndexedHtmlPath(path: string): boolean {
   const ext = fileExt(path);
   return ext === "html" || ext === "htm";
+}
+
+/** Sheet that contains this search hit. Page numbers from the index are 1-based. */
+export function sheetIndexForUnit(
+  doc: OfficePreview,
+  unit: { page?: number | null; previewText?: string } | null | undefined,
+): number {
+  if (doc.kind !== "xlsx" || !unit || doc.sheets.length === 0) return 0;
+  const text = unit.previewText ?? "";
+  let best = -1;
+  let bestLen = 0;
+  doc.sheets.forEach((sheet, index) => {
+    const name = sheet.name.trim();
+    if (name && text.includes(name) && name.length > bestLen) {
+      best = index;
+      bestLen = name.length;
+    }
+  });
+  if (best >= 0) return best;
+  const page = unit.page;
+  if (page != null && page >= 1 && page <= doc.sheets.length) return page - 1;
+  return 0;
 }
 
 export function officePreviewHasBody(doc: OfficePreview | null | undefined): boolean {

@@ -4,10 +4,11 @@
 //! sheet XML, which calamine does not expose. Charts, drawings, and headers
 //! are not drawn; the preview says so instead.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 
-use calamine::{open_workbook_auto, Data, Reader};
+use calamine::{open_workbook_auto, Data, ExcelDateTime, ExcelDateTimeType, Reader};
 use zip::ZipArchive;
 
 use super::xmlutil::{attr, Ev, XmlReader};
@@ -24,6 +25,8 @@ struct SheetLayout {
     default_px: u32,
     cols: Vec<ColSpec>,
     merges: Vec<(u32, u32, u32, u32)>,
+    /// Absolute `(row, col)` → cellXfs index.
+    cell_styles: HashMap<(u32, u32), u32>,
     partial: bool,
 }
 
@@ -48,31 +51,62 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
             || lower.contains("xl/threadedcomments")
     });
     let layouts = sheet_layouts(&mut archive, &mut partial)?;
+    let styles_xml = read_zip_string(&mut archive, "xl/styles.xml")?.unwrap_or_default();
+    let formats = parse_style_formats(&styles_xml);
+    let workbook_xml = read_zip_string(&mut archive, "xl/workbook.xml")?.unwrap_or_default();
+    let is_1904 = workbook_is_1904(&workbook_xml);
     let mut workbook =
         open_workbook_auto(path).map_err(|_| "Excel のファイルを読めません。".to_string())?;
     let mut sheets = Vec::new();
+    let mut row_cut = false;
+    let mut col_cut = false;
     for layout in &layouts {
         let mut grid: Vec<(u32, u32, String)> = Vec::new();
+        let mut read_error = false;
         match workbook.worksheet_range(&layout.name) {
             Ok(range) => {
+                // `cells()` is relative to the first used cell. Merges and widths are absolute.
+                let (origin_row, origin_col) = range.start().unwrap_or((0, 0));
                 for (row, col, value) in range.cells() {
-                    let text = cell_text(value);
+                    let abs_row = (row as u32).saturating_add(origin_row);
+                    let abs_col = (col as u32).saturating_add(origin_col);
+                    if abs_row as usize >= MAX_ROWS {
+                        row_cut = true;
+                        continue;
+                    }
+                    if abs_col as usize >= MAX_COLS {
+                        col_cut = true;
+                        continue;
+                    }
+                    let kind = layout
+                        .cell_styles
+                        .get(&(abs_row, abs_col))
+                        .and_then(|idx| formats.get(*idx as usize))
+                        .copied()
+                        .unwrap_or(FmtKind::General);
+                    let (text, handled) = render_value(value, kind, is_1904);
+                    if !handled {
+                        partial = true;
+                    }
                     if text.is_empty() {
                         continue;
                     }
-                    if row >= MAX_ROWS || col >= MAX_COLS {
-                        partial = true;
-                        continue;
-                    }
-                    grid.push((row as u32, col as u32, text));
+                    grid.push((abs_row, abs_col, text));
                 }
             }
-            Err(_) => {}
+            Err(_) => {
+                partial = true;
+                read_error = true;
+            }
         }
         let mut merges = Vec::new();
         for merge in &layout.merges {
-            if merge.2 as usize >= MAX_ROWS || merge.3 as usize >= MAX_COLS {
-                partial = true;
+            if merge.2 as usize >= MAX_ROWS {
+                row_cut = true;
+                continue;
+            }
+            if merge.3 as usize >= MAX_COLS {
+                col_cut = true;
                 continue;
             }
             merges.push(*merge);
@@ -80,12 +114,31 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
         if layout.partial {
             partial = true;
         }
-        sheets.push(build_sheet(layout, grid, merges));
+        let mut sheet = build_sheet(layout, grid, merges);
+        sheet.read_error = read_error;
+        sheets.push(sheet);
     }
     if sheets.is_empty() {
         return Err("Excel のシートがありません。".into());
     }
-    Ok(finish("xlsx", partial, Vec::new(), sheets))
+    Ok(finish(
+        "xlsx",
+        partial,
+        limit_notice(row_cut, col_cut),
+        Vec::new(),
+        sheets,
+    ))
+}
+
+fn limit_notice(rows: bool, cols: bool) -> Option<String> {
+    match (rows, cols) {
+        (true, true) => Some(format!(
+            "先頭の{MAX_ROWS}行・{MAX_COLS}列のみ表示しています"
+        )),
+        (true, false) => Some(format!("先頭の{MAX_ROWS}行のみ表示しています")),
+        (false, true) => Some(format!("先頭の{MAX_COLS}列のみ表示しています")),
+        (false, false) => None,
+    }
 }
 
 fn build_sheet(
@@ -112,6 +165,7 @@ fn build_sheet(
             name: layout.name.clone(),
             col_widths_px: Vec::new(),
             rows: Vec::new(),
+            read_error: false,
         };
     }
     let rows_n = (max_r as usize) + 1;
@@ -162,6 +216,7 @@ fn build_sheet(
         name: layout.name.clone(),
         col_widths_px: widths,
         rows,
+        read_error: false,
     }
 }
 
@@ -254,6 +309,7 @@ fn parse_sheet_xml(name: &str, xml: &str) -> SheetLayout {
     let mut default_width = DEFAULT_WIDTH;
     let mut cols = Vec::new();
     let mut merges = Vec::new();
+    let mut cell_styles = HashMap::new();
     let mut partial = false;
     let mut header_depth = 0u32;
     let mut header_text = String::new();
@@ -289,6 +345,16 @@ fn parse_sheet_xml(name: &str, xml: &str) -> SheetLayout {
                         }
                     }
                 }
+                "c" => {
+                    if let Some(r#ref) = attr(&attrs, "r") {
+                        if let (Some((row, col)), Some(style)) = (
+                            parse_a1(r#ref),
+                            attr(&attrs, "s").and_then(|v| v.parse::<u32>().ok()),
+                        ) {
+                            cell_styles.insert((row, col), style);
+                        }
+                    }
+                }
                 "drawing" | "picture" | "legacyDrawing" | "oleObject" => partial = true,
                 "headerFooter" => header_depth = 1,
                 "oddHeader" | "oddFooter" | "evenHeader" | "evenFooter" | "firstHeader"
@@ -321,6 +387,7 @@ fn parse_sheet_xml(name: &str, xml: &str) -> SheetLayout {
         default_px: width_to_px(default_width),
         cols,
         merges,
+        cell_styles,
         partial,
     }
 }
@@ -375,32 +442,331 @@ fn parse_a1(cell: &str) -> Option<(u32, u32)> {
     Some((row - 1, col - 1))
 }
 
-fn cell_text(data: &Data) -> String {
+#[derive(Clone, Copy)]
+enum FmtKind {
+    General,
+    Number {
+        decimals: Option<u8>,
+        thousands: bool,
+        percent: u8,
+    },
+    Date,
+    /// Currency, scientific, fractions, and other codes we do not reproduce.
+    Unsupported,
+}
+
+fn render_value(data: &Data, kind: FmtKind, is_1904: bool) -> (String, bool) {
     match data {
-        Data::Empty | Data::Error(_) => String::new(),
-        Data::Float(n) => format_number(*n),
-        Data::Int(n) => n.to_string(),
-        Data::Bool(true) => "TRUE".into(),
-        Data::Bool(false) => "FALSE".into(),
-        other => {
-            let text = other.to_string();
-            if text.chars().count() > 4_000 {
-                text.chars().take(4_000).collect()
-            } else {
-                text
+        Data::Empty | Data::Error(_) => (String::new(), true),
+        Data::Bool(true) => ("TRUE".into(), true),
+        Data::Bool(false) => ("FALSE".into(), true),
+        Data::String(text) => (clip(text), true),
+        Data::DateTime(dt) => (format_datetime(dt), true),
+        Data::DateTimeIso(text) => format_iso(text),
+        Data::DurationIso(text) => (clip(text), false),
+        Data::Float(_) | Data::Int(_) => {
+            let n = match data {
+                Data::Int(i) => *i as f64,
+                Data::Float(n) => *n,
+                _ => return (String::new(), true),
+            };
+            match kind {
+                FmtKind::General => (format_number(n), true),
+                FmtKind::Number {
+                    decimals,
+                    thousands,
+                    percent,
+                } => (format_number_spec(n, decimals, thousands, percent), true),
+                FmtKind::Date => (
+                    format_datetime(&ExcelDateTime::new(n, ExcelDateTimeType::DateTime, is_1904)),
+                    true,
+                ),
+                FmtKind::Unsupported => (format_number(n), false),
             }
         }
     }
 }
 
+fn clip(text: &str) -> String {
+    if text.chars().count() > 4_000 {
+        text.chars().take(4_000).collect()
+    } else {
+        text.to_string()
+    }
+}
+
+fn format_datetime(dt: &ExcelDateTime) -> String {
+    if dt.is_duration() {
+        let total = (dt.as_f64() * 86_400.0).round() as i64;
+        let (sign, total) = if total < 0 {
+            ("-", -total)
+        } else {
+            ("", total)
+        };
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        return format!("{sign}{h}:{m:02}:{s:02}");
+    }
+    let (y, m, d, h, min, s, milli) = dt.to_ymd_hms_milli();
+    format_ymd(
+        y as u32, m as u32, d as u32, h as u32, min as u32, s as u32, milli,
+    )
+}
+
+fn format_ymd(y: u32, m: u32, d: u32, h: u32, min: u32, s: u32, milli: u16) -> String {
+    if h == 0 && min == 0 && s == 0 && milli == 0 {
+        format!("{y}/{m}/{d}")
+    } else if s == 0 && milli == 0 {
+        format!("{y}/{m}/{d} {h}:{min:02}")
+    } else {
+        format!("{y}/{m}/{d} {h}:{min:02}:{s:02}")
+    }
+}
+
+fn format_iso(raw: &str) -> (String, bool) {
+    let s = raw.trim().trim_end_matches('Z');
+    let (date, time) = s.split_once(['T', ' ']).unwrap_or((s, ""));
+    let mut parts = date.split('-');
+    let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+        return (clip(raw), false);
+    };
+    let (Ok(y), Ok(m), Ok(d)) = (y.parse::<u32>(), m.parse::<u32>(), d.parse::<u32>()) else {
+        return (clip(raw), false);
+    };
+    if y == 0 || m == 0 || d == 0 {
+        return (clip(raw), false);
+    }
+    let mut clock = time.split(':');
+    let h = clock.next().unwrap_or("0").parse().unwrap_or(0);
+    let min = clock.next().unwrap_or("0").parse().unwrap_or(0);
+    let sec = clock
+        .next()
+        .unwrap_or("0")
+        .split('.')
+        .next()
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    (format_ymd(y, m, d, h, min, sec, 0), true)
+}
+
+/// Round to 15 significant digits so binary leftovers such as `1100.0000000000002` show as `1100`.
+fn round_sig15(n: f64) -> f64 {
+    if !n.is_finite() || n == 0.0 {
+        return n;
+    }
+    let text = format!("{n:.14e}");
+    text.parse().unwrap_or(n)
+}
+
 fn format_number(n: f64) -> String {
+    let n = round_sig15(n);
     if !n.is_finite() {
         return String::new();
     }
     if n.fract() == 0.0 && n.abs() < 1e15 {
         return format!("{}", n as i64);
     }
-    format!("{n}")
+    let text = format!("{n}");
+    text
+}
+
+fn format_number_spec(n: f64, decimals: Option<u8>, thousands: bool, percent: u8) -> String {
+    if !n.is_finite() {
+        return String::new();
+    }
+    let mut value = n;
+    for _ in 0..percent {
+        value *= 100.0;
+    }
+    value = round_sig15(value);
+    let neg = value.is_sign_negative() && value != 0.0;
+    let value = value.abs();
+    let body = if let Some(d) = decimals {
+        let scale = 10f64.powi(i32::from(d));
+        let rounded = (value * scale).round() / scale;
+        let text = format!("{rounded:.prec$}", prec = d as usize);
+        if thousands {
+            add_thousands(&text)
+        } else {
+            text
+        }
+    } else if thousands {
+        add_thousands(&format_number(value))
+    } else {
+        format_number(value)
+    };
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    out.push_str(body.trim_start_matches('-'));
+    for _ in 0..percent {
+        out.push('%');
+    }
+    out
+}
+
+fn add_thousands(text: &str) -> String {
+    let (int, frac) = text.split_once('.').unwrap_or((text, ""));
+    let digits: Vec<char> = int.chars().filter(|c| c.is_ascii_digit()).collect();
+    let mut grouped = String::new();
+    for (i, ch) in digits.iter().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(*ch);
+    }
+    let mut out: String = grouped.chars().rev().collect();
+    if text.contains('.') {
+        out.push('.');
+        out.push_str(frac);
+    }
+    out
+}
+
+fn parse_style_formats(xml: &str) -> Vec<FmtKind> {
+    let mut custom = HashMap::new();
+    let mut formats = Vec::new();
+    let mut in_xfs = false;
+    let mut reader = XmlReader::new(xml);
+    while let Ok(ev) = reader.next() {
+        match ev {
+            Ev::Start(name, attrs) | Ev::Empty(name, attrs) => {
+                if name == "numFmt" {
+                    if let (Some(id), Some(code)) = (
+                        attr(&attrs, "numFmtId").and_then(|v| v.parse().ok()),
+                        attr(&attrs, "formatCode"),
+                    ) {
+                        custom.insert(id, code.to_string());
+                    }
+                }
+                if name == "cellXfs" {
+                    in_xfs = true;
+                }
+                if in_xfs && name == "xf" {
+                    let id = attr(&attrs, "numFmtId")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    formats.push(kind_for_id(id, &custom));
+                }
+            }
+            Ev::End(name) if name == "cellXfs" => in_xfs = false,
+            Ev::Eof => break,
+            _ => {}
+        }
+    }
+    formats
+}
+
+fn kind_for_id(id: u32, custom: &HashMap<u32, String>) -> FmtKind {
+    if let Some(code) = custom.get(&id) {
+        return classify_code(code);
+    }
+    builtin_format(id)
+}
+
+fn builtin_format(id: u32) -> FmtKind {
+    match id {
+        0 | 49 => FmtKind::General,
+        1 => number_fmt(Some(0), false, 0),
+        2 => number_fmt(Some(2), false, 0),
+        3 | 37 | 38 | 41 | 42 => number_fmt(Some(0), true, 0),
+        4 | 39 | 40 | 43 | 44 => number_fmt(Some(2), true, 0),
+        9 => number_fmt(Some(0), false, 1),
+        10 => number_fmt(Some(2), false, 1),
+        11 | 12 | 13 | 48 => FmtKind::Unsupported,
+        14..=22 | 45 | 46 | 47 => FmtKind::Date,
+        _ => FmtKind::General,
+    }
+}
+
+fn number_fmt(decimals: Option<u8>, thousands: bool, percent: u8) -> FmtKind {
+    FmtKind::Number {
+        decimals,
+        thousands,
+        percent,
+    }
+}
+
+fn classify_code(code: &str) -> FmtKind {
+    let positive = code.split(';').next().unwrap_or(code);
+    if has_currency(positive) {
+        return FmtKind::Unsupported;
+    }
+    let cleaned = strip_format_literals(positive);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("general") || trimmed == "@" {
+        return FmtKind::General;
+    }
+    if looks_like_date(trimmed) {
+        return FmtKind::Date;
+    }
+    if looks_unsupported(trimmed) {
+        return FmtKind::Unsupported;
+    }
+    let percent = trimmed.chars().filter(|c| *c == '%').count() as u8;
+    let thousands = trimmed.contains(',');
+    number_fmt(decimal_places(trimmed), thousands, percent)
+}
+
+fn has_currency(section: &str) -> bool {
+    section.contains('$')
+        || section.contains('¥')
+        || section.contains('€')
+        || section.contains('£')
+        || section.contains("[$")
+}
+
+fn looks_unsupported(code: &str) -> bool {
+    code.chars().any(|c| matches!(c, 'e' | 'E' | '?'))
+}
+
+fn looks_like_date(code: &str) -> bool {
+    code.chars()
+        .any(|c| matches!(c, 'y' | 'Y' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' | 'm' | 'M'))
+}
+
+fn decimal_places(code: &str) -> Option<u8> {
+    let Some((_, frac)) = code.split_once('.') else {
+        return Some(0);
+    };
+    let n = frac.chars().take_while(|c| matches!(c, '0' | '#')).count();
+    Some(n.min(8) as u8)
+}
+
+fn strip_format_literals(code: &str) -> String {
+    let mut out = String::new();
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                for n in chars.by_ref() {
+                    if n == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '_' | '*' => {
+                chars.next();
+            }
+            '[' => {
+                for n in chars.by_ref() {
+                    if n == ']' {
+                        break;
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn workbook_is_1904(xml: &str) -> bool {
+    let lower = xml.to_ascii_lowercase();
+    lower.contains("date1904=\"1\"") || lower.contains("date1904=\"true\"")
 }
 
 #[cfg(test)]
@@ -562,5 +928,161 @@ mod tests {
     fn wider_excel_columns_become_wider_pixels() {
         assert!(width_to_px(20.0) > width_to_px(10.0));
         assert!(width_to_px(10.0) >= 28);
+    }
+
+    fn one_sheet(sheet: &str, styles: &str) -> std::path::PathBuf {
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let workbook = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="一覧" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+        let workbook_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+        write_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", rels),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", workbook_rels),
+            ("xl/styles.xml", styles),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ])
+    }
+
+    #[test]
+    fn xlsx_values_use_absolute_cells_when_the_sheet_starts_at_b2() {
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>"#;
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cols>
+    <col min="2" max="2" width="20" customWidth="1"/>
+    <col min="3" max="3" width="10" customWidth="1"/>
+  </cols>
+  <sheetData>
+    <row r="2"><c r="B2" t="inlineStr"><is><t>右</t></is></c></row>
+    <row r="3"><c r="C3"><v>7</v></c></row>
+  </sheetData>
+  <mergeCells count="1"><mergeCell ref="B2:C2"/></mergeCells>
+</worksheet>"#;
+        let path = one_sheet(sheet, styles);
+        let doc = load(&path).unwrap();
+        assert!(!doc.partial);
+        assert!(doc.limit_notice.is_none());
+        let rows = &doc.sheets[0].rows;
+        assert!(rows.len() >= 3, "row 3 must stay on absolute row 3");
+        assert_eq!(rows[1][1].text, "右");
+        assert_eq!(rows[1][1].colspan, 2);
+        assert!(rows[1][2].covered);
+        assert_eq!(rows[2][2].text, "7");
+        assert!(doc.sheets[0].col_widths_px[1] > doc.sheets[0].col_widths_px[2]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn xlsx_dates_percent_thousands_and_rounded_numbers() {
+        assert_eq!(format_number(1100.0000000000002), "1100");
+        assert_eq!(format_number(0.30000000000000004), "0.3");
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="5">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="11" fontId="0" fillId="0" borderId="0" xfId="0"/>
+  </cellXfs>
+</styleSheet>"#;
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" s="1"><v>45291</v></c>
+      <c r="B1" s="1"><v>45943.5</v></c>
+      <c r="C1" s="2"><v>0.15</v></c>
+      <c r="D1" s="3"><v>1500</v></c>
+      <c r="E1" s="0"><v>1100.0000000000002</v></c>
+      <c r="F1" s="4"><v>1234</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+        let path = one_sheet(sheet, styles);
+        let doc = load(&path).unwrap();
+        let row = &doc.sheets[0].rows[0];
+        assert_eq!(row[0].text, "2023/12/31");
+        assert_eq!(row[1].text, "2025/10/13 12:00");
+        assert_eq!(row[2].text, "15%");
+        assert_eq!(row[3].text, "1,500");
+        assert_eq!(row[4].text, "1100");
+        assert_eq!(row[5].text, "1234");
+        assert!(doc.partial, "scientific format is not reproduced");
+        assert_eq!(doc.notice.as_deref(), Some(super::super::PARTIAL_NOTICE));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn xlsx_truncation_names_the_kept_rows_and_a_failed_sheet_is_partial() {
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>"#;
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>残す</t></is></c>
+      <c r="BM1" t="inlineStr"><is><t>右端</t></is></c>
+    </row>
+    <row r="2001"><c r="A2001" t="inlineStr"><is><t>落ちる</t></is></c></row>
+  </sheetData>
+</worksheet>"#;
+        let path = one_sheet(sheet, styles);
+        let doc = load(&path).unwrap();
+        assert_eq!(
+            doc.limit_notice.as_deref(),
+            Some("先頭の2000行・64列のみ表示しています")
+        );
+        assert!(!doc.partial);
+        let text = doc.sheets[0]
+            .rows
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|cell| cell.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("残す"), "{text}");
+        assert!(!text.contains("落ちる"), "{text}");
+        assert!(!text.contains("右端"), "{text}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let broken = package(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>残す</t></is></c></row></sheetData>
+</worksheet>"#,
+            "not xml at all",
+            &[],
+        );
+        let doc = load(&broken).unwrap();
+        assert!(doc.partial);
+        assert!(doc.sheets[1].read_error);
+        assert!(doc.sheets[1].rows.is_empty());
+        assert_eq!(doc.sheets[0].rows[0][0].text, "残す");
+        let _ = std::fs::remove_dir_all(broken.parent().unwrap());
     }
 }

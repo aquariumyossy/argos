@@ -7,39 +7,87 @@ type MarkProps = {
   highlightTerms?: string[];
 };
 
+type Anchor = { id: string; text: string; taken: boolean };
+
 export function OfficeLayout({
   doc,
   query,
   highlightTerms,
+  sheetIndex,
+  onSheetIndex,
+  anchorId,
+  anchorText,
 }: {
   doc: OfficePreview;
   query: string;
   highlightTerms?: string[];
+  sheetIndex?: number;
+  onSheetIndex?: (index: number) => void;
+  anchorId?: string | null;
+  anchorText?: string;
 }) {
+  const anchor: Anchor = {
+    id: anchorId ?? "",
+    text: anchorText ?? "",
+    taken: false,
+  };
   if (doc.kind === "xlsx") {
-    return <Workbook doc={doc} query={query} highlightTerms={highlightTerms} />;
+    return (
+      <Workbook
+        doc={doc}
+        query={query}
+        highlightTerms={highlightTerms}
+        sheetIndex={sheetIndex}
+        onSheetIndex={onSheetIndex}
+        anchor={anchor}
+      />
+    );
   }
   return (
     <div className="office-doc">
       {doc.notice ? <p className="preview-excerpt-note">{doc.notice}</p> : null}
       <article className="office-page">
-        <Blocks blocks={doc.blocks} query={query} highlightTerms={highlightTerms} />
+        <Blocks
+          blocks={doc.blocks}
+          query={query}
+          highlightTerms={highlightTerms}
+          anchor={anchor}
+        />
       </article>
     </div>
   );
+}
+
+function claimAnchor(anchor: Anchor, text: string): string | undefined {
+  if (anchor.taken || !anchor.id || !anchor.text) return undefined;
+  const needle = text.trim();
+  if (!needle || !anchor.text.includes(needle)) return undefined;
+  anchor.taken = true;
+  return anchor.id;
 }
 
 function Workbook({
   doc,
   query,
   highlightTerms,
+  sheetIndex,
+  onSheetIndex,
+  anchor,
 }: {
   doc: OfficePreview;
   query: string;
   highlightTerms?: string[];
+  sheetIndex?: number;
+  onSheetIndex?: (index: number) => void;
+  anchor: Anchor;
 }) {
-  const [index, setIndex] = useState(0);
+  const [localIndex, setLocalIndex] = useState(0);
+  const index = sheetIndex ?? localIndex;
   const sheet = doc.sheets[Math.min(index, Math.max(doc.sheets.length - 1, 0))];
+  const select = (next: number) => {
+    setLocalIndex(next);
+    onSheetIndex?.(next);
+  };
   return (
     <div className="office-book">
       {doc.notice ? <p className="preview-excerpt-note">{doc.notice}</p> : null}
@@ -60,6 +108,7 @@ function Workbook({
                         key={ci}
                         colSpan={cell.colspan > 1 ? cell.colspan : undefined}
                         rowSpan={cell.rowspan > 1 ? cell.rowspan : undefined}
+                        data-preview-unit={claimAnchor(anchor, cell.text)}
                       >
                         {cell.text
                           ? highlightText(cell.text, query, highlightTerms)
@@ -72,7 +121,7 @@ function Workbook({
             </tbody>
           </table>
         </div>
-      ) : (
+      ) : sheet?.readError ? null : (
         <p className="preview-empty">このシートは空です</p>
       )}
       <div className="office-tabs" role="tablist" aria-label="シート">
@@ -83,7 +132,7 @@ function Workbook({
             role="tab"
             aria-selected={i === index}
             className={i === index ? "office-tab is-active" : "office-tab"}
-            onClick={() => setIndex(i)}
+            onClick={() => select(i)}
           >
             {item.name}
           </button>
@@ -93,7 +142,12 @@ function Workbook({
   );
 }
 
-function Blocks({ blocks, query, highlightTerms }: { blocks: DocBlock[] } & MarkProps) {
+function Blocks({
+  blocks,
+  query,
+  highlightTerms,
+  anchor,
+}: { blocks: DocBlock[]; anchor: Anchor } & MarkProps) {
   return (
     <>
       {blocks.map((block, index) => {
@@ -120,6 +174,7 @@ function Blocks({ blocks, query, highlightTerms }: { blocks: DocBlock[] } & Mark
                           blocks={cell.blocks}
                           query={query}
                           highlightTerms={highlightTerms}
+                          anchor={anchor}
                         />
                       </td>
                     ))}
@@ -132,8 +187,13 @@ function Blocks({ blocks, query, highlightTerms }: { blocks: DocBlock[] } & Mark
         const heading =
           block.heading > 0 ? ` office-h${Math.min(block.heading, 6)}` : "";
         const align = block.align !== "left" ? ` office-align-${block.align}` : "";
+        const text = block.runs.map((run) => run.text).join("");
         return (
-          <p key={index} className={`office-p${heading}${align}`}>
+          <p
+            key={index}
+            className={`office-p${heading}${align}`}
+            data-preview-unit={claimAnchor(anchor, text)}
+          >
             {block.runs.length === 0 ? (
               "\u00a0"
             ) : (

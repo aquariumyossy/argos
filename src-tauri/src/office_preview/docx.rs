@@ -40,6 +40,7 @@ struct RawStyle {
     bold: Option<bool>,
     italic: Option<bool>,
     size: Option<f32>,
+    numbered: bool,
 }
 
 enum Piece {
@@ -61,6 +62,7 @@ struct PProps {
     heading: u8,
     align: Option<Align>,
     look: RunLook,
+    numbered: bool,
 }
 
 pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
@@ -74,12 +76,14 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
     let styles_xml = read_zip_string(&mut archive, "word/styles.xml")?.unwrap_or_default();
     let styles = parse_styles(&styles_xml);
     let mut partial = package_partial(&mut archive, &names)?;
-    let mut blocks = parse_document(&document, &styles, &mut partial)?;
+    let mut truncated = false;
+    let mut blocks = parse_document(&document, &styles, &mut partial, &mut truncated)?;
     if blocks.len() > MAX_BLOCKS {
         blocks.truncate(MAX_BLOCKS);
-        partial = true;
+        truncated = true;
     }
-    Ok(finish("docx", partial, blocks, Vec::new()))
+    let limit_notice = truncated.then(|| format!("先頭の{MAX_BLOCKS}ブロックのみ表示しています"));
+    Ok(finish("docx", partial, limit_notice, blocks, Vec::new()))
 }
 
 fn package_partial(archive: &mut ZipArchive<File>, names: &[String]) -> Result<bool, String> {
@@ -129,12 +133,13 @@ fn parse_document(
     xml: &str,
     styles: &HashMap<String, RawStyle>,
     partial: &mut bool,
+    truncated: &mut bool,
 ) -> Result<Vec<DocBlock>, String> {
     let mut reader = XmlReader::new(xml);
     loop {
         match reader.next()? {
             Ev::Start(name, _) if name == "body" => {
-                return parse_blocks(&mut reader, styles, partial, 0);
+                return parse_blocks(&mut reader, styles, partial, truncated, 0);
             }
             // `w:document` wraps `w:body`. Skip other parts (background, footnotes).
             Ev::Start(name, _) if name != "document" => reader.skip_rest()?,
@@ -148,6 +153,7 @@ fn parse_blocks(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
     partial: &mut bool,
+    truncated: &mut bool,
     depth: u32,
 ) -> Result<Vec<DocBlock>, String> {
     if depth > MAX_DEPTH {
@@ -158,20 +164,20 @@ fn parse_blocks(
     let mut blocks = Vec::new();
     loop {
         if blocks.len() >= MAX_BLOCKS {
-            *partial = true;
+            *truncated = true;
             reader.skip_rest()?;
             return Ok(blocks);
         }
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
                 "p" => blocks.extend(parse_paragraph(reader, styles, partial, depth + 1)?),
-                "tbl" => blocks.push(parse_table(reader, styles, partial, depth + 1)?),
+                "tbl" => blocks.push(parse_table(reader, styles, partial, truncated, depth + 1)?),
                 "ins" | "moveTo" => {
                     *partial = true;
-                    blocks.extend(parse_blocks(reader, styles, partial, depth + 1)?);
+                    blocks.extend(parse_blocks(reader, styles, partial, truncated, depth + 1)?);
                 }
                 "sdt" | "sdtContent" | "customXml" | "smartTag" | "hyperlink" => {
-                    blocks.extend(parse_blocks(reader, styles, partial, depth + 1)?);
+                    blocks.extend(parse_blocks(reader, styles, partial, truncated, depth + 1)?);
                 }
                 "del" | "moveFrom" => {
                     *partial = true;
@@ -216,6 +222,9 @@ fn parse_paragraph(
                         align = value;
                     }
                     look = props.look;
+                    if props.numbered {
+                        *partial = true;
+                    }
                 }
                 "r" => pieces.extend(parse_run(reader, &look, partial)?),
                 "ins" | "moveTo" => {
@@ -293,9 +302,13 @@ fn parse_ppr(
     let mut align = None;
     let mut look = RunLook::default();
     let mut from_style = false;
+    let mut numbered = false;
     loop {
         match reader.next()? {
             Ev::Start(name, attrs) => {
+                if name == "numPr" {
+                    numbered = true;
+                }
                 apply_ppr_tag(
                     &name,
                     &attrs,
@@ -304,6 +317,7 @@ fn parse_ppr(
                     &mut align,
                     &mut look,
                     &mut from_style,
+                    &mut numbered,
                 );
                 if name == "rPr" {
                     let patch = parse_rpr(reader)?;
@@ -313,6 +327,9 @@ fn parse_ppr(
                 }
             }
             Ev::Empty(name, attrs) => {
+                if name == "numPr" {
+                    numbered = true;
+                }
                 apply_ppr_tag(
                     &name,
                     &attrs,
@@ -321,6 +338,7 @@ fn parse_ppr(
                     &mut align,
                     &mut look,
                     &mut from_style,
+                    &mut numbered,
                 );
             }
             Ev::End(_) | Ev::Eof => {
@@ -328,6 +346,7 @@ fn parse_ppr(
                     heading,
                     align,
                     look,
+                    numbered,
                 });
             }
             Ev::Text(_) => {}
@@ -343,6 +362,7 @@ fn apply_ppr_tag(
     align: &mut Option<Align>,
     look: &mut RunLook,
     from_style: &mut bool,
+    numbered: &mut bool,
 ) {
     match name {
         "pStyle" => {
@@ -357,6 +377,9 @@ fn apply_ppr_tag(
                 if !*from_style {
                     *look = resolved.look;
                     *from_style = true;
+                }
+                if resolved.numbered {
+                    *numbered = true;
                 }
                 if *heading == 0 {
                     if let Some(level) = heading_level(id) {
@@ -568,9 +591,15 @@ fn parse_table(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
     partial: &mut bool,
+    truncated: &mut bool,
     depth: u32,
 ) -> Result<DocBlock, String> {
-    let rows = parse_row_list(reader, styles, partial, depth)?;
+    if depth > MAX_DEPTH {
+        *partial = true;
+        reader.skip_rest()?;
+        return Ok(DocBlock::Table { rows: Vec::new() });
+    }
+    let rows = parse_row_list(reader, styles, partial, truncated, depth)?;
     Ok(DocBlock::Table {
         rows: resolve_merges(rows),
     })
@@ -580,18 +609,30 @@ fn parse_row_list(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
     partial: &mut bool,
+    truncated: &mut bool,
     depth: u32,
 ) -> Result<Vec<Vec<RawCell>>, String> {
+    if depth > MAX_DEPTH {
+        *partial = true;
+        reader.skip_rest()?;
+        return Ok(Vec::new());
+    }
     let mut rows = Vec::new();
     loop {
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
-                "tr" => rows.push(parse_row(reader, styles, partial, depth + 1)?),
+                "tr" => rows.push(parse_row(reader, styles, partial, truncated, depth + 1)?),
                 "ins" | "moveTo" | "sdt" | "sdtContent" | "customXml" => {
                     if name == "ins" || name == "moveTo" {
                         *partial = true;
                     }
-                    rows.extend(parse_row_list(reader, styles, partial, depth + 1)?);
+                    rows.extend(parse_row_list(
+                        reader,
+                        styles,
+                        partial,
+                        truncated,
+                        depth + 1,
+                    )?);
                 }
                 "del" | "moveFrom" => {
                     *partial = true;
@@ -614,18 +655,28 @@ fn parse_row(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
     partial: &mut bool,
+    truncated: &mut bool,
     depth: u32,
 ) -> Result<Vec<RawCell>, String> {
+    if depth > MAX_DEPTH {
+        *partial = true;
+        reader.skip_rest()?;
+        return Ok(Vec::new());
+    }
     let mut cells = Vec::new();
     loop {
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
-                "tc" => cells.push(parse_cell(reader, styles, partial, depth + 1)?),
+                "tc" => cells.push(parse_cell(reader, styles, partial, truncated, depth + 1)?),
                 "sdt" | "sdtContent" | "ins" | "customXml" => {
                     if name == "ins" {
                         *partial = true;
                     }
-                    cells.extend(parse_row(reader, styles, partial, depth + 1)?);
+                    cells.extend(parse_row(reader, styles, partial, truncated, depth + 1)?);
+                }
+                _ if skipped_shape(&name) || is_comment(&name) => {
+                    *partial = true;
+                    reader.skip_rest()?;
                 }
                 _ => reader.skip_rest()?,
             },
@@ -639,6 +690,7 @@ fn parse_cell(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
     partial: &mut bool,
+    truncated: &mut bool,
     depth: u32,
 ) -> Result<RawCell, String> {
     let mut cell = RawCell {
@@ -650,6 +702,11 @@ fn parse_cell(
         cont: false,
         skip: false,
     };
+    if depth > MAX_DEPTH {
+        *partial = true;
+        reader.skip_rest()?;
+        return Ok(cell);
+    }
     loop {
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
@@ -662,15 +719,21 @@ fn parse_cell(
                 "p" => cell
                     .blocks
                     .extend(parse_paragraph(reader, styles, partial, depth + 1)?),
-                "tbl" => cell
-                    .blocks
-                    .push(parse_table(reader, styles, partial, depth + 1)?),
+                "tbl" => {
+                    cell.blocks
+                        .push(parse_table(reader, styles, partial, truncated, depth + 1)?)
+                }
                 "ins" | "moveTo" | "sdt" | "sdtContent" | "customXml" | "smartTag" => {
                     if name == "ins" || name == "moveTo" {
                         *partial = true;
                     }
-                    cell.blocks
-                        .extend(parse_blocks(reader, styles, partial, depth + 1)?);
+                    cell.blocks.extend(parse_blocks(
+                        reader,
+                        styles,
+                        partial,
+                        truncated,
+                        depth + 1,
+                    )?);
                 }
                 "del" | "moveFrom" => {
                     *partial = true;
@@ -805,6 +868,7 @@ fn parse_one_style(reader: &mut XmlReader<'_>) -> Result<RawStyle, String> {
         bold: None,
         italic: None,
         size: None,
+        numbered: false,
     };
     loop {
         match reader.next()? {
@@ -841,6 +905,7 @@ fn note_style_tag(name: &str, attrs: &[(String, String)], style: &mut RawStyle) 
         "jc" => style.align = attr(attrs, "val").and_then(parse_align),
         "b" | "bCs" => note_bool(&mut style.bold, flag(attrs)),
         "i" | "iCs" => note_bool(&mut style.italic, flag(attrs)),
+        "numPr" => style.numbered = true,
         "sz" | "szCs" => {
             if style.size.is_none() || name == "sz" {
                 if let Some(size) = attr(attrs, "val").and_then(half_points) {
@@ -856,6 +921,7 @@ struct Resolved {
     heading: u8,
     align: Option<Align>,
     look: RunLook,
+    numbered: bool,
 }
 
 fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Resolved {
@@ -864,6 +930,7 @@ fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Res
             heading: 0,
             align: None,
             look: RunLook::default(),
+            numbered: false,
         };
     }
     let Some(style) = styles.get(id) else {
@@ -871,6 +938,7 @@ fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Res
             heading: heading_level(id).unwrap_or(0),
             align: None,
             look: RunLook::default(),
+            numbered: false,
         };
     };
     let mut resolved = style
@@ -881,12 +949,16 @@ fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Res
             heading: 0,
             align: None,
             look: RunLook::default(),
+            numbered: false,
         });
     if let Some(level) = style.heading {
         resolved.heading = level;
     }
     if let Some(align) = style.align {
         resolved.align = Some(align);
+    }
+    if style.numbered {
+        resolved.numbered = true;
     }
     if let Some(bold) = style.bold {
         resolved.look.bold = bold;
@@ -978,7 +1050,7 @@ fn page_break(name: &str, attrs: &[(String, String)]) -> bool {
 fn skipped_shape(name: &str) -> bool {
     matches!(
         name,
-        "drawing" | "pict" | "object" | "txbxContent" | "chart" | "wsp"
+        "drawing" | "pict" | "object" | "txbxContent" | "chart" | "wsp" | "AlternateContent"
     )
 }
 
@@ -1161,6 +1233,37 @@ mod tests {
         assert!(!text.contains("図の中"), "{text}");
         assert!(!text.contains("ヘッダー文言"), "{text}");
         assert!(doc.blocks.iter().any(|b| matches!(b, DocBlock::PageBreak)));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_numbering_and_text_boxes_are_partial() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>項目</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><mc:AlternateContent><mc:Choice><w:drawing><w:t>図</w:t></w:drawing></mc:Choice></mc:AlternateContent></w:r>
+      <w:r><w:t>本文</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let path = write_zip(&[("word/document.xml", document)]);
+        let doc = load(&path).unwrap();
+        assert!(doc.partial);
+        assert_eq!(doc.notice.as_deref(), Some(super::super::PARTIAL_NOTICE));
+        let text: String = doc
+            .blocks
+            .iter()
+            .map(paragraph_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("項目"), "{text}");
+        assert!(text.contains("本文"), "{text}");
+        assert!(!text.contains("図"), "{text}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

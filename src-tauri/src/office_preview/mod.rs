@@ -21,6 +21,8 @@ pub struct OfficePreview {
     pub kind: String,
     pub partial: bool,
     pub notice: Option<String>,
+    /// Rows, columns, or blocks past the preview cap were left out.
+    pub limit_notice: Option<String>,
     pub blocks: Vec<DocBlock>,
     pub sheets: Vec<SheetPreview>,
 }
@@ -78,6 +80,8 @@ pub struct SheetPreview {
     pub name: String,
     pub col_widths_px: Vec<u32>,
     pub rows: Vec<Vec<SheetCell>>,
+    /// The sheet XML was read, but calamine could not read its values.
+    pub read_error: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -105,6 +109,7 @@ pub fn load(path: &Path) -> Result<OfficePreview, String> {
 fn finish(
     kind: &str,
     partial: bool,
+    limit_notice: Option<String>,
     blocks: Vec<DocBlock>,
     sheets: Vec<SheetPreview>,
 ) -> OfficePreview {
@@ -112,6 +117,7 @@ fn finish(
         kind: kind.to_string(),
         partial,
         notice: partial.then(|| PARTIAL_NOTICE.to_string()),
+        limit_notice,
         blocks,
         sheets,
     }
@@ -132,17 +138,20 @@ pub(crate) fn read_zip_string(
     archive: &mut zip::ZipArchive<std::fs::File>,
     name: &str,
 ) -> Result<Option<String>, String> {
-    let mut entry = match archive.by_name(name) {
+    let entry = match archive.by_name(name) {
         Ok(entry) => entry,
         Err(_) => return Ok(None),
     };
-    if entry.size() > MAX_OFFICE_BYTES {
+    // The declared size can be wrong. Read one byte past the cap and refuse that.
+    let mut limited = std::io::Read::take(entry, MAX_OFFICE_BYTES + 1);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut limited, &mut buf)
+        .map_err(|_| "ファイルを読めません。".to_string())?;
+    if buf.len() as u64 > MAX_OFFICE_BYTES {
         return Err("ファイルが大きすぎます。".into());
     }
-    let mut buf = String::new();
-    std::io::Read::read_to_string(&mut entry, &mut buf)
-        .map_err(|_| "ファイルを読めません。".to_string())?;
-    Ok(Some(buf))
+    let text = String::from_utf8(buf).map_err(|_| "ファイルを読めません。".to_string())?;
+    Ok(Some(text))
 }
 
 pub(crate) fn zip_names(archive: &mut zip::ZipArchive<std::fs::File>) -> Vec<String> {
