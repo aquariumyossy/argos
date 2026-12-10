@@ -165,6 +165,7 @@ export default function PreviewView({
   );
   const [pdfMode, setPdfMode] = useState<"auto" | "text" | "image">("auto");
   const [pdfError, setPdfError] = useState("");
+  const [pdfScrollNonce, setPdfScrollNonce] = useState(0);
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const layoutSeq = useRef(0);
   const mdSeq = useRef(0);
@@ -196,6 +197,7 @@ export default function PreviewView({
       setCanSaveTranscript(false);
       return;
     }
+    setPdfScrollNonce((n) => n + 1);
     const seq = ++previewSeq.current;
     const seed = seedHitFromTarget(target);
     setPreview(seed);
@@ -587,6 +589,7 @@ export default function PreviewView({
       if (htmlPhase === "ready" && !textMode) setTextMode(true);
       preferLayout.current = false;
       setSheetPick(null);
+      setPdfScrollNonce((n) => n + 1);
       setMatchNavIndex((i) => {
         const next = (i + delta + ids.length) % ids.length;
         const id = ids[next];
@@ -895,6 +898,8 @@ export default function PreviewView({
   );
   const windows =
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  // Windows local PDFs open on page images, including ones that have text.
+  // "text" is the 文字で表示 switch; "image" is ページ画像で表示.
   const showPdfImages =
     windows &&
     isPdf &&
@@ -903,7 +908,11 @@ export default function PreviewView({
     !pdfError &&
     !loading &&
     previewFile != null &&
-    (pdfMode === "image" || (pdfMode === "auto" && !pdfHasText));
+    pdfMode !== "text";
+  const pdfUnit =
+    previewFile?.units.find((unit) => unit.id === previewUnitId) ?? preview;
+  const pdfScrollPage =
+    pdfUnit?.page != null && pdfUnit.page >= 1 ? pdfUnit.page : null;
   const showMdPage = mdKind === "page" && mdText != null && !remote;
 
   return (
@@ -1128,6 +1137,8 @@ export default function PreviewView({
               key={target.path}
               path={target.path}
               scrollRef={previewScrollRef}
+              page={pdfScrollPage}
+              scrollNonce={pdfScrollNonce}
               onError={(message) => {
                 setPdfError(message);
                 setPdfMode("text");
