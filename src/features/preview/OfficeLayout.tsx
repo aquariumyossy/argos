@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { collectHighlightTerms, highlightText } from "../search/highlightText";
-import type { DocBlock, OfficePreview, TextRun } from "./officePreview";
+import type { DocBlock, OfficePreview, SheetCell, TextRun } from "./officePreview";
 
 type MarkProps = {
   query: string;
@@ -89,6 +89,16 @@ function claimAnchor(
   return anchor.id;
 }
 
+function sheetCellClass(cell: SheetCell): string | undefined {
+  const names = [
+    cell.wrap ? "office-cell-wrap" : "",
+    cell.spill ? "office-cell-spill" : "",
+    cell.align && cell.align !== "left" ? `office-align-${cell.align}` : "",
+    cell.color === "red" ? "office-cell-red" : "",
+  ].filter(Boolean);
+  return names.length ? names.join(" ") : undefined;
+}
+
 function Workbook({
   doc,
   query,
@@ -131,6 +141,7 @@ function Workbook({
                         key={ci}
                         colSpan={cell.colspan > 1 ? cell.colspan : undefined}
                         rowSpan={cell.rowspan > 1 ? cell.rowspan : undefined}
+                        className={sheetCellClass(cell)}
                         data-preview-unit={claimAnchor(
                           anchor,
                           cell.text,
@@ -138,9 +149,17 @@ function Workbook({
                           highlightTerms,
                         )}
                       >
-                        {cell.text
-                          ? highlightText(cell.text, query, highlightTerms)
-                          : "\u00a0"}
+                        {cell.text ? (
+                          cell.spill ? (
+                            <span className="office-spill">
+                              {highlightText(cell.text, query, highlightTerms)}
+                            </span>
+                          ) : (
+                            highlightText(cell.text, query, highlightTerms)
+                          )
+                        ) : (
+                          "\u00a0"
+                        )}
                       </td>
                     ),
                   )}

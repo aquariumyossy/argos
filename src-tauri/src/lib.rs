@@ -3,6 +3,7 @@ pub mod db;
 pub mod extract_host;
 pub mod extractor;
 pub mod html_preview;
+pub mod indexed_read;
 pub mod indexer;
 pub mod llm;
 pub mod mail;
@@ -48,6 +49,20 @@ static OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
 static CHAT_SHORTCUT_FOCUS: AtomicBool = AtomicBool::new(false);
 
 const CHAT_SHORTCUT: &str = "Ctrl+Alt+C";
+
+fn spawn_pdf_page_migration(indexer: Arc<crate::indexer::Indexer>) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("pdf-page-migration".into())
+        .spawn(move || {
+            let _priority = crate::indexer::MigrationPriority::lower();
+            if let Err(err) = indexer.migrate_pdf_page_numbers() {
+                eprintln!("argos: pdf page migration failed: {err}");
+            }
+        })
+    {
+        eprintln!("argos: pdf page migration thread failed: {err}");
+    }
+}
 
 fn spawn_folder_sync(indexer: Arc<crate::indexer::Indexer>, app_handle: AppHandle) {
     tauri::async_runtime::spawn(async move {
@@ -304,7 +319,14 @@ pub fn run() {
                 let indexer = indexer.clone();
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    match tauri::async_runtime::spawn_blocking(move || indexer.reindex_all(|_| {})).await
+                    match tauri::async_runtime::spawn_blocking(move || {
+                        let stats = indexer.reindex_all(|_| {})?;
+                        if let Err(err) = indexer.mark_pdf_page_numbers_current() {
+                            eprintln!("argos: pdf page marker failed: {err}");
+                        }
+                        Ok::<_, String>(stats)
+                    })
+                    .await
                     {
                         Ok(Ok(stats)) => {
                             eprintln!(
@@ -322,6 +344,7 @@ pub fn run() {
                 // Crawl in the background; unchanged files are skipped by size/mtime/hash.
                 eprintln!("argos: startup sync — picking up changes made while closed");
                 spawn_folder_sync(indexer.clone(), app.handle().clone());
+                spawn_pdf_page_migration(indexer.clone());
             }
 
             spawn_periodic_folder_sync(indexer.clone(), app.handle().clone());
@@ -429,6 +452,10 @@ pub fn run() {
             commands::search_path_matches,
             commands::preview_file,
             commands::office_layout_preview,
+            commands::read_indexed_markdown,
+            commands::pdf_preview_info,
+            commands::pdf_preview_page,
+            commands::pdf_preview_close,
             commands::register_indexed_html_preview,
             commands::list_search_scopes,
             commands::push_recent_search_scope,

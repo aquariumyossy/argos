@@ -2473,6 +2473,45 @@ impl Db {
         Ok(None)
     }
 
+    pub fn get_setting_value(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let value: Result<String, _> = conn.query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            [key],
+            |row| row.get(0),
+        );
+        match value {
+            Ok(value) => Ok(Some(value)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn set_setting_value(&self, key: &str, value: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Text PDFs already in the local index, in path order. Filename-only rows
+    /// (empty content hash: scans, failures) are left out.
+    pub fn list_text_pdfs(&self) -> Result<Vec<(i64, String, String)>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT folder_id, path, COALESCE(ext, '') FROM files
+             WHERE lower(ext) = 'pdf'
+               AND status = 'ok'
+               AND COALESCE(content_hash, '') != ''
+             ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
+    }
+
     /// Indexed file row for a path search results already show.
     ///
     /// Exact match on the simplified path, then ASCII case-insensitive match.

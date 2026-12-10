@@ -418,6 +418,50 @@
   vertical-align: top;
 }
 
+.preview-md-page .md-body h1,
+.preview-md-page .md-body h2 {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.pdf-pages {
+  background: #d7d3c8;
+  padding: 16px 12px 28px;
+  min-height: 100%;
+}
+
+.pdf-page {
+  max-width: 760px;
+  margin: 0 auto 16px;
+}
+
+.pdf-page-label {
+  font-size: 11px;
+  color: #5c574e;
+  margin: 0 0 6px;
+  text-align: center;
+}
+
+.pdf-page-frame {
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  position: relative;
+  overflow: hidden;
+}
+
+.pdf-page-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.pdf-page-placeholder {
+  width: 100%;
+  height: 100%;
+  background: #fff;
+}
+
 .office-page mark,
 .office-grid mark {
   background: var(--highlight);
@@ -460,8 +504,32 @@
   height: 22px;
   padding: 1px 4px;
   overflow: hidden;
-  white-space: pre-wrap;
+  white-space: nowrap;
   vertical-align: middle;
+}
+
+.office-grid td.office-cell-wrap {
+  white-space: pre-wrap;
+  height: auto;
+  min-height: 22px;
+}
+
+.office-grid td.office-cell-spill {
+  overflow: visible;
+  position: relative;
+  z-index: 1;
+}
+
+.office-spill {
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  white-space: nowrap;
+  z-index: 1;
+}
+
+.office-grid td.office-cell-red {
+  color: #c00000;
 }
 
 .office-tabs {

@@ -16,6 +16,7 @@ import { htmlPreviewTokenSrc } from "../chat/htmlPreviewPolicy";
 import { PreviewBody } from "./PreviewBody";
 import { OfficeLayout } from "./OfficeLayout";
 import {
+  fileExt,
   isIndexedHtmlPath,
   officeAppLabel,
   officePreviewHasBody,
@@ -35,8 +36,14 @@ import {
   applyPreviewHighlights,
   clearPreviewHighlights,
   collectPreviewHighlightTerms,
+  findFormattedContentOffset,
   isJsonPath,
+  isMarkdownPath,
+  markdownPreviewKind,
+  scrollToTextOffset,
 } from "./markdownPreview";
+import { PdfPages } from "./PdfPages";
+import { formatLegalMdHtml } from "../notes/legalMdFormat";
 import {
   IconChat,
   IconClose,
@@ -152,8 +159,15 @@ export default function PreviewView({
   const [layoutNotice, setLayoutNotice] = useState<string | null>(null);
   const [textMode, setTextMode] = useState(false);
   const [sheetPick, setSheetPick] = useState<number | null>(null);
+  const [mdText, setMdText] = useState<string | null>(null);
+  const [mdKind, setMdKind] = useState<"off" | "page" | "chunks" | "pending">(
+    "off",
+  );
+  const [pdfMode, setPdfMode] = useState<"auto" | "text" | "image">("auto");
+  const [pdfError, setPdfError] = useState("");
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const layoutSeq = useRef(0);
+  const mdSeq = useRef(0);
   const preferLayout = useRef(false);
   const previewSeq = useRef(0);
   const keepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -362,6 +376,8 @@ export default function PreviewView({
     setTextMode(false);
     setSheetPick(null);
     preferLayout.current = false;
+    setPdfMode("auto");
+    setPdfError("");
     if (!path || remote) {
       setOffice(null);
       setOfficePhase("off");
@@ -429,6 +445,43 @@ export default function PreviewView({
   }, [target]);
 
   useEffect(() => {
+    const path = target?.path ?? "";
+    const remote = (target?.source || "").toLowerCase() === "remote";
+    const seq = ++mdSeq.current;
+    if (!path || remote || !isMarkdownPath(path)) {
+      setMdText(null);
+      setMdKind("off");
+      return;
+    }
+    setMdText(null);
+    setMdKind("pending");
+    void invoke<{ text: string; tooLarge: boolean }>("read_indexed_markdown", {
+      path,
+    })
+      .then((doc) => {
+        if (seq !== mdSeq.current) return;
+        if (!doc || typeof doc.text !== "string") {
+          setMdText(null);
+          setMdKind("chunks");
+          return;
+        }
+        const text =
+          doc.text.charCodeAt(0) === 0xfeff ? doc.text.slice(1) : doc.text;
+        const kind =
+          text.length > 1_000_000
+            ? "chunks"
+            : markdownPreviewKind(false, { tooLarge: doc.tooLarge });
+        setMdText(kind === "page" ? text : null);
+        setMdKind(kind);
+      })
+      .catch(() => {
+        if (seq !== mdSeq.current) return;
+        setMdText(null);
+        setMdKind("chunks");
+      });
+  }, [target]);
+
+  useEffect(() => {
     if (!preview) return;
     const title =
       preview.title.trim() || fileBaseName(preview.path) || "プレビュー";
@@ -447,6 +500,11 @@ export default function PreviewView({
     return collectPreviewHighlightTerms(query, extra);
   }, [preview, previewFile, query, target?.highlightTerms]);
 
+  const mdHtml = useMemo(() => {
+    if (mdKind !== "page" || mdText == null) return "";
+    return formatLegalMdHtml(mdText);
+  }, [mdKind, mdText]);
+
   useLayoutEffect(() => {
     if (!preview) {
       clearPreviewHighlights();
@@ -462,21 +520,34 @@ export default function PreviewView({
     );
     applyPreviewHighlights(els, previewHighlightTerms);
     return () => clearPreviewHighlights();
-  }, [preview, previewFile, previewHighlightTerms]);
+  }, [preview, previewFile, previewHighlightTerms, mdKind, mdText]);
 
-  const scrollToMatch = useCallback((unitId: string) => {
-    const root = previewScrollRef.current;
-    if (!root) return;
-    const el = Array.from(
-      root.querySelectorAll<HTMLElement>("[data-preview-unit]"),
-    ).find((node) => node.dataset.previewUnit === unitId);
-    if (el) {
-      el.scrollIntoView?.({ block: "center", inline: "nearest" });
-      return;
-    }
-    const mark = root.querySelector<HTMLElement>("mark");
-    mark?.scrollIntoView?.({ block: "center", inline: "nearest" });
-  }, []);
+  const scrollToMatch = useCallback(
+    (unitId: string) => {
+      const root = previewScrollRef.current;
+      if (!root) return;
+      const page = root.querySelector<HTMLElement>("[data-markdown-page]");
+      if (page) {
+        const unit = previewFile?.units.find((u) => u.id === unitId);
+        const offset = findFormattedContentOffset(
+          page.textContent ?? "",
+          unit?.previewText ?? "",
+          unit?.snippet ?? "",
+        );
+        if (offset >= 0 && scrollToTextOffset(page, offset)) return;
+      }
+      const el = Array.from(
+        root.querySelectorAll<HTMLElement>("[data-preview-unit]"),
+      ).find((node) => node.dataset.previewUnit === unitId);
+      if (el) {
+        el.scrollIntoView?.({ block: "center", inline: "nearest" });
+        return;
+      }
+      const mark = root.querySelector<HTMLElement>("mark");
+      mark?.scrollIntoView?.({ block: "center", inline: "nearest" });
+    },
+    [previewFile],
+  );
 
   const hitSheet = office && preview ? sheetIndexForUnit(office, preview) : 0;
   const sheetIndex = sheetPick ?? hitSheet;
@@ -485,7 +556,13 @@ export default function PreviewView({
     if (!preview || !previewFile || !previewUnitId) return;
     // preview_file often finishes while the office layout is still loading.
     // Scrolling then finds nothing, so wait until the layout is on screen.
-    if (officePhase === "loading" || htmlPhase === "loading") return;
+    if (
+      officePhase === "loading" ||
+      htmlPhase === "loading" ||
+      mdKind === "pending"
+    ) {
+      return;
+    }
     scrollToMatch(previewUnitId);
   }, [
     preview,
@@ -497,6 +574,9 @@ export default function PreviewView({
     textMode,
     sheetIndex,
     htmlPhase,
+    mdKind,
+    mdText,
+    pdfMode,
   ]);
 
   const stepMatch = useCallback(
@@ -805,9 +885,26 @@ export default function PreviewView({
   const showHtml = htmlPhase === "ready" && !!htmlToken;
   const richOffice = showOffice && !textMode;
   const richHtml = showHtml && !textMode;
-  const richPending = officePhase === "loading" || htmlPhase === "loading";
+  const richPending =
+    officePhase === "loading" ||
+    htmlPhase === "loading" ||
+    mdKind === "pending";
+  const isPdf = fileExt(target.path) === "pdf";
+  const pdfHasText = (previewFile?.units ?? []).some(
+    (unit) => (unit.previewText ?? "").trim().length > 0,
+  );
   const windows =
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  const showPdfImages =
+    windows &&
+    isPdf &&
+    !remote &&
+    !isImage &&
+    !pdfError &&
+    !loading &&
+    previewFile != null &&
+    (pdfMode === "image" || (pdfMode === "auto" && !pdfHasText));
+  const showMdPage = mdKind === "page" && mdText != null && !remote;
 
   return (
     <div className="preview-window" style={{ fontSize: `${fontSize}px` }}>
@@ -961,6 +1058,22 @@ export default function PreviewView({
             </button>
           </div>
         ) : null}
+        {windows && isPdf && !remote && !isImage && !pdfError && previewFile ? (
+          <div className="preview-excerpt-note">
+            <button
+              type="button"
+              className="preview-open-app"
+              onClick={() =>
+                setPdfMode(showPdfImages ? "text" : "image")
+              }
+            >
+              {showPdfImages ? "文字で表示" : "ページ画像で表示"}
+            </button>
+          </div>
+        ) : null}
+        {pdfError ? (
+          <div className="preview-excerpt-note">{pdfError}</div>
+        ) : null}
         {showHtml ? (
           <div className="preview-excerpt-note">
             {!textMode ? (
@@ -981,6 +1094,7 @@ export default function PreviewView({
         !isImage &&
         !richOffice &&
         !richHtml &&
+        !showMdPage &&
         !isJsonPath(preview.path) ? (
           <div className="preview-excerpt-note">
             長いファイルのため、マッチ周辺の抜粋です
@@ -1009,6 +1123,28 @@ export default function PreviewView({
             </div>
           ) : richPending ? (
             <div className="preview-empty">読み込み中…</div>
+          ) : showPdfImages ? (
+            <PdfPages
+              key={target.path}
+              path={target.path}
+              scrollRef={previewScrollRef}
+              onError={(message) => {
+                setPdfError(message);
+                setPdfMode("text");
+              }}
+            />
+          ) : showMdPage && mdText != null ? (
+            <div className="office-doc">
+              <article className="office-page preview-md-page">
+                <div
+                  className="preview-body preview-body--markdown md-body md-body--hierarchy"
+                  data-markdown-page=""
+                  dangerouslySetInnerHTML={{
+                    __html: mdHtml,
+                  }}
+                />
+              </article>
+            </div>
           ) : isImage ? (
             <div className="preview-image-wrap">
               {loading && imagePages.length === 0 && !imageUrl ? (
@@ -1067,7 +1203,9 @@ export default function PreviewView({
               query={query}
               highlightTerms={previewHighlightTerms}
             />
-          ) : previewFile && previewFile.units.length > 0 ? (
+          ) : previewFile &&
+            previewFile.units.length > 0 &&
+            (pdfHasText || !isPdf) ? (
             previewFile.units.map((unit) => {
               const isMatch = previewFile.matchIds.includes(unit.id);
               const isActive = unit.id === previewUnitId;

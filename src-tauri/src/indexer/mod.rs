@@ -12,6 +12,8 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::db::{Db, FolderRow, FOLDER_INDEX_OK, FOLDER_INDEX_UNREACHABLE};
 use crate::extract_host::{EntryKind, ExtractOutcome, FileStat, IoFail};
+#[cfg(test)]
+use crate::extract_host::LoadedFile;
 use crate::extractor;
 use crate::pathutil;
 use crate::search::tantivy_backend::TantivyBackend;
@@ -57,6 +59,26 @@ const REASON_TIMEOUT_LIST: &str = "timed out while listing the directory";
 const REASON_PANIC: &str = "extract panicked";
 const REASON_CRASH: &str = "extract crashed";
 const REASON_TOO_BIG: &str = "file is larger than 100MB";
+
+/// Set after every indexed text PDF has been re-read with per-page extraction.
+const PDF_PAGES_V2_DONE: &str = "pdf_pages_v2_done";
+/// Last indexed path the page migration finished. A restart continues after it.
+const PDF_PAGES_V2_CURSOR: &str = "pdf_pages_v2_cursor";
+/// How many PDFs are published in one index commit.
+const PDF_MIGRATE_BATCH: usize = 50;
+
+struct PdfPrepared {
+    folder_id: i64,
+    store_path: String,
+    folder_path: String,
+    fs_path: PathBuf,
+    ext: String,
+    indexed_mtime: i64,
+    disk_mtime: u64,
+    size: u64,
+    hash: String,
+    extracted: extractor::ExtractedDoc,
+}
 
 /// `reindex_kind` while a startup or periodic diff holds the index.
 const KIND_STARTUP: u8 = 1;
@@ -126,6 +148,12 @@ enum StatFault {
     Unavailable,
 }
 
+#[cfg(test)]
+enum ForcedExtract {
+    Synthetic,
+    Failed(IoFail),
+}
+
 pub struct Indexer {
     db: Arc<Db>,
     backend: Arc<TantivyBackend>,
@@ -183,6 +211,9 @@ pub struct Indexer {
     /// Forces the next root stat to fail before the filesystem is touched.
     #[cfg(test)]
     test_stat_fault: Mutex<Option<StatFault>>,
+    /// Allow this many PDF migration extracts, then fail them as a dropped share.
+    #[cfg(test)]
+    test_fail_extract_after: Mutex<Option<u32>>,
     #[cfg(test)]
     test_max_bytes: AtomicU64,
     #[cfg(test)]
@@ -342,6 +373,8 @@ impl Indexer {
             test_io_timeout: Mutex::new(None),
             #[cfg(test)]
             test_stat_fault: Mutex::new(None),
+            #[cfg(test)]
+            test_fail_extract_after: Mutex::new(None),
             #[cfg(test)]
             test_max_bytes: AtomicU64::new(0),
             #[cfg(test)]
@@ -587,6 +620,293 @@ impl Indexer {
             Ok(stats)
         })();
         result
+    }
+
+    /// Re-read indexed text PDFs once so each page keeps its real page number.
+    ///
+    /// Does not bump the Tantivy schema. Size and mtime are ignored: the bytes
+    /// did not change, only the extractor did. A restart continues after the
+    /// last contiguous path stored in `pdf_pages_v2_cursor`. An unreachable
+    /// folder or a timed-out read leaves a hole: the cursor does not move past
+    /// it, and `pdf_pages_v2_done` stays unset so the next launch retries.
+    /// Search keeps using the reader while this walks.
+    pub fn migrate_pdf_page_numbers(&self) -> Result<u32, String> {
+        if self.pdf_pages_v2_done()? {
+            return Ok(0);
+        }
+        let cursor = self
+            .db
+            .get_setting_value(PDF_PAGES_V2_CURSOR)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let files = self.db.list_text_pdfs().map_err(|e| e.to_string())?;
+        let mut updated = 0u32;
+        let mut reach: HashMap<i64, bool> = HashMap::new();
+        let mut batch = Vec::new();
+        let mut blocked = false;
+        let mut advance: Option<String> = None;
+        for (folder_id, path, ext) in files {
+            if !cursor.is_empty() && path.as_str() <= cursor.as_str() {
+                continue;
+            }
+            self.wait_while_reindex_busy();
+            let reachable = if let Some(known) = reach.get(&folder_id) {
+                *known
+            } else {
+                let known = self.pdf_folder_reachable(folder_id)?;
+                reach.insert(folder_id, known);
+                known
+            };
+            if !reachable {
+                blocked = true;
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            match self.prepare_pdf_reextract(folder_id, &path, &ext) {
+                Ok(Some(item)) => {
+                    batch.push(item);
+                    if !blocked {
+                        advance = Some(path);
+                    }
+                }
+                Ok(None) => {
+                    if !blocked {
+                        advance = Some(path);
+                    }
+                }
+                Err(err) => {
+                    blocked = true;
+                    eprintln!("argos: pdf page migration will retry {path}: {err}");
+                }
+            }
+            if batch.len() >= PDF_MIGRATE_BATCH {
+                updated += self.commit_pdf_batch(&mut batch)?;
+                self.store_pdf_cursor(advance.as_deref())?;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        updated += self.commit_pdf_batch(&mut batch)?;
+        self.store_pdf_cursor(advance.as_deref())?;
+        if blocked {
+            eprintln!(
+                "argos: pdf page migration paused after {updated} files; a folder was unreachable or a read timed out"
+            );
+        } else {
+            self.db
+                .set_setting_value(PDF_PAGES_V2_DONE, "1")
+                .map_err(|e| e.to_string())?;
+            let _ = self.db.set_setting_value(PDF_PAGES_V2_CURSOR, "");
+            if updated > 0 {
+                eprintln!("argos: pdf page migration updated {updated} files");
+            }
+        }
+        Ok(updated)
+    }
+
+    /// A schema rebuild already extracted every PDF with page numbers.
+    pub fn mark_pdf_page_numbers_current(&self) -> Result<(), String> {
+        self.db
+            .set_setting_value(PDF_PAGES_V2_DONE, "1")
+            .map_err(|e| e.to_string())?;
+        self.db
+            .set_setting_value(PDF_PAGES_V2_CURSOR, "")
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn pdf_pages_v2_done(&self) -> Result<bool, String> {
+        Ok(self
+            .db
+            .get_setting_value(PDF_PAGES_V2_DONE)
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            == Some("1"))
+    }
+
+    fn store_pdf_cursor(&self, path: Option<&str>) -> Result<(), String> {
+        if let Some(path) = path {
+            self.db
+                .set_setting_value(PDF_PAGES_V2_CURSOR, path)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Test hook: allow N synthetic extracts, then fail like a dropped share.
+    #[cfg(test)]
+    fn forced_extract(&self) -> Option<ForcedExtract> {
+        let mut left = self.test_fail_extract_after.lock();
+        let remaining = left.as_mut()?;
+        if *remaining > 0 {
+            *remaining -= 1;
+            return Some(ForcedExtract::Synthetic);
+        }
+        *self.test_stat_fault.lock() = Some(StatFault::TimedOut);
+        Some(ForcedExtract::Failed(IoFail::Failed(
+            "network name deleted".into(),
+        )))
+    }
+
+    /// One stat of the folder root. Unknown and missing stay deferred so a
+    /// disconnected share is not canonicalized per file.
+    fn pdf_folder_reachable(&self, folder_id: i64) -> Result<bool, String> {
+        let Some(folder) = self.db.get_folder(folder_id).map_err(|e| e.to_string())? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.probe_root(Path::new(&folder.path)),
+            RootSeen::Directory
+        ))
+    }
+
+    fn wait_while_reindex_busy(&self) {
+        while self.reindex_busy.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Read one PDF. `Ok(None)` is a file-specific skip (cursor may pass it).
+    /// `Err` is a timeout, a dead worker, or a folder root that disappeared
+    /// (cursor must not pass it).
+    fn prepare_pdf_reextract(
+        &self,
+        folder_id: i64,
+        store_path: &str,
+        ext: &str,
+    ) -> Result<Option<PdfPrepared>, String> {
+        let Some(folder) = self.db.get_folder(folder_id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let Some(before) = self.db.file_state(store_path).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let fs_path = match crate::indexed_read::joined_indexed_path(store_path, &folder) {
+            Ok(path) => path,
+            Err(_) => return Ok(None),
+        };
+        let display = pathutil::simplify_windows_path(&fs_path.to_string_lossy());
+        let io_path = extended_length_path(Path::new(&display));
+        let max_bytes = self.max_index_bytes();
+        #[cfg(test)]
+        let loaded_result = match self.forced_extract() {
+            Some(ForcedExtract::Failed(err)) => Err(err),
+            Some(ForcedExtract::Synthetic) => Ok(LoadedFile {
+                size: 1,
+                mtime: Some(0),
+                hash: "hash".into(),
+                outcome: ExtractOutcome::Text {
+                    title: String::new(),
+                    pages: vec!["page".into()],
+                },
+            }),
+            None => {
+                self.read_count.fetch_add(1, Ordering::SeqCst);
+                self.host_call(false, true, |host, timeout| {
+                    host.extract(&io_path, timeout, max_bytes)
+                })
+            }
+        };
+        #[cfg(not(test))]
+        let loaded_result = self.host_call(false, true, |host, timeout| {
+            host.extract(&io_path, timeout, max_bytes)
+        });
+        let loaded = match loaded_result {
+            Ok(loaded) => loaded,
+            Err(IoFail::TimedOut) | Err(IoFail::Unavailable(_)) | Err(IoFail::Crashed(_)) => {
+                return Err("PDF を読めませんでした。".into());
+            }
+            // A vanished share reports the same error as a missing file.
+            // Skip the file only while the folder root is still there.
+            Err(IoFail::Failed(_)) => {
+                if !self.pdf_folder_reachable(folder_id)? {
+                    return Err("PDF を読めませんでした。".into());
+                }
+                return Ok(None);
+            }
+        };
+        match loaded.outcome {
+            ExtractOutcome::Text { title, pages } => {
+                let disk_mtime = loaded.mtime.unwrap_or(0);
+                if before.mtime != 0 && disk_mtime as i64 != before.mtime {
+                    return Ok(None);
+                }
+                Ok(Some(PdfPrepared {
+                    folder_id,
+                    store_path: store_path.to_string(),
+                    folder_path: folder.path,
+                    fs_path,
+                    ext: if ext.is_empty() {
+                        "pdf".to_string()
+                    } else {
+                        ext.to_string()
+                    },
+                    indexed_mtime: before.mtime,
+                    disk_mtime,
+                    size: loaded.size,
+                    hash: loaded.hash,
+                    extracted: extractor::ExtractedDoc { title, pages },
+                }))
+            }
+            ExtractOutcome::NoText | ExtractOutcome::TooBig | ExtractOutcome::Failed(_) => Ok(None),
+        }
+    }
+
+    /// Publish a batch, then remember the cursor. The row is checked again so a
+    /// file removed while we were reading is not put back.
+    fn commit_pdf_batch(&self, batch: &mut Vec<PdfPrepared>) -> Result<u32, String> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let pending = std::mem::take(batch);
+        let mut keep = Vec::new();
+        for item in pending {
+            let Some(state) = self.db.file_state(&item.store_path).map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            if state.mtime != item.indexed_mtime {
+                continue;
+            }
+            if self
+                .db
+                .get_folder(item.folder_id)
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                continue;
+            }
+            keep.push(item);
+        }
+        if keep.is_empty() {
+            return Ok(0);
+        }
+        self.wait_while_reindex_busy();
+        let guard = self.begin_reindex(KIND_STARTUP);
+        for item in &keep {
+            self.backend.stage_extracted(
+                &item.fs_path,
+                &item.store_path,
+                &item.folder_path,
+                item.disk_mtime,
+                item.size,
+                &item.extracted,
+            )?;
+        }
+        self.backend.publish_staged()?;
+        drop(guard);
+        for item in &keep {
+            self.db
+                .upsert_file(
+                    item.folder_id,
+                    &item.store_path,
+                    &item.ext,
+                    item.size as i64,
+                    item.disk_mtime as i64,
+                    &item.hash,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(keep.len() as u32)
     }
 
     /// Same incremental crawl as [`Self::sync_enabled_folders`], on a fixed cadence.
@@ -2239,6 +2559,39 @@ impl Indexer {
     }
 }
 
+/// Lowers this thread while the PDF page migration runs, and restores normal
+/// priority when the migration thread exits.
+pub(crate) struct MigrationPriority;
+
+impl MigrationPriority {
+    pub(crate) fn lower() -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for MigrationPriority {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+            };
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            }
+        }
+    }
+}
+
 /// `\\?\` / `\\?\UNC\` so a child path longer than MAX_PATH can be opened
 /// without the process being longPathAware.
 fn extended_length_path(path: &Path) -> PathBuf {
@@ -2425,6 +2778,10 @@ mod tests {
 
         fn indexer(&self) -> &Indexer {
             self.indexer.as_ref().unwrap()
+        }
+
+        fn db(&self) -> &Db {
+            self.db.as_ref().unwrap()
         }
 
         fn backend(&self) -> &TantivyBackend {
@@ -4563,6 +4920,146 @@ mod tests {
             grew < 250 * 1024 * 1024,
             "commit charge grew by {grew} bytes indexing 1000 tiny files (before {before}, after {after})"
         );
+    }
+
+    #[test]
+    fn pdf_page_migration_rereads_unchanged_files_once() {
+        let env = Env::new("pdf-pages");
+        let body_a = "ALPHA page body is long enough that this paragraph stays on page one alone.";
+        let body_b = "BETA page body is long enough that this paragraph stays on page two alone.";
+        let bytes = crate::extractor::pdf_with_page_texts(&[body_a, body_b]);
+        let path = env.files.join("memo.pdf");
+        fs::write(&path, bytes).unwrap();
+        env.index_all();
+        let after_index = env.indexer().read_count.load(Ordering::SeqCst);
+        env.index_all();
+        assert_eq!(
+            env.indexer().read_count.load(Ordering::SeqCst),
+            after_index,
+            "unchanged size and mtime skip the file"
+        );
+        let updated = env.indexer().migrate_pdf_page_numbers().unwrap();
+        assert_eq!(updated, 1);
+        assert!(
+            env.indexer().read_count.load(Ordering::SeqCst) > after_index,
+            "migration re-reads a PDF whose size and mtime did not change"
+        );
+        let after_migrate = env.indexer().read_count.load(Ordering::SeqCst);
+        let units = env
+            .backend()
+            .units_for_path(&env.stored("memo.pdf"), 10)
+            .unwrap();
+        assert!(
+            units
+                .iter()
+                .any(|hit| hit.page == Some(1) && hit.preview_text.contains("ALPHA")),
+            "page 1 missing: {units:?}"
+        );
+        assert!(
+            units
+                .iter()
+                .any(|hit| hit.page == Some(2) && hit.preview_text.contains("BETA")),
+            "page 2 missing: {units:?}"
+        );
+        assert_eq!(env.indexer().migrate_pdf_page_numbers().unwrap(), 0);
+        assert_eq!(env.indexer().read_count.load(Ordering::SeqCst), after_migrate);
+    }
+
+    /// Linux turns `/tmp` into `\tmp` before the walk, so these only run where
+    /// the folder crawl can see the files it just wrote.
+    #[cfg(windows)]
+    #[test]
+    fn pdf_page_migration_resumes_after_the_cursor() {
+        let env = Env::new("pdf-cursor");
+        let body = "ALPHA page body is long enough that this paragraph stays on page one alone.";
+        fs::write(env.files.join("a.pdf"), crate::extractor::pdf_with_page_texts(&[body])).unwrap();
+        fs::write(env.files.join("b.pdf"), crate::extractor::pdf_with_page_texts(&[body])).unwrap();
+        env.index_all();
+        let earlier = env.stored("a.pdf");
+        let later = env.stored("b.pdf");
+        assert!(earlier < later, "{earlier} vs {later}");
+        env.db()
+            .set_setting_value(PDF_PAGES_V2_CURSOR, &earlier)
+            .unwrap();
+        let before = env.indexer().read_count.load(Ordering::SeqCst);
+        assert_eq!(env.indexer().migrate_pdf_page_numbers().unwrap(), 1);
+        assert_eq!(
+            env.indexer().read_count.load(Ordering::SeqCst),
+            before + 1,
+            "the path at the cursor is already done"
+        );
+        assert_eq!(env.indexer().migrate_pdf_page_numbers().unwrap(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdf_page_migration_does_not_finish_when_the_folder_stat_times_out() {
+        let env = Env::new("pdf-transient");
+        let body = "ALPHA page body is long enough that this paragraph stays on page one alone.";
+        fs::write(
+            env.files.join("memo.pdf"),
+            crate::extractor::pdf_with_page_texts(&[body]),
+        )
+        .unwrap();
+        env.index_all();
+        let before = env.indexer().read_count.load(Ordering::SeqCst);
+        *env.indexer().test_stat_fault.lock() = Some(StatFault::TimedOut);
+        assert_eq!(env.indexer().migrate_pdf_page_numbers().unwrap(), 0);
+        assert_ne!(
+            env.db()
+                .get_setting_value(PDF_PAGES_V2_DONE)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(env.indexer().read_count.load(Ordering::SeqCst), before);
+        *env.indexer().test_stat_fault.lock() = None;
+        assert_eq!(env.indexer().migrate_pdf_page_numbers().unwrap(), 1);
+        assert_eq!(
+            env.db()
+                .get_setting_value(PDF_PAGES_V2_DONE)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert!(env.indexer().read_count.load(Ordering::SeqCst) > before);
+    }
+
+    #[test]
+    fn pdf_page_migration_stops_when_the_share_drops_mid_run() {
+        let env = Env::new("pdf-share-drop");
+        let body = "ALPHA page body is long enough that this paragraph stays on page one alone.";
+        let bytes = crate::extractor::pdf_with_page_texts(&[body]);
+        fs::write(env.files.join("a.pdf"), &bytes).unwrap();
+        fs::write(env.files.join("b.pdf"), &bytes).unwrap();
+        let folder_id = env.db().list_folders().unwrap()[0].id;
+        for name in ["a.pdf", "b.pdf"] {
+            env.db()
+                .upsert_file(folder_id, &env.stored(name), "pdf", 1, 0, "hash")
+                .unwrap();
+        }
+        *env.indexer().test_fail_extract_after.lock() = Some(1);
+        assert_eq!(env.indexer().migrate_pdf_page_numbers().unwrap(), 1);
+        assert_ne!(
+            env.db()
+                .get_setting_value(PDF_PAGES_V2_DONE)
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "a dropped share must not mark the migration finished"
+        );
+        let cursor = env
+            .db()
+            .get_setting_value(PDF_PAGES_V2_CURSOR)
+            .unwrap()
+            .unwrap_or_default();
+        let hole = env.stored("b.pdf");
+        assert!(
+            cursor < hole,
+            "cursor {cursor} moved past the unread file {hole}"
+        );
+        assert_eq!(cursor, env.stored("a.pdf"));
+        assert_eq!(env.indexer().read_count.load(Ordering::SeqCst), 0);
     }
 
     fn blank_pdf_bytes() -> Vec<u8> {

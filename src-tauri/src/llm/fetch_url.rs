@@ -346,7 +346,13 @@ pub fn extract_page_bytes(
     if looks_like_pdf(bytes) || ct.contains("application/pdf") || (path_is_pdf && !looks_like_html(bytes))
     {
         let pages = extract_pdf_pages_from_bytes(bytes)?;
-        return Ok((None, pages.join("\n\n")));
+        let text = pages
+            .iter()
+            .map(|page| page.trim())
+            .filter(|page| !page.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return Ok((None, text));
     }
     if ct.contains("text/plain") && !ct.contains("html") {
         let text = String::from_utf8_lossy(bytes).trim().to_string();
