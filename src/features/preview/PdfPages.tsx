@@ -74,7 +74,6 @@ export function PdfPages({
         setUrls(sizes.map(() => null));
         setErrors(sizes.map(() => null));
         gen.current = sizes.map(() => 0);
-        onReadyRef.current?.();
       })
       .catch((err) => {
         if (cancelled || docGen.current !== mine) return;
@@ -95,6 +94,71 @@ export function PdfPages({
     );
     el?.scrollIntoView?.({ block: "start", inline: "nearest" });
   }, [pages, page, scrollNonce, quiet]);
+
+  const focusIndex =
+    pages == null || pages.length === 0
+      ? 0
+      : Math.min(
+          page != null && page >= 1 ? page - 1 : 0,
+          pages.length - 1,
+        );
+  const focusRef = useRef(focusIndex);
+  focusRef.current = focusIndex;
+
+  useEffect(() => {
+    if (!pages) return;
+    if (pages.length === 0) {
+      onReadyRef.current?.();
+      return;
+    }
+    const index = focusIndex;
+    if (urlsRef.current[index]) {
+      onReadyRef.current?.();
+      return;
+    }
+    if (inflight.current.has(index)) return;
+    let cancelled = false;
+    const token = (gen.current[index] ?? 0) + 1;
+    const seenDoc = docGen.current;
+    const flights = inflight.current;
+    gen.current[index] = token;
+    flights.set(index, token);
+    const width = Math.round(
+      Math.min(
+        1600,
+        (scrollRef.current?.clientWidth || 800) * (window.devicePixelRatio || 1),
+      ),
+    );
+    void invoke<PageImage>("pdf_preview_page", {
+      path,
+      index,
+      targetWidth: width,
+    })
+      .then((img) => {
+        if (flights.get(index) === token) flights.delete(index);
+        if (cancelled || docGen.current !== seenDoc || gen.current[index] !== token) return;
+        setUrls((prev) => {
+          const next = prev.slice();
+          next[index] = img.dataUrl;
+          return next;
+        });
+        if (index === focusRef.current) onReadyRef.current?.();
+      })
+      .catch((err) => {
+        if (flights.get(index) === token) flights.delete(index);
+        if (cancelled || docGen.current !== seenDoc || gen.current[index] !== token) return;
+        const message = pdfErrorText(err);
+        setErrors((prev) => {
+          const next = prev.slice();
+          next[index] = message;
+          return next;
+        });
+        });
+    return () => {
+      cancelled = true;
+      if (flights.get(index) === token) flights.delete(index);
+    };
+  }, [pages, path, focusIndex, scrollRef]);
 
   useEffect(() => {
     const root = scrollRef.current;

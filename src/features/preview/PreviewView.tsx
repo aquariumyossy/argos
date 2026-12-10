@@ -164,10 +164,19 @@ export default function PreviewView({
     "off",
   );
   const [pdfMode, setPdfMode] = useState<"auto" | "text" | "image">("auto");
+  const pdfModeRef = useRef(pdfMode);
+  pdfModeRef.current = pdfMode;
   const [pdfError, setPdfError] = useState("");
   const [pdfScrollNonce, setPdfScrollNonce] = useState(0);
   const [pdfImagePhase, setPdfImagePhase] = useState<"idle" | "ready">("idle");
-  const pdfWatchRef = useRef("");
+  const pdfTargetKey = target
+    ? `${(target.source || "").toLowerCase()}|${(target.kind ?? "").toLowerCase()}|${target.path}|${target.paragraphId ?? ""}`
+    : "";
+  const [pdfPhaseKey, setPdfPhaseKey] = useState(pdfTargetKey);
+  if (pdfPhaseKey !== pdfTargetKey) {
+    setPdfPhaseKey(pdfTargetKey);
+    setPdfImagePhase("idle");
+  }
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const layoutSeq = useRef(0);
   const mdSeq = useRef(0);
@@ -900,15 +909,10 @@ export default function PreviewView({
   );
   const windows =
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
-  const pdfWatchKey = `${(target.source || "").toLowerCase()}|${(target.kind ?? "").toLowerCase()}|${target.path}`;
-  if (pdfWatchRef.current !== pdfWatchKey) {
-    pdfWatchRef.current = pdfWatchKey;
-    if (pdfImagePhase !== "idle") setPdfImagePhase("idle");
-  }
-  // Windows local PDFs open on page images, including ones that have text.
-  // Until page info arrives, a text PDF stays on the indexed text. "text" and
-  // "image" are manual choices and win over that automatic switch.
-  const canPdfImages =
+  // Windows local PDFs open on page images. Until the hit page's bitmap is
+  // ready, a text PDF stays on the indexed text. Manual text never mounts the
+  // page view; manual images show it immediately.
+  const pdfInteractive =
     windows &&
     isPdf &&
     !remote &&
@@ -917,12 +921,21 @@ export default function PreviewView({
     !loading &&
     previewFile != null;
   const showInterimText =
-    canPdfImages &&
+    pdfInteractive &&
     pdfHasText &&
     pdfImagePhase !== "ready" &&
-    pdfMode !== "image";
-  const showPdfImages = canPdfImages && pdfMode !== "text" && !showInterimText;
-  const mountPdf = showPdfImages || showInterimText;
+    pdfMode === "auto";
+  const showPdfImages =
+    pdfInteractive &&
+    pdfMode !== "text" &&
+    !showInterimText &&
+    (pdfMode === "image" || !pdfHasText || pdfImagePhase === "ready");
+  const pdfShell =
+    pdfInteractive &&
+    (showInterimText ||
+      showPdfImages ||
+      (pdfMode === "text" && pdfHasText));
+  const pdfToggleToImages = showInterimText || pdfMode === "text";
   const pdfUnit =
     previewFile?.units.find((unit) => unit.id === previewUnitId) ?? preview;
   const pdfScrollPage =
@@ -1113,9 +1126,9 @@ export default function PreviewView({
             <button
               type="button"
               className="preview-open-app"
-              onClick={() => setPdfMode(pdfMode === "text" ? "image" : "text")}
+              onClick={() => setPdfMode(pdfToggleToImages ? "image" : "text")}
             >
-              {pdfMode === "text" ? "ページ画像で表示" : "文字で表示"}
+              {pdfToggleToImages ? "ページ画像で表示" : "文字で表示"}
             </button>
           </div>
         ) : null}
@@ -1171,22 +1184,25 @@ export default function PreviewView({
             </div>
           ) : richPending ? (
             <div className="preview-empty">読み込み中…</div>
-          ) : mountPdf ? (
+          ) : pdfShell ? (
             <>
-              {showInterimText ? indexedUnits : null}
-              <PdfPages
-                key={target.path}
-                path={target.path}
-                scrollRef={previewScrollRef}
-                page={pdfScrollPage}
-                scrollNonce={pdfScrollNonce}
-                quiet={showInterimText}
-                onReady={() => setPdfImagePhase("ready")}
-                onError={(message) => {
-                  setPdfError(message);
-                  setPdfMode("text");
-                }}
-              />
+              {showPdfImages ? null : indexedUnits}
+              {showInterimText || showPdfImages ? (
+                <PdfPages
+                  key={target.path}
+                  path={target.path}
+                  scrollRef={previewScrollRef}
+                  page={pdfScrollPage}
+                  scrollNonce={pdfScrollNonce}
+                  quiet={showInterimText}
+                  onReady={() => setPdfImagePhase("ready")}
+                  onError={(message) => {
+                    if (pdfModeRef.current === "text") return;
+                    setPdfError(message);
+                    setPdfMode("text");
+                  }}
+                />
+              ) : null}
             </>
           ) : showMdPage && mdText != null ? (
             <div className="office-doc">
