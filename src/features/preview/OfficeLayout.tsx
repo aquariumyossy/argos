@@ -79,13 +79,18 @@ function compactText(text: string): string {
 
 /**
  * Indexed Word marks from the extractor: 〔+著者: 本文〕, 〔-著者: 本文〕,
- * 〔注 著者 日付: 本文〕. Inserted wording stays. A bare 〔注1〕 in the body does not.
+ * 〔+ 本文〕, 〔- 本文〕 (empty author), and 〔注 著者 日付: 本文〕.
+ * Inserted wording stays. A bare 〔注1〕 in the body does not.
  */
 function stripIndexedDocxMarkup(text: string): string {
   return text.replace(
-    /〔\+([^〕]*?): ([^〕]*)〕|〔-(?:[^〕]*?): [^〕]*〕|〔注(?:[^〕]*?): [^〕]*〕/g,
-    (all, _head: string | undefined, inserted: string | undefined) =>
-      all.startsWith("〔+") ? (inserted ?? "") : "",
+    /〔\+ ([^〕]*)〕|〔\+([^〕]*?): ([^〕]*)〕|〔- [^〕]*〕|〔-(?:[^〕]*?): [^〕]*〕|〔注(?:[^〕]*?): [^〕]*〕/g,
+    (
+      all,
+      bareInserted: string | undefined,
+      _head: string | undefined,
+      namedInserted: string | undefined,
+    ) => (all.startsWith("〔+") ? (bareInserted ?? namedInserted ?? "") : ""),
   );
 }
 

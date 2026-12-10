@@ -350,4 +350,33 @@ describe("office layout preview", () => {
     expect(anchors).toHaveLength(1);
     expect(anchors[0]?.textContent).toBe(body);
   });
+
+  it("anchors a hit whose track changes have no author", () => {
+    const clean = "この契約は甲乙間の甲の書面による承諾を要する取引条件を定める。";
+    const indexed =
+      "この契約は甲乙間の〔- 乙の同意を要する〕〔+ 甲の書面による承諾を要する〕取引条件を定める。";
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [
+            { text: "この契約は甲乙間の甲の書面による", bold: false, italic: false },
+            { text: "承諾を要する取引条件を定める。", bold: false, italic: false },
+          ],
+        },
+      ],
+      sheets: [],
+    };
+    render(
+      <OfficeLayout doc={doc} query="承諾" anchorId="anon" anchorText={indexed} />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.textContent).toBe(clean);
+  });
 });
