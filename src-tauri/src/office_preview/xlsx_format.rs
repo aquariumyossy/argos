@@ -184,12 +184,11 @@ fn render_section(
     match system {
         SystemFormat::LongDate => render_date_code("yyyy\"年\"m\"月\"d\"日\"", value, is_1904, red),
         SystemFormat::LongTime => render_date_code("h:mm:ss", value, is_1904, red),
-        SystemFormat::None => {
-            match render_number_body(&body, value, from_negative_section, single_section) {
-                Some(text) => Rendered::ok(text, red),
-                None => Rendered::unsupported(plain_number(value)),
-            }
-        }
+        SystemFormat::None => match render_number_body(&body, value, from_negative_section, single_section)
+        {
+            Some(text) => Rendered::ok(text, red),
+            None => Rendered::unsupported(plain_number(value)),
+        },
     }
 }
 
@@ -224,11 +223,7 @@ fn section_has_elapsed(section: &str) -> bool {
 
 fn elapsed_unit(tag: &str) -> Option<(char, u8)> {
     let lower = tag.trim().trim_start_matches('+').to_ascii_lowercase();
-    if lower.is_empty()
-        || !lower
-            .chars()
-            .all(|c| c == lower.chars().next().unwrap_or(' '))
-    {
+    if lower.is_empty() || !lower.chars().all(|c| c == lower.chars().next().unwrap_or(' ')) {
         return None;
     }
     let kind = lower.chars().next()?;
@@ -384,12 +379,15 @@ fn section_is_text_only(section: &str) -> bool {
 fn render_elapsed(section: &str, serial: f64) -> Rendered {
     let (body, red, _) = preprocess_keeping_elapsed(section);
     let tokens = tokenize_elapsed(&body);
-    let has_seconds = tokens
-        .iter()
-        .any(|tok| matches!(tok, ETok::ElapsedS(_) | ETok::Sec(_)));
-    let has_minutes = tokens
-        .iter()
-        .any(|tok| matches!(tok, ETok::ElapsedM(_) | ETok::Min(_)));
+    let has_seconds = tokens.iter().any(|tok| {
+        matches!(
+            tok,
+            ETok::ElapsedS(_) | ETok::Sec(_)
+        )
+    });
+    let has_minutes = tokens.iter().any(|tok| {
+        matches!(tok, ETok::ElapsedM(_) | ETok::Min(_))
+    });
     let neg = serial.is_sign_negative();
     let serial = serial.abs();
     let (hours, mins, secs, total_m, total_s) = if has_seconds {
@@ -603,10 +601,7 @@ fn split_sections(code: &str) -> Vec<String> {
 
 /// `(section, value_is_absolute)`. `None` when a condition cannot be applied.
 fn pick_number_section(sections: &[String], value: f64) -> Option<(String, bool)> {
-    if sections
-        .iter()
-        .any(|section| section_has_condition(section))
-    {
+    if sections.iter().any(|section| section_has_condition(section)) {
         let mut fallback: Option<String> = None;
         for section in sections {
             let (cond, rest) = peel_conditions(section);
@@ -845,8 +840,7 @@ fn render_general_placeholder(
     } else {
         value
     };
-    let neg =
-        single_section && !from_negative_section && number.is_sign_negative() && number != 0.0;
+    let neg = single_section && !from_negative_section && number.is_sign_negative() && number != 0.0;
     let mut text = format!(
         "{}{}{}",
         literals_only(before),
@@ -1379,9 +1373,7 @@ fn render_number_body(
 #[derive(Clone)]
 enum Piece {
     /// `0` forces a digit. `#` does not.
-    Digit {
-        zero: bool,
-    },
+    Digit { zero: bool },
     /// A format character. An unquoted, unescaped comma is grouping or scale.
     Lit(char),
     /// A quoted or backslash-escaped character. A comma here is always text.
@@ -1977,7 +1969,10 @@ mod tests {
         assert_eq!(text_of("G/標準\"円\"", 2980.0 * 1.1), "3278円");
         assert_eq!(text_of("General\"件\"", 0.1 + 0.2), "0.3件");
         assert_eq!(text_of("\"約\"General\"件\"", 12.0), "約12件");
-        assert_eq!(text_of("General\"件\";\"△\"General\"件\"", -5.0), "△5件");
+        assert_eq!(
+            text_of("General\"件\";\"△\"General\"件\"", -5.0),
+            "△5件"
+        );
         assert!(render_code("General\"件\"", 12.0, false).handled);
         assert!(is_general_format("General"));
         assert!(is_general_format("G/標準"));
