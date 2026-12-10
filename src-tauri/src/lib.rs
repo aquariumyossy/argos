@@ -11,6 +11,7 @@ pub mod notes_md;
 pub mod notes_search;
 pub mod notices;
 pub mod office_edit;
+pub mod office_preview;
 pub mod pathutil;
 pub mod remote_server;
 pub mod search;
@@ -427,6 +428,8 @@ pub fn run() {
             commands::search_query,
             commands::search_path_matches,
             commands::preview_file,
+            commands::office_layout_preview,
+            commands::register_indexed_html_preview,
             commands::list_search_scopes,
             commands::push_recent_search_scope,
             commands::list_search_history_terms,

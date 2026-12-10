@@ -12,7 +12,15 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import ChatDestPicker, { attachToChat } from "../chat/ChatDestPicker";
 import NoteDestPicker, { keepToNote } from "../notes/NoteDestPicker";
 import { formatExportBody } from "../notes/exportNoteText";
+import { htmlPreviewTokenSrc } from "../chat/htmlPreviewPolicy";
 import { PreviewBody } from "./PreviewBody";
+import { OfficeLayout } from "./OfficeLayout";
+import {
+  isIndexedHtmlPath,
+  officeAppLabel,
+  officePreviewHasBody,
+  type OfficePreview,
+} from "./officePreview";
 import {
   fileBaseName,
   formatMailDateYmd,
@@ -132,7 +140,17 @@ export default function PreviewView({
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imagePages, setImagePages] = useState<ImagePageView[]>([]);
   const [canSaveTranscript, setCanSaveTranscript] = useState(false);
+  const [office, setOffice] = useState<OfficePreview | null>(null);
+  const [officePhase, setOfficePhase] = useState<
+    "off" | "loading" | "ready" | "fallback"
+  >("off");
+  const [htmlToken, setHtmlToken] = useState<string | null>(null);
+  const [htmlPhase, setHtmlPhase] = useState<
+    "off" | "loading" | "ready" | "fallback"
+  >("off");
+  const [layoutNotice, setLayoutNotice] = useState<string | null>(null);
   const previewScrollRef = useRef<HTMLDivElement>(null);
+  const layoutSeq = useRef(0);
   const previewSeq = useRef(0);
   const keepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -334,6 +352,76 @@ export default function PreviewView({
   }, [target]);
 
   useEffect(() => {
+    const path = target?.path ?? "";
+    const remote = (target?.source || "").toLowerCase() === "remote";
+    const seq = ++layoutSeq.current;
+    if (!path || remote) {
+      setOffice(null);
+      setOfficePhase("off");
+      setHtmlToken(null);
+      setHtmlPhase("off");
+      setLayoutNotice(null);
+      return;
+    }
+    const word = officeAppLabel(path);
+    if (word) {
+      setHtmlToken(null);
+      setHtmlPhase("off");
+      setOffice(null);
+      setLayoutNotice(null);
+      setOfficePhase("loading");
+      void invoke<OfficePreview>("office_layout_preview", { path })
+        .then((doc) => {
+          if (seq !== layoutSeq.current) return;
+          setLayoutNotice(doc?.notice ?? null);
+          if (!officePreviewHasBody(doc)) {
+            setOffice(null);
+            setOfficePhase("fallback");
+            return;
+          }
+          setOffice(doc);
+          setOfficePhase("ready");
+        })
+        .catch(() => {
+          if (seq !== layoutSeq.current) return;
+          setOffice(null);
+          setLayoutNotice(null);
+          setOfficePhase("fallback");
+        });
+      return;
+    }
+    if (isIndexedHtmlPath(path)) {
+      setOffice(null);
+      setOfficePhase("off");
+      setLayoutNotice(null);
+      setHtmlToken(null);
+      setHtmlPhase("loading");
+      void invoke<{ token: string }>("register_indexed_html_preview", { path })
+        .then((ticket) => {
+          if (seq !== layoutSeq.current) return;
+          const token = ticket?.token?.trim() ?? "";
+          if (!token) {
+            setHtmlPhase("fallback");
+            return;
+          }
+          setHtmlToken(token);
+          setHtmlPhase("ready");
+        })
+        .catch(() => {
+          if (seq !== layoutSeq.current) return;
+          setHtmlToken(null);
+          setHtmlPhase("fallback");
+        });
+      return;
+    }
+    setOffice(null);
+    setOfficePhase("off");
+    setHtmlToken(null);
+    setHtmlPhase("off");
+    setLayoutNotice(null);
+  }, [target]);
+
+  useEffect(() => {
     if (!preview) return;
     const title =
       preview.title.trim() || fileBaseName(preview.path) || "プレビュー";
@@ -385,6 +473,7 @@ export default function PreviewView({
 
   const stepMatch = useCallback(
     (delta: number) => {
+      if (officePhase === "ready" || htmlPhase === "ready") return;
       const ids = previewNavIds(previewFile);
       if (ids.length === 0) return;
       setMatchNavIndex((i) => {
@@ -399,7 +488,7 @@ export default function PreviewView({
         return next;
       });
     },
-    [previewFile, scrollToMatch],
+    [previewFile, scrollToMatch, officePhase, htmlPhase],
   );
 
   const showKeepNotice = useCallback((text: string) => {
@@ -655,6 +744,13 @@ export default function PreviewView({
   const mail = preview ? isOutlookHit(preview) : false;
   const fromSearch = target.origin === "search";
   const isImage = (target.kind ?? "").toLowerCase() === "image";
+  const remote = (target.source || "").toLowerCase() === "remote";
+  const appLabel = remote ? null : officeAppLabel(target.path);
+  const showOffice = officePhase === "ready" && office != null;
+  const showHtml = htmlPhase === "ready" && !!htmlToken;
+  const richPending = officePhase === "loading" || htmlPhase === "loading";
+  const windows =
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 
   return (
     <div className="preview-window" style={{ fontSize: `${fontSize}px` }}>
@@ -676,6 +772,16 @@ export default function PreviewView({
             : target.path}
         </div>
         <div className="preview-actions">
+          {appLabel ? (
+            <button
+              type="button"
+              className="preview-open-app"
+              onClick={() => void openFile()}
+              disabled={!preview}
+            >
+              {appLabel}
+            </button>
+          ) : null}
           <button
             type="button"
             className="hit-action-btn"
@@ -750,7 +856,11 @@ export default function PreviewView({
         </div>
         {keepNotice ? <div className="preview-notice">{keepNotice}</div> : null}
         {actionError ? <div className="preview-error">{actionError}</div> : null}
-        {(previewFile?.matchIds.length ?? 0) > 1 && !isImage ? (
+        {(previewFile?.matchIds.length ?? 0) > 1 &&
+        !isImage &&
+        !showOffice &&
+        !showHtml &&
+        !richPending ? (
           <div className="preview-occ-nav" aria-live="polite">
             <button
               type="button"
@@ -777,17 +887,43 @@ export default function PreviewView({
         {preview?.source === "remote" ? (
           <div className="preview-excerpt-note">リモートのため抜粋のみ</div>
         ) : null}
+        {!showOffice && layoutNotice ? (
+          <div className="preview-excerpt-note">{layoutNotice}</div>
+        ) : null}
         {previewFile?.excerpt &&
         preview?.source !== "remote" &&
         preview &&
         !isImage &&
+        !showOffice &&
+        !showHtml &&
         !isJsonPath(preview.path) ? (
           <div className="preview-excerpt-note">
             長いファイルのため、マッチ周辺の抜粋です
           </div>
         ) : null}
         <div className="preview-scroll" ref={previewScrollRef}>
-          {isImage ? (
+          {showOffice && office ? (
+            <OfficeLayout
+              doc={office}
+              query={query}
+              highlightTerms={previewHighlightTerms}
+            />
+          ) : showHtml && htmlToken ? (
+            <div className="indexed-html">
+              <p className="preview-excerpt-note">
+                外部の画像・スタイル・スクリプトは読み込みません
+              </p>
+              {/* Unsandboxed so the shell keeps the htmlpreview origin. The shell's frame is sandboxed and its CSP blocks the network. */}
+              <iframe
+                className="indexed-html-frame"
+                title="HTMLのプレビュー"
+                referrerPolicy="no-referrer"
+                src={htmlPreviewTokenSrc(htmlToken, windows)}
+              />
+            </div>
+          ) : richPending ? (
+            <div className="preview-empty">読み込み中…</div>
+          ) : isImage ? (
             <div className="preview-image-wrap">
               {loading && imagePages.length === 0 && !imageUrl ? (
                 <div className="preview-empty">読み込み中…</div>
@@ -875,7 +1011,10 @@ export default function PreviewView({
           )}
         </div>
         <div className="preview-hint">
-          {(previewFile?.matchIds.length ?? 0) > 1
+          {(previewFile?.matchIds.length ?? 0) > 1 &&
+          !showOffice &&
+          !showHtml &&
+          !richPending
             ? "←→ マッチへ移動 · Esc で閉じる"
             : "Esc で閉じる"}
         </div>

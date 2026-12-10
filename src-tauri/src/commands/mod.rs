@@ -615,6 +615,31 @@ pub struct PreviewFileResult {
     pub match_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedHtmlTicket {
+    pub token: String,
+}
+
+/// Layout for a local .docx or .xlsx. The preview window draws this read-only.
+#[tauri::command]
+pub async fn office_layout_preview(
+    path: String,
+) -> Result<crate::office_preview::OfficePreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::office_preview::load(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Let the sandboxed HTML preview read one indexed .html / .htm file.
+#[tauri::command]
+pub fn register_indexed_html_preview(path: String) -> Result<IndexedHtmlTicket, String> {
+    let token = crate::html_preview::register_indexed_html(std::path::Path::new(&path))?;
+    Ok(IndexedHtmlTicket { token })
+}
+
 #[tauri::command]
 pub async fn preview_file(
     state: State<'_, Arc<AppState>>,

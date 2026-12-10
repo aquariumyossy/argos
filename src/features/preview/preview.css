@@ -335,3 +335,167 @@
   display: block;
   flex-shrink: 0;
 }
+
+.preview-open-app {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-elevated);
+  border-radius: 5px;
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 24px;
+}
+
+.preview-open-app:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.preview-open-app:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.office-doc {
+  background: #d7d3c8;
+  padding: 16px 12px 28px;
+  min-height: 100%;
+}
+
+.office-page {
+  background: #fff;
+  color: #1c1c1c;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 48px 56px 64px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  font-size: 11pt;
+  line-height: 1.55;
+  font-family: "Yu Gothic", "Yu Gothic UI", "Meiryo", sans-serif;
+}
+
+.office-p {
+  margin: 0 0 0.45em;
+  white-space: pre-wrap;
+}
+
+.office-h1 { font-size: 20pt; font-weight: 700; }
+.office-h2 { font-size: 16pt; font-weight: 700; }
+.office-h3 { font-size: 14pt; font-weight: 700; }
+.office-h4,
+.office-h5,
+.office-h6 { font-size: 12pt; font-weight: 700; }
+
+.office-align-center { text-align: center; }
+.office-align-right { text-align: right; }
+.office-align-justify { text-align: justify; }
+.office-bold { font-weight: 700; }
+.office-italic { font-style: italic; }
+
+.office-page-break {
+  margin: 1.4em 0;
+  border-top: 1px dashed #b7b1a4;
+  color: #8a8478;
+  font-size: 11px;
+  text-align: center;
+}
+
+.office-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.6em 0;
+}
+
+.office-table td {
+  border: 1px solid #444;
+  padding: 3px 6px;
+  vertical-align: top;
+}
+
+.office-page mark,
+.office-grid mark {
+  background: var(--highlight);
+  color: inherit;
+  font-weight: 700;
+}
+
+.preview-scroll:has(.office-book),
+.preview-scroll:has(.indexed-html) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.office-book {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  background: #fff;
+  border: 1px solid #c8c4b8;
+}
+
+.office-grid-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.office-grid {
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+  font-family: "Yu Gothic UI", "Segoe UI", "Meiryo", sans-serif;
+}
+
+.office-grid td {
+  border: 1px solid #d0d0d0;
+  height: 22px;
+  padding: 1px 4px;
+  overflow: hidden;
+  white-space: pre-wrap;
+  vertical-align: middle;
+}
+
+.office-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 4px;
+  background: #eceae4;
+  border-top: 1px solid #c8c4b8;
+}
+
+.office-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 3px 10px;
+  border-radius: 3px 3px 0 0;
+  cursor: pointer;
+}
+
+.office-tab.is-active {
+  background: #fff;
+  border-color: #c8c4b8;
+  font-weight: 700;
+}
+
+.indexed-html {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  background: #fff;
+}
+
+.indexed-html-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 240px;
+  border: 0;
+  background: #fff;
+}
