@@ -201,4 +201,182 @@ describe("office layout preview", () => {
     );
     expect(screen.getByText("記").closest("[data-preview-unit]")).toBeNull();
   });
+
+  it("anchors a later paragraph when the indexed hit has revision marks", () => {
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [
+            { text: "表題の清", bold: false, italic: false },
+            { text: "算報告書です", bold: false, italic: false },
+          ],
+        },
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [
+            { text: "経過表の清", bold: false, italic: false },
+            { text: "算は次のとおり", bold: false, italic: false },
+          ],
+        },
+      ],
+      sheets: [],
+    };
+    render(
+      <OfficeLayout
+        doc={doc}
+        query="清算"
+        anchorId="hit-2"
+        anchorText="経過表の〔+山田: 清〕算は次のとおり"
+      />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.getAttribute("data-preview-unit")).toBe("hit-2");
+    expect(anchors[0]?.textContent).toBe("経過表の清算は次のとおり");
+    const marks = anchors[0]?.querySelectorAll("mark") ?? [];
+    expect(Array.from(marks).map((mark) => mark.textContent).join("")).toBe("清算");
+    const title = document.querySelector(".office-page p");
+    expect(title?.textContent).toBe("表題の清算報告書です");
+    expect(title?.hasAttribute("data-preview-unit")).toBe(false);
+  });
+
+  const aroundTable: OfficePreview = {
+    kind: "docx",
+    partial: false,
+    notice: null,
+    blocks: [
+      {
+        type: "paragraph",
+        heading: 0,
+        align: "left",
+        runs: [{ text: "前文の説明はここまでです", bold: false, italic: false }],
+      },
+      {
+        type: "table",
+        rows: [
+          {
+            cells: [
+              {
+                blocks: [
+                  {
+                    type: "paragraph",
+                    heading: 0,
+                    align: "left",
+                    runs: [
+                      { text: "契約の当事者は甲と乙", bold: false, italic: false },
+                    ],
+                  },
+                ],
+                colspan: 1,
+                rowspan: 1,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        type: "paragraph",
+        heading: 0,
+        align: "left",
+        runs: [
+          { text: "本件契約について次のとおり定める。", bold: false, italic: false },
+        ],
+      },
+    ],
+    sheets: [],
+  };
+
+  it("anchors the paragraph after a table, not the cell", () => {
+    render(
+      <OfficeLayout
+        doc={aroundTable}
+        query="契約"
+        anchorId="after"
+        anchorText="本件契約について次のとおり定める。"
+      />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.textContent).toBe("本件契約について次のとおり定める。");
+    expect(anchors[0]?.closest("td")).toBeNull();
+  });
+
+  it("anchors the table cell when a later paragraph also contains the term", () => {
+    render(
+      <OfficeLayout
+        doc={aroundTable}
+        query="契約"
+        anchorId="cell"
+        anchorText="契約の当事者は甲と乙"
+      />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.textContent).toBe("契約の当事者は甲と乙");
+    expect(anchors[0]?.closest("td")).toBeTruthy();
+  });
+
+  it("keeps a bracketed note in the body when anchoring", () => {
+    const body = "この〔注1〕契約は有効です";
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [
+            { text: "この〔注1〕契", bold: false, italic: false },
+            { text: "約は有効です", bold: false, italic: false },
+          ],
+        },
+      ],
+      sheets: [],
+    };
+    render(
+      <OfficeLayout doc={doc} query="契約" anchorId="note" anchorText={body} />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.textContent).toBe(body);
+  });
+
+  it("anchors a hit whose track changes have no author", () => {
+    const clean = "この契約は甲乙間の甲の書面による承諾を要する取引条件を定める。";
+    const indexed =
+      "この契約は甲乙間の〔- 乙の同意を要する〕〔+ 甲の書面による承諾を要する〕取引条件を定める。";
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [
+            { text: "この契約は甲乙間の甲の書面による", bold: false, italic: false },
+            { text: "承諾を要する取引条件を定める。", bold: false, italic: false },
+          ],
+        },
+      ],
+      sheets: [],
+    };
+    render(
+      <OfficeLayout doc={doc} query="承諾" anchorId="anon" anchorText={indexed} />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.textContent).toBe(clean);
+  });
 });

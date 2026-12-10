@@ -7,6 +7,28 @@ const gate = vi.hoisted(() => ({
   office: null as null | Promise<OfficePreview>,
 }));
 
+function para(parts: string[]): OfficePreview["blocks"][number] {
+  return {
+    type: "paragraph",
+    heading: 0,
+    align: "left",
+    runs: parts.map((text) => ({ text, bold: false, italic: false })),
+  };
+}
+
+const multiWord: OfficePreview = {
+  kind: "docx",
+  partial: false,
+  notice: null,
+  blocks: [
+    para(["表題の清", "算報告書です"]),
+    para(["経過表の清", "算は次のとおり"]),
+    para(["内訳の清", "算を記載する"]),
+    para(["末尾の清", "算は以上です"]),
+  ],
+  sheets: [],
+};
+
 const word: OfficePreview = {
   kind: "docx",
   partial: true,
@@ -80,6 +102,29 @@ vi.mock("@tauri-apps/api/core", () => ({
     const path = args?.path ?? "";
     if (cmd === "get_settings") return { fontSize: 14 };
     if (cmd === "preview_file") {
+      if (path.endsWith("複数.docx")) {
+        return {
+          units: [
+            unit("hit-1", path, "表題の清算報告書です", 1),
+            unit("hit-2", path, "経過表の〔+山田: 清〕算は次のとおり", 1),
+            unit("hit-3", path, "内訳の清〔-山田: 旧文〕算を記載する", 1),
+            unit("hit-4", path, "末尾の清算は以上です", 1),
+          ],
+          excerpt: false,
+          matchIds: ["hit-1", "hit-2", "hit-3", "hit-4"],
+        };
+      }
+      if (path.endsWith("無い.docx")) {
+        return {
+          units: [
+            unit("m1", path, "全然別の本文その一です"),
+            unit("m2", path, "全然別の本文その二です"),
+            unit("m3", path, "全然別の本文その三です"),
+          ],
+          excerpt: false,
+          matchIds: ["m1", "m2", "m3"],
+        };
+      }
       if (path.endsWith("遅い.docx")) {
         return {
           units: [
@@ -129,6 +174,10 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
     if (cmd === "office_layout_preview") {
       if (path.endsWith("遅い.docx") && gate.office) return gate.office;
+      if (path.endsWith("複数.docx")) return multiWord;
+      if (path.endsWith("無い.docx")) {
+        return { ...word, limitNotice: "先頭の4000ブロックのみ表示しています" };
+      }
       if (path.endsWith("短い.xlsx")) return shortBook;
       return path.endsWith(".xlsx") ? book : word;
     }
@@ -357,6 +406,77 @@ describe("rendered preview for indexed files", () => {
       expect(hit.getAttribute("data-preview-unit")).toBe("late");
       expect(scrolled.some((el) => el === hit)).toBe(true);
     });
+  });
+
+  it("opens the 2nd and 3rd hits in the word layout", async () => {
+    const open = (paragraphId: string) =>
+      render(
+        <PreviewView
+          target={{
+            origin: "search",
+            path: "C:/docs/複数.docx",
+            title: "清算報告書",
+            query: "清算",
+            paragraphId,
+            fallbackBody: "表題の清算報告書です",
+          }}
+        />,
+      );
+
+    const { unmount } = open("hit-2");
+    await waitFor(() => {
+      const hit = document.querySelector(".office-page [data-preview-unit='hit-2']");
+      expect(hit?.textContent).toBe("経過表の清算は次のとおり");
+    });
+    expect(screen.getByText("マッチ 2 / 4 · p.1")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "レイアウトで表示" })).toBeNull();
+    expect(document.querySelector(".preview-unit")).toBeNull();
+    expect(screen.queryByText(/〔\+山田/)).toBeNull();
+    const marks = document.querySelectorAll(".office-page [data-preview-unit='hit-2'] mark");
+    expect(Array.from(marks).map((mark) => mark.textContent).join("")).toBe("清算");
+
+    fireEvent.click(screen.getByRole("button", { name: "次のマッチ" }));
+    await waitFor(() => {
+      const hit = document.querySelector(".office-page [data-preview-unit='hit-3']");
+      expect(hit?.textContent).toBe("内訳の清算を記載する");
+    });
+    expect(screen.getByText("マッチ 3 / 4 · p.1")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "レイアウトで表示" })).toBeNull();
+    expect(document.querySelector(".preview-unit")).toBeNull();
+    unmount();
+
+    open("hit-3");
+    await waitFor(() => {
+      const hit = document.querySelector(".office-page [data-preview-unit='hit-3']");
+      expect(hit?.textContent).toBe("内訳の清算を記載する");
+    });
+    expect(screen.getByText("マッチ 3 / 4 · p.1")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "レイアウトで表示" })).toBeNull();
+    expect(document.querySelector(".preview-unit")).toBeNull();
+  });
+
+  it("keeps the text view when the hit is not in the layout", async () => {
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/無い.docx",
+          title: "契約",
+          query: "全然別",
+          paragraphId: "m2",
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(document.querySelector(".preview-unit.is-active")?.textContent).toBe(
+        "全然別の本文その二です",
+      );
+    });
+    expect(screen.getByRole("button", { name: "レイアウトで表示" })).toBeTruthy();
+    expect(document.querySelector(".office-page")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "レイアウトで表示" }));
+    expect(await screen.findByText("契約書")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "テキストで表示" })).toBeTruthy();
   });
 
   it("keeps a remote hit on the text excerpt", async () => {
