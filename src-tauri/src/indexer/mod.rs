@@ -12,6 +12,8 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::db::{Db, FolderRow, FOLDER_INDEX_OK, FOLDER_INDEX_UNREACHABLE};
 use crate::extract_host::{EntryKind, ExtractOutcome, FileStat, IoFail};
+#[cfg(test)]
+use crate::extract_host::LoadedFile;
 use crate::extractor;
 use crate::pathutil;
 use crate::search::tantivy_backend::TantivyBackend;
@@ -146,6 +148,12 @@ enum StatFault {
     Unavailable,
 }
 
+#[cfg(test)]
+enum ForcedExtract {
+    Synthetic,
+    Failed(IoFail),
+}
+
 pub struct Indexer {
     db: Arc<Db>,
     backend: Arc<TantivyBackend>,
@@ -203,6 +211,9 @@ pub struct Indexer {
     /// Forces the next root stat to fail before the filesystem is touched.
     #[cfg(test)]
     test_stat_fault: Mutex<Option<StatFault>>,
+    /// Allow this many PDF migration extracts, then fail them as a dropped share.
+    #[cfg(test)]
+    test_fail_extract_after: Mutex<Option<u32>>,
     #[cfg(test)]
     test_max_bytes: AtomicU64,
     #[cfg(test)]
@@ -362,6 +373,8 @@ impl Indexer {
             test_io_timeout: Mutex::new(None),
             #[cfg(test)]
             test_stat_fault: Mutex::new(None),
+            #[cfg(test)]
+            test_fail_extract_after: Mutex::new(None),
             #[cfg(test)]
             test_max_bytes: AtomicU64::new(0),
             #[cfg(test)]
@@ -719,6 +732,21 @@ impl Indexer {
         Ok(())
     }
 
+    /// Test hook: allow N synthetic extracts, then fail like a dropped share.
+    #[cfg(test)]
+    fn forced_extract(&self) -> Option<ForcedExtract> {
+        let mut left = self.test_fail_extract_after.lock();
+        let remaining = left.as_mut()?;
+        if *remaining > 0 {
+            *remaining -= 1;
+            return Some(ForcedExtract::Synthetic);
+        }
+        *self.test_stat_fault.lock() = Some(StatFault::TimedOut);
+        Some(ForcedExtract::Failed(IoFail::Failed(
+            "network name deleted".into(),
+        )))
+    }
+
     /// One stat of the folder root. Unknown and missing stay deferred so a
     /// disconnected share is not canonicalized per file.
     fn pdf_folder_reachable(&self, folder_id: i64) -> Result<bool, String> {
@@ -737,8 +765,9 @@ impl Indexer {
         }
     }
 
-    /// Read one PDF. `Ok(None)` is a permanent skip (cursor may pass it).
-    /// `Err` is a timeout or a dead worker (cursor must not pass it).
+    /// Read one PDF. `Ok(None)` is a file-specific skip (cursor may pass it).
+    /// `Err` is a timeout, a dead worker, or a folder root that disappeared
+    /// (cursor must not pass it).
     fn prepare_pdf_reextract(
         &self,
         folder_id: i64,
@@ -757,17 +786,43 @@ impl Indexer {
         };
         let display = pathutil::simplify_windows_path(&fs_path.to_string_lossy());
         let io_path = extended_length_path(Path::new(&display));
-        #[cfg(test)]
-        self.read_count.fetch_add(1, Ordering::SeqCst);
         let max_bytes = self.max_index_bytes();
-        let loaded = match self.host_call(false, true, |host, timeout| {
+        #[cfg(test)]
+        let loaded_result = match self.forced_extract() {
+            Some(ForcedExtract::Failed(err)) => Err(err),
+            Some(ForcedExtract::Synthetic) => Ok(LoadedFile {
+                size: 1,
+                mtime: Some(0),
+                hash: "hash".into(),
+                outcome: ExtractOutcome::Text {
+                    title: String::new(),
+                    pages: vec!["page".into()],
+                },
+            }),
+            None => {
+                self.read_count.fetch_add(1, Ordering::SeqCst);
+                self.host_call(false, true, |host, timeout| {
+                    host.extract(&io_path, timeout, max_bytes)
+                })
+            }
+        };
+        #[cfg(not(test))]
+        let loaded_result = self.host_call(false, true, |host, timeout| {
             host.extract(&io_path, timeout, max_bytes)
-        }) {
+        });
+        let loaded = match loaded_result {
             Ok(loaded) => loaded,
             Err(IoFail::TimedOut) | Err(IoFail::Unavailable(_)) | Err(IoFail::Crashed(_)) => {
                 return Err("PDF を読めませんでした。".into());
             }
-            Err(IoFail::Failed(_)) => return Ok(None),
+            // A vanished share reports the same error as a missing file.
+            // Skip the file only while the folder root is still there.
+            Err(IoFail::Failed(_)) => {
+                if !self.pdf_folder_reachable(folder_id)? {
+                    return Err("PDF を読めませんでした。".into());
+                }
+                return Ok(None);
+            }
         };
         match loaded.outcome {
             ExtractOutcome::Text { title, pages } => {
@@ -2725,7 +2780,6 @@ mod tests {
             self.indexer.as_ref().unwrap()
         }
 
-        #[cfg(windows)]
         fn db(&self) -> &Db {
             self.db.as_ref().unwrap()
         }
@@ -4969,6 +5023,43 @@ mod tests {
             Some("1")
         );
         assert!(env.indexer().read_count.load(Ordering::SeqCst) > before);
+    }
+
+    #[test]
+    fn pdf_page_migration_stops_when_the_share_drops_mid_run() {
+        let env = Env::new("pdf-share-drop");
+        let body = "ALPHA page body is long enough that this paragraph stays on page one alone.";
+        let bytes = crate::extractor::pdf_with_page_texts(&[body]);
+        fs::write(env.files.join("a.pdf"), &bytes).unwrap();
+        fs::write(env.files.join("b.pdf"), &bytes).unwrap();
+        let folder_id = env.db().list_folders().unwrap()[0].id;
+        for name in ["a.pdf", "b.pdf"] {
+            env.db()
+                .upsert_file(folder_id, &env.stored(name), "pdf", 1, 0, "hash")
+                .unwrap();
+        }
+        *env.indexer().test_fail_extract_after.lock() = Some(1);
+        assert_eq!(env.indexer().migrate_pdf_page_numbers().unwrap(), 1);
+        assert_ne!(
+            env.db()
+                .get_setting_value(PDF_PAGES_V2_DONE)
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "a dropped share must not mark the migration finished"
+        );
+        let cursor = env
+            .db()
+            .get_setting_value(PDF_PAGES_V2_CURSOR)
+            .unwrap()
+            .unwrap_or_default();
+        let hole = env.stored("b.pdf");
+        assert!(
+            cursor < hole,
+            "cursor {cursor} moved past the unread file {hole}"
+        );
+        assert_eq!(cursor, env.stored("a.pdf"));
+        assert_eq!(env.indexer().read_count.load(Ordering::SeqCst), 0);
     }
 
     fn blank_pdf_bytes() -> Vec<u8> {

@@ -168,8 +168,14 @@ fn render_section(
         return render_elapsed(section, value);
     }
     let (body, red, system) = preprocess_section(section);
-    if let Some(rest) = strip_leading_general(&body) {
-        let shown = render_general_placeholder(&rest, value, from_negative_section, single_section);
+    if let Some((before, after)) = split_general_token(&body) {
+        let shown = render_general_placeholder(
+            &before,
+            &after,
+            value,
+            from_negative_section,
+            single_section,
+        );
         return Rendered::ok(shown, red);
     }
     if is_date_body(&body) {
@@ -748,8 +754,8 @@ fn is_named_color(lower: &str) -> bool {
 
 fn is_date_body(body: &str) -> bool {
     let owned;
-    let body = if let Some(rest) = strip_leading_general(body) {
-        owned = rest;
+    let body = if let Some((before, after)) = split_general_token(body) {
+        owned = format!("{before}{after}");
         owned.as_str()
     } else {
         body
@@ -775,23 +781,56 @@ fn is_date_body(body: &str) -> bool {
     saw_date
 }
 
-/// `General` and `G/標準` are the general number, not era letters.
-fn strip_leading_general(body: &str) -> Option<String> {
-    let trimmed = body.trim_start();
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(after) = lower.strip_prefix("general") {
-        if after.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+/// Split a `General` or `G/標準` placeholder out of a section.
+/// Literals may sit on either side (`"約"General"件"`).
+fn split_general_token(body: &str) -> Option<(String, String)> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    let mut in_quote = false;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if chars[i] == '\\' && !in_quote {
+            i += 1;
+            if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if !in_quote {
+            if let Some(end) = general_token_len(&chars[i..]) {
+                let before: String = chars[..i].iter().collect();
+                let after: String = chars[i + end..].iter().collect();
+                return Some((before, after));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn general_token_len(chars: &[char]) -> Option<usize> {
+    let word: String = chars.iter().take(7).collect();
+    if word.eq_ignore_ascii_case("general") {
+        let next = chars.get(7).copied();
+        if next.is_some_and(|c| c.is_ascii_alphabetic()) {
             return None;
         }
-        return Some(trimmed["general".len()..].to_string());
+        return Some(7);
     }
-    trimmed
-        .strip_prefix("G/標準")
-        .map(|rest| rest.to_string())
+    let ja: String = chars.iter().take(4).collect();
+    if ja == "G/標準" {
+        return Some(4);
+    }
+    None
 }
 
 fn render_general_placeholder(
-    rest: &str,
+    before: &str,
+    after: &str,
     value: f64,
     from_negative_section: bool,
     single_section: bool,
@@ -801,13 +840,37 @@ fn render_general_placeholder(
     } else {
         value
     };
-    let mut text = format!("{}{}", plain_number(number), literals_only(rest));
-    if single_section && !from_negative_section && number.is_sign_negative() && number != 0.0 {
-        if let Some(stripped) = text.strip_prefix('-') {
-            text = format!("-{stripped}");
-        }
+    let neg = single_section && !from_negative_section && number.is_sign_negative() && number != 0.0;
+    let mut text = format!(
+        "{}{}{}",
+        literals_only(before),
+        general_number(number.abs()),
+        literals_only(after)
+    );
+    if neg {
+        text.insert(0, '-');
     }
     text
+}
+
+/// Same 15-digit rounding the plain `General` cell uses.
+fn general_number(n: f64) -> String {
+    let n = round_sig15(n);
+    if !n.is_finite() {
+        return String::new();
+    }
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        return format!("{}", n as i64);
+    }
+    format!("{n}")
+}
+
+fn round_sig15(n: f64) -> f64 {
+    if !n.is_finite() || n == 0.0 {
+        return n;
+    }
+    let text = format!("{n:.14e}");
+    text.parse().unwrap_or(n)
 }
 
 fn literals_only(body: &str) -> String {
@@ -1450,30 +1513,22 @@ fn parse_number_pattern(body: &str) -> Option<NumPattern> {
 }
 
 fn split_integer_commas(pieces: &[Piece]) -> (Vec<Piece>, bool, u32) {
-    let mut last_digit = None;
-    for (i, piece) in pieces.iter().enumerate() {
-        if matches!(piece, Piece::Digit { .. }) {
-            last_digit = Some(i);
-        }
-    }
-    let Some(last_digit) = last_digit else {
+    let Some(last_digit) = pieces
+        .iter()
+        .rposition(|piece| matches!(piece, Piece::Digit { .. }))
+    else {
         return (pieces.to_vec(), false, 0);
     };
-    let mut scale = 0u32;
-    let mut i = pieces.len();
-    while i > last_digit + 1 {
-        i -= 1;
-        if matches!(pieces[i], Piece::Lit(',')) {
-            scale += 1;
-        } else {
-            break;
-        }
-    }
+    // A comma after the last digit is a thousands scale (`#,##0,"千円"`), even
+    // when a literal follows it. It is never a grouping comma.
+    let scale = pieces[last_digit + 1..]
+        .iter()
+        .filter(|piece| matches!(piece, Piece::Lit(',')))
+        .count() as u32;
     let mut thousands = false;
     let mut out = Vec::new();
-    let mut seen_digit = false;
     for (idx, piece) in pieces.iter().enumerate() {
-        if idx > last_digit && matches!(piece, Piece::Lit(',')) && scale > 0 && idx > last_digit {
+        if matches!(piece, Piece::Lit(',')) && idx > last_digit {
             continue;
         }
         if let Piece::Lit(',') = piece {
@@ -1485,14 +1540,9 @@ fn split_integer_commas(pieces: &[Piece]) -> (Vec<Piece>, bool, u32) {
                 .any(|item| matches!(item, Piece::Digit { .. }));
             if before && after {
                 thousands = true;
-                seen_digit = true;
                 continue;
             }
         }
-        if matches!(piece, Piece::Digit { .. }) {
-            seen_digit = true;
-        }
-        let _ = seen_digit;
         out.push(piece.clone());
     }
     (out, thousands, scale)
@@ -1911,6 +1961,13 @@ mod tests {
     fn general_with_a_quoted_unit_is_a_number() {
         assert_eq!(text_of("General\"件\"", 12.0), "12件");
         assert_eq!(text_of("G/標準\"円\"", 12.0), "12円");
+        assert_eq!(text_of("G/標準\"円\"", 2980.0 * 1.1), "3278円");
+        assert_eq!(text_of("General\"件\"", 0.1 + 0.2), "0.3件");
+        assert_eq!(text_of("\"約\"General\"件\"", 12.0), "約12件");
+        assert_eq!(
+            text_of("General\"件\";\"△\"General\"件\"", -5.0),
+            "△5件"
+        );
         assert!(render_code("General\"件\"", 12.0, false).handled);
         assert!(is_general_format("General"));
         assert!(is_general_format("G/標準"));
@@ -1928,6 +1985,8 @@ mod tests {
 
     #[test]
     fn empty_and_literal_sections_do_not_emit_digits() {
+        assert_eq!(text_of("#,##0,\"千円\"", 1_234_567.0), "1,235千円");
+        assert_eq!(text_of("#,##0,,\"百万円\"", 1_234_567_890.0), "1,235百万円");
         assert_eq!(text_of("#,##0;-#,##0;\"-\"", 0.0), "-");
         assert_eq!(
             text_of("_ * #,##0_ ;_ * -#,##0_ ;_ * \"-\"_ ;_ @_ ", 0.0),
@@ -1972,5 +2031,29 @@ mod tests {
         let huge = render_code("yyyy/m/d", 2_958_466.0, false);
         assert!(!huge.handled);
         assert_eq!(huge.text, "2958466");
+    }
+
+    #[test]
+    fn comma_formats_do_not_panic() {
+        let mut formats = vec![
+            "#,##0".to_string(),
+            "#,##0.00".to_string(),
+            "\"¥\"#,##0".to_string(),
+            "#,##0;-#,##0".to_string(),
+            "#,##0,,,".to_string(),
+        ];
+        for commas in 0..4 {
+            for suffix in ["", "\"円\"", "\"千円\"", "\"百万円\""] {
+                formats.push(format!("#,##0{}{suffix}", ",".repeat(commas)));
+                formats.push(format!("#,##0.00{}{suffix}", ",".repeat(commas)));
+            }
+        }
+        let values = [0.0, 1.0, -5.0, 12.5, 1234.0, 1_234_567.0, 1e12];
+        for format in &formats {
+            for value in values {
+                let rendered = std::panic::catch_unwind(|| render_code(format, value, false));
+                assert!(rendered.is_ok(), "panicked on {format} {value}");
+            }
+        }
     }
 }

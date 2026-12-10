@@ -39,16 +39,19 @@ export function PdfPages({
   urlsRef.current = urls;
 
   const [errors, setErrors] = useState<(string | null)[]>([]);
-  const inflight = useRef<Set<number>>(new Set());
+  const inflight = useRef<Map<number, number>>(new Map());
+  const docGen = useRef(0);
 
   useEffect(() => {
+    const mine = ++docGen.current;
+    inflight.current = new Map();
     let cancelled = false;
     setPages(null);
     setUrls([]);
     setErrors([]);
     void invoke<PdfInfo>("pdf_preview_info", { path })
       .then((info) => {
-        if (cancelled) return;
+        if (cancelled || docGen.current !== mine) return;
         const count = info.pageCount ?? info.pages?.length ?? 0;
         const sizes =
           info.pages && info.pages.length > 0
@@ -60,11 +63,12 @@ export function PdfPages({
         gen.current = sizes.map(() => 0);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || docGen.current !== mine) return;
         onErrorRef.current(pdfErrorText(err));
       });
     return () => {
       cancelled = true;
+      inflight.current = new Map();
       void invoke("pdf_preview_close", { path }).catch(() => {});
     };
   }, [path]);
@@ -96,8 +100,10 @@ export function PdfPages({
       live.add(index);
       if (urlsRef.current[index] || inflight.current.has(index)) return;
       const token = (gen.current[index] ?? 0) + 1;
+      const seenDoc = docGen.current;
+      const flights = inflight.current;
       gen.current[index] = token;
-      inflight.current.add(index);
+      flights.set(index, token);
       const width = Math.round(
         Math.min(1600, (host.clientWidth || 800) * (window.devicePixelRatio || 1)),
       );
@@ -107,8 +113,8 @@ export function PdfPages({
         targetWidth: width,
       })
         .then((img) => {
-          if (gen.current[index] !== token) return;
-          inflight.current.delete(index);
+          if (flights.get(index) === token) flights.delete(index);
+          if (docGen.current !== seenDoc || gen.current[index] !== token) return;
           setErrors((prev) => {
             if (!prev[index]) return prev;
             const next = prev.slice();
@@ -122,8 +128,8 @@ export function PdfPages({
           });
         })
         .catch((err) => {
-          if (gen.current[index] !== token) return;
-          inflight.current.delete(index);
+          if (flights.get(index) === token) flights.delete(index);
+          if (docGen.current !== seenDoc || gen.current[index] !== token) return;
           const message = pdfErrorText(err);
           setErrors((prev) => {
             const next = prev.slice();

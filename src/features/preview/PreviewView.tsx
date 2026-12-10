@@ -1125,6 +1125,7 @@ export default function PreviewView({
             <div className="preview-empty">読み込み中…</div>
           ) : showPdfImages ? (
             <PdfPages
+              key={target.path}
               path={target.path}
               scrollRef={previewScrollRef}
               onError={(message) => {
