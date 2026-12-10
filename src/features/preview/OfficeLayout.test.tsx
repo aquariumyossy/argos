@@ -379,4 +379,126 @@ describe("office layout preview", () => {
     expect(anchors).toHaveLength(1);
     expect(anchors[0]?.textContent).toBe(clean);
   });
+
+  it("draws Excel borders, fill, font, and row height from the style table", () => {
+    const doc: OfficePreview = {
+      kind: "xlsx",
+      partial: false,
+      notice: null,
+      blocks: [],
+      sheets: [
+        {
+          name: "一覧",
+          colWidthsPx: [160, 80],
+          rowHeightsPx: [40, 20],
+          styles: [
+            {
+              bold: true,
+              italic: true,
+              underline: true,
+              fontSizePt: 18,
+              fontColor: "#0000FF",
+              fill: "#FFFF00",
+              border: {
+                left: { style: "thin", weight: 1, color: "#000000" },
+                right: { style: "medium", weight: 2, color: "#000000" },
+                top: { style: "dashed", weight: 1, color: "#FF0000" },
+                bottom: { style: "double", weight: 3, color: "#000000" },
+              },
+            },
+            { border: { left: { style: "dotted", weight: 1, color: "#000000" } } },
+          ],
+          rows: [
+            [
+              { text: "見出し", colspan: 1, rowspan: 1, covered: false, style: 0 },
+              { text: "点", colspan: 1, rowspan: 1, covered: false, style: 1 },
+            ],
+            [
+              { text: "下", colspan: 1, rowspan: 1, covered: false },
+              { text: "", colspan: 1, rowspan: 1, covered: false },
+            ],
+          ],
+        },
+      ],
+    };
+    render(<OfficeLayout doc={doc} query="" />);
+    const title = screen.getByText("見出し").closest("td");
+    expect(title?.className).toContain("office-bold");
+    expect(title?.className).toContain("office-italic");
+    expect(title?.className).toContain("office-underline");
+    expect(title?.style.fontSize).toBe("18pt");
+    expect(title?.style.backgroundColor.replace(/\s/g, "")).toMatch(/ffff00|255,255,0/i);
+    expect(title?.style.color.replace(/\s/g, "")).toMatch(/0000ff|0,0,255/i);
+    expect(title?.style.borderLeftWidth).toBe("1px");
+    expect(title?.style.borderLeftStyle).toBe("solid");
+    expect(title?.style.borderRightWidth).toBe("2px");
+    expect(title?.style.borderTopStyle).toBe("dashed");
+    expect(title?.style.borderBottomStyle).toBe("double");
+    expect(title?.style.borderBottomWidth).toBe("3px");
+    expect(title?.style.height).toBe("40px");
+    expect(title?.closest("tr")?.style.height).toBe("40px");
+    expect(screen.getByText("点").closest("td")?.style.borderLeftStyle).toBe("dotted");
+    const cols = document.querySelectorAll("col");
+    expect(cols[0]?.getAttribute("style")).toContain("160px");
+    expect(cols[1]?.getAttribute("style")).toContain("80px");
+    expect(screen.getByText("下").closest("tr")?.style.height).toBe("20px");
+  });
+
+  it("anchors a page-2 paragraph when the indexed hit has revision marks", () => {
+    const clean = "二枚目の解除条件は書面で通知します";
+    const indexed = "〔- 旧条件〕〔+著者: 二枚目の解除条件は書面で通知します〕";
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [{ text: "前書き", bold: false, italic: false }],
+        },
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [{ text: clean, bold: false, italic: false }],
+        },
+      ],
+      sheets: [],
+      pages: [
+        {
+          widthPx: 400,
+          heightPx: 300,
+          marginTopPx: 24,
+          marginRightPx: 24,
+          marginBottomPx: 24,
+          marginLeftPx: 24,
+          blockIndices: [0],
+        },
+        {
+          widthPx: 480,
+          heightPx: 320,
+          marginTopPx: 20,
+          marginRightPx: 20,
+          marginBottomPx: 20,
+          marginLeftPx: 20,
+          blockIndices: [1],
+        },
+      ],
+    };
+    render(
+      <OfficeLayout doc={doc} query="解除" anchorId="hit-2" anchorText={indexed} />,
+    );
+    const pages = document.querySelectorAll(".office-sheet-stack .office-page");
+    expect(pages).toHaveLength(2);
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.getAttribute("data-preview-unit")).toBe("hit-2");
+    expect(anchors[0]?.textContent).toBe(clean);
+    expect(anchors[0]?.querySelector("mark")?.textContent).toBe("解除");
+    expect(pages[1]?.contains(anchors[0] ?? null)).toBe(true);
+    expect(pages[0]?.querySelector("[data-preview-unit]")).toBeNull();
+    expect(screen.queryByText("改ページ")).toBeNull();
+  });
 });

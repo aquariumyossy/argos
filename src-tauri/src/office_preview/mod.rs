@@ -4,8 +4,10 @@
 //! Rendering stays on the machine: zip and calamine, no network.
 
 mod docx;
+mod docx_page;
 mod xlsx;
 mod xlsx_format;
+mod xlsx_style;
 mod xmlutil;
 
 use std::path::Path;
@@ -26,6 +28,9 @@ pub struct OfficePreview {
     pub limit_notice: Option<String>,
     pub blocks: Vec<DocBlock>,
     pub sheets: Vec<SheetPreview>,
+    /// Word sheets stacked in reading order. Empty for Excel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<DocPage>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -35,6 +40,9 @@ pub enum DocBlock {
         heading: u8,
         align: Align,
         runs: Vec<TextRun>,
+        /// This paragraph starts on a new sheet when the current one already has text.
+        #[serde(default, skip_serializing_if = "is_false")]
+        page_break_before: bool,
     },
     Table {
         rows: Vec<TableRow>,
@@ -75,14 +83,81 @@ pub struct TableCell {
     pub rowspan: u32,
 }
 
+/// One Word sheet. `block_indices` point at `OfficePreview.blocks` so the
+/// story is not stored twice.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DocPage {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub margin_top_px: u32,
+    pub margin_right_px: u32,
+    pub margin_bottom_px: u32,
+    pub margin_left_px: u32,
+    pub block_indices: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SheetPreview {
     pub name: String,
     pub col_widths_px: Vec<u32>,
+    /// Row height in CSS pixels, one entry per displayed row. Empty when the sheet is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_heights_px: Vec<u32>,
+    /// Shared cell looks. Cells point here with `style` so a large sheet does not repeat them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<CellStyle>,
     pub rows: Vec<Vec<SheetCell>>,
     /// The sheet XML was read, but calamine could not read its values.
     pub read_error: bool,
+}
+
+/// Shared look for many cells. Omitted fields mean the plain grid.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CellStyle {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_size_pt: Option<f32>,
+    /// `#RRGGBB`. Omitted for automatic or black. Number-format red stays on the cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_color: Option<String>,
+    /// Solid fill, `#RRGGBB`. Pattern fills are not reproduced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border: Option<CellBorder>,
+}
+
+/// One side of a cell border. Unknown styles are left out so the grid line stays.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BorderEdge {
+    /// `thin`, `medium`, `thick`, `dotted`, `dashed`, or `double`.
+    pub style: String,
+    /// CSS pixel weight of that Excel style.
+    pub weight: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CellBorder {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left: Option<BorderEdge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub right: Option<BorderEdge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top: Option<BorderEdge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<BorderEdge>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -104,6 +179,9 @@ pub struct SheetCell {
     /// Text paints over the empty cells to the right. Those cells keep their borders.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spill: bool,
+    /// Index into the sheet's `styles` table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<u32>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -137,6 +215,7 @@ fn finish(
         limit_notice,
         blocks,
         sheets,
+        pages: Vec::new(),
     }
 }
 
