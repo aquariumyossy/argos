@@ -165,6 +165,7 @@ export default function PreviewView({
   );
   const [pdfMode, setPdfMode] = useState<"auto" | "text" | "image">("auto");
   const [pdfError, setPdfError] = useState("");
+  const [pdfScrollNonce, setPdfScrollNonce] = useState(0);
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const layoutSeq = useRef(0);
   const mdSeq = useRef(0);
@@ -196,6 +197,7 @@ export default function PreviewView({
       setCanSaveTranscript(false);
       return;
     }
+    setPdfScrollNonce((n) => n + 1);
     const seq = ++previewSeq.current;
     const seed = seedHitFromTarget(target);
     setPreview(seed);
@@ -587,6 +589,7 @@ export default function PreviewView({
       if (htmlPhase === "ready" && !textMode) setTextMode(true);
       preferLayout.current = false;
       setSheetPick(null);
+      setPdfScrollNonce((n) => n + 1);
       setMatchNavIndex((i) => {
         const next = (i + delta + ids.length) % ids.length;
         const id = ids[next];
@@ -1135,6 +1138,7 @@ export default function PreviewView({
               path={target.path}
               scrollRef={previewScrollRef}
               page={pdfScrollPage}
+              scrollNonce={pdfScrollNonce}
               onError={(message) => {
                 setPdfError(message);
                 setPdfMode("text");

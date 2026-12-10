@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PreviewView from "./PreviewView";
 
 let markdownGate: ((doc: { text: string; tooLarge: boolean }) => void) | null = null;
+const originalScrollIntoView = Element.prototype.scrollIntoView;
 
 function setUserAgent(value: string) {
   Object.defineProperty(navigator, "userAgent", {
@@ -42,6 +43,28 @@ vi.mock("@tauri-apps/api/core", () => ({
           matchIds: ["h1", "h2", "h3"],
         };
       }
+      if (path.endsWith("同ページ.pdf")) {
+        const hit = (id: string, page: number, body: string) => ({
+          id,
+          title: "文書",
+          snippet: body,
+          path,
+          score: 1,
+          source: "local",
+          previewText: body,
+          page,
+          unitLabel: `${page}ページ`,
+        });
+        return {
+          units: [
+            hit("s1", 2, "甲の本文。"),
+            hit("s2", 2, "乙の本文。"),
+            hit("s3", 4, "丙の本文。"),
+          ],
+          excerpt: false,
+          matchIds: ["s1", "s2", "s3"],
+        };
+      }
       const text = path.endsWith("空.pdf") ? "" : "損害賠償の定め。";
       return {
         units: [
@@ -72,7 +95,11 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
     if (cmd === "pdf_preview_close") return null;
     if (cmd === "pdf_preview_info") {
-      const count = path.endsWith("複数.pdf") ? 6 : 1;
+      const count = path.endsWith("複数.pdf")
+        ? 6
+        : path.endsWith("同ページ.pdf")
+          ? 4
+          : 1;
       return {
         pageCount: count,
         pages: Array.from({ length: count }, () => ({ width: 200, height: 280 })),
@@ -100,6 +127,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  Element.prototype.scrollIntoView = originalScrollIntoView;
   cleanup();
 });
 
@@ -303,6 +331,40 @@ describe("markdown and pdf preview", () => {
     expect(await screen.findByText("マッチ 1 / 3 · p.2")).toBeTruthy();
     await waitFor(() => {
       expect(lastPage()).toBe("1");
+    });
+  });
+
+  it("scrolls again when the next match stays on the same page", async () => {
+    setUserAgent("Windows");
+    const scrolled: Element[] = [];
+    Element.prototype.scrollIntoView = function () {
+      scrolled.push(this);
+    };
+    const pageCalls = (pdfPage: string) =>
+      scrolled.filter((el) => (el as HTMLElement).dataset.pdfPage === pdfPage).length;
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/同ページ.pdf",
+          title: "同ページ",
+          paragraphId: "s1",
+          query: "本文",
+        }}
+      />,
+    );
+    expect(await screen.findByText("マッチ 1 / 3 · p.2")).toBeTruthy();
+    expect(await screen.findByText("2 / 4")).toBeTruthy();
+    await waitFor(() => {
+      expect(pageCalls("1")).toBeGreaterThan(0);
+    });
+    const before = pageCalls("1");
+    const scroller = document.querySelector(".preview-scroll");
+    if (scroller) scroller.scrollTop = 800;
+    fireEvent.click(screen.getByRole("button", { name: "次のマッチ" }));
+    expect(await screen.findByText("マッチ 2 / 3 · p.2")).toBeTruthy();
+    await waitFor(() => {
+      expect(pageCalls("1")).toBeGreaterThan(before);
     });
   });
 });

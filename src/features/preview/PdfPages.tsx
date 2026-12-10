@@ -25,12 +25,15 @@ export function PdfPages({
   scrollRef,
   onError,
   page = null,
+  scrollNonce = 0,
 }: {
   path: string;
   scrollRef: RefObject<HTMLDivElement | null>;
   onError: (message: string) => void;
   /** 1-based PDF page to bring into view. Null stays at the top. */
   page?: number | null;
+  /** Bumped on each open and match step so the same page scrolls again. */
+  scrollNonce?: number;
 }) {
   const [pages, setPages] = useState<PageSize[] | null>(null);
   const [urls, setUrls] = useState<(string | null)[]>([]);
@@ -82,8 +85,8 @@ export function PdfPages({
     const el = frameRef.current?.querySelector<HTMLElement>(
       `[data-pdf-page="${index}"]`,
     );
-    el?.scrollIntoView({ block: "start", inline: "nearest" });
-  }, [pages, page]);
+    el?.scrollIntoView?.({ block: "start", inline: "nearest" });
+  }, [pages, page, scrollNonce]);
 
   useEffect(() => {
     const root = scrollRef.current;
