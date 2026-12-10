@@ -22,6 +22,26 @@ const word: OfficePreview = {
   sheets: [],
 };
 
+const shortBook: OfficePreview = {
+  kind: "xlsx",
+  partial: false,
+  notice: null,
+  blocks: [],
+  sheets: [
+    {
+      name: "一覧",
+      colWidthsPx: [80, 80, 80],
+      rows: [
+        [
+          { text: "手数料", colspan: 1, rowspan: 1, covered: false },
+          { text: "令和5年", colspan: 1, rowspan: 1, covered: false },
+          { text: "摘要", colspan: 1, rowspan: 1, covered: false },
+        ],
+      ],
+    },
+  ],
+};
+
 const book: OfficePreview = {
   kind: "xlsx",
   partial: false,
@@ -73,6 +93,17 @@ vi.mock("@tauri-apps/api/core", () => ({
           matchIds: ["late"],
         };
       }
+      if (path.endsWith("短い.xlsx")) {
+        return {
+          units: [
+            unit("c1", path, "一覧\n手数料"),
+            unit("c2", path, "一覧\n令和5年"),
+            unit("c3", path, "一覧\n摘要"),
+          ],
+          excerpt: false,
+          matchIds: ["c1", "c2", "c3"],
+        };
+      }
       if (path.endsWith(".xlsx")) {
         return {
           units: [
@@ -98,6 +129,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
     if (cmd === "office_layout_preview") {
       if (path.endsWith("遅い.docx") && gate.office) return gate.office;
+      if (path.endsWith("短い.xlsx")) return shortBook;
       return path.endsWith(".xlsx") ? book : word;
     }
     if (cmd === "register_indexed_html_preview") return { token: "tok en" };
@@ -208,7 +240,7 @@ describe("rendered preview for indexed files", () => {
           origin: "search",
           path: "C:/docs/表.xlsx",
           title: "表",
-          query: "備考",
+          query: "項目 備考",
         }}
       />,
     );
@@ -228,6 +260,41 @@ describe("rendered preview for indexed files", () => {
     expect(screen.queryByRole("tab", { name: "別紙" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "レイアウトで表示" }));
     expect(await screen.findByRole("tab", { name: "別紙" })).toBeTruthy();
+  });
+
+  it("moves next and previous between short Excel cells", async () => {
+    const scrolled: Element[] = [];
+    Element.prototype.scrollIntoView = function () {
+      scrolled.push(this);
+    };
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/短い.xlsx",
+          title: "表",
+          query: "手数料 令和5年 摘要",
+        }}
+      />,
+    );
+    expect(await screen.findByRole("button", { name: "次のマッチ" })).toBeTruthy();
+    const last = () => scrolled[scrolled.length - 1];
+    await waitFor(() => {
+      expect(last()?.textContent).toBe("手数料");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "次のマッチ" }));
+    await waitFor(() => {
+      expect(last()?.textContent).toBe("令和5年");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "次のマッチ" }));
+    await waitFor(() => {
+      expect(last()?.textContent).toBe("摘要");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "前のマッチ" }));
+    await waitFor(() => {
+      expect(last()?.textContent).toBe("令和5年");
+    });
+    expect(screen.queryByText("プレーンな抜粋")).toBeNull();
   });
 
   it("scrolls to the hit after the office layout arrives", async () => {

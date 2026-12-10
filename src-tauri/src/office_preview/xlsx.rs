@@ -451,6 +451,8 @@ enum FmtKind {
         percent: u8,
     },
     Date,
+    /// Clock only (`h:mm`), with no year or day in the format.
+    Time,
     /// Currency, scientific, fractions, and other codes we do not reproduce.
     Unsupported,
 }
@@ -461,7 +463,7 @@ fn render_value(data: &Data, kind: FmtKind, is_1904: bool) -> (String, bool) {
         Data::Bool(true) => ("TRUE".into(), true),
         Data::Bool(false) => ("FALSE".into(), true),
         Data::String(text) => (clip(text), true),
-        Data::DateTime(dt) => (format_datetime(dt), true),
+        Data::DateTime(dt) => (format_datetime(dt, matches!(kind, FmtKind::Time)), true),
         Data::DateTimeIso(text) => format_iso(text),
         Data::DurationIso(text) => (clip(text), false),
         Data::Float(_) | Data::Int(_) => {
@@ -478,7 +480,17 @@ fn render_value(data: &Data, kind: FmtKind, is_1904: bool) -> (String, bool) {
                     percent,
                 } => (format_number_spec(n, decimals, thousands, percent), true),
                 FmtKind::Date => (
-                    format_datetime(&ExcelDateTime::new(n, ExcelDateTimeType::DateTime, is_1904)),
+                    format_datetime(
+                        &ExcelDateTime::new(n, ExcelDateTimeType::DateTime, is_1904),
+                        false,
+                    ),
+                    true,
+                ),
+                FmtKind::Time => (
+                    format_datetime(
+                        &ExcelDateTime::new(n, ExcelDateTimeType::DateTime, is_1904),
+                        true,
+                    ),
                     true,
                 ),
                 FmtKind::Unsupported => (format_number(n), false),
@@ -495,7 +507,7 @@ fn clip(text: &str) -> String {
     }
 }
 
-fn format_datetime(dt: &ExcelDateTime) -> String {
+fn format_datetime(dt: &ExcelDateTime, time_format: bool) -> String {
     if dt.is_duration() {
         let total = (dt.as_f64() * 86_400.0).round() as i64;
         let (sign, total) = if total < 0 {
@@ -509,9 +521,9 @@ fn format_datetime(dt: &ExcelDateTime) -> String {
         return format!("{sign}{h}:{m:02}:{s:02}");
     }
     let (y, m, d, h, min, s, milli) = dt.to_ymd_hms_milli();
-    // A fraction of a day is a time-only cell (h:mm), not 1899/12/31 plus a clock.
+    // A fraction of a day is a clock only when the number format has no date.
     let serial = dt.as_f64();
-    if serial >= 0.0 && serial < 1.0 {
+    if time_format && serial >= 0.0 && serial < 1.0 {
         return format_clock(h as u32, min as u32, s as u32, milli);
     }
     format_ymd(
@@ -690,7 +702,8 @@ fn builtin_format(id: u32) -> FmtKind {
         9 => number_fmt(Some(0), false, 1),
         10 => number_fmt(Some(2), false, 1),
         11 | 12 | 13 | 48 => FmtKind::Unsupported,
-        14..=22 | 45 | 46 | 47 => FmtKind::Date,
+        14..=17 | 22 | 46 => FmtKind::Date,
+        18..=21 | 45 | 47 => FmtKind::Time,
         _ => FmtKind::General,
     }
 }
@@ -713,6 +726,9 @@ fn classify_code(code: &str) -> FmtKind {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("general") || trimmed == "@" {
         return FmtKind::General;
     }
+    if looks_like_time(trimmed) {
+        return FmtKind::Time;
+    }
     if looks_like_date(trimmed) {
         return FmtKind::Date;
     }
@@ -734,6 +750,15 @@ fn has_currency(section: &str) -> bool {
 
 fn looks_unsupported(code: &str) -> bool {
     code.chars().any(|c| matches!(c, 'e' | 'E' | '?'))
+}
+
+fn looks_like_time(code: &str) -> bool {
+    let has_date = code.chars().any(|c| matches!(c, 'y' | 'Y' | 'd' | 'D'));
+    if has_date {
+        return false;
+    }
+    code.chars()
+        .any(|c| matches!(c, 'h' | 'H' | 'm' | 'M' | 's' | 'S'))
 }
 
 fn looks_like_date(code: &str) -> bool {
@@ -1012,7 +1037,11 @@ mod tests {
         assert_eq!(format_number(1100.0000000000002), "1100");
         assert_eq!(format_number(0.30000000000000004), "0.3");
         let clock = ExcelDateTime::new(0.5625, ExcelDateTimeType::DateTime, false);
-        assert_eq!(format_datetime(&clock), "13:30");
+        assert_eq!(format_datetime(&clock, true), "13:30");
+        let epoch = ExcelDateTime::new(0.0, ExcelDateTimeType::DateTime, false);
+        let epoch_text = format_datetime(&epoch, false);
+        assert_ne!(epoch_text, "0:00");
+        assert!(epoch_text.contains('/'), "{epoch_text}");
         let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <cellXfs count="6">
@@ -1035,6 +1064,7 @@ mod tests {
       <c r="E1" s="0"><v>1100.0000000000002</v></c>
       <c r="F1" s="4"><v>1234</v></c>
       <c r="G1" s="5"><v>0.5625</v></c>
+      <c r="H1" s="1"><v>0</v></c>
     </row>
   </sheetData>
 </worksheet>"#;
@@ -1048,6 +1078,8 @@ mod tests {
         assert_eq!(row[4].text, "1100");
         assert_eq!(row[5].text, "1234");
         assert_eq!(row[6].text, "13:30");
+        assert_ne!(row[7].text, "0:00");
+        assert!(row[7].text.contains('/'), "{}", row[7].text);
         assert!(doc.partial, "scientific format is not reproduced");
         assert_eq!(doc.notice.as_deref(), Some(super::super::PARTIAL_NOTICE));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

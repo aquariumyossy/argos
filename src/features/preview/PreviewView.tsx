@@ -154,6 +154,7 @@ export default function PreviewView({
   const [sheetPick, setSheetPick] = useState<number | null>(null);
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const layoutSeq = useRef(0);
+  const preferLayout = useRef(false);
   const previewSeq = useRef(0);
   const keepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -360,6 +361,7 @@ export default function PreviewView({
     const seq = ++layoutSeq.current;
     setTextMode(false);
     setSheetPick(null);
+    preferLayout.current = false;
     if (!path || remote) {
       setOffice(null);
       setOfficePhase("off");
@@ -503,6 +505,7 @@ export default function PreviewView({
       if (ids.length === 0) return;
       // The HTML frame is another origin, so the hit is shown in the text view.
       if (htmlPhase === "ready" && !textMode) setTextMode(true);
+      preferLayout.current = false;
       setSheetPick(null);
       setMatchNavIndex((i) => {
         const next = (i + delta + ids.length) % ids.length;
@@ -518,6 +521,23 @@ export default function PreviewView({
     },
     [previewFile, scrollToMatch, htmlPhase, textMode],
   );
+
+  useEffect(() => {
+    if (preferLayout.current || textMode || officePhase !== "ready" || !previewUnitId) {
+      return;
+    }
+    const root = previewScrollRef.current;
+    if (!root) return;
+    const id =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(previewUnitId)
+        : previewUnitId;
+    const has =
+      root.querySelector(`[data-preview-unit="${id}"]`) || root.querySelector("mark");
+    if (!has && (previewFile?.matchIds.length ?? 0) > 0) {
+      setTextMode(true);
+    }
+  }, [previewUnitId, textMode, officePhase, office, previewFile, sheetIndex]);
 
   const showKeepNotice = useCallback((text: string) => {
     setKeepNotice(text);
@@ -923,7 +943,11 @@ export default function PreviewView({
               type="button"
               className="preview-open-app"
               onClick={() => {
-                setTextMode((current) => !current)
+                setTextMode((current) => {
+                  const next = !current;
+                  preferLayout.current = !next;
+                  return next;
+                })
               }}
             >
               {textMode ? "レイアウトで表示" : "テキストで表示"}

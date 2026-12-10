@@ -58,13 +58,21 @@ export function OfficeLayout({
   );
 }
 
-const MIN_ANCHOR_CHARS = 8;
-
 function textHasMark(text: string, query: string, highlightTerms?: string[]): boolean {
   const lower = text.toLowerCase();
   return collectHighlightTerms(query, highlightTerms).some(
     (term) => term.length > 0 && lower.includes(term.toLowerCase()),
   );
+}
+
+function textMatchesUnit(needle: string, unitText: string): boolean {
+  // A short cell is only this hit when it is its own line or column, not a piece of a longer one.
+  if (Array.from(needle).length < 8) {
+    return unitText
+      .split(/[\n\t]/)
+      .some((part) => part.trim() === needle);
+  }
+  return unitText.includes(needle);
 }
 
 function claimAnchor(
@@ -75,10 +83,8 @@ function claimAnchor(
 ): string | undefined {
   if (anchor.taken || !anchor.id || !anchor.text) return undefined;
   const needle = text.trim();
-  // Short labels such as 「記」 sit inside the hit's text and would steal the scroll target.
-  if (Array.from(needle).length < MIN_ANCHOR_CHARS) return undefined;
-  if (!anchor.text.includes(needle)) return undefined;
-  if (!textHasMark(needle, query, highlightTerms)) return undefined;
+  if (!needle || !textHasMark(needle, query, highlightTerms)) return undefined;
+  if (!textMatchesUnit(needle, anchor.text)) return undefined;
   anchor.taken = true;
   return anchor.id;
 }
