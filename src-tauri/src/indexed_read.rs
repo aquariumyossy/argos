@@ -90,11 +90,13 @@ fn sanitize_request(raw: &str) -> Result<String, String> {
     Ok(simplified)
 }
 
-pub(crate) fn filesystem_path_for_indexed(
-    stored: &str,
-    folder: &FolderRow,
-) -> Result<PathBuf, String> {
-    open_under_folder(stored, folder)
+/// Join an indexed path onto its folder without canonicalizing.
+///
+/// The page-number migration probes the folder once. Canonicalizing an
+/// unreachable UNC path here would block outside the extract timeout.
+pub(crate) fn joined_indexed_path(stored: &str, folder: &FolderRow) -> Result<PathBuf, String> {
+    let parts = relative_parts(stored, folder)?;
+    Ok(join_parts(Path::new(&folder.path), &parts))
 }
 
 fn open_under_folder(stored: &str, folder: &FolderRow) -> Result<PathBuf, String> {

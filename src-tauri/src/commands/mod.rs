@@ -730,6 +730,16 @@ pub async fn pdf_preview_page(
     })
 }
 
+/// Drop a preview's cached PDF. Called when the preview pane closes.
+#[tauri::command]
+pub async fn pdf_preview_close(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::llm::pdf_win::pdf_preview_close(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Let the sandboxed HTML preview read one indexed .html / .htm file.
 ///
 /// Canonicalizing a path on a slow or disconnected drive must not run on the UI thread.

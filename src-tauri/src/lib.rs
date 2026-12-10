@@ -51,16 +51,17 @@ static CHAT_SHORTCUT_FOCUS: AtomicBool = AtomicBool::new(false);
 const CHAT_SHORTCUT: &str = "Ctrl+Alt+C";
 
 fn spawn_pdf_page_migration(indexer: Arc<crate::indexer::Indexer>) {
-    tauri::async_runtime::spawn(async move {
-        let joined =
-            tauri::async_runtime::spawn_blocking(move || indexer.migrate_pdf_page_numbers()).await;
-        if let Ok(Err(err)) = &joined {
-            eprintln!("argos: pdf page migration failed: {err}");
-        }
-        if let Err(err) = joined {
-            eprintln!("argos: pdf page migration join failed: {err}");
-        }
-    });
+    if let Err(err) = std::thread::Builder::new()
+        .name("pdf-page-migration".into())
+        .spawn(move || {
+            let _priority = crate::indexer::MigrationPriority::lower();
+            if let Err(err) = indexer.migrate_pdf_page_numbers() {
+                eprintln!("argos: pdf page migration failed: {err}");
+            }
+        })
+    {
+        eprintln!("argos: pdf page migration thread failed: {err}");
+    }
 }
 
 fn spawn_folder_sync(indexer: Arc<crate::indexer::Indexer>, app_handle: AppHandle) {
@@ -318,7 +319,14 @@ pub fn run() {
                 let indexer = indexer.clone();
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    match tauri::async_runtime::spawn_blocking(move || indexer.reindex_all(|_| {})).await
+                    match tauri::async_runtime::spawn_blocking(move || {
+                        let stats = indexer.reindex_all(|_| {})?;
+                        if let Err(err) = indexer.mark_pdf_page_numbers_current() {
+                            eprintln!("argos: pdf page marker failed: {err}");
+                        }
+                        Ok::<_, String>(stats)
+                    })
+                    .await
                     {
                         Ok(Ok(stats)) => {
                             eprintln!(
@@ -447,6 +455,7 @@ pub fn run() {
             commands::read_indexed_markdown,
             commands::pdf_preview_info,
             commands::pdf_preview_page,
+            commands::pdf_preview_close,
             commands::register_indexed_html_preview,
             commands::list_search_scopes,
             commands::push_recent_search_scope,

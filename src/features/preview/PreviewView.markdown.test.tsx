@@ -2,6 +2,15 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import PreviewView from "./PreviewView";
 
+let markdownGate: ((doc: { text: string; tooLarge: boolean }) => void) | null = null;
+
+function setUserAgent(value: string) {
+  Object.defineProperty(navigator, "userAgent", {
+    value,
+    configurable: true,
+  });
+}
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args?: { path?: string }) => {
     const path = args?.path ?? "";
@@ -28,8 +37,14 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
     if (cmd === "read_indexed_markdown") {
       if (path.endsWith("大きい.md")) return { text: "", tooLarge: true };
+      if (path.endsWith("遅い.md")) {
+        return new Promise<{ text: string; tooLarge: boolean }>((resolve) => {
+          markdownGate = resolve;
+        });
+      }
       return { text: "# 見出し\n\n損害賠償の定め。", tooLarge: false };
     }
+    if (cmd === "pdf_preview_close") return null;
     if (cmd === "pdf_preview_info") {
       return { pageCount: 1, pages: [{ width: 200, height: 280 }] };
     }
@@ -104,7 +119,35 @@ describe("markdown and pdf preview", () => {
     expect(document.querySelector("[data-markdown-page]")).toBeNull();
   });
 
+  it("applies highlights after the markdown text arrives", async () => {
+    const highlights = { set: vi.fn(), delete: vi.fn() };
+    const css = CSS as unknown as { highlights?: typeof highlights };
+    const previous = css.highlights;
+    css.highlights = highlights;
+    const previousHighlight = globalThis.Highlight;
+    globalThis.Highlight = function Highlight(this: unknown) {
+      return this;
+    } as unknown as typeof Highlight;
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/遅い.md",
+          title: "遅い",
+          query: "損害",
+        }}
+      />,
+    );
+    expect(document.querySelector("[data-markdown-page]")).toBeNull();
+    markdownGate?.({ text: "# 見出し\n\n損害賠償の定め。", tooLarge: false });
+    expect(await screen.findByText("見出し")).toBeTruthy();
+    expect(highlights.set).toHaveBeenCalled();
+    css.highlights = previous;
+    globalThis.Highlight = previousHighlight;
+  });
+
   it("offers page images for a text PDF and stacks them for a scan", async () => {
+    setUserAgent("Windows");
     const { unmount } = render(
       <PreviewView
         target={{
@@ -139,5 +182,22 @@ describe("markdown and pdf preview", () => {
     expect(await screen.findByRole("button", { name: "文字で表示" })).toBeTruthy();
     expect(await screen.findByText("1 / 1")).toBeTruthy();
     expect(screen.queryByText("本文を表示できませんでした")).toBeNull();
+  });
+
+  it("does not offer page images outside Windows", async () => {
+    setUserAgent("Linux");
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/空.pdf",
+          title: "空",
+          query: "",
+        }}
+      />,
+    );
+    expect(await screen.findByText("本文を表示できませんでした")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "ページ画像で表示" })).toBeNull();
+    expect(screen.queryByText("PDFのページ画像は Windows のみです。")).toBeNull();
   });
 });

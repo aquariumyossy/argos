@@ -321,9 +321,12 @@ export function clearPreviewHighlights(): void {
   CSS.highlights?.delete(PREVIEW_HIGHLIGHT_NAME);
 }
 
+const MAX_PREVIEW_HIGHLIGHTS = 200;
+
 function collectPreviewHighlightRanges(
   container: HTMLElement,
   terms: string[],
+  limit: number,
 ): Range[] {
   const ranges: Range[] = [];
   const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
@@ -349,6 +352,7 @@ function collectPreviewHighlightRanges(
         range.setStart(textNode, match.index);
         range.setEnd(textNode, match.index + match[0].length);
         ranges.push(range);
+        if (ranges.length >= limit) return ranges;
       }
     }
   }
@@ -363,9 +367,17 @@ export function applyPreviewHighlights(
   clearPreviewHighlights();
   if (terms.length === 0 || !CSS.highlights || containers.length === 0) return;
 
-  const ranges = containers.flatMap((el) =>
-    collectPreviewHighlightRanges(el, terms),
-  );
+  const ranges: Range[] = [];
+  for (const el of containers) {
+    if (ranges.length >= MAX_PREVIEW_HIGHLIGHTS) break;
+    ranges.push(
+      ...collectPreviewHighlightRanges(
+        el,
+        terms,
+        MAX_PREVIEW_HIGHLIGHTS - ranges.length,
+      ),
+    );
+  }
   if (ranges.length > 0) {
     CSS.highlights.set(PREVIEW_HIGHLIGHT_NAME, new Highlight(...ranges));
   }

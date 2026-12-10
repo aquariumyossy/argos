@@ -53,6 +53,26 @@ pub fn dest_size(width: f32, height: f32, scale: f32) -> (u32, u32) {
     )
 }
 
+/// Preview bitmap size. Width is clamped, then the long edge stays within
+/// [`PDF_MAX_EDGE_PX`] so a tall page cannot allocate a huge bitmap.
+pub fn preview_dest(page_w: f32, page_h: f32, target_w: u32) -> (u32, u32) {
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return (1, 1);
+    }
+    let dest_w = (target_w as f32).clamp(64.0, PDF_MAX_EDGE_PX);
+    let dest_h = (dest_w * (page_h / page_w)).round().max(1.0);
+    let long = dest_w.max(dest_h);
+    let fit = if long > PDF_MAX_EDGE_PX {
+        PDF_MAX_EDGE_PX / long
+    } else {
+        1.0
+    };
+    (
+        (dest_w * fit).round().max(1.0) as u32,
+        (dest_h * fit).round().max(1.0) as u32,
+    )
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfPageSize {
@@ -86,6 +106,11 @@ pub fn pdf_preview_page(_path: &Path, _index: u32, _target_width: u32) -> Result
     Err(pdf_preview_unsupported())
 }
 
+#[cfg(not(windows))]
+pub fn pdf_preview_close(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn rasterize_pdf(path: &Path) -> Result<RasterizePdf, String> {
     win::rasterize_pdf(path)
@@ -99,6 +124,11 @@ pub fn pdf_preview_info(path: &Path) -> Result<PdfPreviewInfo, String> {
 #[cfg(windows)]
 pub fn pdf_preview_page(path: &Path, index: u32, target_width: u32) -> Result<Vec<u8>, String> {
     win::pdf_preview_page(path, index, target_width)
+}
+
+#[cfg(windows)]
+pub fn pdf_preview_close(path: &Path) -> Result<(), String> {
+    win::pdf_preview_close(path)
 }
 
 #[cfg(windows)]
@@ -256,13 +286,18 @@ mod win {
         })
     }
 
+    const PREVIEW_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+    const PREVIEW_IO_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+    const PREVIEW_IDLE: std::time::Duration = std::time::Duration::from_secs(45);
+
     struct CachedPdf {
         path: std::path::PathBuf,
         modified: Option<std::time::SystemTime>,
         len: u64,
         stream: InMemoryRandomAccessStream,
         doc: PdfDocument,
-        pages: Vec<(f32, f32)>,
+        page_count: u32,
+        sizes: Vec<Option<(f32, f32)>>,
     }
 
     enum PreviewJob {
@@ -276,45 +311,177 @@ mod win {
             u32,
             std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
         ),
+        Close(std::path::PathBuf),
+    }
+
+    fn preview_slot() -> &'static std::sync::Mutex<Option<std::sync::mpsc::Sender<PreviewJob>>> {
+        static SLOT: std::sync::OnceLock<
+            std::sync::Mutex<Option<std::sync::mpsc::Sender<PreviewJob>>>,
+        > = std::sync::OnceLock::new();
+        SLOT.get_or_init(|| std::sync::Mutex::new(None))
     }
 
     fn preview_sender() -> std::sync::mpsc::Sender<PreviewJob> {
-        static SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<PreviewJob>> =
-            std::sync::OnceLock::new();
-        SENDER
-            .get_or_init(|| {
-                let (tx, rx) = std::sync::mpsc::channel::<PreviewJob>();
-                std::thread::Builder::new()
-                    .name("pdf-preview".into())
-                    .spawn(move || preview_loop(rx))
-                    .expect("pdf preview thread");
-                tx
+        let mut slot = preview_slot().lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(tx) = slot.clone() {
+            return tx;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<PreviewJob>();
+        std::thread::Builder::new()
+            .name("pdf-preview".into())
+            .spawn(move || {
+                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    preview_loop(rx)
+                }));
+                if crashed.is_err() {
+                    eprintln!("argos: pdf preview worker stopped");
+                }
+                if let Ok(mut slot) = preview_slot().lock() {
+                    *slot = None;
+                }
             })
-            .clone()
+            .expect("pdf preview thread");
+        *slot = Some(tx.clone());
+        tx
+    }
+
+    fn submit_preview(job: PreviewJob) -> Result<(), String> {
+        let tx = preview_sender();
+        if tx.send(job).is_err() {
+            if let Ok(mut slot) = preview_slot().lock() {
+                *slot = None;
+            }
+            return Err("PDF を画像化できませんでした。".into());
+        }
+        Ok(())
     }
 
     fn preview_loop(rx: std::sync::mpsc::Receiver<PreviewJob>) {
         ensure_mta();
         let mut cache: std::collections::VecDeque<CachedPdf> = std::collections::VecDeque::new();
-        while let Ok(job) = rx.recv() {
-            match job {
-                PreviewJob::Info(path, reply) => {
-                    let _ = reply.send(preview_info_cached(&mut cache, &path));
+        loop {
+            match rx.recv_timeout(PREVIEW_IDLE) {
+                Ok(job) => {
+                    let mut jobs = vec![job];
+                    while let Ok(next) = rx.try_recv() {
+                        jobs.push(next);
+                    }
+                    let jobs = compact_preview_jobs(jobs);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_preview_jobs(&mut cache, jobs)
+                    }))
+                    .is_err()
+                    {
+                        release_cache(&mut cache);
+                        eprintln!("argos: pdf preview worker recovered from a panic");
+                    }
                 }
-                PreviewJob::Page(path, index, width, reply) => {
-                    let _ = reply.send(preview_page_cached(&mut cache, &path, index, width));
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => release_cache(&mut cache),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    release_cache(&mut cache);
+                    break;
                 }
             }
         }
     }
 
+    fn compact_preview_jobs(jobs: Vec<PreviewJob>) -> Vec<PreviewJob> {
+        let mut latest_page: std::collections::HashMap<(std::path::PathBuf, u32), usize> =
+            std::collections::HashMap::new();
+        for (i, job) in jobs.iter().enumerate() {
+            if let PreviewJob::Page(path, index, _, _) = job {
+                latest_page.insert((path.clone(), *index), i);
+            }
+        }
+        let mut kept = Vec::with_capacity(jobs.len());
+        for (i, job) in jobs.into_iter().enumerate() {
+            if let PreviewJob::Page(path, index, _, reply) = &job {
+                if latest_page.get(&(path.clone(), *index)) != Some(&i) {
+                    let _ = reply.send(Err("プレビューを更新しました。".into()));
+                    continue;
+                }
+            }
+            kept.push(job);
+        }
+        kept
+    }
+
+    fn run_preview_jobs(
+        cache: &mut std::collections::VecDeque<CachedPdf>,
+        jobs: Vec<PreviewJob>,
+    ) {
+        let mut closed = std::collections::HashSet::new();
+        for job in &jobs {
+            if let PreviewJob::Close(path) = job {
+                closed.insert(path.clone());
+            }
+        }
+        for job in jobs {
+            match job {
+                PreviewJob::Close(path) => drop_cached(cache, &path),
+                PreviewJob::Info(path, reply) if closed.contains(&path) => {
+                    let _ = reply.send(Err("プレビューを閉じました。".into()));
+                }
+                PreviewJob::Info(path, reply) => {
+                    let _ = reply.send(preview_info_cached(cache, &path));
+                }
+                PreviewJob::Page(path, _, _, reply) if closed.contains(&path) => {
+                    let _ = reply.send(Err("プレビューを閉じました。".into()));
+                }
+                PreviewJob::Page(path, index, width, reply) => {
+                    let _ = reply.send(preview_page_cached(cache, &path, index, width));
+                }
+            }
+        }
+    }
+
+    fn release_cache(cache: &mut std::collections::VecDeque<CachedPdf>) {
+        while let Some(old) = cache.pop_front() {
+            close_doc(&old.doc);
+        }
+    }
+
+    fn drop_cached(cache: &mut std::collections::VecDeque<CachedPdf>, path: &std::path::Path) {
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut i = 0;
+        while i < cache.len() {
+            if cache[i].path == key {
+                if let Some(old) = cache.remove(i) {
+                    close_doc(&old.doc);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn poll_async(
+        status_code: impl Fn() -> Result<i32, String>,
+        cancel: impl Fn(),
+        timeout: std::time::Duration,
+        timeout_msg: &str,
+    ) -> Result<(), String> {
+        let start = std::time::Instant::now();
+        loop {
+            match status_code()? {
+                0 => {}
+                1 => return Ok(()),
+                2 => return Err("PDF の読み込みを取り消しました。".into()),
+                _ => return Err("PDF を開けませんでした。".into()),
+            }
+            if start.elapsed() >= timeout {
+                cancel();
+                return Err(timeout_msg.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     pub fn pdf_preview_info(path: &std::path::Path) -> Result<super::PdfPreviewInfo, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        preview_sender()
-            .send(PreviewJob::Info(path.to_path_buf(), tx))
-            .map_err(|_| "PDF を画像化できませんでした。".to_string())?;
-        rx.recv()
-            .map_err(|_| "PDF を画像化できませんでした。".to_string())?
+        submit_preview(PreviewJob::Info(path.to_path_buf(), tx))?;
+        rx.recv_timeout(PREVIEW_WAIT)
+            .map_err(|_| "PDF の読み込みがタイムアウトしました。".to_string())?
     }
 
     pub fn pdf_preview_page(
@@ -323,16 +490,18 @@ mod win {
         target_width: u32,
     ) -> Result<Vec<u8>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        preview_sender()
-            .send(PreviewJob::Page(
-                path.to_path_buf(),
-                index,
-                target_width,
-                tx,
-            ))
-            .map_err(|_| "ページ画像を作れませんでした。".to_string())?;
-        rx.recv()
-            .map_err(|_| "ページ画像を作れませんでした。".to_string())?
+        submit_preview(PreviewJob::Page(
+            path.to_path_buf(),
+            index,
+            target_width,
+            tx,
+        ))?;
+        rx.recv_timeout(PREVIEW_WAIT)
+            .map_err(|_| "PDF の読み込みがタイムアウトしました。".to_string())?
+    }
+
+    pub fn pdf_preview_close(path: &std::path::Path) -> Result<(), String> {
+        submit_preview(PreviewJob::Close(path.to_path_buf()))
     }
 
     fn preview_info_cached(
@@ -341,15 +510,8 @@ mod win {
     ) -> Result<super::PdfPreviewInfo, String> {
         let doc = cached_doc(cache, path)?;
         Ok(super::PdfPreviewInfo {
-            page_count: doc.pages.len() as u32,
-            pages: doc
-                .pages
-                .iter()
-                .map(|(width, height)| super::PdfPageSize {
-                    width: *width,
-                    height: *height,
-                })
-                .collect(),
+            page_count: doc.page_count,
+            pages: Vec::new(),
         })
     }
 
@@ -360,16 +522,13 @@ mod win {
         target_width: u32,
     ) -> Result<Vec<u8>, String> {
         let slot = cached_doc(cache, path)?;
-        let Some(&(width, height)) = slot.pages.get(index as usize) else {
-            return Err("ページがありません。".into());
-        };
+        let (width, height) = page_size(slot, index)?;
         if width <= 0.0 || height <= 0.0 {
             return Err("ページサイズが不正です。".into());
         }
-        let dest_w = target_width.clamp(64, 2000);
-        let dest_h = ((dest_w as f32) * (height / width)).round().max(1.0) as u32;
+        let (dest_w, dest_h) = super::preview_dest(width, height, target_width);
         let page = slot.doc.GetPage(index).map_err(win_err)?;
-        let jpeg = match render_page_jpeg(&page, dest_w, dest_h) {
+        let jpeg = match render_page_jpeg_bounded(&page, dest_w, dest_h) {
             Ok(jpeg) => jpeg,
             Err(err) => {
                 close_page(&page);
@@ -383,7 +542,7 @@ mod win {
     fn cached_doc<'a>(
         cache: &'a mut std::collections::VecDeque<CachedPdf>,
         path: &std::path::Path,
-    ) -> Result<&'a CachedPdf, String> {
+    ) -> Result<&'a mut CachedPdf, String> {
         let (key, modified, len) = cache_identity(path)?;
         if let Some(pos) = cache
             .iter()
@@ -394,7 +553,7 @@ mod win {
                     cache.push_front(slot);
                 }
             }
-            return Ok(&cache[0]);
+            return Ok(&mut cache[0]);
         }
         let opened = open_cached(path, key, modified, len)?;
         cache.push_front(opened);
@@ -403,7 +562,7 @@ mod win {
                 close_doc(&old.doc);
             }
         }
-        Ok(&cache[0])
+        Ok(&mut cache[0])
     }
 
     fn cache_identity(
@@ -434,13 +593,18 @@ mod win {
     ) -> Result<CachedPdf, String> {
         let bytes = fs::read(path).map_err(|e| format!("PDF を読めません（{e}）。"))?;
         let stream = bytes_to_stream(&bytes)?;
-        let doc = PdfDocument::LoadFromStreamAsync(&stream)
-            .map_err(win_err)?
-            .join()
-            .map_err(|_| {
-                "PDF を開けませんでした。パスワード付きや非対応の形式の可能性があります。"
-                    .to_string()
-            })?;
+        let open = PdfDocument::LoadFromStreamAsync(&stream).map_err(win_err)?;
+        poll_async(
+            || open.Status().map(|status| status.0).map_err(win_err),
+            || {
+                let _ = open.Cancel();
+            },
+            PREVIEW_IO_WAIT,
+            "PDF の読み込みがタイムアウトしました。",
+        )?;
+        let doc = open.GetResults().map_err(|_| {
+            "PDF を開けませんでした。パスワード付きや非対応の形式の可能性があります。".to_string()
+        })?;
         if doc.IsPasswordProtected().unwrap_or(false) {
             close_doc(&doc);
             return Err("パスワード付き PDF は未対応です。".into());
@@ -450,28 +614,62 @@ mod win {
             close_doc(&doc);
             return Err("ページがありません。".into());
         }
-        let mut pages = Vec::with_capacity(total as usize);
-        for i in 0..total {
-            let page = doc.GetPage(i).map_err(win_err)?;
-            let size = match page.Size() {
-                Ok(size) => size,
-                Err(err) => {
-                    close_page(&page);
-                    close_doc(&doc);
-                    return Err(win_err(err));
-                }
-            };
-            close_page(&page);
-            pages.push((size.Width, size.Height));
-        }
         Ok(CachedPdf {
             path: key,
             modified,
             len,
             stream,
             doc,
-            pages,
+            page_count: total,
+            sizes: Vec::new(),
         })
+    }
+
+    fn page_size(slot: &mut CachedPdf, index: u32) -> Result<(f32, f32), String> {
+        let i = index as usize;
+        if i >= slot.page_count as usize {
+            return Err("ページがありません。".into());
+        }
+        if slot.sizes.len() < slot.page_count as usize {
+            slot.sizes.resize(slot.page_count as usize, None);
+        }
+        if let Some(size) = slot.sizes[i] {
+            return Ok(size);
+        }
+        let page = slot.doc.GetPage(index).map_err(win_err)?;
+        let size = match page.Size() {
+            Ok(size) => size,
+            Err(err) => {
+                close_page(&page);
+                return Err(win_err(err));
+            }
+        };
+        close_page(&page);
+        let pair = (size.Width, size.Height);
+        slot.sizes[i] = Some(pair);
+        Ok(pair)
+    }
+
+    fn render_page_jpeg_bounded(page: &PdfPage, dest_w: u32, dest_h: u32) -> Result<Vec<u8>, String> {
+        let out = InMemoryRandomAccessStream::new().map_err(win_err)?;
+        let opts = PdfPageRenderOptions::new().map_err(win_err)?;
+        opts.SetDestinationWidth(dest_w).map_err(win_err)?;
+        opts.SetDestinationHeight(dest_h).map_err(win_err)?;
+        let jpeg_id = BitmapEncoder::JpegEncoderId().map_err(win_err)?;
+        opts.SetBitmapEncoderId(jpeg_id).map_err(win_err)?;
+        let render = page
+            .RenderWithOptionsToStreamAsync(&out, &opts)
+            .map_err(win_err)?;
+        poll_async(
+            || render.Status().map(|status| status.0).map_err(win_err),
+            || {
+                let _ = render.Cancel();
+            },
+            PREVIEW_IO_WAIT,
+            "PDF の読み込みがタイムアウトしました。",
+        )?;
+        render.GetResults().map_err(win_err)?;
+        stream_to_bytes(&out)
     }
 
     fn close_doc(doc: &PdfDocument) {
@@ -503,6 +701,15 @@ mod tests {
         assert!(w > 0 && h > 0);
         let (w2, h2) = dest_size(200.0, 100.0, 1.0);
         assert_eq!(w2 / h2, 2);
+    }
+
+    #[test]
+    fn preview_dest_caps_the_long_edge() {
+        let (w, h) = preview_dest(100.0, 4_000.0, 4_000);
+        assert!(w.max(h) <= 1600, "{w}x{h}");
+        assert!(w >= 1 && h >= 1);
+        let (w2, h2) = preview_dest(400.0, 200.0, 200);
+        assert_eq!((w2, h2), (200, 100));
     }
 
     #[cfg(windows)]

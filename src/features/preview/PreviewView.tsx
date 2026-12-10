@@ -465,8 +465,13 @@ export default function PreviewView({
           setMdKind("chunks");
           return;
         }
-        const kind = markdownPreviewKind(false, { tooLarge: doc.tooLarge });
-        setMdText(kind === "page" ? doc.text : null);
+        const text =
+          doc.text.charCodeAt(0) === 0xfeff ? doc.text.slice(1) : doc.text;
+        const kind =
+          text.length > 1_000_000
+            ? "chunks"
+            : markdownPreviewKind(false, { tooLarge: doc.tooLarge });
+        setMdText(kind === "page" ? text : null);
         setMdKind(kind);
       })
       .catch(() => {
@@ -495,6 +500,11 @@ export default function PreviewView({
     return collectPreviewHighlightTerms(query, extra);
   }, [preview, previewFile, query, target?.highlightTerms]);
 
+  const mdHtml = useMemo(() => {
+    if (mdKind !== "page" || mdText == null) return "";
+    return formatLegalMdHtml(mdText);
+  }, [mdKind, mdText]);
+
   useLayoutEffect(() => {
     if (!preview) {
       clearPreviewHighlights();
@@ -510,7 +520,7 @@ export default function PreviewView({
     );
     applyPreviewHighlights(els, previewHighlightTerms);
     return () => clearPreviewHighlights();
-  }, [preview, previewFile, previewHighlightTerms]);
+  }, [preview, previewFile, previewHighlightTerms, mdKind, mdText]);
 
   const scrollToMatch = useCallback(
     (unitId: string) => {
@@ -883,7 +893,10 @@ export default function PreviewView({
   const pdfHasText = (previewFile?.units ?? []).some(
     (unit) => (unit.previewText ?? "").trim().length > 0,
   );
+  const windows =
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
   const showPdfImages =
+    windows &&
     isPdf &&
     !remote &&
     !isImage &&
@@ -892,8 +905,6 @@ export default function PreviewView({
     previewFile != null &&
     (pdfMode === "image" || (pdfMode === "auto" && !pdfHasText));
   const showMdPage = mdKind === "page" && mdText != null && !remote;
-  const windows =
-    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 
   return (
     <div className="preview-window" style={{ fontSize: `${fontSize}px` }}>
@@ -1047,7 +1058,7 @@ export default function PreviewView({
             </button>
           </div>
         ) : null}
-        {isPdf && !remote && !isImage && !pdfError && previewFile ? (
+        {windows && isPdf && !remote && !isImage && !pdfError && previewFile ? (
           <div className="preview-excerpt-note">
             <button
               type="button"
@@ -1128,7 +1139,7 @@ export default function PreviewView({
                   className="preview-body preview-body--markdown md-body md-body--hierarchy"
                   data-markdown-page=""
                   dangerouslySetInnerHTML={{
-                    __html: formatLegalMdHtml(mdText),
+                    __html: mdHtml,
                   }}
                 />
               </article>
@@ -1191,7 +1202,9 @@ export default function PreviewView({
               query={query}
               highlightTerms={previewHighlightTerms}
             />
-          ) : previewFile && previewFile.units.length > 0 ? (
+          ) : previewFile &&
+            previewFile.units.length > 0 &&
+            (pdfHasText || !isPdf) ? (
             previewFile.units.map((unit) => {
               const isMatch = previewFile.matchIds.includes(unit.id);
               const isActive = unit.id === previewUnitId;

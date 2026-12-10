@@ -2499,16 +2499,16 @@ impl Db {
 
     /// Text PDFs already in the local index, in path order. Filename-only rows
     /// (empty content hash: scans, failures) are left out.
-    pub fn list_text_pdfs(&self) -> Result<Vec<(i64, String)>, rusqlite::Error> {
+    pub fn list_text_pdfs(&self) -> Result<Vec<(i64, String, String)>, rusqlite::Error> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT folder_id, path FROM files
+            "SELECT folder_id, path, COALESCE(ext, '') FROM files
              WHERE lower(ext) = 'pdf'
                AND status = 'ok'
                AND COALESCE(content_hash, '') != ''
              ORDER BY path",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
     }
 

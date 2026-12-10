@@ -92,6 +92,7 @@ function claimAnchor(
 function sheetCellClass(cell: SheetCell): string | undefined {
   const names = [
     cell.wrap ? "office-cell-wrap" : "",
+    cell.spill ? "office-cell-spill" : "",
     cell.align && cell.align !== "left" ? `office-align-${cell.align}` : "",
     cell.color === "red" ? "office-cell-red" : "",
   ].filter(Boolean);
@@ -148,9 +149,17 @@ function Workbook({
                           highlightTerms,
                         )}
                       >
-                        {cell.text
-                          ? highlightText(cell.text, query, highlightTerms)
-                          : "\u00a0"}
+                        {cell.text ? (
+                          cell.spill ? (
+                            <span className="office-spill">
+                              {highlightText(cell.text, query, highlightTerms)}
+                            </span>
+                          ) : (
+                            highlightText(cell.text, query, highlightTerms)
+                          )
+                        ) : (
+                          "\u00a0"
+                        )}
                       </td>
                     ),
                   )}

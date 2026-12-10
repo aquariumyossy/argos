@@ -101,6 +101,9 @@ pub struct SheetCell {
     /// `red` when the number format's section asks for red text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Text paints over the empty cells to the right. Those cells keep their borders.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spill: bool,
 }
 
 fn is_false(value: &bool) -> bool {

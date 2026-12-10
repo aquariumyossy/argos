@@ -113,12 +113,11 @@ fn extract_pdf_bytes(path: &Path, bytes: &[u8]) -> Result<ExtractedDoc, String> 
 /// so the index `page` field is the PDF page number. A scanned PDF with no text
 /// is still [`SKIP_NO_TEXT`].
 pub fn extract_pdf_pages_from_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let extract_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pdf_extract::extract_text_from_mem_by_pages(bytes)
-    }));
+    let extract_result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pdf_pages_checked(bytes)));
     let pages = match extract_result {
         Ok(Ok(pages)) => pages,
-        Ok(Err(e)) => return Err(format!("pdf extract failed: {e}")),
+        Ok(Err(e)) => return Err(e),
         Err(_) => {
             return Err("pdf extract panicked (unsupported encoding or corrupt PDF)".into());
         }
@@ -131,6 +130,103 @@ pub fn extract_pdf_pages_from_bytes(bytes: &[u8]) -> Result<Vec<String>, String>
         return Err(SKIP_NO_TEXT.into());
     }
     Ok(pages)
+}
+
+/// One pass over the page tree. A page that fails, or a count that does not
+/// match the document, is an error. Stopping at the first page and returning
+/// the pages already collected would index the rest with the wrong page number.
+fn pdf_pages_checked(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let mut doc = pdf_extract::Document::load_mem(bytes)
+        .map_err(|e| format!("pdf extract failed: {e}"))?;
+    if doc.is_encrypted() {
+        doc.decrypt("")
+            .map_err(|e| format!("pdf extract failed: {e}"))?;
+    }
+    let expected = doc.get_pages().len();
+    let buf = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let mut out = PageSplit {
+        inner: pdf_extract::PlainTextOutput::new(PageBuf {
+            buf: std::rc::Rc::clone(&buf),
+        }),
+        buf,
+        pages: Vec::with_capacity(expected),
+    };
+    pdf_extract::output_doc(&doc, &mut out).map_err(|e| format!("pdf extract failed: {e}"))?;
+    if out.pages.len() != expected {
+        return Err(format!(
+            "pdf extract failed: extracted {} pages, document has {expected}",
+            out.pages.len()
+        ));
+    }
+    Ok(out.pages)
+}
+
+struct PageBuf {
+    buf: std::rc::Rc<std::cell::RefCell<String>>,
+}
+
+impl std::fmt::Write for PageBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.buf.borrow_mut().push_str(s);
+        Ok(())
+    }
+}
+
+impl pdf_extract::ConvertToFmt for PageBuf {
+    type Writer = PageBuf;
+    fn convert(self) -> Self::Writer {
+        self
+    }
+}
+
+struct PageSplit {
+    inner: pdf_extract::PlainTextOutput<PageBuf>,
+    buf: std::rc::Rc<std::cell::RefCell<String>>,
+    pages: Vec<String>,
+}
+
+impl pdf_extract::OutputDev for PageSplit {
+    fn begin_page(
+        &mut self,
+        page_num: u32,
+        media_box: &pdf_extract::MediaBox,
+        art_box: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), pdf_extract::OutputError> {
+        self.buf.borrow_mut().clear();
+        self.inner.begin_page(page_num, media_box, art_box)
+    }
+
+    fn end_page(&mut self) -> Result<(), pdf_extract::OutputError> {
+        self.inner.end_page()?;
+        let text = self.buf.borrow().clone();
+        self.buf.borrow_mut().clear();
+        self.pages.push(text);
+        Ok(())
+    }
+
+    fn output_character(
+        &mut self,
+        trm: &pdf_extract::Transform,
+        width: f64,
+        spacing: f64,
+        font_size: f64,
+        char: &str,
+    ) -> Result<(), pdf_extract::OutputError> {
+        self.inner
+            .output_character(trm, width, spacing, font_size, char)
+    }
+
+    fn begin_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        self.inner.begin_word()
+    }
+
+    fn end_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        self.inner.end_word()
+    }
+
+    fn end_line(&mut self) -> Result<(), pdf_extract::OutputError> {
+        self.inner.end_line()
+    }
 }
 
 /// Same decoding the indexer uses for `.txt` / `.md` / `.json`: UTF-8.

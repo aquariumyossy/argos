@@ -36,6 +36,8 @@ export type SheetCell = {
   align?: OfficeAlign;
   /** `red` when the number format paints the text red. */
   color?: string;
+  /** Left-aligned text paints across empty cells to the right. */
+  spill?: boolean;
 };
 
 export type SheetPreview = {

@@ -56,9 +56,11 @@ pub(super) fn ja_builtin_format(id: u32) -> Option<&'static str> {
 }
 
 /// Scientific notation and fractions are the codes this preview still skips.
+/// A date or elapsed-time code is not scientific just because it contains `e-`.
 pub(super) fn is_unsupported_format(code: &str) -> bool {
     let mut chars = code.chars().peekable();
     let mut in_quote = false;
+    let mut prev = ' ';
     while let Some(c) = chars.next() {
         match c {
             '"' => in_quote = !in_quote,
@@ -66,19 +68,32 @@ pub(super) fn is_unsupported_format(code: &str) -> bool {
                 chars.next();
             }
             '[' if !in_quote => {
+                let mut tag = String::new();
                 for n in chars.by_ref() {
                     if n == ']' {
                         break;
                     }
+                    tag.push(n);
+                }
+                if tag_looks_like_condition(&tag) && parse_condition(&tag).is_none() {
+                    return true;
                 }
             }
             '?' if !in_quote => return true,
             'e' | 'E' if !in_quote => {
-                if matches!(chars.peek(), Some('+' | '-')) {
+                // `ge-m-d` is an era date. `0.00E+00` is scientific.
+                if matches!(chars.peek(), Some('+' | '-'))
+                    && matches!(prev, '0' | '#' | '?' | '.' | '1'..='9')
+                {
                     return true;
                 }
+                prev = c;
             }
-            _ => {}
+            _ => {
+                if !in_quote && !c.is_whitespace() {
+                    prev = c;
+                }
+            }
         }
     }
     false
@@ -88,7 +103,10 @@ pub(super) fn is_general_format(code: &str) -> bool {
     let positive = split_sections(code).into_iter().next().unwrap_or_default();
     let (cleaned, _, _) = preprocess_section(&positive);
     let trimmed = cleaned.trim();
-    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("general") || trimmed == "@"
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("general")
+        || trimmed == "G/標準"
+        || trimmed == "@"
 }
 
 pub(super) fn render_code(code: &str, value: f64, is_1904: bool) -> Rendered {
@@ -99,41 +117,69 @@ pub(super) fn render_code(code: &str, value: f64, is_1904: bool) -> Rendered {
         return Rendered::unsupported(plain_number(value));
     }
     let sections = split_sections(code);
-    let (section, abs_value) = pick_number_section(&sections, value);
+    let Some((section_owned, abs_value)) = pick_number_section(&sections, value) else {
+        return Rendered::unsupported(plain_number(value));
+    };
+    let section = section_owned.as_str();
+    if section_is_blank(section) {
+        return Rendered::ok(String::new(), false);
+    }
     let number = if abs_value { value.abs() } else { value };
-    render_section(section, number, abs_value, is_1904)
+    let single = sections.len() == 1 && !section_has_condition(section);
+    render_section(section, number, abs_value, single, is_1904)
 }
 
 pub(super) fn render_code_text(code: &str, text: &str) -> Rendered {
     let sections = split_sections(code);
-    if sections.len() >= 4 {
-        let (body, red, _) = preprocess_section(&sections[3]);
-        let shown = apply_text_section(&body, text);
-        return Rendered::ok(shown, red);
+    let body = if sections.len() >= 4 {
+        sections[3].as_str()
+    } else {
+        sections
+            .iter()
+            .rev()
+            .find(|section| section.contains('@'))
+            .map(String::as_str)
+            .unwrap_or("")
+    };
+    if body.is_empty() || !body.contains('@') {
+        return Rendered::ok(text.to_string(), false);
     }
-    Rendered::ok(text.to_string(), false)
+    let (cleaned, red, _) = preprocess_section(body);
+    Rendered::ok(apply_text_section(&cleaned, text), red)
 }
 
 fn render_section(
     section: &str,
     value: f64,
     from_negative_section: bool,
+    single_section: bool,
     is_1904: bool,
 ) -> Rendered {
+    if section_is_text_only(section) {
+        return Rendered::ok(plain_number(value), false);
+    }
     if section_is_system_long_date(section) {
         return render_date_code("yyyy\"年\"m\"月\"d\"日\"", value, is_1904, false);
     }
     if section_is_system_long_time(section) {
         return render_date_code("h:mm:ss", value, is_1904, false);
     }
+    if section_has_elapsed(section) {
+        return render_elapsed(section, value);
+    }
     let (body, red, system) = preprocess_section(section);
+    if let Some(rest) = strip_leading_general(&body) {
+        let shown = render_general_placeholder(&rest, value, from_negative_section, single_section);
+        return Rendered::ok(shown, red);
+    }
     if is_date_body(&body) {
         return render_date_code(&body, value, is_1904, red);
     }
     match system {
         SystemFormat::LongDate => render_date_code("yyyy\"年\"m\"月\"d\"日\"", value, is_1904, red),
         SystemFormat::LongTime => render_date_code("h:mm:ss", value, is_1904, red),
-        SystemFormat::None => match render_number_body(&body, value, from_negative_section) {
+        SystemFormat::None => match render_number_body(&body, value, from_negative_section, single_section)
+        {
             Some(text) => Rendered::ok(text, red),
             None => Rendered::unsupported(plain_number(value)),
         },
@@ -159,6 +205,355 @@ fn section_is_system_long_time(section: &str) -> bool {
 
 fn strip_wrappers(section: &str) -> String {
     section.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn section_is_blank(section: &str) -> bool {
+    section.trim().is_empty()
+}
+
+fn section_has_elapsed(section: &str) -> bool {
+    scan_brackets(section).any(|tag| elapsed_unit(&tag).is_some())
+}
+
+fn elapsed_unit(tag: &str) -> Option<(char, u8)> {
+    let lower = tag.trim().trim_start_matches('+').to_ascii_lowercase();
+    if lower.is_empty() || !lower.chars().all(|c| c == lower.chars().next().unwrap_or(' ')) {
+        return None;
+    }
+    let kind = lower.chars().next()?;
+    if !matches!(kind, 'h' | 'm' | 's') || lower.len() > 2 {
+        return None;
+    }
+    Some((kind, lower.len() as u8))
+}
+
+fn scan_brackets(section: &str) -> impl Iterator<Item = String> + '_ {
+    let mut chars = section.chars().peekable();
+    let mut tags = Vec::new();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quote = !in_quote,
+            '\\' if !in_quote => {
+                chars.next();
+            }
+            '[' if !in_quote => {
+                let mut tag = String::new();
+                for n in chars.by_ref() {
+                    if n == ']' {
+                        break;
+                    }
+                    tag.push(n);
+                }
+                tags.push(tag);
+            }
+            _ => {}
+        }
+    }
+    tags.into_iter()
+}
+
+#[derive(Clone, Copy)]
+enum CondOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+struct Cond {
+    op: CondOp,
+    n: f64,
+}
+
+impl Cond {
+    fn matches(&self, value: f64) -> bool {
+        match self.op {
+            CondOp::Lt => value < self.n,
+            CondOp::Le => value <= self.n,
+            CondOp::Gt => value > self.n,
+            CondOp::Ge => value >= self.n,
+            CondOp::Eq => (value - self.n).abs() < 1e-9,
+            CondOp::Ne => (value - self.n).abs() >= 1e-9,
+        }
+    }
+}
+
+fn tag_looks_like_condition(tag: &str) -> bool {
+    let t = tag.trim();
+    t.starts_with('<') || t.starts_with('>') || t.starts_with('=')
+}
+
+fn parse_condition(tag: &str) -> Option<Cond> {
+    let t = tag.trim();
+    let (op, rest) = if let Some(rest) = t.strip_prefix("<=") {
+        (CondOp::Le, rest)
+    } else if let Some(rest) = t.strip_prefix(">=") {
+        (CondOp::Ge, rest)
+    } else if let Some(rest) = t.strip_prefix("<>") {
+        (CondOp::Ne, rest)
+    } else if let Some(rest) = t.strip_prefix('<') {
+        (CondOp::Lt, rest)
+    } else if let Some(rest) = t.strip_prefix('>') {
+        (CondOp::Gt, rest)
+    } else {
+        let rest = t.strip_prefix('=')?;
+        (CondOp::Eq, rest)
+    };
+    let n = rest.trim().parse::<f64>().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    Some(Cond { op, n })
+}
+
+fn section_has_condition(section: &str) -> bool {
+    peel_conditions(section).0.is_some()
+}
+
+/// Drop a leading `[<=n]` (and similar) and keep color or locale tags.
+fn peel_conditions(section: &str) -> (Option<Cond>, String) {
+    let mut rest = section;
+    let mut cond = None;
+    let mut out = String::new();
+    loop {
+        let trimmed = rest.trim_start();
+        if !trimmed.starts_with('[') {
+            out.push_str(rest);
+            break;
+        }
+        let Some(end) = trimmed.find(']') else {
+            out.push_str(rest);
+            break;
+        };
+        let tag = &trimmed[1..end];
+        let after = &trimmed[end + 1..];
+        if cond.is_none() && tag_looks_like_condition(tag) {
+            cond = parse_condition(tag);
+            rest = after;
+            continue;
+        }
+        let skipped = rest.len() - trimmed.len();
+        out.push_str(&rest[..skipped]);
+        out.push('[');
+        out.push_str(tag);
+        out.push(']');
+        rest = after;
+    }
+    (cond, out)
+}
+
+fn section_is_text_only(section: &str) -> bool {
+    let (_, body) = peel_conditions(section);
+    let (body, _, _) = preprocess_section(&body);
+    if !body.contains('@') {
+        return false;
+    }
+    let mut chars = body.chars().peekable();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quote = !in_quote,
+            '\\' if !in_quote => {
+                chars.next();
+            }
+            '0' | '#' | '?' | 'y' | 'Y' | 'm' | 'M' | 'd' | 'D' | 'h' | 'H' | 's' | 'S'
+                if !in_quote =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn render_elapsed(section: &str, serial: f64) -> Rendered {
+    let (body, red, _) = preprocess_keeping_elapsed(section);
+    let tokens = tokenize_elapsed(&body);
+    let has_seconds = tokens.iter().any(|tok| {
+        matches!(
+            tok,
+            ETok::ElapsedS(_) | ETok::Sec(_)
+        )
+    });
+    let has_minutes = tokens.iter().any(|tok| {
+        matches!(tok, ETok::ElapsedM(_) | ETok::Min(_))
+    });
+    let neg = serial.is_sign_negative();
+    let serial = serial.abs();
+    let (hours, mins, secs, total_m, total_s) = if has_seconds {
+        let total = (serial * 86_400.0).round() as i64;
+        (
+            total / 3600,
+            (total / 60) % 60,
+            total % 60,
+            total / 60,
+            total,
+        )
+    } else if has_minutes {
+        let total = (serial * 1_440.0).round() as i64;
+        (total / 60, total % 60, 0, total, total * 60)
+    } else {
+        let total = (serial * 24.0).round() as i64;
+        (total, 0, 0, total * 60, total * 3600)
+    };
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    for tok in tokens {
+        match tok {
+            ETok::ElapsedH(w) => out.push_str(&pad_i64(hours, w)),
+            ETok::ElapsedM(w) => out.push_str(&pad_i64(total_m, w)),
+            ETok::ElapsedS(w) => out.push_str(&pad_i64(total_s, w)),
+            ETok::Hour(w) => out.push_str(&pad_i64(hours % 24, w)),
+            ETok::Min(w) => out.push_str(&pad_i64(mins, w)),
+            ETok::Sec(w) => out.push_str(&pad_i64(secs, w)),
+            ETok::Lit(text) => out.push_str(&text),
+        }
+    }
+    Rendered::ok(out, red)
+}
+
+enum ETok {
+    ElapsedH(u8),
+    ElapsedM(u8),
+    ElapsedS(u8),
+    Hour(u8),
+    Min(u8),
+    Sec(u8),
+    Lit(String),
+}
+
+fn preprocess_keeping_elapsed(section: &str) -> (String, bool, SystemFormat) {
+    let mut out = String::new();
+    let mut red = false;
+    let mut system = SystemFormat::None;
+    let mut chars = section.chars().peekable();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quote = !in_quote;
+                out.push('"');
+            }
+            '\\' if !in_quote => {
+                out.push('\\');
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            '[' if !in_quote => {
+                let mut tag = String::new();
+                for n in chars.by_ref() {
+                    if n == ']' {
+                        break;
+                    }
+                    tag.push(n);
+                }
+                if let Some((kind, width)) = elapsed_unit(&tag) {
+                    out.push('\u{E000}');
+                    out.push(kind);
+                    out.push(char::from(b'0' + width));
+                    continue;
+                }
+                match classify_tag(&tag) {
+                    Tag::Red => red = true,
+                    Tag::Ignore => {}
+                    Tag::LongDate => system = SystemFormat::LongDate,
+                    Tag::LongTime => system = SystemFormat::LongTime,
+                    Tag::Literal(text) => out.push_str(&text),
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    (out, red, system)
+}
+
+fn tokenize_elapsed(body: &str) -> Vec<ETok> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\u{E000}' && i + 2 < chars.len() {
+            let kind = chars[i + 1];
+            let width = chars[i + 2].to_digit(10).unwrap_or(1) as u8;
+            out.push(match kind {
+                'h' => ETok::ElapsedH(width),
+                'm' => ETok::ElapsedM(width),
+                _ => ETok::ElapsedS(width),
+            });
+            i += 3;
+            continue;
+        }
+        if chars[i] == '"' {
+            let mut lit = String::new();
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                lit.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '"' {
+                i += 1;
+            }
+            out.push(ETok::Lit(lit));
+            continue;
+        }
+        if chars[i] == '\\' {
+            i += 1;
+            if i < chars.len() {
+                out.push(ETok::Lit(chars[i].to_string()));
+                i += 1;
+            }
+            continue;
+        }
+        let lower = chars[i].to_ascii_lowercase();
+        if matches!(lower, 'h' | 'm' | 's') {
+            let mut n = 1u8;
+            i += 1;
+            while i < chars.len() && chars[i].to_ascii_lowercase() == lower && n < 2 {
+                n += 1;
+                i += 1;
+            }
+            let prev_time = out.iter().rev().find_map(|tok| match tok {
+                ETok::Lit(_) => None,
+                ETok::ElapsedH(_) | ETok::Hour(_) => Some('h'),
+                ETok::ElapsedM(_) | ETok::Min(_) => Some('m'),
+                ETok::ElapsedS(_) | ETok::Sec(_) => Some('s'),
+            });
+            out.push(match lower {
+                'h' => ETok::Hour(n),
+                'm' if matches!(prev_time, Some('h')) => ETok::Min(n),
+                'm' => ETok::Min(n),
+                's' => ETok::Sec(n),
+                _ => ETok::Lit(lower.to_string()),
+            });
+            continue;
+        }
+        let mut lit = String::new();
+        lit.push(chars[i]);
+        i += 1;
+        if let Some(ETok::Lit(prev)) = out.last_mut() {
+            prev.push_str(&lit);
+        } else {
+            out.push(ETok::Lit(lit));
+        }
+    }
+    out
+}
+
+fn pad_i64(n: i64, width: u8) -> String {
+    let text = n.unsigned_abs().to_string();
+    let width = width as usize;
+    if text.len() >= width {
+        text
+    } else {
+        format!("{text:0>width$}")
+    }
 }
 
 fn split_sections(code: &str) -> Vec<String> {
@@ -198,11 +593,25 @@ fn split_sections(code: &str) -> Vec<String> {
     out
 }
 
-/// `(section, value_is_absolute)`.
-fn pick_number_section(sections: &[String], value: f64) -> (&str, bool) {
+/// `(section, value_is_absolute)`. `None` when a condition cannot be applied.
+fn pick_number_section(sections: &[String], value: f64) -> Option<(String, bool)> {
+    if sections.iter().any(|section| section_has_condition(section)) {
+        let mut fallback: Option<String> = None;
+        for section in sections {
+            let (cond, rest) = peel_conditions(section);
+            if let Some(cond) = cond {
+                if cond.matches(value) {
+                    return Some((rest, false));
+                }
+            } else if fallback.is_none() {
+                fallback = Some(rest);
+            }
+        }
+        return fallback.map(|section| (section, false));
+    }
     let zero = value == 0.0 || value.abs() < 1e-12;
     let neg = value.is_sign_negative() && !zero;
-    match sections.len() {
+    let (section, abs_value) = match sections.len() {
         0 => ("", false),
         1 => (sections[0].as_str(), false),
         2 => {
@@ -221,7 +630,8 @@ fn pick_number_section(sections: &[String], value: f64) -> (&str, bool) {
                 (sections[0].as_str(), false)
             }
         }
-    }
+    };
+    Some((section.to_string(), abs_value))
 }
 
 /// Turn bracket tags into literals or drop them. Currency symbols stay.
@@ -303,7 +713,8 @@ fn classify_tag(tag: &str) -> Tag {
         if symbol.is_empty() {
             return Tag::Ignore;
         }
-        return Tag::Literal(symbol.to_string());
+        // Quote the symbol so letters such as `Y` in `[$JPY]` are not date tokens.
+        return Tag::Literal(format!("\"{symbol}\""));
     }
     if lower.starts_with('>')
         || lower.starts_with('<')
@@ -336,6 +747,13 @@ fn is_named_color(lower: &str) -> bool {
 }
 
 fn is_date_body(body: &str) -> bool {
+    let owned;
+    let body = if let Some(rest) = strip_leading_general(body) {
+        owned = rest;
+        owned.as_str()
+    } else {
+        body
+    };
     let mut chars = body.chars().peekable();
     let mut in_quote = false;
     let mut saw_date = false;
@@ -357,6 +775,63 @@ fn is_date_body(body: &str) -> bool {
     saw_date
 }
 
+/// `General` and `G/標準` are the general number, not era letters.
+fn strip_leading_general(body: &str) -> Option<String> {
+    let trimmed = body.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(after) = lower.strip_prefix("general") {
+        if after.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        return Some(trimmed["general".len()..].to_string());
+    }
+    trimmed
+        .strip_prefix("G/標準")
+        .map(|rest| rest.to_string())
+}
+
+fn render_general_placeholder(
+    rest: &str,
+    value: f64,
+    from_negative_section: bool,
+    single_section: bool,
+) -> String {
+    let number = if from_negative_section {
+        value.abs()
+    } else {
+        value
+    };
+    let mut text = format!("{}{}", plain_number(number), literals_only(rest));
+    if single_section && !from_negative_section && number.is_sign_negative() && number != 0.0 {
+        if let Some(stripped) = text.strip_prefix('-') {
+            text = format!("-{stripped}");
+        }
+    }
+    text
+}
+
+fn literals_only(body: &str) -> String {
+    let mut out = String::new();
+    let mut chars = body.chars().peekable();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quote = !in_quote,
+            '\\' if !in_quote => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            '_' | '*' if !in_quote => {
+                chars.next();
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn render_date_code(body: &str, serial: f64, is_1904: bool, red: bool) -> Rendered {
     let Some(parts) = ymd_hms(serial, is_1904) else {
         return Rendered::unsupported(plain_number(serial));
@@ -375,13 +850,35 @@ struct YmdHms {
 }
 
 fn ymd_hms(serial: f64, is_1904: bool) -> Option<YmdHms> {
-    let dt = ExcelDateTime::new(serial, ExcelDateTimeType::DateTime, is_1904);
-    let (y, m, d, h, min, s, _) = dt.to_ymd_hms_milli();
-    if y == 0 || m == 0 || d == 0 {
+    // Excel's last serial is 2958465 (9999-12-31). Larger values panic inside calamine.
+    if !serial.is_finite() || serial >= 2_958_466.0 || serial < -693_594.0 {
+        return None;
+    }
+    // Serial 0 is Excel's fictional 1900-01-00. Calamine turns it into 1899-12-31.
+    if (0.0..1.0).contains(&serial) {
+        let seconds = (serial * 86_400.0).round() as u32;
+        return Some(YmdHms {
+            y: 1900,
+            m: 1,
+            d: 0,
+            h: seconds / 3600,
+            min: (seconds / 60) % 60,
+            s: seconds % 60,
+        });
+    }
+    let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dt = ExcelDateTime::new(serial, ExcelDateTimeType::DateTime, is_1904);
+        dt.to_ymd_hms_milli()
+    }));
+    let Ok((y, m, d, h, min, s, _)) = converted else {
+        return None;
+    };
+    // Serial 0 is Excel's 1900-01-00. Day 0 is kept; a zero month is not a date.
+    if y == 0 || m == 0 {
         return None;
     }
     Some(YmdHms {
-        y: y as i32,
+        y: i32::from(y),
         m: u32::from(m),
         d: u32::from(d),
         h: u32::from(h),
@@ -540,9 +1037,8 @@ fn resolve_minutes(toks: &mut [Tok]) {
         };
         if matches!(prev, Some(TokKind::Hour)) || matches!(next, Some(TokKind::Sec)) {
             toks[i] = Tok::Minute(width.min(2));
-        } else if width >= 3 {
-            // `mmm` is an English month name. Keep the numeric month for the preview.
-            toks[i] = Tok::Month(width.clamp(1, 2));
+        } else if width > 4 {
+            toks[i] = Tok::Month(4);
         }
     }
     // `ddd` / `dddd` were tokenized as days. Re-read the source widths: Day(3)/Day(4)
@@ -580,6 +1076,30 @@ fn fmt_year(y: i32, n: u8) -> String {
 }
 
 fn fmt_month(m: u32, n: u8) -> String {
+    const SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const LONG: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let idx = m.saturating_sub(1) as usize;
+    if n >= 4 {
+        return LONG.get(idx).copied().unwrap_or("").to_string();
+    }
+    if n == 3 {
+        return SHORT.get(idx).copied().unwrap_or("").to_string();
+    }
     pad_num(m, n.clamp(1, 2))
 }
 
@@ -739,10 +1259,21 @@ fn en_weekday(parts: YmdHms, long: bool) -> &'static str {
     }
 }
 
-fn render_number_body(body: &str, value: f64, from_negative_section: bool) -> Option<String> {
+fn render_number_body(
+    body: &str,
+    value: f64,
+    from_negative_section: bool,
+    _single_section: bool,
+) -> Option<String> {
+    if section_is_blank(body) {
+        return Some(String::new());
+    }
     let pattern = parse_number_pattern(body)?;
     if pattern.fraction || pattern.scientific {
         return None;
+    }
+    if pattern.no_digits {
+        return Some(pattern.text);
     }
     let mut number = if from_negative_section {
         value.abs()
@@ -760,161 +1291,449 @@ fn render_number_body(body: &str, value: f64, from_negative_section: bool) -> Op
     }
     let neg = number.is_sign_negative() && number != 0.0 && !from_negative_section;
     let number = number.abs();
-    let digits = format_digits(
-        number,
-        pattern.int_min,
-        pattern.dec_max,
-        pattern.dec_min,
-        pattern.thousands,
-    );
+    if !number.is_finite() || number >= (i64::MAX as f64) {
+        return None;
+    }
+    let digits = fill_digits(&pattern, number)?;
     let mut out = String::new();
     out.push_str(&pattern.prefix);
-    if neg {
-        out.push('-');
-    }
     out.push_str(&digits);
     out.push_str(&pattern.suffix);
+    if neg {
+        // A dedicated negative section already contains its own sign.
+        // Every other section puts the minus before the prefix.
+        out.insert(0, '-');
+    }
     Some(out)
+}
+
+#[derive(Clone)]
+enum Piece {
+    /// `0` forces a digit. `#` does not.
+    Digit { zero: bool },
+    Lit(char),
+    Dot,
 }
 
 struct NumPattern {
     prefix: String,
     suffix: String,
-    int_min: usize,
-    dec_min: usize,
-    dec_max: usize,
+    /// Integer pieces, left to right. Empty when the section is only literals.
+    int_pieces: Vec<Piece>,
+    dec_pieces: Vec<Piece>,
     thousands: bool,
     percent: u32,
     scale_thousand: u32,
     fraction: bool,
     scientific: bool,
+    no_digits: bool,
+    /// Literals and padding, used when there is no digit placeholder.
+    text: String,
 }
 
 fn parse_number_pattern(body: &str) -> Option<NumPattern> {
-    let mut prefix = String::new();
-    let mut suffix = String::new();
-    let mut int_part = String::new();
-    let mut dec_part = String::new();
-    let mut in_number = false;
-    let mut after = false;
-    let mut in_dec = false;
+    let mut pieces: Vec<Piece> = Vec::new();
     let mut percent = 0u32;
     let mut fraction = false;
     let mut scientific = false;
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
-        if !in_number && !after && c == '"' {
-            read_quoted(&mut chars, &mut prefix);
-            continue;
-        }
-        if after && c == '"' {
-            read_quoted(&mut chars, &mut suffix);
-            continue;
-        }
-        if !after && c == '\\' {
-            if let Some(n) = chars.next() {
-                if in_number {
-                    // A literal inside the number ends the pattern.
-                    after = true;
-                    suffix.push(n);
-                } else {
-                    prefix.push(n);
+        match c {
+            '"' => {
+                let mut quoted = String::new();
+                read_quoted(&mut chars, &mut quoted);
+                for ch in quoted.chars() {
+                    pieces.push(Piece::Lit(ch));
                 }
             }
-            continue;
-        }
-        if !after && (c == '_' || c == '*') {
-            chars.next();
-            continue;
-        }
-        if !after && matches!(c, '0' | '#' | '?') {
-            in_number = true;
-            if in_dec {
-                dec_part.push(if c == '?' { '#' } else { c });
-            } else {
-                int_part.push(if c == '?' { '#' } else { c });
-            }
-            continue;
-        }
-        if in_number && !after && c == '.' && !in_dec {
-            in_dec = true;
-            continue;
-        }
-        if in_number && !after && c == ',' {
-            if in_dec {
-                dec_part.push(',');
-            } else {
-                int_part.push(',');
-            }
-            continue;
-        }
-        if !after && c == '%' {
-            percent += 1;
-            if in_number {
-                after = true;
-            }
-            suffix.push('%');
-            continue;
-        }
-        if in_number && !after && (c == '/' || c == 'e' || c == 'E') {
-            if c == '/' {
-                fraction = true;
-            } else {
-                scientific = true;
-            }
-            after = true;
-            continue;
-        }
-        if in_number {
-            after = true;
-        }
-        if after {
-            if c == '\\' {
+            '\\' => {
                 if let Some(n) = chars.next() {
-                    suffix.push(n);
+                    pieces.push(Piece::Lit(n));
                 }
-            } else if c == '_' || c == '*' {
-                chars.next();
-            } else if c != '"' {
-                suffix.push(c);
             }
-        } else {
-            prefix.push(c);
+            '_' | '*' => {
+                chars.next();
+                pieces.push(Piece::Lit(' '));
+            }
+            '0' => pieces.push(Piece::Digit { zero: true }),
+            '#' | '?' => pieces.push(Piece::Digit { zero: false }),
+            '.' => pieces.push(Piece::Dot),
+            ',' => pieces.push(Piece::Lit(',')),
+            '%' => {
+                percent += 1;
+                pieces.push(Piece::Lit('%'));
+            }
+            '/' => {
+                fraction = true;
+                pieces.push(Piece::Lit('/'));
+            }
+            'e' | 'E' => {
+                if matches!(chars.peek(), Some('+' | '-')) {
+                    scientific = true;
+                }
+                pieces.push(Piece::Lit(c));
+            }
+            _ => pieces.push(Piece::Lit(c)),
         }
     }
-    let thousands = int_part.contains(',') && comma_between_digits(&int_part);
-    let scale_thousand = trailing_commas(&int_part);
-    let int_digits: String = int_part.chars().filter(|c| *c != ',').collect();
-    let int_min = int_digits.chars().filter(|c| *c == '0').count();
-    let dec_max = dec_part.chars().filter(|c| matches!(c, '0' | '#')).count();
-    let dec_min = dec_part.chars().take_while(|c| *c == '0').count();
-    // A format with no digit placeholder is a literal (or a date we already handled).
-    if int_digits.is_empty() && dec_max == 0 && !fraction && !scientific {
+    if fraction || scientific {
         return Some(NumPattern {
-            prefix: prefix + &suffix,
+            prefix: String::new(),
             suffix: String::new(),
-            int_min: 0,
-            dec_min: 0,
-            dec_max: 0,
+            int_pieces: Vec::new(),
+            dec_pieces: Vec::new(),
+            thousands: false,
+            percent,
+            scale_thousand: 0,
+            fraction,
+            scientific,
+            no_digits: false,
+            text: String::new(),
+        });
+    }
+    let dot = pieces.iter().position(|piece| matches!(piece, Piece::Dot));
+    let (int_raw, dec_raw) = match dot {
+        Some(i) => (pieces[..i].to_vec(), pieces[i + 1..].to_vec()),
+        None => (pieces, Vec::new()),
+    };
+    let (int_pieces, thousands, scale_thousand) = split_integer_commas(&int_raw);
+    let digit_count = int_pieces
+        .iter()
+        .chain(dec_raw.iter())
+        .filter(|piece| matches!(piece, Piece::Digit { .. }))
+        .count();
+    if digit_count == 0 {
+        let mut text = String::new();
+        for piece in int_pieces.iter().chain(dec_raw.iter()) {
+            if let Piece::Lit(ch) = piece {
+                if *ch != ',' {
+                    text.push(*ch);
+                }
+            }
+        }
+        return Some(NumPattern {
+            prefix: String::new(),
+            suffix: String::new(),
+            int_pieces: Vec::new(),
+            dec_pieces: Vec::new(),
             thousands: false,
             percent,
             scale_thousand: 0,
             fraction: false,
             scientific: false,
+            no_digits: true,
+            text,
         });
     }
+    let (prefix, int_core, suffix) = peel_literals(int_pieces);
+    let (dec_core, dec_suffix) = peel_trailing_literals(dec_raw);
+    let mut suffix = suffix;
+    if dot.is_some() && dec_core.is_empty() && dec_suffix.is_empty() {
+        // A trailing dot with no fraction digits is not shown.
+    } else if dot.is_some() {
+        // The decimal point is emitted by fill_digits.
+    }
+    suffix.push_str(&dec_suffix);
     Some(NumPattern {
         prefix,
         suffix,
-        int_min,
-        dec_min,
-        dec_max,
+        int_pieces: int_core,
+        dec_pieces: dec_core,
         thousands,
         percent,
         scale_thousand,
-        fraction,
-        scientific,
+        fraction: false,
+        scientific: false,
+        no_digits: false,
+        text: String::new(),
     })
+}
+
+fn split_integer_commas(pieces: &[Piece]) -> (Vec<Piece>, bool, u32) {
+    let mut last_digit = None;
+    for (i, piece) in pieces.iter().enumerate() {
+        if matches!(piece, Piece::Digit { .. }) {
+            last_digit = Some(i);
+        }
+    }
+    let Some(last_digit) = last_digit else {
+        return (pieces.to_vec(), false, 0);
+    };
+    let mut scale = 0u32;
+    let mut i = pieces.len();
+    while i > last_digit + 1 {
+        i -= 1;
+        if matches!(pieces[i], Piece::Lit(',')) {
+            scale += 1;
+        } else {
+            break;
+        }
+    }
+    let mut thousands = false;
+    let mut out = Vec::new();
+    let mut seen_digit = false;
+    for (idx, piece) in pieces.iter().enumerate() {
+        if idx > last_digit && matches!(piece, Piece::Lit(',')) && scale > 0 && idx > last_digit {
+            continue;
+        }
+        if let Piece::Lit(',') = piece {
+            let before = pieces[..idx]
+                .iter()
+                .any(|item| matches!(item, Piece::Digit { .. }));
+            let after = pieces[idx + 1..=last_digit]
+                .iter()
+                .any(|item| matches!(item, Piece::Digit { .. }));
+            if before && after {
+                thousands = true;
+                seen_digit = true;
+                continue;
+            }
+        }
+        if matches!(piece, Piece::Digit { .. }) {
+            seen_digit = true;
+        }
+        let _ = seen_digit;
+        out.push(piece.clone());
+    }
+    (out, thousands, scale)
+}
+
+fn peel_literals(pieces: Vec<Piece>) -> (String, Vec<Piece>, String) {
+    let first = pieces
+        .iter()
+        .position(|piece| matches!(piece, Piece::Digit { .. }))
+        .unwrap_or(pieces.len());
+    let last = pieces
+        .iter()
+        .rposition(|piece| matches!(piece, Piece::Digit { .. }))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let prefix = pieces[..first]
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Lit(ch) => Some(*ch),
+            _ => None,
+        })
+        .collect();
+    let suffix = pieces.get(last..).unwrap_or(&[])
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Lit(ch) => Some(*ch),
+            _ => None,
+        })
+        .collect();
+    let core = if first < last {
+        pieces[first..last].to_vec()
+    } else {
+        Vec::new()
+    };
+    (prefix, core, suffix)
+}
+
+fn peel_trailing_literals(pieces: Vec<Piece>) -> (Vec<Piece>, String) {
+    let last = pieces
+        .iter()
+        .rposition(|piece| matches!(piece, Piece::Digit { .. }))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let suffix = pieces
+        .get(last..)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Lit(ch) => Some(*ch),
+            _ => None,
+        })
+        .collect();
+    (pieces[..last].to_vec(), suffix)
+}
+
+fn fill_digits(pattern: &NumPattern, number: f64) -> Option<String> {
+    let scale = 10f64.powi(dec_width(&pattern.dec_pieces) as i32);
+    let rounded = if pattern.dec_pieces.is_empty() {
+        number.round()
+    } else {
+        (number * scale).round() / scale
+    };
+    if !rounded.is_finite() || rounded >= (i64::MAX as f64) {
+        return None;
+    }
+    let int_value = rounded.trunc() as i64;
+    let mut frac = if pattern.dec_pieces.is_empty() {
+        String::new()
+    } else {
+        let digits = dec_width(&pattern.dec_pieces);
+        let text = format!("{rounded:.prec$}", prec = digits);
+        text.split_once('.')
+            .map(|(_, frac)| frac.to_string())
+            .unwrap_or_default()
+    };
+    let zero_pad = pattern
+        .int_pieces
+        .iter()
+        .filter(|piece| matches!(piece, Piece::Digit { zero: true }))
+        .count();
+    let placeholders = pattern
+        .int_pieces
+        .iter()
+        .filter(|piece| matches!(piece, Piece::Digit { .. }))
+        .count();
+    let mut int_digits = if int_value == 0 {
+        String::new()
+    } else {
+        int_value.to_string()
+    };
+    if int_digits.len() < zero_pad {
+        int_digits = format!("{int_digits:0>zero_pad$}");
+    }
+    if int_value == 0 && zero_pad == 0 && frac_is_blank(&frac, &pattern.dec_pieces) {
+        int_digits.clear();
+        frac.clear();
+    }
+    let interleaved = pattern
+        .int_pieces
+        .iter()
+        .any(|piece| matches!(piece, Piece::Lit(_)));
+    let int_text = if interleaved {
+        fill_right_to_left(&pattern.int_pieces, &int_digits)
+    } else if pattern.thousands {
+        add_thousands(&if int_digits.is_empty() {
+            if zero_pad > 0 {
+                "0".to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            int_digits
+        })
+    } else if int_digits.is_empty() && zero_pad > 0 {
+        "0".repeat(zero_pad.min(placeholders.max(1)))
+    } else {
+        int_digits
+    };
+    let mut out = int_text;
+    if !pattern.dec_pieces.is_empty() {
+        let frac_text = fill_fraction(&pattern.dec_pieces, &frac);
+        if !frac_text.is_empty() {
+            out.push('.');
+            out.push_str(&frac_text);
+        } else if zero_pad == 0 && out.is_empty() {
+            // `#` with 0 stays empty.
+        }
+    }
+    Some(out)
+}
+
+fn dec_width(pieces: &[Piece]) -> usize {
+    pieces
+        .iter()
+        .filter(|piece| matches!(piece, Piece::Digit { .. }))
+        .count()
+}
+
+fn frac_is_blank(frac: &str, pieces: &[Piece]) -> bool {
+    let min = pieces
+        .iter()
+        .take_while(|piece| matches!(piece, Piece::Digit { zero: true }))
+        .count();
+    min == 0 && frac.chars().all(|c| c == '0')
+}
+
+fn fill_right_to_left(pieces: &[Piece], digits: &str) -> String {
+    let slots: Vec<bool> = pieces
+        .iter()
+        .map(|piece| matches!(piece, Piece::Digit { zero: true }))
+        .collect();
+    let count = pieces
+        .iter()
+        .filter(|piece| matches!(piece, Piece::Digit { .. }))
+        .count();
+    let chars: Vec<char> = digits.chars().collect();
+    let mut assigned = vec![None; count];
+    let mut di = chars.len();
+    for slot in assigned.iter_mut().rev() {
+        if di == 0 {
+            break;
+        }
+        di -= 1;
+        *slot = Some(chars[di]);
+    }
+    let extra: String = chars[..di].iter().collect();
+    let mut out = String::new();
+    let mut slot_i = 0usize;
+    let mut extra_used = false;
+    for piece in pieces {
+        match piece {
+            Piece::Digit { zero } => {
+                if !extra_used {
+                    out.push_str(&extra);
+                    extra_used = true;
+                }
+                match assigned.get(slot_i).copied().flatten() {
+                    Some(ch) => out.push(ch),
+                    None if *zero => out.push('0'),
+                    None => {}
+                }
+                slot_i += 1;
+            }
+            Piece::Lit(ch) => out.push(*ch),
+            Piece::Dot => {}
+        }
+    }
+    let _ = slots;
+    if !extra_used {
+        out.insert_str(0, &extra);
+    }
+    out
+}
+
+fn fill_fraction(pieces: &[Piece], frac: &str) -> String {
+    let chars: Vec<char> = frac.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut min_end = 0usize;
+    for piece in pieces {
+        if matches!(piece, Piece::Digit { zero: true }) {
+            min_end += 1;
+        } else {
+            break;
+        }
+    }
+    let mut seen = 0usize;
+    for piece in pieces {
+        match piece {
+            Piece::Digit { zero } => {
+                let ch = chars.get(i).copied();
+                i += 1;
+                seen += 1;
+                match ch {
+                    Some(ch) if ch != '0' || *zero || seen <= min_end => out.push(ch),
+                    Some('0') if seen <= min_end => out.push('0'),
+                    Some(ch) => out.push(ch),
+                    None if *zero => out.push('0'),
+                    None => {}
+                }
+            }
+            Piece::Lit(ch) => out.push(*ch),
+            Piece::Dot => {}
+        }
+    }
+    while out.ends_with('0') {
+        let digits_after = out.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+        if digits_after == 0 {
+            break;
+        }
+        let keep = pieces
+            .iter()
+            .filter(|piece| matches!(piece, Piece::Digit { zero: true }))
+            .count();
+        let shown = out.chars().filter(|c| c.is_ascii_digit()).count();
+        if shown <= keep {
+            break;
+        }
+        out.pop();
+    }
+    out
 }
 
 fn read_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, into: &mut String) {
@@ -924,79 +1743,6 @@ fn read_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, into: &mut 
         }
         into.push(n);
     }
-}
-
-fn comma_between_digits(part: &str) -> bool {
-    let chars: Vec<char> = part.chars().collect();
-    for (i, c) in chars.iter().enumerate() {
-        if *c != ',' {
-            continue;
-        }
-        let before = chars[..i].iter().any(|ch| matches!(ch, '0' | '#'));
-        let after = chars[i + 1..].iter().any(|ch| matches!(ch, '0' | '#'));
-        if before && after {
-            return true;
-        }
-    }
-    false
-}
-
-fn trailing_commas(part: &str) -> u32 {
-    let trimmed = part.trim_end_matches(',');
-    part.len().saturating_sub(trimmed.len()) as u32
-}
-
-fn format_digits(
-    number: f64,
-    int_min: usize,
-    dec_max: usize,
-    dec_min: usize,
-    thousands: bool,
-) -> String {
-    if dec_max == 0 && int_min == 0 && number == 0.0 {
-        return "0".into();
-    }
-    let scale = 10f64.powi(dec_max as i32);
-    let rounded = if dec_max == 0 {
-        number.round()
-    } else {
-        (number * scale).round() / scale
-    };
-    let mut text = if dec_max == 0 {
-        format!("{}", rounded as i64)
-    } else {
-        format!("{rounded:.prec$}", prec = dec_max)
-    };
-    if dec_max > 0 && dec_min < dec_max {
-        let (int, frac) = text.split_once('.').unwrap_or((text.as_str(), ""));
-        let frac: String = frac.chars().collect();
-        let mut keep = frac.len();
-        while keep > dec_min && frac.as_bytes().get(keep - 1) == Some(&b'0') {
-            keep -= 1;
-        }
-        text = if keep == 0 {
-            int.to_string()
-        } else {
-            format!("{int}.{}", &frac[..keep])
-        };
-    }
-    if thousands {
-        text = add_thousands(&text);
-    }
-    if int_min > 1 {
-        let (int, frac) = text.split_once('.').unwrap_or((text.as_str(), ""));
-        if int.len() < int_min && int.chars().all(|c| c.is_ascii_digit()) {
-            let padded = format!("{int:0>width$}", width = int_min);
-            text = if frac.is_empty() && !text.contains('.') {
-                padded
-            } else if text.contains('.') {
-                format!("{padded}.{frac}")
-            } else {
-                padded
-            };
-        }
-    }
-    text
 }
 
 fn add_thousands(text: &str) -> String {
@@ -1159,5 +1905,72 @@ mod tests {
         assert_eq!(text_of("#,##0", 1500.0), "1,500");
         let sci = render_code("0.00E+00", 1234.0, false);
         assert!(!sci.handled);
+    }
+
+    #[test]
+    fn general_with_a_quoted_unit_is_a_number() {
+        assert_eq!(text_of("General\"件\"", 12.0), "12件");
+        assert_eq!(text_of("G/標準\"円\"", 12.0), "12円");
+        assert!(render_code("General\"件\"", 12.0, false).handled);
+        assert!(is_general_format("General"));
+        assert!(is_general_format("G/標準"));
+        assert!(!is_general_format("General\"件\""));
+    }
+
+    #[test]
+    fn elapsed_hours_keep_total_hours_and_minutes() {
+        assert_eq!(text_of("[h]:mm", 1.5), "36:00");
+        assert_eq!(text_of("[h]:mm:ss", 1.5), "36:00:00");
+        assert_eq!(text_of("[m]", 1.5), "2160");
+        assert_eq!(text_of("[s]", 1.5), "129600");
+        assert_eq!(text_of("h:mm", 1.5), "12:00");
+    }
+
+    #[test]
+    fn empty_and_literal_sections_do_not_emit_digits() {
+        assert_eq!(text_of("#,##0;-#,##0;\"-\"", 0.0), "-");
+        assert_eq!(
+            text_of("_ * #,##0_ ;_ * -#,##0_ ;_ * \"-\"_ ;_ @_ ", 0.0),
+            "  - "
+        );
+        assert_eq!(text_of("0;-0;;@", 0.0), "");
+        assert_eq!(text_of("#,##0;;", -5.0), "");
+        assert_eq!(text_of("#", 0.0), "");
+        assert_eq!(text_of("#", 12.0), "12");
+    }
+
+    #[test]
+    fn single_section_minus_goes_before_the_prefix() {
+        assert_eq!(text_of("\"¥\"#,##0", -5.0), "-¥5");
+        assert_eq!(text_of("[$¥-411]#,##0", -5.0), "-¥5");
+        assert_eq!(text_of("\"▲\"#,##0", -5.0), "-▲5");
+        assert_eq!(text_of("[$JPY] #,##0", 1200.0), "JPY 1,200");
+        assert!(render_code("[$JPY] #,##0", 1200.0, false).handled);
+    }
+
+    #[test]
+    fn digits_fill_through_literals_and_conditions() {
+        assert_eq!(text_of("000-0000", 1_000_001.0), "100-0001");
+        assert_eq!(text_of("0000-00-0000", 9_012_345_678.0), "9012-34-5678");
+        assert_eq!(text_of("[<=999999]000\\-00;000\\-0000", 12_345.0), "123-45");
+        assert_eq!(
+            text_of("[<=999999]000\\-00;000\\-0000", 1_000_001.0),
+            "100-0001"
+        );
+        assert_eq!(text_of("ge-m-d", 46113.0), "R8-4-1");
+        assert!(!is_unsupported_format("ge-m-d"));
+        assert!(is_unsupported_format("0.00E+00"));
+    }
+
+    #[test]
+    fn text_placeholder_months_and_serial_zero() {
+        assert_eq!(render_code("@\"様\"", 1.0, false).text, "1");
+        assert_eq!(render_code_text("@\"様\"", "田中").text, "田中様");
+        assert_eq!(text_of("mmm", 46113.0), "Apr");
+        assert_eq!(text_of("mmmm", 46113.0), "April");
+        assert_eq!(text_of("yyyy/m/d", 0.0), "1900/1/0");
+        let huge = render_code("yyyy/m/d", 2_958_466.0, false);
+        assert!(!huge.handled);
+        assert_eq!(huge.text, "2958466");
     }
 }

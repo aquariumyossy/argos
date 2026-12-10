@@ -100,7 +100,6 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
                         wrap: style.wrap,
                         align: align_of(style.horizontal),
                         red: rendered.red,
-                        overflow: style.horizontal != Horiz::Right,
                     });
                 }
             }
@@ -158,8 +157,6 @@ struct GridCell {
     wrap: bool,
     align: Option<Align>,
     red: bool,
-    /// Non-wrapping text may cover empty cells to the right. Right-aligned text does not.
-    overflow: bool,
 }
 
 fn build_sheet(
@@ -201,16 +198,13 @@ fn build_sheet(
                 wrap: false,
                 align: None,
                 color: None,
+                spill: false,
             };
             cols_n
         ];
         rows_n
     ];
-    let mut overflow_at = Vec::new();
     for cell in cells {
-        if cell.overflow && !cell.wrap {
-            overflow_at.push((cell.row as usize, cell.col as usize));
-        }
         let slot = &mut rows[cell.row as usize][cell.col as usize];
         slot.text = cell.text;
         slot.wrap = cell.wrap;
@@ -241,10 +235,10 @@ fn build_sheet(
             }
         }
     }
-    apply_overflow(&mut rows, &overflow_at);
-    let widths = (0..cols_n)
+    let widths: Vec<u32> = (0..cols_n)
         .map(|col| width_for(&layout.cols, layout.default_px, (col as u32) + 1))
         .collect();
+    apply_overflow(&mut rows, &widths);
     SheetPreview {
         name: layout.name.clone(),
         col_widths_px: widths,
@@ -253,38 +247,69 @@ fn build_sheet(
     }
 }
 
-/// Non-wrapping text covers the empty cells to its right, the way Excel draws
-/// overflow. Merged cells and cells that already have text stay visible.
-fn apply_overflow(rows: &mut [Vec<SheetCell>], origins: &[(usize, usize)]) {
-    for &(r, c) in origins {
-        let Some(row) = rows.get(r) else {
-            continue;
-        };
-        let Some(origin) = row.get(c) else {
-            continue;
-        };
-        if origin.covered || origin.wrap || origin.text.is_empty() {
-            continue;
-        }
-        if origin.colspan > 1 || origin.rowspan > 1 {
-            continue;
-        }
-        let mut extra = 0usize;
-        for next in row.iter().skip(c + 1) {
-            if next.covered || !next.text.is_empty() || next.colspan > 1 || next.rowspan > 1 {
-                break;
-            }
-            extra += 1;
-        }
-        if extra == 0 {
+/// Left-aligned text that does not fit paints over empty cells to the right.
+/// Those cells stay in the grid, so their borders remain. Centered text, and
+/// text whose neighbor already has content, wraps instead of being clipped.
+fn apply_overflow(rows: &mut [Vec<SheetCell>], widths: &[u32]) {
+    let coords: Vec<(usize, usize)> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(r, row)| {
+            row.iter().enumerate().filter_map(move |(c, cell)| {
+                if cell.covered || cell.text.is_empty() {
+                    None
+                } else {
+                    Some((r, c))
+                }
+            })
+        })
+        .collect();
+    for (r, c) in coords {
+        let cell = &rows[r][c];
+        if cell.wrap || cell.covered || cell.colspan > 1 || cell.rowspan > 1 {
             continue;
         }
-        rows[r][c].colspan = 1 + extra as u32;
-        for k in 1..=extra {
-            rows[r][c + k].covered = true;
-            rows[r][c + k].text.clear();
+        let col_px = widths.get(c).copied().unwrap_or(72);
+        let need = text_px(&cell.text);
+        if need <= content_px(col_px) {
+            continue;
+        }
+        let can_spill = matches!(cell.align, None | Some(Align::Left));
+        if can_spill && spill_reaches(&rows[r], c, widths, need) {
+            rows[r][c].spill = true;
+        } else {
+            rows[r][c].wrap = true;
         }
     }
+}
+
+/// Horizontal padding in the grid CSS (`1px 4px` on each side).
+fn content_px(col_px: u32) -> u32 {
+    col_px.saturating_sub(8).max(1)
+}
+
+/// Rough 12px Yu Gothic width: ASCII is narrower than a CJK cell.
+fn text_px(text: &str) -> u32 {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 7 } else { 12 })
+        .sum()
+}
+
+fn spill_reaches(row: &[SheetCell], c: usize, widths: &[u32], need: u32) -> bool {
+    let mut room = content_px(widths.get(c).copied().unwrap_or(72));
+    if room >= need {
+        return true;
+    }
+    for (i, next) in row.iter().enumerate().skip(c + 1) {
+        if next.covered || !next.text.is_empty() || next.colspan > 1 || next.rowspan > 1 {
+            return false;
+        }
+        room = room.saturating_add(widths.get(i).copied().unwrap_or(72));
+        if room >= need {
+            return true;
+        }
+    }
+    false
 }
 
 fn width_for(cols: &[ColSpec], default_px: u32, col_1based: u32) -> u32 {
@@ -1292,9 +1317,11 @@ mod tests {
         assert!(!doc.partial, "yen and era formats are shown");
         let title = &doc.sheets[0].rows[0];
         assert_eq!(title[0].text, "令和の見出し");
-        assert_eq!(title[0].colspan, 3, "title overflows across empty B and C");
-        assert!(title[1].covered);
-        assert!(title[2].covered);
+        assert_eq!(title[0].colspan, 1, "centered text does not cover neighbors");
+        assert!(title[0].wrap, "text wider than the column wraps");
+        assert!(!title[0].spill);
+        assert!(!title[1].covered);
+        assert!(!title[2].covered);
         assert_eq!(title[3].text, "右");
         assert!(!title[3].covered);
         assert_eq!(title[0].align, Some(super::super::Align::Center));
@@ -1325,6 +1352,7 @@ mod tests {
                 wrap: false,
                 align: None,
                 color: None,
+                spill: false,
             },
             SheetCell {
                 text: String::new(),
@@ -1334,6 +1362,7 @@ mod tests {
                 wrap: false,
                 align: None,
                 color: None,
+                spill: false,
             },
             SheetCell {
                 text: "値".into(),
@@ -1343,11 +1372,13 @@ mod tests {
                 wrap: false,
                 align: None,
                 color: None,
+                spill: false,
             },
         ]];
-        apply_overflow(&mut rows, &[(0, 0)]);
-        assert_eq!(rows[0][0].colspan, 2);
-        assert!(rows[0][1].covered);
+        apply_overflow(&mut rows, &[10, 40, 40]);
+        assert!(rows[0][0].spill, "left text paints across the empty neighbor");
+        assert_eq!(rows[0][0].colspan, 1);
+        assert!(!rows[0][1].covered);
         assert_eq!(rows[0][2].text, "値");
         assert!(!rows[0][2].covered);
     }

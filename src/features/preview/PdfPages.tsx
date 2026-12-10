@@ -38,16 +38,25 @@ export function PdfPages({
   onErrorRef.current = onError;
   urlsRef.current = urls;
 
+  const [errors, setErrors] = useState<(string | null)[]>([]);
+  const inflight = useRef<Set<number>>(new Set());
+
   useEffect(() => {
     let cancelled = false;
     setPages(null);
     setUrls([]);
+    setErrors([]);
     void invoke<PdfInfo>("pdf_preview_info", { path })
       .then((info) => {
         if (cancelled) return;
-        const sizes = info.pages ?? [];
+        const count = info.pageCount ?? info.pages?.length ?? 0;
+        const sizes =
+          info.pages && info.pages.length > 0
+            ? info.pages
+            : Array.from({ length: count }, () => ({ width: 1, height: 1.414 }));
         setPages(sizes);
         setUrls(sizes.map(() => null));
+        setErrors(sizes.map(() => null));
         gen.current = sizes.map(() => 0);
       })
       .catch((err) => {
@@ -56,6 +65,7 @@ export function PdfPages({
       });
     return () => {
       cancelled = true;
+      void invoke("pdf_preview_close", { path }).catch(() => {});
     };
   }, [path]);
 
@@ -70,9 +80,11 @@ export function PdfPages({
       return;
     }
     const live = new Set<number>();
+    const onScreen = new Set<number>();
     const drop = (index: number) => {
       gen.current[index] = (gen.current[index] ?? 0) + 1;
       live.delete(index);
+      inflight.current.delete(index);
       setUrls((prev) => {
         if (!prev[index]) return prev;
         const next = prev.slice();
@@ -81,13 +93,11 @@ export function PdfPages({
       });
     };
     const ensure = (index: number) => {
-      if (urlsRef.current[index]) {
-        live.add(index);
-        return;
-      }
+      live.add(index);
+      if (urlsRef.current[index] || inflight.current.has(index)) return;
       const token = (gen.current[index] ?? 0) + 1;
       gen.current[index] = token;
-      live.add(index);
+      inflight.current.add(index);
       const width = Math.round(
         Math.min(1600, (host.clientWidth || 800) * (window.devicePixelRatio || 1)),
       );
@@ -98,6 +108,13 @@ export function PdfPages({
       })
         .then((img) => {
           if (gen.current[index] !== token) return;
+          inflight.current.delete(index);
+          setErrors((prev) => {
+            if (!prev[index]) return prev;
+            const next = prev.slice();
+            next[index] = null;
+            return next;
+          });
           setUrls((prev) => {
             const next = prev.slice();
             next[index] = img.dataUrl;
@@ -106,21 +123,53 @@ export function PdfPages({
         })
         .catch((err) => {
           if (gen.current[index] !== token) return;
-          onErrorRef.current(pdfErrorText(err));
+          inflight.current.delete(index);
+          const message = pdfErrorText(err);
+          setErrors((prev) => {
+            const next = prev.slice();
+            next[index] = message;
+            return next;
+          });
         });
+    };
+    const overlapsViewport = (el: HTMLElement) => {
+      const view = root.getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      return rect.bottom > view.top && rect.top < view.bottom;
+    };
+    const evictFar = () => {
+      if (live.size <= MAX_LIVE_IMAGES) return;
+      const view = root.getBoundingClientRect();
+      const center = view.top + view.height / 2;
+      const far = [...live]
+        .filter((index) => !onScreen.has(index))
+        .sort((a, b) => {
+          const da = Math.abs(
+            (nodes[a]?.getBoundingClientRect().top ?? 0) - center,
+          );
+          const db = Math.abs(
+            (nodes[b]?.getBoundingClientRect().top ?? 0) - center,
+          );
+          return db - da;
+        });
+      while (live.size > MAX_LIVE_IMAGES) {
+        const index = far.shift();
+        if (index == null) break;
+        drop(index);
+      }
     };
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           const index = Number((entry.target as HTMLElement).dataset.pdfPage);
           if (!Number.isFinite(index)) continue;
+          const visible = overlapsViewport(entry.target as HTMLElement);
+          if (visible) onScreen.add(index);
+          else onScreen.delete(index);
           if (entry.isIntersecting) ensure(index);
-          else drop(index);
+          else if (!visible) drop(index);
         }
-        if (live.size > MAX_LIVE_IMAGES) {
-          const extra = [...live].slice(0, live.size - MAX_LIVE_IMAGES);
-          for (const index of extra) drop(index);
-        }
+        evictFar();
       },
       { root, rootMargin: NEAR_MARGIN, threshold: 0.01 },
     );
@@ -153,6 +202,8 @@ export function PdfPages({
                   src={urls[index] ?? undefined}
                   alt={`${index + 1}ページ`}
                 />
+              ) : errors[index] ? (
+                <div className="pdf-page-placeholder">{errors[index]}</div>
               ) : (
                 <div className="pdf-page-placeholder" />
               )}

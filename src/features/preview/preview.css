@@ -514,6 +514,20 @@
   min-height: 22px;
 }
 
+.office-grid td.office-cell-spill {
+  overflow: visible;
+  position: relative;
+  z-index: 1;
+}
+
+.office-spill {
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  white-space: nowrap;
+  z-index: 1;
+}
+
 .office-grid td.office-cell-red {
   color: #c00000;
 }
