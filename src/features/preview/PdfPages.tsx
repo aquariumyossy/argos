@@ -26,6 +26,8 @@ export function PdfPages({
   onError,
   page = null,
   scrollNonce = 0,
+  quiet = false,
+  onReady,
 }: {
   path: string;
   scrollRef: RefObject<HTMLDivElement | null>;
@@ -34,6 +36,9 @@ export function PdfPages({
   page?: number | null;
   /** Bumped on each open and match step so the same page scrolls again. */
   scrollNonce?: number;
+  /** Hide the stack, including the loading line, until the parent reveals it. */
+  quiet?: boolean;
+  onReady?: () => void;
 }) {
   const [pages, setPages] = useState<PageSize[] | null>(null);
   const [urls, setUrls] = useState<(string | null)[]>([]);
@@ -41,7 +46,9 @@ export function PdfPages({
   const urlsRef = useRef<(string | null)[]>([]);
   const frameRef = useRef<HTMLDivElement>(null);
   const onErrorRef = useRef(onError);
+  const onReadyRef = useRef(onReady);
   onErrorRef.current = onError;
+  onReadyRef.current = onReady;
   urlsRef.current = urls;
 
   const [errors, setErrors] = useState<(string | null)[]>([]);
@@ -80,13 +87,78 @@ export function PdfPages({
   }, [path]);
 
   useLayoutEffect(() => {
-    if (!pages || page == null || page < 1) return;
+    if (quiet || !pages || page == null || page < 1) return;
     const index = page - 1;
     const el = frameRef.current?.querySelector<HTMLElement>(
       `[data-pdf-page="${index}"]`,
     );
     el?.scrollIntoView?.({ block: "start", inline: "nearest" });
-  }, [pages, page, scrollNonce]);
+  }, [pages, page, scrollNonce, quiet]);
+
+  const focusIndex =
+    pages == null || pages.length === 0
+      ? 0
+      : Math.min(
+          page != null && page >= 1 ? page - 1 : 0,
+          pages.length - 1,
+        );
+  const focusRef = useRef(focusIndex);
+  focusRef.current = focusIndex;
+
+  useEffect(() => {
+    if (!pages) return;
+    if (pages.length === 0) {
+      onReadyRef.current?.();
+      return;
+    }
+    const index = focusIndex;
+    if (urlsRef.current[index]) {
+      onReadyRef.current?.();
+      return;
+    }
+    if (inflight.current.has(index)) return;
+    let cancelled = false;
+    const token = (gen.current[index] ?? 0) + 1;
+    const seenDoc = docGen.current;
+    const flights = inflight.current;
+    gen.current[index] = token;
+    flights.set(index, token);
+    const width = Math.round(
+      Math.min(
+        1600,
+        (scrollRef.current?.clientWidth || 800) * (window.devicePixelRatio || 1),
+      ),
+    );
+    void invoke<PageImage>("pdf_preview_page", {
+      path,
+      index,
+      targetWidth: width,
+    })
+      .then((img) => {
+        if (flights.get(index) === token) flights.delete(index);
+        if (cancelled || docGen.current !== seenDoc || gen.current[index] !== token) return;
+        setUrls((prev) => {
+          const next = prev.slice();
+          next[index] = img.dataUrl;
+          return next;
+        });
+        if (index === focusRef.current) onReadyRef.current?.();
+      })
+      .catch((err) => {
+        if (flights.get(index) === token) flights.delete(index);
+        if (cancelled || docGen.current !== seenDoc || gen.current[index] !== token) return;
+        const message = pdfErrorText(err);
+        setErrors((prev) => {
+          const next = prev.slice();
+          next[index] = message;
+          return next;
+        });
+        });
+    return () => {
+      cancelled = true;
+      if (flights.get(index) === token) flights.delete(index);
+    };
+  }, [pages, path, focusIndex, scrollRef]);
 
   useEffect(() => {
     const root = scrollRef.current;
@@ -141,6 +213,7 @@ export function PdfPages({
             next[index] = img.dataUrl;
             return next;
           });
+          if (index === focusRef.current) onReadyRef.current?.();
         })
         .catch((err) => {
           if (flights.get(index) === token) flights.delete(index);
@@ -198,8 +271,9 @@ export function PdfPages({
     return () => observer.disconnect();
   }, [pages, path, scrollRef]);
 
-  if (!pages) {
-    return <div className="preview-empty">読み込み中…</div>;
+  if (quiet || !pages) {
+    if (!pages && !quiet) return <div className="preview-empty">読み込み中…</div>;
+    return null;
   }
   if (pages.length === 0) {
     return <div className="preview-empty">ページがありません</div>;
