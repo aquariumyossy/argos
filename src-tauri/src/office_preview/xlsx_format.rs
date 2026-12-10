@@ -1374,7 +1374,10 @@ fn render_number_body(
 enum Piece {
     /// `0` forces a digit. `#` does not.
     Digit { zero: bool },
+    /// A format character. An unquoted, unescaped comma is grouping or scale.
     Lit(char),
+    /// A quoted or backslash-escaped character. A comma here is always text.
+    Text(char),
     Dot,
 }
 
@@ -1406,12 +1409,12 @@ fn parse_number_pattern(body: &str) -> Option<NumPattern> {
                 let mut quoted = String::new();
                 read_quoted(&mut chars, &mut quoted);
                 for ch in quoted.chars() {
-                    pieces.push(Piece::Lit(ch));
+                    pieces.push(Piece::Text(ch));
                 }
             }
             '\\' => {
                 if let Some(n) = chars.next() {
-                    pieces.push(Piece::Lit(n));
+                    pieces.push(Piece::Text(n));
                 }
             }
             '_' | '*' => {
@@ -1468,10 +1471,10 @@ fn parse_number_pattern(body: &str) -> Option<NumPattern> {
     if digit_count == 0 {
         let mut text = String::new();
         for piece in int_pieces.iter().chain(dec_raw.iter()) {
-            if let Piece::Lit(ch) = piece {
-                if *ch != ',' {
-                    text.push(*ch);
-                }
+            match piece {
+                Piece::Text(ch) => text.push(*ch),
+                Piece::Lit(ch) if *ch != ',' => text.push(*ch),
+                _ => {}
             }
         }
         return Some(NumPattern {
@@ -1519,19 +1522,20 @@ fn split_integer_commas(pieces: &[Piece]) -> (Vec<Piece>, bool, u32) {
     else {
         return (pieces.to_vec(), false, 0);
     };
-    // A comma after the last digit is a thousands scale (`#,##0,"千円"`), even
-    // when a literal follows it. It is never a grouping comma.
+    // An unquoted comma after the last digit is a thousands scale
+    // (`#,##0,"千円"`), even when text follows it. A quoted or escaped comma
+    // is text and stays in the output.
     let scale = pieces[last_digit + 1..]
         .iter()
-        .filter(|piece| matches!(piece, Piece::Lit(',')))
+        .filter(|piece| is_plain_comma(piece))
         .count() as u32;
     let mut thousands = false;
     let mut out = Vec::new();
     for (idx, piece) in pieces.iter().enumerate() {
-        if matches!(piece, Piece::Lit(',')) && idx > last_digit {
+        if is_plain_comma(piece) && idx > last_digit {
             continue;
         }
-        if let Piece::Lit(',') = piece {
+        if is_plain_comma(piece) {
             let before = pieces[..idx]
                 .iter()
                 .any(|item| matches!(item, Piece::Digit { .. }));
@@ -1548,6 +1552,17 @@ fn split_integer_commas(pieces: &[Piece]) -> (Vec<Piece>, bool, u32) {
     (out, thousands, scale)
 }
 
+fn is_plain_comma(piece: &Piece) -> bool {
+    matches!(piece, Piece::Lit(','))
+}
+
+fn piece_char(piece: &Piece) -> Option<char> {
+    match piece {
+        Piece::Lit(ch) | Piece::Text(ch) => Some(*ch),
+        _ => None,
+    }
+}
+
 fn peel_literals(pieces: Vec<Piece>) -> (String, Vec<Piece>, String) {
     let first = pieces
         .iter()
@@ -1558,19 +1573,12 @@ fn peel_literals(pieces: Vec<Piece>) -> (String, Vec<Piece>, String) {
         .rposition(|piece| matches!(piece, Piece::Digit { .. }))
         .map(|i| i + 1)
         .unwrap_or(0);
-    let prefix = pieces[..first]
+    let prefix = pieces[..first].iter().filter_map(piece_char).collect();
+    let suffix = pieces
+        .get(last..)
+        .unwrap_or(&[])
         .iter()
-        .filter_map(|piece| match piece {
-            Piece::Lit(ch) => Some(*ch),
-            _ => None,
-        })
-        .collect();
-    let suffix = pieces.get(last..).unwrap_or(&[])
-        .iter()
-        .filter_map(|piece| match piece {
-            Piece::Lit(ch) => Some(*ch),
-            _ => None,
-        })
+        .filter_map(piece_char)
         .collect();
     let core = if first < last {
         pieces[first..last].to_vec()
@@ -1590,10 +1598,7 @@ fn peel_trailing_literals(pieces: Vec<Piece>) -> (Vec<Piece>, String) {
         .get(last..)
         .unwrap_or(&[])
         .iter()
-        .filter_map(|piece| match piece {
-            Piece::Lit(ch) => Some(*ch),
-            _ => None,
-        })
+        .filter_map(piece_char)
         .collect();
     (pieces[..last].to_vec(), suffix)
 }
@@ -1643,7 +1648,7 @@ fn fill_digits(pattern: &NumPattern, number: f64) -> Option<String> {
     let interleaved = pattern
         .int_pieces
         .iter()
-        .any(|piece| matches!(piece, Piece::Lit(_)));
+        .any(|piece| matches!(piece, Piece::Lit(_) | Piece::Text(_)));
     let int_text = if interleaved {
         fill_right_to_left(&pattern.int_pieces, &int_digits)
     } else if pattern.thousands {
@@ -1726,7 +1731,7 @@ fn fill_right_to_left(pieces: &[Piece], digits: &str) -> String {
                 }
                 slot_i += 1;
             }
-            Piece::Lit(ch) => out.push(*ch),
+            Piece::Lit(ch) | Piece::Text(ch) => out.push(*ch),
             Piece::Dot => {}
         }
     }
@@ -1764,7 +1769,7 @@ fn fill_fraction(pieces: &[Piece], frac: &str) -> String {
                     None => {}
                 }
             }
-            Piece::Lit(ch) => out.push(*ch),
+            Piece::Lit(ch) | Piece::Text(ch) => out.push(*ch),
             Piece::Dot => {}
         }
     }
@@ -1987,6 +1992,13 @@ mod tests {
     fn empty_and_literal_sections_do_not_emit_digits() {
         assert_eq!(text_of("#,##0,\"千円\"", 1_234_567.0), "1,235千円");
         assert_eq!(text_of("#,##0,,\"百万円\"", 1_234_567_890.0), "1,235百万円");
+        assert_eq!(text_of("#,##0\" 千円, 税込\"", 1234.0), "1,234 千円, 税込");
+        assert_eq!(text_of("#,##0 \"pcs, net\"", 1234.0), "1,234 pcs, net");
+        assert_eq!(
+            text_of("#,##0;[Red]-#,##0\" (a, b)\"", -1234.0),
+            "-1,234 (a, b)"
+        );
+        assert_eq!(text_of("#,##0\\,", 1234.0), "1,234,");
         assert_eq!(text_of("#,##0;-#,##0;\"-\"", 0.0), "-");
         assert_eq!(
             text_of("_ * #,##0_ ;_ * -#,##0_ ;_ * \"-\"_ ;_ @_ ", 0.0),
