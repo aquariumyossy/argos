@@ -1,6 +1,14 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { collectHighlightTerms, highlightText } from "../search/highlightText";
-import type { DocBlock, OfficePreview, SheetCell, TextRun } from "./officePreview";
+import type {
+  BorderEdge,
+  CellStyle,
+  DocBlock,
+  DocPage,
+  OfficePreview,
+  SheetCell,
+  TextRun,
+} from "./officePreview";
 
 type MarkProps = {
   query: string;
@@ -39,28 +47,74 @@ export function OfficeLayout({
       />
     );
   }
+  const pages = doc.pages ?? [];
+  const story = pages.length > 0 ? blocksOnPages(doc) : doc.blocks;
   const winner = pickWinner(
     anchorId ?? "",
     anchorText ?? "",
     query,
     highlightTerms,
-    paragraphBlocks(doc.blocks),
+    paragraphBlocks(story),
     (block) => block.runs.map((run) => run.text).join(""),
   );
   return (
     <div className="office-doc">
       {doc.notice ? <p className="preview-excerpt-note">{doc.notice}</p> : null}
-      <article className="office-page">
-        <Blocks
-          blocks={doc.blocks}
-          query={query}
-          highlightTerms={highlightTerms}
-          anchorId={anchorId ?? ""}
-          winner={winner}
-        />
-      </article>
+      {pages.length > 0 ? (
+        <div className="office-sheet-stack">
+          {pages.map((page, index) => (
+            <article key={index} className="office-page" style={wordPageStyle(page)}>
+              <Blocks
+                blocks={pageBlocks(doc, page)}
+                query={query}
+                highlightTerms={highlightTerms}
+                anchorId={anchorId ?? ""}
+                winner={winner}
+              />
+            </article>
+          ))}
+        </div>
+      ) : (
+        <article className="office-page">
+          <Blocks
+            blocks={doc.blocks}
+            query={query}
+            highlightTerms={highlightTerms}
+            anchorId={anchorId ?? ""}
+            winner={winner}
+          />
+        </article>
+      )}
     </div>
   );
+}
+
+function pageBlocks(doc: OfficePreview, page: DocPage): DocBlock[] {
+  const out: DocBlock[] = [];
+  for (const index of page.blockIndices) {
+    const block = doc.blocks[index];
+    if (block) out.push(block);
+  }
+  return out;
+}
+
+function blocksOnPages(doc: OfficePreview): DocBlock[] {
+  const out: DocBlock[] = [];
+  for (const page of doc.pages ?? []) out.push(...pageBlocks(doc, page));
+  return out;
+}
+
+function wordPageStyle(page: DocPage): CSSProperties {
+  return {
+    width: page.widthPx,
+    minHeight: page.heightPx,
+    paddingTop: page.marginTopPx,
+    paddingRight: page.marginRightPx,
+    paddingBottom: page.marginBottomPx,
+    paddingLeft: page.marginLeftPx,
+    boxSizing: "border-box",
+    maxWidth: "none",
+  };
 }
 
 function textHasMark(text: string, query: string, highlightTerms?: string[]): boolean {
@@ -199,14 +253,83 @@ function termRanges(
   return ranges;
 }
 
-function sheetCellClass(cell: SheetCell): string | undefined {
+function cellLook(styles: CellStyle[] | undefined, cell: SheetCell): CellStyle | undefined {
+  if (cell.style == null || !styles) return undefined;
+  return styles[cell.style];
+}
+
+function sheetCellClass(cell: SheetCell, look: CellStyle | undefined): string | undefined {
   const names = [
     cell.wrap ? "office-cell-wrap" : "",
     cell.spill ? "office-cell-spill" : "",
     cell.align && cell.align !== "left" ? `office-align-${cell.align}` : "",
     cell.color === "red" ? "office-cell-red" : "",
+    look?.bold ? "office-bold" : "",
+    look?.italic ? "office-italic" : "",
+    look?.underline ? "office-underline" : "",
   ].filter(Boolean);
   return names.length ? names.join(" ") : undefined;
+}
+
+function rowSpanHeight(
+  heights: number[] | undefined,
+  start: number,
+  span: number,
+): number | undefined {
+  if (!heights || heights.length === 0) return undefined;
+  let sum = 0;
+  for (let i = 0; i < span; i += 1) {
+    const value = heights[start + i];
+    if (value == null) return undefined;
+    sum += value;
+  }
+  return sum;
+}
+
+function borderLine(edge: BorderEdge | undefined): string | undefined {
+  if (!edge || !(edge.weight > 0)) return undefined;
+  const kind =
+    edge.style === "dotted" || edge.style === "dashed" || edge.style === "double"
+      ? edge.style
+      : "solid";
+  const color = edge.color && /^#[0-9A-Fa-f]{6}$/.test(edge.color) ? edge.color : "#000000";
+  return `${edge.weight}px ${kind} ${color}`;
+}
+
+function sheetCellStyle(
+  cell: SheetCell,
+  look: CellStyle | undefined,
+  heights: number[] | undefined,
+  row: number,
+): CSSProperties | undefined {
+  const style: CSSProperties = {};
+  const span = cell.rowspan > 1 ? cell.rowspan : 1;
+  const height = rowSpanHeight(heights, row, span);
+  if (height != null) {
+    if (cell.wrap) style.minHeight = `${height}px`;
+    else style.height = `${height}px`;
+  }
+  if (look?.fill && /^#[0-9A-Fa-f]{6}$/.test(look.fill)) {
+    style.backgroundColor = look.fill;
+  }
+  if (cell.color !== "red" && look?.fontColor && /^#[0-9A-Fa-f]{6}$/.test(look.fontColor)) {
+    style.color = look.fontColor;
+  }
+  if (look?.fontSizePt && look.fontSizePt > 0) {
+    style.fontSize = `${look.fontSizePt}pt`;
+  }
+  const border = look?.border;
+  if (border) {
+    const top = borderLine(border.top);
+    const right = borderLine(border.right);
+    const bottom = borderLine(border.bottom);
+    const left = borderLine(border.left);
+    if (top) style.borderTop = top;
+    if (right) style.borderRight = right;
+    if (bottom) style.borderBottom = bottom;
+    if (left) style.borderLeft = left;
+  }
+  return Object.keys(style).length ? style : undefined;
 }
 
 function Workbook({
@@ -254,14 +377,24 @@ function Workbook({
             </colgroup>
             <tbody>
               {sheet.rows.map((row, ri) => (
-                <tr key={ri}>
-                  {row.map((cell, ci) =>
-                    cell.covered ? null : (
+                <tr
+                  key={ri}
+                  style={
+                    sheet.rowHeightsPx?.[ri] != null
+                      ? { height: `${sheet.rowHeightsPx[ri]}px` }
+                      : undefined
+                  }
+                >
+                  {row.map((cell, ci) => {
+                    if (cell.covered) return null;
+                    const look = cellLook(sheet.styles, cell);
+                    return (
                       <td
                         key={ci}
                         colSpan={cell.colspan > 1 ? cell.colspan : undefined}
                         rowSpan={cell.rowspan > 1 ? cell.rowspan : undefined}
-                        className={sheetCellClass(cell)}
+                        className={sheetCellClass(cell, look)}
+                        style={sheetCellStyle(cell, look, sheet.rowHeightsPx, ri)}
                         data-preview-unit={
                           anchorId && winner === cell ? anchorId : undefined
                         }
@@ -278,8 +411,8 @@ function Workbook({
                           "\u00a0"
                         )}
                       </td>
-                    ),
-                  )}
+                    );
+                  })}
                 </tr>
               ))}
             </tbody>

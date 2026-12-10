@@ -1,8 +1,9 @@
-//! SpreadsheetML → sheet tabs, a grid, merged cells, and column widths.
+//! SpreadsheetML → sheet tabs, a grid, merged cells, column widths, and cell looks.
 //!
-//! Cell values come from calamine. Column widths and merges are read from the
-//! sheet XML, which calamine does not expose. Charts, drawings, and headers
-//! are not drawn; the preview says so instead.
+//! Cell values come from calamine. Widths, row heights, merges, and styles are
+//! read from the sheet XML, which calamine does not expose. Charts, drawings,
+//! headers, and conditional formatting are not drawn; the preview says so
+//! for the parts it already called out.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -12,10 +13,11 @@ use calamine::{open_workbook_auto, Data, ExcelDateTime, ExcelDateTimeType, Reade
 use zip::ZipArchive;
 
 use super::xlsx_format::{self, Rendered};
+use super::xlsx_style::{self, CellLook};
 use super::xmlutil::{attr, Ev, XmlReader};
 use super::{
-    file_too_large, finish, read_zip_string, zip_names, Align, OfficePreview, SheetCell,
-    SheetPreview,
+    file_too_large, finish, read_zip_string, zip_names, Align, BorderEdge, CellBorder, CellStyle,
+    OfficePreview, SheetCell, SheetPreview,
 };
 
 const MAX_ROWS: usize = 2_000;
@@ -25,17 +27,24 @@ const DEFAULT_WIDTH: f64 = 8.43;
 struct SheetLayout {
     name: String,
     default_px: u32,
+    default_row_px: u32,
     cols: Vec<ColSpec>,
     merges: Vec<(u32, u32, u32, u32)>,
     /// Absolute `(row, col)` → cellXfs index.
     cell_styles: HashMap<(u32, u32), u32>,
+    row_heights: HashMap<u32, u32>,
+    row_styles: HashMap<u32, u32>,
+    /// Kept so a workbook calamine rejects (broken styles) can still show cell text.
+    sheet_xml: String,
     partial: bool,
 }
 
 struct ColSpec {
     min: u32,
     max: u32,
-    px: u32,
+    /// Missing when the column record has a style but no width.
+    px: Option<u32>,
+    style: Option<u32>,
 }
 
 pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
@@ -53,20 +62,30 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
             || lower.contains("xl/threadedcomments")
     });
     let layouts = sheet_layouts(&mut archive, &mut partial)?;
-    let styles_xml = read_zip_string(&mut archive, "xl/styles.xml")?.unwrap_or_default();
+    // A broken styles or theme part must not hide the sheet values.
+    let styles_xml = read_zip_string(&mut archive, "xl/styles.xml")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let theme_xml = read_zip_string(&mut archive, "xl/theme/theme1.xml")
+        .ok()
+        .flatten();
     let formats = parse_style_formats(&styles_xml);
+    let looks = xlsx_style::parse_looks(&styles_xml, theme_xml.as_deref());
     let workbook_xml = read_zip_string(&mut archive, "xl/workbook.xml")?.unwrap_or_default();
     let is_1904 = workbook_is_1904(&workbook_xml);
-    let mut workbook =
-        open_workbook_auto(path).map_err(|_| "Excel のファイルを読めません。".to_string())?;
+    let mut workbook = open_workbook_auto(path).ok();
     let mut sheets = Vec::new();
     let mut row_cut = false;
     let mut col_cut = false;
     for layout in &layouts {
         let mut grid: Vec<GridCell> = Vec::new();
         let mut read_error = false;
-        match workbook.worksheet_range(&layout.name) {
-            Ok(range) => {
+        match workbook
+            .as_mut()
+            .and_then(|book| book.worksheet_range(&layout.name).ok())
+        {
+            Some(range) => {
                 // `cells()` is relative to the first used cell. Merges and widths are absolute.
                 let (origin_row, origin_col) = range.start().unwrap_or((0, 0));
                 for (row, col, value) in range.cells() {
@@ -103,9 +122,31 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
                     });
                 }
             }
-            Err(_) => {
-                partial = true;
-                read_error = true;
+            None => {
+                let recovered = fallback_cell_text(&layout.sheet_xml);
+                if recovered.is_empty() {
+                    partial = true;
+                    read_error = true;
+                } else {
+                    for (row, col, text) in recovered {
+                        if row as usize >= MAX_ROWS {
+                            row_cut = true;
+                            continue;
+                        }
+                        if col as usize >= MAX_COLS {
+                            col_cut = true;
+                            continue;
+                        }
+                        grid.push(GridCell {
+                            row,
+                            col,
+                            text,
+                            wrap: false,
+                            align: None,
+                            red: false,
+                        });
+                    }
+                }
             }
         }
         let mut merges = Vec::new();
@@ -123,7 +164,7 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
         if layout.partial {
             partial = true;
         }
-        let mut sheet = build_sheet(layout, grid, merges);
+        let mut sheet = build_sheet(layout, grid, merges, &looks);
         sheet.read_error = read_error;
         sheets.push(sheet);
     }
@@ -163,6 +204,7 @@ fn build_sheet(
     layout: &SheetLayout,
     cells: Vec<GridCell>,
     merges: Vec<(u32, u32, u32, u32)>,
+    looks: &[CellLook],
 ) -> SheetPreview {
     let mut max_r = 0u32;
     let mut max_c = 0u32;
@@ -178,32 +220,33 @@ fn build_sheet(
         max_c = max_c.max(*c2);
         let _ = (r1, c1);
     }
+    for (&(row, col), &idx) in &layout.cell_styles {
+        if row as usize >= MAX_ROWS || col as usize >= MAX_COLS {
+            continue;
+        }
+        let Some(look) = looks.get(idx as usize) else {
+            continue;
+        };
+        if !look.has_box() {
+            continue;
+        }
+        any = true;
+        max_r = max_r.max(row);
+        max_c = max_c.max(col);
+    }
     if !any {
         return SheetPreview {
             name: layout.name.clone(),
             col_widths_px: Vec::new(),
+            row_heights_px: Vec::new(),
+            styles: Vec::new(),
             rows: Vec::new(),
             read_error: false,
         };
     }
     let rows_n = (max_r as usize) + 1;
     let cols_n = (max_c as usize) + 1;
-    let mut rows = vec![
-        vec![
-            SheetCell {
-                text: String::new(),
-                colspan: 1,
-                rowspan: 1,
-                covered: false,
-                wrap: false,
-                align: None,
-                color: None,
-                spill: false,
-            };
-            cols_n
-        ];
-        rows_n
-    ];
+    let mut rows = vec![vec![blank_cell(); cols_n]; rows_n];
     for cell in cells {
         let slot = &mut rows[cell.row as usize][cell.col as usize];
         slot.text = cell.text;
@@ -211,6 +254,8 @@ fn build_sheet(
         slot.align = cell.align;
         slot.color = cell.red.then(|| "red".to_string());
     }
+    let mut styles = Vec::new();
+    paint_looks(&mut rows, layout, looks, &mut styles);
     for (r1, c1, r2, c2) in merges {
         let r1 = r1 as usize;
         let c1 = c1 as usize;
@@ -235,15 +280,237 @@ fn build_sheet(
             }
         }
     }
+    hoist_merged_borders(&mut rows, &mut styles);
     let widths: Vec<u32> = (0..cols_n)
         .map(|col| width_for(&layout.cols, layout.default_px, (col as u32) + 1))
+        .collect();
+    let row_heights_px = (0..rows_n)
+        .map(|row| {
+            layout
+                .row_heights
+                .get(&(row as u32))
+                .copied()
+                .unwrap_or(layout.default_row_px)
+        })
         .collect();
     apply_overflow(&mut rows, &widths);
     SheetPreview {
         name: layout.name.clone(),
         col_widths_px: widths,
+        row_heights_px,
+        styles,
         rows,
         read_error: false,
+    }
+}
+
+fn blank_cell() -> SheetCell {
+    SheetCell {
+        text: String::new(),
+        colspan: 1,
+        rowspan: 1,
+        covered: false,
+        wrap: false,
+        align: None,
+        color: None,
+        spill: false,
+        style: None,
+    }
+}
+
+fn paint_looks(
+    rows: &mut [Vec<SheetCell>],
+    layout: &SheetLayout,
+    looks: &[CellLook],
+    styles: &mut Vec<CellStyle>,
+) {
+    for (r, row) in rows.iter_mut().enumerate() {
+        for (c, cell) in row.iter_mut().enumerate() {
+            let Some(idx) = xf_index(layout, r as u32, c as u32) else {
+                continue;
+            };
+            let Some(look) = looks.get(idx) else {
+                continue;
+            };
+            if let Some(style) = style_from_look(look, cell.color.as_deref() == Some("red")) {
+                cell.style = Some(intern_style(styles, style));
+            }
+        }
+    }
+}
+
+fn style_from_look(look: &CellLook, skip_font_color: bool) -> Option<CellStyle> {
+    let font_size_pt = look.font_size_pt.filter(|size| (*size - 11.0).abs() > 0.15);
+    let style = CellStyle {
+        bold: look.bold,
+        italic: look.italic,
+        underline: look.underline,
+        font_size_pt,
+        font_color: if skip_font_color {
+            None
+        } else {
+            look.font_color.clone()
+        },
+        fill: look.fill.clone(),
+        border: look.border.clone(),
+    };
+    let empty = !style.bold
+        && !style.italic
+        && !style.underline
+        && style.font_size_pt.is_none()
+        && style.font_color.is_none()
+        && style.fill.is_none()
+        && style.border.is_none();
+    if empty {
+        None
+    } else {
+        Some(style)
+    }
+}
+
+fn intern_style(styles: &mut Vec<CellStyle>, style: CellStyle) -> u32 {
+    if let Some(index) = styles.iter().position(|item| item == &style) {
+        return index as u32;
+    }
+    let index = styles.len() as u32;
+    styles.push(style);
+    index
+}
+
+fn xf_index(layout: &SheetLayout, row: u32, col: u32) -> Option<usize> {
+    let id = if let Some(id) = layout.cell_styles.get(&(row, col)) {
+        *id
+    } else if let Some(id) = layout.row_styles.get(&row) {
+        *id
+    } else {
+        col_style(&layout.cols, col + 1)?
+    };
+    Some(id as usize)
+}
+
+fn col_style(cols: &[ColSpec], col_1based: u32) -> Option<u32> {
+    cols.iter()
+        .find(|spec| spec.style.is_some() && spec.min <= col_1based && col_1based <= spec.max)
+        .and_then(|spec| spec.style)
+}
+
+fn hoist_merged_borders(rows: &mut [Vec<SheetCell>], styles: &mut Vec<CellStyle>) {
+    let origins: Vec<(usize, usize)> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(r, row)| {
+            row.iter().enumerate().filter_map(move |(c, cell)| {
+                if !cell.covered && (cell.colspan > 1 || cell.rowspan > 1) {
+                    Some((r, c))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    for (r, c) in origins {
+        let rowspan = rows[r][c].rowspan as usize;
+        let colspan = rows[r][c].colspan as usize;
+        let r2 = (r + rowspan - 1).min(rows.len() - 1);
+        let c2 = (c + colspan - 1).min(rows[r].len() - 1);
+        let mut left = None;
+        let mut right = None;
+        let mut top = None;
+        let mut bottom = None;
+        for cc in c..=c2 {
+            top = stronger(top, side_edge(styles, &rows[r][cc], "top"));
+            bottom = stronger(bottom, side_edge(styles, &rows[r2][cc], "bottom"));
+        }
+        for row in rows.iter().take(r2 + 1).skip(r) {
+            left = stronger(left, side_edge(styles, &row[c], "left"));
+            right = stronger(right, side_edge(styles, &row[c2], "right"));
+        }
+        let border = pack_border(left, right, top, bottom);
+        let mut style = rows[r][c]
+            .style
+            .and_then(|id| styles.get(id as usize))
+            .cloned()
+            .unwrap_or_default();
+        style.border = border;
+        rows[r][c].style = if style_is_empty(&style) {
+            None
+        } else {
+            Some(intern_style(styles, style))
+        };
+    }
+    for row in rows.iter_mut() {
+        for cell in row.iter_mut() {
+            if cell.covered {
+                cell.style = None;
+            }
+        }
+    }
+}
+
+fn style_is_empty(style: &CellStyle) -> bool {
+    !style.bold
+        && !style.italic
+        && !style.underline
+        && style.font_size_pt.is_none()
+        && style.font_color.is_none()
+        && style.fill.is_none()
+        && style.border.is_none()
+}
+
+fn side_edge(styles: &[CellStyle], cell: &SheetCell, side: &str) -> Option<BorderEdge> {
+    let border = cell
+        .style
+        .and_then(|id| styles.get(id as usize))
+        .and_then(|style| style.border.as_ref())?;
+    match side {
+        "left" => border.left.clone(),
+        "right" => border.right.clone(),
+        "top" => border.top.clone(),
+        "bottom" => border.bottom.clone(),
+        _ => None,
+    }
+}
+
+fn stronger(current: Option<BorderEdge>, next: Option<BorderEdge>) -> Option<BorderEdge> {
+    match (current, next) {
+        (None, edge) | (edge, None) => edge,
+        (Some(current), Some(next)) => {
+            if border_rank(&next) > border_rank(&current) {
+                Some(next)
+            } else {
+                Some(current)
+            }
+        }
+    }
+}
+
+fn border_rank(edge: &BorderEdge) -> u8 {
+    match edge.style.as_str() {
+        "double" => 6,
+        "thick" => 5,
+        "medium" => 4,
+        "thin" => 3,
+        "dashed" => 2,
+        "dotted" => 1,
+        _ => edge.weight,
+    }
+}
+
+fn pack_border(
+    left: Option<BorderEdge>,
+    right: Option<BorderEdge>,
+    top: Option<BorderEdge>,
+    bottom: Option<BorderEdge>,
+) -> Option<CellBorder> {
+    if left.is_none() && right.is_none() && top.is_none() && bottom.is_none() {
+        None
+    } else {
+        Some(CellBorder {
+            left,
+            right,
+            top,
+            bottom,
+        })
     }
 }
 
@@ -314,8 +581,8 @@ fn spill_reaches(row: &[SheetCell], c: usize, widths: &[u32], need: u32) -> bool
 
 fn width_for(cols: &[ColSpec], default_px: u32, col_1based: u32) -> u32 {
     cols.iter()
-        .find(|spec| spec.min <= col_1based && col_1based <= spec.max)
-        .map(|spec| spec.px)
+        .find(|spec| spec.px.is_some() && spec.min <= col_1based && col_1based <= spec.max)
+        .and_then(|spec| spec.px)
         .unwrap_or(default_px)
 }
 
@@ -399,9 +666,12 @@ fn rel_targets(xml: &str) -> std::collections::HashMap<String, String> {
 fn parse_sheet_xml(name: &str, xml: &str) -> SheetLayout {
     let mut reader = XmlReader::new(xml);
     let mut default_width = DEFAULT_WIDTH;
+    let mut default_row_px = xlsx_style::points_to_px(15.0);
     let mut cols = Vec::new();
     let mut merges = Vec::new();
     let mut cell_styles = HashMap::new();
+    let mut row_heights = HashMap::new();
+    let mut row_styles = HashMap::new();
     let mut partial = false;
     let mut header_depth = 0u32;
     let mut header_text = String::new();
@@ -414,22 +684,36 @@ fn parse_sheet_xml(name: &str, xml: &str) -> SheetLayout {
                     {
                         default_width = width;
                     }
+                    if let Some(height) =
+                        attr(&attrs, "defaultRowHeight").and_then(|v| v.parse::<f64>().ok())
+                    {
+                        default_row_px = xlsx_style::points_to_px(height);
+                    }
                 }
                 "col" => {
-                    if let (Some(min), Some(max), Some(width)) = (
+                    if let (Some(min), Some(max)) = (
                         attr(&attrs, "min").and_then(|v| v.parse::<u32>().ok()),
                         attr(&attrs, "max").and_then(|v| v.parse::<u32>().ok()),
-                        attr(&attrs, "width").and_then(|v| v.parse::<f64>().ok()),
                     ) {
                         if min >= 1 && max >= min {
+                            let hidden = attr_on(attr(&attrs, "hidden"));
+                            let width = attr(&attrs, "width").and_then(|v| v.parse::<f64>().ok());
+                            let px = if hidden || width.is_some_and(|w| !w.is_finite() || w <= 0.0)
+                            {
+                                Some(0)
+                            } else {
+                                width.map(width_to_px)
+                            };
                             cols.push(ColSpec {
                                 min,
                                 max: max.min(min + MAX_COLS as u32),
-                                px: width_to_px(width),
+                                px,
+                                style: attr(&attrs, "style").and_then(|v| v.parse().ok()),
                             });
                         }
                     }
                 }
+                "row" => note_row(&attrs, &mut row_heights, &mut row_styles),
                 "mergeCell" => {
                     if let Some(r#ref) = attr(&attrs, "ref") {
                         if let Some(merge) = parse_merge(r#ref) {
@@ -477,11 +761,88 @@ fn parse_sheet_xml(name: &str, xml: &str) -> SheetLayout {
     SheetLayout {
         name: name.to_string(),
         default_px: width_to_px(default_width),
+        default_row_px,
         cols,
         merges,
         cell_styles,
+        row_heights,
+        row_styles,
+        sheet_xml: xml.to_string(),
         partial,
     }
+}
+
+/// Inline strings and plain numbers, used when calamine cannot open the book.
+fn fallback_cell_text(xml: &str) -> Vec<(u32, u32, String)> {
+    let mut reader = XmlReader::new(xml);
+    let mut cell: Option<(u32, u32, bool)> = None;
+    let mut capture: Option<String> = None;
+    let mut out = Vec::new();
+    while let Ok(ev) = reader.next() {
+        match ev {
+            Ev::Start(name, attrs) | Ev::Empty(name, attrs) if name == "c" => {
+                cell = attr(&attrs, "r").and_then(parse_a1).map(|(row, col)| {
+                    let inline = attr(&attrs, "t") == Some("inlineStr");
+                    (row, col, inline)
+                });
+            }
+            Ev::Start(name, _) if name == "v" || name == "t" => {
+                let take = match (name.as_str(), cell) {
+                    ("t", Some((_, _, true))) | ("v", Some((_, _, false))) => true,
+                    _ => false,
+                };
+                if take {
+                    capture = Some(String::new());
+                }
+            }
+            Ev::Text(text) => {
+                if let Some(buf) = capture.as_mut() {
+                    buf.push_str(&text);
+                }
+            }
+            Ev::End(name) if name == "v" || name == "t" => {
+                if let (Some((row, col, _)), Some(text)) = (cell, capture.take()) {
+                    if !text.is_empty() {
+                        out.push((row, col, text));
+                    }
+                }
+            }
+            Ev::Eof => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn note_row(
+    attrs: &[(String, String)],
+    row_heights: &mut HashMap<u32, u32>,
+    row_styles: &mut HashMap<u32, u32>,
+) {
+    let Some(row) = attr(attrs, "r").and_then(|v| v.parse::<u32>().ok()) else {
+        return;
+    };
+    if row == 0 {
+        return;
+    }
+    let idx = row - 1;
+    if idx as usize >= MAX_ROWS {
+        return;
+    }
+    if attr_on(attr(attrs, "hidden")) {
+        row_heights.insert(idx, 0);
+    } else if let Some(height) = attr(attrs, "ht").and_then(|v| v.parse::<f64>().ok()) {
+        row_heights.insert(idx, xlsx_style::points_to_px(height));
+    }
+    if attr_on(attr(attrs, "customFormat")) {
+        if let Some(style) = attr(attrs, "s").and_then(|v| v.parse().ok()) {
+            row_styles.insert(idx, style);
+        }
+    }
+}
+
+fn attr_on(value: Option<&str>) -> bool {
+    matches!(value, Some("1") | Some("true"))
 }
 
 fn header_has_content(text: &str) -> bool {
@@ -1317,7 +1678,10 @@ mod tests {
         assert!(!doc.partial, "yen and era formats are shown");
         let title = &doc.sheets[0].rows[0];
         assert_eq!(title[0].text, "令和の見出し");
-        assert_eq!(title[0].colspan, 1, "centered text does not cover neighbors");
+        assert_eq!(
+            title[0].colspan, 1,
+            "centered text does not cover neighbors"
+        );
         assert!(title[0].wrap, "text wider than the column wraps");
         assert!(!title[0].spill);
         assert!(!title[1].covered);
@@ -1343,43 +1707,174 @@ mod tests {
 
     #[test]
     fn overflow_span_stops_at_real_text() {
-        let mut rows = vec![vec![
-            SheetCell {
-                text: "題".into(),
-                colspan: 1,
-                rowspan: 1,
-                covered: false,
-                wrap: false,
-                align: None,
-                color: None,
-                spill: false,
-            },
-            SheetCell {
-                text: String::new(),
-                colspan: 1,
-                rowspan: 1,
-                covered: false,
-                wrap: false,
-                align: None,
-                color: None,
-                spill: false,
-            },
-            SheetCell {
-                text: "値".into(),
-                colspan: 1,
-                rowspan: 1,
-                covered: false,
-                wrap: false,
-                align: None,
-                color: None,
-                spill: false,
-            },
-        ]];
+        let mut titled = blank_cell();
+        titled.text = "題".into();
+        let mut value = blank_cell();
+        value.text = "値".into();
+        let mut rows = vec![vec![titled, blank_cell(), value]];
         apply_overflow(&mut rows, &[10, 40, 40]);
-        assert!(rows[0][0].spill, "left text paints across the empty neighbor");
+        assert!(
+            rows[0][0].spill,
+            "left text paints across the empty neighbor"
+        );
         assert_eq!(rows[0][0].colspan, 1);
         assert!(!rows[0][1].covered);
         assert_eq!(rows[0][2].text, "値");
         assert!(!rows[0][2].covered);
+    }
+
+    #[test]
+    fn xlsx_borders_fill_font_and_row_height_follow_the_file() {
+        let theme = r#"<?xml version="1.0"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <a:themeElements><a:clrScheme name="Office">
+    <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+    <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+    <a:dk2><a:srgbClr val="1F497D"/></a:dk2>
+    <a:lt2><a:srgbClr val="EEECE1"/></a:lt2>
+    <a:accent1><a:srgbClr val="5B9BD5"/></a:accent1>
+  </a:clrScheme></a:themeElements>
+</a:theme>"#;
+        let styles = r#"<?xml version="1.0"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="3">
+    <font><sz val="11"/><color theme="1"/><name val="Calibri"/></font>
+    <font><b/><i/><u/><sz val="18"/><color rgb="FF0000FF"/><name val="Calibri"/></font>
+    <font><sz val="11"/><color rgb="zzzz"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="3">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor theme="4" tint="0.3999755851924192"/></patternFill></fill>
+  </fills>
+  <borders count="4">
+    <border/>
+    <border>
+      <left style="thin"><color rgb="FF000000"/></left>
+      <top style="dashed"><color rgb="FFFF0000"/></top>
+      <bottom style="double"/>
+      <right/>
+    </border>
+    <border>
+      <left style="dotted"/>
+      <right style="hair"/>
+      <top style="thick"/>
+      <bottom/>
+    </border>
+    <border><right style="medium"/><left/><top/><bottom/></border>
+  </borders>
+  <cellXfs count="4">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="1" borderId="1" xfId="0"/>
+    <xf numFmtId="0" fontId="0" fillId="2" borderId="2" xfId="0"/>
+    <xf numFmtId="0" fontId="2" fillId="0" borderId="3" xfId="0"/>
+  </cellXfs>
+</styleSheet>"#;
+        let sheet = r#"<?xml version="1.0"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetFormatPr defaultRowHeight="15"/>
+  <cols>
+    <col min="1" max="1" width="22" customWidth="1"/>
+    <col min="2" max="2" width="10" customWidth="1"/>
+    <col min="3" max="3" width="0" hidden="1"/>
+  </cols>
+  <sheetData>
+    <row r="1" ht="30" customHeight="1">
+      <c r="A1" s="1" t="inlineStr"><is><t>見出し</t></is></c>
+      <c r="B1" s="3"/>
+      <c r="C1" t="inlineStr"><is><t>隠す</t></is></c>
+    </row>
+    <row r="2">
+      <c r="B2" s="2" t="inlineStr"><is><t>色</t></is></c>
+    </row>
+  </sheetData>
+  <mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>
+  <conditionalFormatting sqref="A1">
+    <cfRule type="cellIs" dxfId="0" operator="greaterThan"><formula>0</formula></cfRule>
+  </conditionalFormatting>
+</worksheet>"#;
+        let path = write_zip(&[
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="一覧" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#,
+            ),
+            ("xl/styles.xml", styles),
+            ("xl/theme/theme1.xml", theme),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ]);
+        let doc = load(&path).unwrap();
+        assert!(
+            !doc.partial,
+            "conditional formatting stays unsupported without a notice"
+        );
+        let sheet = &doc.sheets[0];
+        assert!(sheet.col_widths_px[0] > sheet.col_widths_px[1]);
+        assert_eq!(sheet.col_widths_px[2], 0, "a hidden column keeps width 0");
+        assert_eq!(sheet.row_heights_px[0], 40);
+        assert_eq!(sheet.row_heights_px[1], 20);
+        let title = &sheet.rows[0][0];
+        assert_eq!(title.text, "見出し");
+        assert_eq!(title.colspan, 2);
+        let look = &sheet.styles[title.style.unwrap() as usize];
+        assert!(look.bold && look.italic && look.underline);
+        assert_eq!(look.font_size_pt, Some(18.0));
+        assert_eq!(look.font_color.as_deref(), Some("#0000FF"));
+        assert_eq!(look.fill.as_deref(), Some("#FFFF00"));
+        let border = look.border.as_ref().unwrap();
+        assert_eq!(border.left.as_ref().unwrap().style, "thin");
+        assert_eq!(border.left.as_ref().unwrap().weight, 1);
+        assert_eq!(border.top.as_ref().unwrap().style, "dashed");
+        assert_eq!(border.top.as_ref().unwrap().weight, 1);
+        assert_eq!(
+            border.top.as_ref().unwrap().color.as_deref(),
+            Some("#FF0000")
+        );
+        assert_eq!(border.bottom.as_ref().unwrap().style, "double");
+        assert_eq!(border.bottom.as_ref().unwrap().weight, 3);
+        assert_eq!(border.right.as_ref().unwrap().style, "medium");
+        assert_eq!(border.right.as_ref().unwrap().weight, 2);
+        assert!(sheet.rows[0][1].covered);
+        let tinted = &sheet.rows[1][1];
+        assert_eq!(tinted.text, "色");
+        assert_ne!(tinted.style, title.style);
+        let tinted_look = &sheet.styles[tinted.style.unwrap() as usize];
+        assert_eq!(tinted_look.fill.as_deref(), Some("#9DC3E6"));
+        let tinted_border = tinted_look.border.as_ref().unwrap();
+        assert_eq!(tinted_border.left.as_ref().unwrap().style, "dotted");
+        assert!(
+            tinted_border.right.is_none(),
+            "hair falls back to the grid line"
+        );
+        assert_eq!(tinted_border.top.as_ref().unwrap().style, "thick");
+        assert_eq!(tinted_border.top.as_ref().unwrap().weight, 3);
+        assert!(look.font_size_pt.is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let broken = one_sheet(
+            r#"<?xml version="1.0"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" s="1" t="inlineStr"><is><t>残す</t></is></c></row>
+  </sheetData>
+</worksheet>"#,
+            "<<<not styles",
+        );
+        let doc = load(&broken).unwrap();
+        assert_eq!(doc.sheets[0].rows[0][0].text, "残す");
+        assert!(doc.sheets[0].styles.is_empty());
+        assert!(doc.sheets[0].rows[0][0].style.is_none());
+        let _ = std::fs::remove_dir_all(broken.parent().unwrap());
     }
 }

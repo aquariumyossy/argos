@@ -397,6 +397,19 @@
 .office-align-justify { text-align: justify; }
 .office-bold { font-weight: 700; }
 .office-italic { font-style: italic; }
+.office-underline { text-decoration: underline; }
+
+.office-sheet-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.office-sheet-stack > .office-page {
+  margin: 0;
+  flex: none;
+}
 
 .office-page-break {
   margin: 1.4em 0;
@@ -467,6 +480,10 @@
   background: var(--highlight);
   color: inherit;
   font-weight: 700;
+}
+
+.preview-scroll:has(.office-sheet-stack) {
+  overflow-x: auto;
 }
 
 .preview-scroll:has(.office-book),

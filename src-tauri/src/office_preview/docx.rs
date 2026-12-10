@@ -10,6 +10,7 @@ use std::path::Path;
 
 use zip::ZipArchive;
 
+use super::docx_page::{self, SectionProps, SectionStart};
 use super::xmlutil::{attr, Ev, XmlReader};
 use super::{
     file_too_large, finish, read_zip_string, zip_names, Align, DocBlock, OfficePreview, TextRun,
@@ -63,6 +64,61 @@ struct PProps {
     align: Option<Align>,
     look: RunLook,
     numbered: bool,
+    page_break_before: bool,
+    closes_section: Option<SectionProps>,
+}
+
+struct ParsedParagraph {
+    blocks: Vec<DocBlock>,
+    closes_section: Option<SectionProps>,
+}
+
+struct Flow {
+    sections: Vec<docx_page::SectionIn>,
+    current: Vec<DocBlock>,
+}
+
+impl Flow {
+    fn push_block(&mut self, block: DocBlock) {
+        if matches!(block, DocBlock::PageBreak) {
+            push_break(&mut self.current);
+        } else {
+            self.current.push(block);
+        }
+    }
+
+    fn push_blocks(&mut self, blocks: Vec<DocBlock>) {
+        for block in blocks {
+            self.push_block(block);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.sections
+            .iter()
+            .map(|section| section.blocks.len())
+            .sum::<usize>()
+            + self.current.len()
+    }
+
+    fn close(&mut self, props: SectionProps) {
+        self.sections.push(docx_page::SectionIn {
+            start: props.start,
+            page: props.page,
+            blocks: std::mem::take(&mut self.current),
+        });
+    }
+
+    fn finish(mut self) -> Vec<docx_page::SectionIn> {
+        if !self.current.is_empty() || self.sections.is_empty() {
+            self.sections.push(docx_page::SectionIn {
+                start: SectionStart::NextPage,
+                page: docx_page::PageBox::a4(),
+                blocks: std::mem::take(&mut self.current),
+            });
+        }
+        self.sections
+    }
 }
 
 pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
@@ -77,13 +133,15 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
     let styles = parse_styles(&styles_xml);
     let mut partial = package_partial(&mut archive, &names)?;
     let mut truncated = false;
-    let mut blocks = parse_document(&document, &styles, &mut partial, &mut truncated)?;
+    let (mut blocks, pages) = parse_document(&document, &styles, &mut partial, &mut truncated)?;
     if blocks.len() > MAX_BLOCKS {
         blocks.truncate(MAX_BLOCKS);
         truncated = true;
     }
     let limit_notice = truncated.then(|| format!("先頭の{MAX_BLOCKS}ブロックのみ表示しています"));
-    Ok(finish("docx", partial, limit_notice, blocks, Vec::new()))
+    let mut preview = finish("docx", partial, limit_notice, blocks, Vec::new());
+    preview.pages = pages;
+    Ok(preview)
 }
 
 fn package_partial(archive: &mut ZipArchive<File>, names: &[String]) -> Result<bool, String> {
@@ -134,16 +192,21 @@ fn parse_document(
     styles: &HashMap<String, RawStyle>,
     partial: &mut bool,
     truncated: &mut bool,
-) -> Result<Vec<DocBlock>, String> {
+) -> Result<(Vec<DocBlock>, Vec<super::DocPage>), String> {
     let mut reader = XmlReader::new(xml);
     loop {
         match reader.next()? {
             Ev::Start(name, _) if name == "body" => {
-                return parse_blocks(&mut reader, styles, partial, truncated, 0);
+                let mut flow = Flow {
+                    sections: Vec::new(),
+                    current: Vec::new(),
+                };
+                parse_body(&mut reader, styles, partial, truncated, 0, &mut flow)?;
+                return Ok(docx_page::layout_sections(flow.finish()));
             }
             // `w:document` wraps `w:body`. Skip other parts (background, footnotes).
             Ev::Start(name, _) if name != "document" => reader.skip_rest()?,
-            Ev::Eof => return Ok(Vec::new()),
+            Ev::Eof => return Ok((Vec::new(), Vec::new())),
             _ => {}
         }
     }
@@ -170,7 +233,10 @@ fn parse_blocks(
         }
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
-                "p" => blocks.extend(parse_paragraph(reader, styles, partial, depth + 1)?),
+                "p" => {
+                    let parsed = parse_paragraph(reader, styles, partial, depth + 1)?;
+                    blocks.extend(parsed.blocks);
+                }
                 "tbl" => blocks.push(parse_table(reader, styles, partial, truncated, depth + 1)?),
                 "ins" | "moveTo" => {
                     *partial = true;
@@ -202,15 +268,82 @@ fn parse_blocks(
     }
 }
 
+fn parse_body(
+    reader: &mut XmlReader<'_>,
+    styles: &HashMap<String, RawStyle>,
+    partial: &mut bool,
+    truncated: &mut bool,
+    depth: u32,
+    flow: &mut Flow,
+) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        *partial = true;
+        reader.skip_rest()?;
+        return Ok(());
+    }
+    loop {
+        if flow.len() >= MAX_BLOCKS {
+            *truncated = true;
+            reader.skip_rest()?;
+            return Ok(());
+        }
+        match reader.next()? {
+            Ev::Start(name, _) => match name.as_str() {
+                "p" => {
+                    let parsed = parse_paragraph(reader, styles, partial, depth + 1)?;
+                    // sectPr lives on the last paragraph of the section it describes.
+                    flow.push_blocks(parsed.blocks);
+                    if let Some(props) = parsed.closes_section {
+                        flow.close(props);
+                    }
+                }
+                "tbl" => {
+                    flow.push_block(parse_table(reader, styles, partial, truncated, depth + 1)?)
+                }
+                "sectPr" => flow.close(read_sect_pr(reader)?),
+                "ins" | "moveTo" => {
+                    *partial = true;
+                    parse_body(reader, styles, partial, truncated, depth + 1, flow)?;
+                }
+                "sdt" | "sdtContent" | "customXml" | "smartTag" | "hyperlink" => {
+                    parse_body(reader, styles, partial, truncated, depth + 1, flow)?;
+                }
+                "del" | "moveFrom" => {
+                    *partial = true;
+                    reader.skip_rest()?;
+                }
+                _ if skipped_shape(&name) || is_comment(&name) => {
+                    *partial = true;
+                    reader.skip_rest()?;
+                }
+                _ => reader.skip_rest()?,
+            },
+            Ev::Empty(name, attrs) => {
+                if name == "sectPr" {
+                    flow.close(SectionProps::defaults());
+                } else if page_break(&name, &attrs) {
+                    flow.push_block(DocBlock::PageBreak);
+                } else if skipped_shape(&name) || is_comment(&name) {
+                    *partial = true;
+                }
+            }
+            Ev::End(_) | Ev::Eof => return Ok(()),
+            Ev::Text(_) => {}
+        }
+    }
+}
+
 fn parse_paragraph(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
     partial: &mut bool,
     depth: u32,
-) -> Result<Vec<DocBlock>, String> {
+) -> Result<ParsedParagraph, String> {
     let mut heading = 0u8;
     let mut align = Align::Left;
     let mut look = RunLook::default();
+    let mut page_break_before = false;
+    let mut closes_section = None;
     let mut pieces = Vec::new();
     loop {
         match reader.next()? {
@@ -225,6 +358,8 @@ fn parse_paragraph(
                     if props.numbered {
                         *partial = true;
                     }
+                    page_break_before = props.page_break_before;
+                    closes_section = props.closes_section;
                 }
                 "r" => pieces.extend(parse_run(reader, &look, partial)?),
                 "ins" | "moveTo" => {
@@ -251,7 +386,22 @@ fn parse_paragraph(
             Ev::Text(_) => {}
         }
     }
-    Ok(pieces_to_blocks(pieces, heading, align))
+    let mut blocks = pieces_to_blocks(pieces, heading, align);
+    if page_break_before {
+        if let Some(DocBlock::Paragraph {
+            page_break_before: flag,
+            ..
+        }) = blocks
+            .iter_mut()
+            .find(|block| matches!(block, DocBlock::Paragraph { .. }))
+        {
+            *flag = true;
+        }
+    }
+    Ok(ParsedParagraph {
+        blocks,
+        closes_section,
+    })
 }
 
 fn parse_inline(
@@ -303,11 +453,16 @@ fn parse_ppr(
     let mut look = RunLook::default();
     let mut from_style = false;
     let mut numbered = false;
+    let mut page_break_before = false;
+    let mut closes_section = None;
     loop {
         match reader.next()? {
             Ev::Start(name, attrs) => {
                 if name == "numPr" {
                     numbered = true;
+                }
+                if name == "pageBreakBefore" {
+                    page_break_before = flag(&attrs);
                 }
                 apply_ppr_tag(
                     &name,
@@ -322,6 +477,8 @@ fn parse_ppr(
                 if name == "rPr" {
                     let patch = parse_rpr(reader)?;
                     apply_patch(&mut look, &patch);
+                } else if name == "sectPr" {
+                    closes_section = Some(read_sect_pr(reader)?);
                 } else {
                     reader.skip_rest()?;
                 }
@@ -329,6 +486,12 @@ fn parse_ppr(
             Ev::Empty(name, attrs) => {
                 if name == "numPr" {
                     numbered = true;
+                }
+                if name == "pageBreakBefore" {
+                    page_break_before = flag(&attrs);
+                }
+                if name == "sectPr" {
+                    closes_section = Some(SectionProps::defaults());
                 }
                 apply_ppr_tag(
                     &name,
@@ -347,6 +510,8 @@ fn parse_ppr(
                     align,
                     look,
                     numbered,
+                    page_break_before,
+                    closes_section,
                 });
             }
             Ev::Text(_) => {}
@@ -444,10 +609,7 @@ fn parse_run(
                     }
                 }
                 "cr" => buf.push('\n'),
-                "lastRenderedPageBreak" => {
-                    flush(&mut buf, &mut pieces, look, &patch);
-                    pieces.push(Piece::Break);
-                }
+                "lastRenderedPageBreak" => {}
                 "noBreakHyphen" => buf.push('-'),
                 _ if skipped_shape(&name) || is_comment(&name) || is_note_ref(&name) => {
                     *partial = true;
@@ -539,7 +701,7 @@ fn note_empty(
             &RunPatch::default(),
             "\n".into(),
         ))),
-        "lastRenderedPageBreak" => pieces.push(Piece::Break),
+        "lastRenderedPageBreak" => {}
         _ if skipped_shape(name) || is_comment(name) || is_note_ref(name) => *partial = true,
         _ => {}
     }
@@ -578,6 +740,7 @@ fn paragraph(heading: u8, align: Align, runs: Vec<TextRun>) -> DocBlock {
         heading,
         align,
         runs,
+        page_break_before: false,
     }
 }
 
@@ -716,9 +879,10 @@ fn parse_cell(
                     cell.restart = restart;
                     cell.cont = cont;
                 }
-                "p" => cell
-                    .blocks
-                    .extend(parse_paragraph(reader, styles, partial, depth + 1)?),
+                "p" => {
+                    let parsed = parse_paragraph(reader, styles, partial, depth + 1)?;
+                    cell.blocks.extend(parsed.blocks);
+                }
                 "tbl" => {
                     cell.blocks
                         .push(parse_table(reader, styles, partial, truncated, depth + 1)?)
@@ -1043,8 +1207,83 @@ fn outline_heading(val: &str) -> Option<u8> {
     }
 }
 
+struct SectAcc {
+    width: Option<f64>,
+    height: Option<f64>,
+    landscape: bool,
+    top: Option<f64>,
+    right: Option<f64>,
+    bottom: Option<f64>,
+    left: Option<f64>,
+    start: Option<SectionStart>,
+}
+
+fn read_sect_pr(reader: &mut XmlReader<'_>) -> Result<SectionProps, String> {
+    let mut sect = SectAcc {
+        width: None,
+        height: None,
+        landscape: false,
+        top: None,
+        right: None,
+        bottom: None,
+        left: None,
+        start: None,
+    };
+    loop {
+        match reader.next()? {
+            Ev::Start(name, attrs) => {
+                sect.note(&name, &attrs);
+                reader.skip_rest()?;
+            }
+            Ev::Empty(name, attrs) => sect.note(&name, &attrs),
+            Ev::End(name) if name == "sectPr" => break,
+            Ev::End(_) => {}
+            Ev::Eof => break,
+            Ev::Text(_) => {}
+        }
+    }
+    Ok(SectionProps {
+        start: sect.start.unwrap_or(SectionStart::NextPage),
+        page: docx_page::PageBox::from_parts(
+            sect.width,
+            sect.height,
+            sect.landscape,
+            sect.top,
+            sect.right,
+            sect.bottom,
+            sect.left,
+        ),
+    })
+}
+
+impl SectAcc {
+    fn note(&mut self, name: &str, attrs: &[(String, String)]) {
+        match name {
+            "pgSz" => {
+                self.width = attr(attrs, "w").and_then(|value| value.parse().ok());
+                self.height = attr(attrs, "h").and_then(|value| value.parse().ok());
+                self.landscape = attr(attrs, "orient") == Some("landscape");
+            }
+            "pgMar" => {
+                self.top = attr(attrs, "top").and_then(|value| value.parse().ok());
+                self.right = attr(attrs, "right").and_then(|value| value.parse().ok());
+                self.bottom = attr(attrs, "bottom").and_then(|value| value.parse().ok());
+                self.left = attr(attrs, "left").and_then(|value| value.parse().ok());
+            }
+            "type" => {
+                if let Some(value) = attr(attrs, "val") {
+                    self.start = Some(SectionStart::parse(value));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn page_break(name: &str, attrs: &[(String, String)]) -> bool {
-    (name == "br" && attr(attrs, "type") == Some("page")) || name == "lastRenderedPageBreak"
+    // Word's saved pagination hints are not author breaks. Height estimates
+    // already split long stories; treating both would leave near-empty sheets.
+    name == "br" && attr(attrs, "type") == Some("page")
 }
 
 fn skipped_shape(name: &str) -> bool {
@@ -1162,6 +1401,7 @@ mod tests {
             heading,
             align,
             runs,
+            ..
         } = &doc.blocks[0]
         else {
             panic!("heading paragraph");
@@ -1232,7 +1472,11 @@ mod tests {
         assert!(!text.contains("削除文"), "{text}");
         assert!(!text.contains("図の中"), "{text}");
         assert!(!text.contains("ヘッダー文言"), "{text}");
-        assert!(doc.blocks.iter().any(|b| matches!(b, DocBlock::PageBreak)));
+        assert!(
+            !doc.blocks.iter().any(|b| matches!(b, DocBlock::PageBreak)),
+            "a saved pagination hint is not an author break"
+        );
+        assert_eq!(doc.pages.len(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1265,5 +1509,167 @@ mod tests {
         assert!(text.contains("本文"), "{text}");
         assert!(!text.contains("図"), "{text}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn page_text(doc: &super::super::OfficePreview, page: &super::super::DocPage) -> String {
+        page.block_indices
+            .iter()
+            .filter_map(|index| doc.blocks.get(*index as usize))
+            .map(paragraph_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn document_with(body: &str) -> std::path::PathBuf {
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    {body}
+  </w:body>
+</w:document>"#
+        );
+        write_zip(&[("word/document.xml", &document)])
+    }
+
+    #[test]
+    fn docx_splits_on_an_explicit_page_break_and_a_section_break() {
+        let broken = document_with(
+            r#"<w:p><w:r><w:t>前</w:t></w:r></w:p>
+    <w:p>
+      <w:r><w:br w:type="page"/></w:r>
+      <w:r><w:t>後</w:t></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+    </w:sectPr>"#,
+        );
+        let doc = load(&broken).unwrap();
+        assert_eq!(doc.pages.len(), 2, "an explicit break starts a new sheet");
+        assert!(page_text(&doc, &doc.pages[0]).contains("前"));
+        assert!(!page_text(&doc, &doc.pages[0]).contains("後"));
+        assert!(page_text(&doc, &doc.pages[1]).contains("後"));
+        assert_eq!(doc.pages[0].width_px, 794);
+        assert_eq!(doc.pages[0].margin_left_px, 48);
+        let _ = std::fs::remove_dir_all(broken.parent().unwrap());
+
+        let before = document_with(
+            r#"<w:p><w:r><w:t>前</w:t></w:r></w:p>
+    <w:p>
+      <w:pPr><w:pageBreakBefore/></w:pPr>
+      <w:r><w:t>次</w:t></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+    </w:sectPr>"#,
+        );
+        let doc = load(&before).unwrap();
+        assert_eq!(doc.pages.len(), 2);
+        assert!(page_text(&doc, &doc.pages[1]).contains("次"));
+        let _ = std::fs::remove_dir_all(before.parent().unwrap());
+
+        let sections = document_with(
+            r#"<w:p><w:r><w:t>前</w:t></w:r></w:p>
+    <w:p>
+      <w:pPr>
+        <w:sectPr>
+          <w:type w:val="nextPage"/>
+          <w:pgSz w:w="11906" w:h="16838"/>
+          <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+        </w:sectPr>
+      </w:pPr>
+      <w:r><w:t>節末</w:t></w:r>
+    </w:p>
+    <w:p><w:r><w:t>次節</w:t></w:r></w:p>
+    <w:sectPr>
+      <w:type w:val="evenPage"/>
+      <w:pgSz w:w="15840" w:h="12240"/>
+      <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+    </w:sectPr>"#,
+        );
+        let doc = load(&sections).unwrap();
+        assert_eq!(doc.pages.len(), 2);
+        assert_eq!(doc.pages[0].width_px, 794);
+        let first = page_text(&doc, &doc.pages[0]);
+        assert!(first.contains("前") && first.contains("節末"), "{first}");
+        assert!(!first.contains("次節"), "{first}");
+        assert_eq!(doc.pages[1].width_px, 1056);
+        assert_eq!(page_text(&doc, &doc.pages[1]), "次節");
+        let _ = std::fs::remove_dir_all(sections.parent().unwrap());
+
+        let continuous = document_with(
+            r#"<w:p><w:r><w:t>前</w:t></w:r></w:p>
+    <w:p>
+      <w:pPr>
+        <w:sectPr>
+          <w:type w:val="continuous"/>
+          <w:pgSz w:w="11906" w:h="16838"/>
+          <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+        </w:sectPr>
+      </w:pPr>
+      <w:r><w:t>続き</w:t></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:type w:val="continuous"/>
+      <w:pgSz w:w="15840" w:h="12240"/>
+      <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+    </w:sectPr>"#,
+        );
+        let doc = load(&continuous).unwrap();
+        assert_eq!(doc.pages.len(), 1);
+        let text = page_text(&doc, &doc.pages[0]);
+        assert!(text.contains("前") && text.contains("続き"), "{text}");
+        let _ = std::fs::remove_dir_all(continuous.parent().unwrap());
+
+        let flowing = document_with(
+            r#"<w:p><w:r><w:t>一</w:t></w:r></w:p>
+    <w:p><w:r><w:t>二</w:t></w:r></w:p>
+    <w:p><w:r><w:t>三</w:t></w:r></w:p>
+    <w:p><w:r><w:t>四</w:t></w:r></w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="300"/>
+      <w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0"/>
+    </w:sectPr>"#,
+        );
+        let doc = load(&flowing).unwrap();
+        assert_eq!(doc.pages.len(), 4, "short sheets flow one paragraph each");
+        assert!(page_text(&doc, &doc.pages[0]).contains('一'));
+        assert!(page_text(&doc, &doc.pages[3]).contains('四'));
+        assert!(!page_text(&doc, &doc.pages[0]).contains('二'));
+        let _ = std::fs::remove_dir_all(flowing.parent().unwrap());
+
+        let hinted = document_with(
+            r#"<w:p><w:r><w:t>一</w:t></w:r></w:p>
+    <w:p><w:r><w:lastRenderedPageBreak/></w:r><w:r><w:t>二</w:t></w:r></w:p>
+    <w:p><w:r><w:t>三</w:t></w:r></w:p>
+    <w:p><w:r><w:t>四</w:t></w:r></w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="300"/>
+      <w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0"/>
+    </w:sectPr>"#,
+        );
+        let doc = load(&hinted).unwrap();
+        assert_eq!(
+            doc.pages.len(),
+            4,
+            "a saved page hint must not add sheets on top of the height split"
+        );
+        let _ = std::fs::remove_dir_all(hinted.parent().unwrap());
+
+        let hinted_short = document_with(
+            r#"<w:p><w:r><w:t>前</w:t></w:r></w:p>
+    <w:p><w:r><w:lastRenderedPageBreak/></w:r><w:r><w:t>後</w:t></w:r></w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+    </w:sectPr>"#,
+        );
+        let doc = load(&hinted_short).unwrap();
+        assert_eq!(doc.pages.len(), 1);
+        let text = page_text(&doc, &doc.pages[0]);
+        assert!(text.contains("前") && text.contains("後"), "{text}");
+        let _ = std::fs::remove_dir_all(hinted_short.parent().unwrap());
     }
 }

@@ -13,6 +13,8 @@ export type DocBlock =
       heading: number;
       align: OfficeAlign;
       runs: TextRun[];
+      /** Starts a new sheet when an earlier sheet already has text. */
+      pageBreakBefore?: boolean;
     }
   | {
       type: "table";
@@ -20,10 +22,48 @@ export type DocBlock =
     }
   | { type: "pageBreak" };
 
+export type DocPage = {
+  widthPx: number;
+  heightPx: number;
+  marginTopPx: number;
+  marginRightPx: number;
+  marginBottomPx: number;
+  marginLeftPx: number;
+  /** Indexes into `OfficePreview.blocks`, so the story is not copied per sheet. */
+  blockIndices: number[];
+};
+
 export type TableCell = {
   blocks: DocBlock[];
   colspan: number;
   rowspan: number;
+};
+
+export type BorderEdge = {
+  /** `thin`, `medium`, `thick`, `dotted`, `dashed`, or `double`. */
+  style: string;
+  /** CSS pixel weight of that Excel line. */
+  weight: number;
+  color?: string;
+};
+
+export type CellBorder = {
+  left?: BorderEdge;
+  right?: BorderEdge;
+  top?: BorderEdge;
+  bottom?: BorderEdge;
+};
+
+export type CellStyle = {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  fontSizePt?: number;
+  /** `#RRGGBB`. Omitted for automatic or black text. */
+  fontColor?: string;
+  /** Solid fill, `#RRGGBB`. */
+  fill?: string;
+  border?: CellBorder;
 };
 
 export type SheetCell = {
@@ -38,11 +78,16 @@ export type SheetCell = {
   color?: string;
   /** Left-aligned text paints across empty cells to the right. */
   spill?: boolean;
+  /** Index into the sheet `styles` table. */
+  style?: number;
 };
 
 export type SheetPreview = {
   name: string;
   colWidthsPx: number[];
+  /** One CSS pixel height per displayed row. */
+  rowHeightsPx?: number[];
+  styles?: CellStyle[];
   rows: SheetCell[][];
   /** The sheet could not be read. An empty grid is not an empty sheet. */
   readError?: boolean;
@@ -56,6 +101,8 @@ export type OfficePreview = {
   limitNotice?: string | null;
   blocks: DocBlock[];
   sheets: SheetPreview[];
+  /** Word sheets. Absent for Excel and for older layout payloads. */
+  pages?: DocPage[];
 };
 
 export function fileExt(path: string): string {
