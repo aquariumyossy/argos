@@ -5,6 +5,7 @@ import {
   NoteHistoryControls,
   NoteVersionDiffView,
   formatAiMark,
+  formatVersionClock,
   type NoteHistory,
 } from "./NoteHistory";
 import type { NoteDiffHunk } from "./noteReview";
@@ -75,6 +76,17 @@ afterEach(() => {
   cleanup();
 });
 
+describe("note version clock", () => {
+  it("shows the date and the time, including a single-digit day", () => {
+    const afternoon = new Date(2026, 11, 10, 13, 16, 45);
+    const unix = Math.floor(afternoon.getTime() / 1000);
+    expect(formatVersionClock(unix)).toBe("12/10 13:16");
+    expect(formatAiMark(unix)).toBe("AIが更新・12/10 13:16");
+    const morning = new Date(2026, 0, 5, 9, 3, 8);
+    expect(formatVersionClock(Math.floor(morning.getTime() / 1000))).toBe("1/5 09:03");
+  });
+});
+
 describe("note version history", () => {
   it("shows the AI mark and a colored diff until the version is restored", () => {
     render(<Harness />);
@@ -98,7 +110,9 @@ describe("note version history", () => {
   it("selects an older version from the history without restoring it", () => {
     render(<Harness />);
     fireEvent.click(screen.getByRole("button", { name: "履歴" }));
-    fireEvent.click(screen.getByRole("button", { name: /手入力/ }));
+    const manual = screen.getByRole("button", { name: /手入力/ });
+    expect(manual.textContent).toContain(formatVersionClock(createdAt));
+    fireEvent.click(manual);
     expect(document.querySelector(".notes-inline-add")).toBeTruthy();
     expect(screen.getByText("戻した:")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /最新/ }));

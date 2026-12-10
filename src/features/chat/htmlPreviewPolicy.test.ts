@@ -4,6 +4,7 @@ import {
   PREVIEW_SANDBOX,
   SHELL_CSP,
   htmlPreviewSrc,
+  htmlPreviewTokenSrc,
 } from "./htmlPreviewPolicy";
 
 describe("html preview isolation", () => {
@@ -36,5 +37,15 @@ describe("html preview isolation", () => {
     expect(SHELL_CSP.includes("tauri.localhost")).toBe(false);
     expect(SHELL_CSP.includes("localhost:1420")).toBe(false);
     expect(SHELL_CSP.includes("https:")).toBe(false);
+  });
+
+  it("routes an indexed file through the shell by token", () => {
+    expect(htmlPreviewTokenSrc("abc", false)).toBe(
+      "htmlpreview://localhost/shell?token=abc",
+    );
+    expect(htmlPreviewTokenSrc("a/b", true)).toBe(
+      "http://htmlpreview.localhost/shell?token=a%2Fb",
+    );
+    expect(htmlPreviewTokenSrc("abc", false).includes("name=")).toBe(false);
   });
 });

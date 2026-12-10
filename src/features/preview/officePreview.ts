@@ -1,0 +1,100 @@
+export type OfficeAlign = "left" | "center" | "right" | "justify";
+
+export type TextRun = {
+  text: string;
+  bold: boolean;
+  italic: boolean;
+  fontSizePt?: number;
+};
+
+export type DocBlock =
+  | {
+      type: "paragraph";
+      heading: number;
+      align: OfficeAlign;
+      runs: TextRun[];
+    }
+  | {
+      type: "table";
+      rows: { cells: TableCell[] }[];
+    }
+  | { type: "pageBreak" };
+
+export type TableCell = {
+  blocks: DocBlock[];
+  colspan: number;
+  rowspan: number;
+};
+
+export type SheetCell = {
+  text: string;
+  colspan: number;
+  rowspan: number;
+  covered: boolean;
+};
+
+export type SheetPreview = {
+  name: string;
+  colWidthsPx: number[];
+  rows: SheetCell[][];
+  /** The sheet could not be read. An empty grid is not an empty sheet. */
+  readError?: boolean;
+};
+
+export type OfficePreview = {
+  kind: "docx" | "xlsx";
+  partial: boolean;
+  notice: string | null;
+  /** Shown when rows, columns, or blocks were cut off. */
+  limitNotice?: string | null;
+  blocks: DocBlock[];
+  sheets: SheetPreview[];
+};
+
+export function fileExt(path: string): string {
+  const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot === base.length - 1) return "";
+  return base.slice(dot + 1).toLowerCase();
+}
+
+/** Label for opening the file in the OS default app. */
+export function officeAppLabel(path: string): "Wordで開く" | "Excelで開く" | null {
+  const ext = fileExt(path);
+  if (ext === "docx") return "Wordで開く";
+  if (ext === "xlsx") return "Excelで開く";
+  return null;
+}
+
+export function isIndexedHtmlPath(path: string): boolean {
+  const ext = fileExt(path);
+  return ext === "html" || ext === "htm";
+}
+
+/** Sheet that contains this search hit. Page numbers from the index are 1-based. */
+export function sheetIndexForUnit(
+  doc: OfficePreview,
+  unit: { page?: number | null; previewText?: string } | null | undefined,
+): number {
+  if (doc.kind !== "xlsx" || !unit || doc.sheets.length === 0) return 0;
+  const text = unit.previewText ?? "";
+  let best = -1;
+  let bestLen = 0;
+  doc.sheets.forEach((sheet, index) => {
+    const name = sheet.name.trim();
+    if (name && text.includes(name) && name.length > bestLen) {
+      best = index;
+      bestLen = name.length;
+    }
+  });
+  if (best >= 0) return best;
+  const page = unit.page;
+  if (page != null && page >= 1 && page <= doc.sheets.length) return page - 1;
+  return 0;
+}
+
+export function officePreviewHasBody(doc: OfficePreview | null | undefined): boolean {
+  if (!doc) return false;
+  if (doc.kind === "xlsx") return doc.sheets.length > 0;
+  return doc.blocks.length > 0;
+}

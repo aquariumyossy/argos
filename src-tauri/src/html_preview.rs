@@ -17,7 +17,10 @@
 //! runs inside WebView2's IPC callback; building a webview there deadlocks the
 //! UI thread, so the window stays blank and close, chat, and tray quit stop.
 
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+
+use parking_lot::Mutex;
 
 use tauri::webview::WebviewWindowBuilder;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WindowEvent};
@@ -46,6 +49,16 @@ pub const SHELL_CSP: &str = concat!(
 );
 
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+/// Indexed HTML can be larger than a calculator in the output folder.
+const MAX_INDEXED_HTML_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_INDEXED_SLOTS: usize = 32;
+
+struct IndexedSlot {
+    token: String,
+    path: PathBuf,
+}
+
+static INDEXED_HTML: Mutex<VecDeque<IndexedSlot>> = Mutex::new(VecDeque::new());
 
 const LOCK_JS: &str = r#"
 function lockHtmlPreview() {
@@ -257,16 +270,70 @@ enum Page {
     Shell,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PreviewSource {
+    Output(String),
+    Token(String),
+}
+
+/// Register a local `.html` / `.htm` file for the sandboxed preview.
+///
+/// The protocol serves the token, not the path, and only after this call.
+pub fn register_indexed_html(path: &Path) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "html" && ext != "htm" {
+        return Err("HTML のファイルを指定してください。".into());
+    }
+    let canon = path
+        .canonicalize()
+        .map_err(|_| "ファイルが見つかりません。".to_string())?;
+    let meta = std::fs::metadata(&canon).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    if !meta.is_file() {
+        return Err("ファイルが見つかりません。".into());
+    }
+    if meta.len() > MAX_INDEXED_HTML_BYTES {
+        return Err("HTML が大きすぎます。".into());
+    }
+    let mut slots = INDEXED_HTML.lock();
+    if let Some(slot) = slots.iter().find(|slot| slot.path == canon) {
+        return Ok(slot.token.clone());
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    slots.push_back(IndexedSlot {
+        token: token.clone(),
+        path: canon,
+    });
+    while slots.len() > MAX_INDEXED_SLOTS {
+        slots.pop_front();
+    }
+    Ok(token)
+}
+
 fn render(data_dir: &Path, uri: &str) -> Result<(&'static str, String), ()> {
-    let (page, name) = page_for_request(uri)?;
-    let html = read_html(data_dir, &name).map_err(|_| ())?;
+    let (page, source) = page_for_request(uri)?;
+    let (html, title, inner) = match source {
+        PreviewSource::Output(name) => {
+            let html = read_html(data_dir, &name).map_err(|_| ())?;
+            let inner = format!("name={}", encode_uri_component(&name));
+            (html, name, inner)
+        }
+        PreviewSource::Token(token) => {
+            let (html, file_name) = read_indexed(&token)?;
+            let inner = format!("token={}", encode_uri_component(&token));
+            (html, file_name, inner)
+        }
+    };
     match page {
         Page::Preview => Ok((PREVIEW_CSP, guard_html(&html))),
-        Page::Shell => Ok((SHELL_CSP, shell_html(&name))),
+        Page::Shell => Ok((SHELL_CSP, shell_html(&inner, &title))),
     }
 }
 
-fn page_for_request(uri: &str) -> Result<(Page, String), ()> {
+fn page_for_request(uri: &str) -> Result<(Page, PreviewSource), ()> {
     let parsed = if uri.contains("://") {
         url::Url::parse(uri).map_err(|_| ())?
     } else {
@@ -280,14 +347,21 @@ fn page_for_request(uri: &str) -> Result<(Page, String), ()> {
     if !request_origin_allowed(&parsed) && uri.contains("://") {
         return Err(());
     }
-    let name = query_name(parsed.query().unwrap_or(""))?;
+    let query = parsed.query().unwrap_or("");
+    let token = query_value(query, "token")?;
+    let name = query_value(query, "name")?;
+    let source = match (token, name) {
+        (Some(token), None) => PreviewSource::Token(token),
+        (None, Some(name)) => PreviewSource::Output(name),
+        _ => return Err(()),
+    };
     let path = parsed.path().trim_end_matches('/');
     let page = match path {
         "/preview" => Page::Preview,
         "/shell" => Page::Shell,
         _ => return Err(()),
     };
-    Ok((page, name))
+    Ok((page, source))
 }
 
 fn request_origin_allowed(url: &url::Url) -> bool {
@@ -298,18 +372,60 @@ fn request_origin_allowed(url: &url::Url) -> bool {
     }
 }
 
-fn query_name(query: &str) -> Result<String, ()> {
+fn query_value(query: &str, want: &str) -> Result<Option<String>, ()> {
+    let mut found = None;
     for pair in query.split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "name" {
-            let name = percent_decode(value)?;
-            if name.is_empty() {
-                return Err(());
-            }
-            return Ok(name);
+        if pair.is_empty() {
+            continue;
         }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != want {
+            continue;
+        }
+        if found.is_some() {
+            return Err(());
+        }
+        let decoded = percent_decode(value)?;
+        if decoded.is_empty() {
+            return Err(());
+        }
+        found = Some(decoded);
     }
-    Err(())
+    Ok(found)
+}
+
+fn read_indexed(token: &str) -> Result<(String, String), ()> {
+    if token.len() > 80 || token.contains(['/', '\\']) {
+        return Err(());
+    }
+    let path = {
+        let slots = INDEXED_HTML.lock();
+        slots
+            .iter()
+            .find(|slot| slot.token == token)
+            .map(|slot| slot.path.clone())
+    }
+    .ok_or(())?;
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "html" && ext != "htm" {
+        return Err(());
+    }
+    let meta = std::fs::metadata(&path).map_err(|_| ())?;
+    if !meta.is_file() || meta.len() > MAX_INDEXED_HTML_BYTES {
+        return Err(());
+    }
+    let bytes = std::fs::read(&path).map_err(|_| ())?;
+    let html = crate::extractor::decode_html_bytes(&bytes);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("preview.html")
+        .to_string();
+    Ok((html, name))
 }
 
 fn read_html(data_dir: &Path, name: &str) -> Result<String, String> {
@@ -379,11 +495,11 @@ fn find_tag_end_ci(lower: &str, prefix: &str) -> Option<usize> {
     None
 }
 
-fn shell_html(name: &str) -> String {
-    let src = format!("/preview?name={}", encode_uri_component(name));
+fn shell_html(inner_query: &str, title: &str) -> String {
+    let src = format!("/preview?{inner_query}");
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"Content-Security-Policy\" content=\"{SHELL_CSP}\"><title>{}</title><style>html,body{{margin:0;height:100%;background:#fff}}iframe{{border:0;width:100%;height:100%;display:block}}</style></head><body><iframe sandbox=\"{PREVIEW_SANDBOX}\" referrerpolicy=\"no-referrer\" csp=\"{PREVIEW_CSP}\" src=\"{}\"></iframe></body></html>",
-        html_escape(name),
+        html_escape(title),
         html_escape(&src)
     )
 }
@@ -765,14 +881,15 @@ mod tests {
 
     #[test]
     fn request_names_are_decoded_and_other_urls_are_refused() {
-        let (_page, name) = page_for_request(
+        let (_page, source) = page_for_request(
             "http://htmlpreview.localhost/preview?name=%E6%89%8B%E6%95%B0%E6%96%99.html",
         )
         .unwrap();
-        assert_eq!(name, "手数料.html");
-        let (page, name) = page_for_request("/shell?name=a%26b.html").unwrap();
+        assert_eq!(source, PreviewSource::Output("手数料.html".into()));
+        let (page, source) = page_for_request("/shell?name=a%26b.html").unwrap();
         assert!(matches!(page, Page::Shell));
-        assert_eq!(name, "a&b.html");
+        assert_eq!(source, PreviewSource::Output("a&b.html".into()));
+        assert!(page_for_request("/preview?token=abc&name=a.html").is_err());
         assert!(page_for_request("https://example.com/preview?name=a.html").is_err());
         assert!(page_for_request("/preview?name=").is_err());
         assert!(page_for_request("/other?name=a.html").is_err());
@@ -820,5 +937,48 @@ mod tests {
         assert!(render(&tmp.0, "/preview?name=..%2Fcalc.html").is_err());
         assert!(render(&tmp.0, "/preview?name=C:%5CWindows%5Ccalc.html").is_err());
         assert!(render(&tmp.0, "/preview?name=notes.txt").is_err());
+    }
+
+    #[test]
+    fn indexed_html_uses_the_same_sandbox_and_not_a_filesystem_path() {
+        let tmp = Tmp::new();
+        let html_path = tmp.0.join("メモ.html");
+        let markup = "<!DOCTYPE html><html><head><meta charset=\"shift_jis\"></head><body><p>日本語</p><img src=\"https://evil.test/a.png\"><script src=\"https://evil.test/a.js\"></script></body></html>";
+        let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(markup);
+        fs::write(&html_path, &bytes).unwrap();
+        let htm_path = tmp.0.join("page.htm");
+        fs::write(&htm_path, "<p>htm</p>").unwrap();
+        let docx = tmp.0.join("a.docx");
+        fs::write(&docx, "no").unwrap();
+
+        let token = register_indexed_html(&html_path).unwrap();
+        assert_eq!(register_indexed_html(&html_path).unwrap(), token);
+        assert!(register_indexed_html(&docx).is_err());
+        let htm_token = register_indexed_html(&htm_path).unwrap();
+
+        let (csp, body) = render(&tmp.0, &format!("/preview?token={token}")).unwrap();
+        assert_eq!(csp, PREVIEW_CSP);
+        assert!(body.contains("日本語"), "{body}");
+        assert!(body.contains("img-src data:"));
+        assert!(body.contains("connect-src 'none'"));
+        assert!(body.contains("https://evil.test/a.png"));
+        assert!(body.contains("lockHtmlPreview"));
+        assert!(!body.contains("allow-same-origin"));
+
+        let (shell_csp, shell) = render(&tmp.0, &format!("/shell?token={token}")).unwrap();
+        assert_eq!(shell_csp, SHELL_CSP);
+        assert!(shell.contains(&format!("/preview?token={token}")));
+        assert!(shell.contains("sandbox=\"allow-scripts\""));
+        assert!(!shell.contains("allow-same-origin"));
+        let parent = tmp.0.to_string_lossy();
+        assert!(!shell.contains(parent.as_ref()), "{shell}");
+
+        let (htm_csp, htm_body) = render(&tmp.0, &format!("/preview?token={htm_token}")).unwrap();
+        assert_eq!(htm_csp, PREVIEW_CSP);
+        assert!(htm_body.contains("<p>htm</p>"));
+
+        assert!(render(&tmp.0, "/preview?token=not-registered").is_err());
+        assert!(render(&tmp.0, "/preview?token=..%2Fsecret.html").is_err());
+        assert!(render(&tmp.0, "/shell?token=").is_err());
     }
 }

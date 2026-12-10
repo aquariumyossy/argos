@@ -17,7 +17,15 @@ export const PREVIEW_SANDBOX = "allow-scripts";
 
 /** Tauri serves `htmlpreview` as `http://htmlpreview.localhost` on Windows. */
 export function htmlPreviewSrc(name: string, windows: boolean): string {
-  const query = `name=${encodeURIComponent(name)}`;
+  return htmlPreviewShellSrc(`name=${encodeURIComponent(name)}`, windows);
+}
+
+/** Indexed HTML is addressed by a token, not by a filesystem path. */
+export function htmlPreviewTokenSrc(token: string, windows: boolean): string {
+  return htmlPreviewShellSrc(`token=${encodeURIComponent(token)}`, windows);
+}
+
+function htmlPreviewShellSrc(query: string, windows: boolean): string {
   if (windows) return `http://htmlpreview.localhost/shell?${query}`;
   return `htmlpreview://localhost/shell?${query}`;
 }

@@ -12,7 +12,16 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import ChatDestPicker, { attachToChat } from "../chat/ChatDestPicker";
 import NoteDestPicker, { keepToNote } from "../notes/NoteDestPicker";
 import { formatExportBody } from "../notes/exportNoteText";
+import { htmlPreviewTokenSrc } from "../chat/htmlPreviewPolicy";
 import { PreviewBody } from "./PreviewBody";
+import { OfficeLayout } from "./OfficeLayout";
+import {
+  isIndexedHtmlPath,
+  officeAppLabel,
+  officePreviewHasBody,
+  sheetIndexForUnit,
+  type OfficePreview,
+} from "./officePreview";
 import {
   fileBaseName,
   formatMailDateYmd,
@@ -132,7 +141,20 @@ export default function PreviewView({
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imagePages, setImagePages] = useState<ImagePageView[]>([]);
   const [canSaveTranscript, setCanSaveTranscript] = useState(false);
+  const [office, setOffice] = useState<OfficePreview | null>(null);
+  const [officePhase, setOfficePhase] = useState<
+    "off" | "loading" | "ready" | "fallback"
+  >("off");
+  const [htmlToken, setHtmlToken] = useState<string | null>(null);
+  const [htmlPhase, setHtmlPhase] = useState<
+    "off" | "loading" | "ready" | "fallback"
+  >("off");
+  const [layoutNotice, setLayoutNotice] = useState<string | null>(null);
+  const [textMode, setTextMode] = useState(false);
+  const [sheetPick, setSheetPick] = useState<number | null>(null);
   const previewScrollRef = useRef<HTMLDivElement>(null);
+  const layoutSeq = useRef(0);
+  const preferLayout = useRef(false);
   const previewSeq = useRef(0);
   const keepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -334,6 +356,79 @@ export default function PreviewView({
   }, [target]);
 
   useEffect(() => {
+    const path = target?.path ?? "";
+    const remote = (target?.source || "").toLowerCase() === "remote";
+    const seq = ++layoutSeq.current;
+    setTextMode(false);
+    setSheetPick(null);
+    preferLayout.current = false;
+    if (!path || remote) {
+      setOffice(null);
+      setOfficePhase("off");
+      setHtmlToken(null);
+      setHtmlPhase("off");
+      setLayoutNotice(null);
+      return;
+    }
+    const word = officeAppLabel(path);
+    if (word) {
+      setHtmlToken(null);
+      setHtmlPhase("off");
+      setOffice(null);
+      setLayoutNotice(null);
+      setOfficePhase("loading");
+      void invoke<OfficePreview>("office_layout_preview", { path })
+        .then((doc) => {
+          if (seq !== layoutSeq.current) return;
+          setLayoutNotice(doc?.notice ?? null);
+          if (!officePreviewHasBody(doc)) {
+            setOffice(null);
+            setOfficePhase("fallback");
+            return;
+          }
+          setOffice(doc);
+          setOfficePhase("ready");
+        })
+        .catch(() => {
+          if (seq !== layoutSeq.current) return;
+          setOffice(null);
+          setLayoutNotice(null);
+          setOfficePhase("fallback");
+        });
+      return;
+    }
+    if (isIndexedHtmlPath(path)) {
+      setOffice(null);
+      setOfficePhase("off");
+      setLayoutNotice(null);
+      setHtmlToken(null);
+      setHtmlPhase("loading");
+      void invoke<{ token: string }>("register_indexed_html_preview", { path })
+        .then((ticket) => {
+          if (seq !== layoutSeq.current) return;
+          const token = ticket?.token?.trim() ?? "";
+          if (!token) {
+            setHtmlPhase("fallback");
+            return;
+          }
+          setHtmlToken(token);
+          setHtmlPhase("ready");
+        })
+        .catch(() => {
+          if (seq !== layoutSeq.current) return;
+          setHtmlToken(null);
+          setHtmlPhase("fallback");
+        });
+      return;
+    }
+    setOffice(null);
+    setOfficePhase("off");
+    setHtmlToken(null);
+    setHtmlPhase("off");
+    setLayoutNotice(null);
+  }, [target]);
+
+  useEffect(() => {
     if (!preview) return;
     const title =
       preview.title.trim() || fileBaseName(preview.path) || "プレビュー";
@@ -375,18 +470,43 @@ export default function PreviewView({
     const el = Array.from(
       root.querySelectorAll<HTMLElement>("[data-preview-unit]"),
     ).find((node) => node.dataset.previewUnit === unitId);
-    el?.scrollIntoView({ block: "center", inline: "nearest" });
+    if (el) {
+      el.scrollIntoView?.({ block: "center", inline: "nearest" });
+      return;
+    }
+    const mark = root.querySelector<HTMLElement>("mark");
+    mark?.scrollIntoView?.({ block: "center", inline: "nearest" });
   }, []);
 
-  useEffect(() => {
+  const hitSheet = office && preview ? sheetIndexForUnit(office, preview) : 0;
+  const sheetIndex = sheetPick ?? hitSheet;
+
+  useLayoutEffect(() => {
     if (!preview || !previewFile || !previewUnitId) return;
-    requestAnimationFrame(() => scrollToMatch(previewUnitId));
-  }, [preview, previewFile, previewUnitId, scrollToMatch]);
+    // preview_file often finishes while the office layout is still loading.
+    // Scrolling then finds nothing, so wait until the layout is on screen.
+    if (officePhase === "loading" || htmlPhase === "loading") return;
+    scrollToMatch(previewUnitId);
+  }, [
+    preview,
+    previewFile,
+    previewUnitId,
+    scrollToMatch,
+    officePhase,
+    office,
+    textMode,
+    sheetIndex,
+    htmlPhase,
+  ]);
 
   const stepMatch = useCallback(
     (delta: number) => {
       const ids = previewNavIds(previewFile);
       if (ids.length === 0) return;
+      // The HTML frame is another origin, so the hit is shown in the text view.
+      if (htmlPhase === "ready" && !textMode) setTextMode(true);
+      preferLayout.current = false;
+      setSheetPick(null);
       setMatchNavIndex((i) => {
         const next = (i + delta + ids.length) % ids.length;
         const id = ids[next];
@@ -399,8 +519,32 @@ export default function PreviewView({
         return next;
       });
     },
-    [previewFile, scrollToMatch],
+    [previewFile, scrollToMatch, htmlPhase, textMode],
   );
+
+  useEffect(() => {
+    // A sheet opened from the tabs stays on the layout, even with no hit there.
+    if (
+      sheetPick !== null ||
+      preferLayout.current ||
+      textMode ||
+      officePhase !== "ready" ||
+      !previewUnitId
+    ) {
+      return;
+    }
+    const root = previewScrollRef.current;
+    if (!root) return;
+    const id =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(previewUnitId)
+        : previewUnitId;
+    const has =
+      root.querySelector(`[data-preview-unit="${id}"]`) || root.querySelector("mark");
+    if (!has && (previewFile?.matchIds.length ?? 0) > 0) {
+      setTextMode(true);
+    }
+  }, [previewUnitId, textMode, officePhase, office, previewFile, sheetPick]);
 
   const showKeepNotice = useCallback((text: string) => {
     setKeepNotice(text);
@@ -655,6 +799,15 @@ export default function PreviewView({
   const mail = preview ? isOutlookHit(preview) : false;
   const fromSearch = target.origin === "search";
   const isImage = (target.kind ?? "").toLowerCase() === "image";
+  const remote = (target.source || "").toLowerCase() === "remote";
+  const appLabel = remote ? null : officeAppLabel(target.path);
+  const showOffice = officePhase === "ready" && office != null;
+  const showHtml = htmlPhase === "ready" && !!htmlToken;
+  const richOffice = showOffice && !textMode;
+  const richHtml = showHtml && !textMode;
+  const richPending = officePhase === "loading" || htmlPhase === "loading";
+  const windows =
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 
   return (
     <div className="preview-window" style={{ fontSize: `${fontSize}px` }}>
@@ -676,6 +829,16 @@ export default function PreviewView({
             : target.path}
         </div>
         <div className="preview-actions">
+          {appLabel ? (
+            <button
+              type="button"
+              className="preview-open-app"
+              onClick={() => void openFile()}
+              disabled={!preview}
+            >
+              {appLabel}
+            </button>
+          ) : null}
           <button
             type="button"
             className="hit-action-btn"
@@ -750,7 +913,7 @@ export default function PreviewView({
         </div>
         {keepNotice ? <div className="preview-notice">{keepNotice}</div> : null}
         {actionError ? <div className="preview-error">{actionError}</div> : null}
-        {(previewFile?.matchIds.length ?? 0) > 1 && !isImage ? (
+        {(previewFile?.matchIds.length ?? 0) > 1 && !isImage && !richPending ? (
           <div className="preview-occ-nav" aria-live="polite">
             <button
               type="button"
@@ -777,17 +940,76 @@ export default function PreviewView({
         {preview?.source === "remote" ? (
           <div className="preview-excerpt-note">リモートのため抜粋のみ</div>
         ) : null}
+        {!richOffice && layoutNotice ? (
+          <div className="preview-excerpt-note">{layoutNotice}</div>
+        ) : null}
+        {showOffice && office && (office.limitNotice || textMode) ? (
+          <div className="preview-excerpt-note">
+            {office.limitNotice ? <span>{office.limitNotice}</span> : null}
+            <button
+              type="button"
+              className="preview-open-app"
+              onClick={() => {
+                setTextMode((current) => {
+                  const next = !current;
+                  preferLayout.current = !next;
+                  return next;
+                })
+              }}
+            >
+              {textMode ? "レイアウトで表示" : "テキストで表示"}
+            </button>
+          </div>
+        ) : null}
+        {showHtml ? (
+          <div className="preview-excerpt-note">
+            {!textMode ? (
+              <span>外部の画像・スタイル・スクリプトは読み込みません</span>
+            ) : null}
+            <button
+              type="button"
+              className="preview-open-app"
+              onClick={() => setTextMode((current) => !current)}
+            >
+              {textMode ? "HTMLで表示" : "テキストで表示"}
+            </button>
+          </div>
+        ) : null}
         {previewFile?.excerpt &&
         preview?.source !== "remote" &&
         preview &&
         !isImage &&
+        !richOffice &&
+        !richHtml &&
         !isJsonPath(preview.path) ? (
           <div className="preview-excerpt-note">
             長いファイルのため、マッチ周辺の抜粋です
           </div>
         ) : null}
         <div className="preview-scroll" ref={previewScrollRef}>
-          {isImage ? (
+          {richOffice && office ? (
+            <OfficeLayout
+              doc={office}
+              query={query}
+              highlightTerms={previewHighlightTerms}
+              sheetIndex={sheetIndex}
+              onSheetIndex={setSheetPick}
+              anchorId={previewUnitId}
+              anchorText={preview?.previewText ?? ""}
+            />
+          ) : richHtml && htmlToken ? (
+            <div className="indexed-html">
+              {/* Unsandboxed so the shell keeps the htmlpreview origin. The shell's frame is sandboxed and its CSP blocks the network. */}
+              <iframe
+                className="indexed-html-frame"
+                title="HTMLのプレビュー"
+                referrerPolicy="no-referrer"
+                src={htmlPreviewTokenSrc(htmlToken, windows)}
+              />
+            </div>
+          ) : richPending ? (
+            <div className="preview-empty">読み込み中…</div>
+          ) : isImage ? (
             <div className="preview-image-wrap">
               {loading && imagePages.length === 0 && !imageUrl ? (
                 <div className="preview-empty">読み込み中…</div>
@@ -875,7 +1097,7 @@ export default function PreviewView({
           )}
         </div>
         <div className="preview-hint">
-          {(previewFile?.matchIds.length ?? 0) > 1
+          {(previewFile?.matchIds.length ?? 0) > 1 && !richPending
             ? "←→ マッチへ移動 · Esc で閉じる"
             : "Esc で閉じる"}
         </div>

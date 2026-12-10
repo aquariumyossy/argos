@@ -17,11 +17,14 @@ export function formatAiMark(unixSeconds: number): string {
   return `AIが更新・${formatVersionClock(unixSeconds)}`;
 }
 
+/** `M/D HH:mm`, including today. Month and day are not zero-padded. */
 export function formatVersionClock(unixSeconds: number): string {
   const d = new Date(unixSeconds * 1000);
+  const month = d.getMonth() + 1;
+  const day = d.getDate();
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+  return `${month}/${day} ${hh}:${mm}`;
 }
 
 export function versionLabel(source: string, memoLen: number): string {
