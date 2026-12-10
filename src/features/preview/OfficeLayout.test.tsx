@@ -247,4 +247,107 @@ describe("office layout preview", () => {
     expect(title?.textContent).toBe("表題の清算報告書です");
     expect(title?.hasAttribute("data-preview-unit")).toBe(false);
   });
+
+  const aroundTable: OfficePreview = {
+    kind: "docx",
+    partial: false,
+    notice: null,
+    blocks: [
+      {
+        type: "paragraph",
+        heading: 0,
+        align: "left",
+        runs: [{ text: "前文の説明はここまでです", bold: false, italic: false }],
+      },
+      {
+        type: "table",
+        rows: [
+          {
+            cells: [
+              {
+                blocks: [
+                  {
+                    type: "paragraph",
+                    heading: 0,
+                    align: "left",
+                    runs: [
+                      { text: "契約の当事者は甲と乙", bold: false, italic: false },
+                    ],
+                  },
+                ],
+                colspan: 1,
+                rowspan: 1,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        type: "paragraph",
+        heading: 0,
+        align: "left",
+        runs: [
+          { text: "本件契約について次のとおり定める。", bold: false, italic: false },
+        ],
+      },
+    ],
+    sheets: [],
+  };
+
+  it("anchors the paragraph after a table, not the cell", () => {
+    render(
+      <OfficeLayout
+        doc={aroundTable}
+        query="契約"
+        anchorId="after"
+        anchorText="本件契約について次のとおり定める。"
+      />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.textContent).toBe("本件契約について次のとおり定める。");
+    expect(anchors[0]?.closest("td")).toBeNull();
+  });
+
+  it("anchors the table cell when a later paragraph also contains the term", () => {
+    render(
+      <OfficeLayout
+        doc={aroundTable}
+        query="契約"
+        anchorId="cell"
+        anchorText="契約の当事者は甲と乙"
+      />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.textContent).toBe("契約の当事者は甲と乙");
+    expect(anchors[0]?.closest("td")).toBeTruthy();
+  });
+
+  it("keeps a bracketed note in the body when anchoring", () => {
+    const body = "この〔注1〕契約は有効です";
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [
+            { text: "この〔注1〕契", bold: false, italic: false },
+            { text: "約は有効です", bold: false, italic: false },
+          ],
+        },
+      ],
+      sheets: [],
+    };
+    render(
+      <OfficeLayout doc={doc} query="契約" anchorId="note" anchorText={body} />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.textContent).toBe(body);
+  });
 });

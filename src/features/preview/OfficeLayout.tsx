@@ -7,7 +7,7 @@ type MarkProps = {
   highlightTerms?: string[];
 };
 
-type Anchor = { id: string; cursor: number; winner: number };
+type ParagraphBlock = Extract<DocBlock, { type: "paragraph" }>;
 
 export function OfficeLayout({
   doc,
@@ -39,8 +39,13 @@ export function OfficeLayout({
       />
     );
   }
-  const anchor = makeAnchor(anchorId, anchorText, query, highlightTerms, (onText) =>
-    visitBlocks(doc.blocks, onText),
+  const winner = pickWinner(
+    anchorId ?? "",
+    anchorText ?? "",
+    query,
+    highlightTerms,
+    paragraphBlocks(doc.blocks),
+    (block) => block.runs.map((run) => run.text).join(""),
   );
   return (
     <div className="office-doc">
@@ -50,7 +55,8 @@ export function OfficeLayout({
           blocks={doc.blocks}
           query={query}
           highlightTerms={highlightTerms}
-          anchor={anchor}
+          anchorId={anchorId ?? ""}
+          winner={winner}
         />
       </article>
     </div>
@@ -71,14 +77,16 @@ function compactText(text: string): string {
   return text.replace(/\s+/g, "");
 }
 
-/** Indexed Word keeps 〔+挿入〕 / 〔-削除〕 / 〔注〕. The layout shows inserted text only. */
+/**
+ * Indexed Word marks from the extractor: 〔+著者: 本文〕, 〔-著者: 本文〕,
+ * 〔注 著者 日付: 本文〕. Inserted wording stays. A bare 〔注1〕 in the body does not.
+ */
 function stripIndexedDocxMarkup(text: string): string {
-  return text.replace(/〔([+\-注])([^〕]*)〕/g, (_all, sign: string, inner: string) => {
-    if (sign !== "+") return "";
-    if (inner.startsWith(" ")) return inner.slice(1);
-    const sep = inner.indexOf(": ");
-    return sep >= 0 ? inner.slice(sep + 2) : inner;
-  });
+  return text.replace(
+    /〔\+([^〕]*?): ([^〕]*)〕|〔-(?:[^〕]*?): [^〕]*〕|〔注(?:[^〕]*?): [^〕]*〕/g,
+    (all, _head: string | undefined, inserted: string | undefined) =>
+      all.startsWith("〔+") ? (inserted ?? "") : "",
+  );
 }
 
 /**
@@ -111,70 +119,55 @@ function matchKind(
   return null;
 }
 
-function pickWinner(
+function pickWinner<T>(
   id: string,
   unitText: string,
   query: string,
   highlightTerms: string[] | undefined,
-  visit: (onText: (text: string) => void) => void,
-): number {
-  if (!id || !unitText.trim()) return -1;
-  let cursor = 0;
-  let contained: number | null = null;
-  let contains: number | null = null;
-  let probe: number | null = null;
-  visit((text) => {
-    const index = cursor++;
-    if (!textHasMark(text, query, highlightTerms)) return;
+  items: readonly T[],
+  textOf: (item: T) => string,
+): T | null {
+  if (!id || !unitText.trim()) return null;
+  let contained: T | null = null;
+  let contains: T | null = null;
+  let probe: T | null = null;
+  for (const item of items) {
+    const text = textOf(item);
+    if (!textHasMark(text, query, highlightTerms)) continue;
     const kind = matchKind(text, unitText);
-    if (kind === "contained" && contained == null) contained = index;
-    else if (kind === "contains" && contains == null) contains = index;
-    else if (kind === "probe" && probe == null) probe = index;
-  });
-  return contained ?? contains ?? probe ?? -1;
-}
-
-function makeAnchor(
-  id: string | null | undefined,
-  unitText: string | null | undefined,
-  query: string,
-  highlightTerms: string[] | undefined,
-  visit: (onText: (text: string) => void) => void,
-): Anchor {
-  const anchorId = id ?? "";
-  return {
-    id: anchorId,
-    cursor: 0,
-    winner: pickWinner(anchorId, unitText ?? "", query, highlightTerms, visit),
-  };
-}
-
-function claimSlot(anchor: Anchor): string | undefined {
-  const index = anchor.cursor++;
-  if (!anchor.id || index !== anchor.winner) return undefined;
-  return anchor.id;
-}
-
-function visitBlocks(blocks: DocBlock[], onText: (text: string) => void) {
-  for (const block of blocks) {
-    if (block.type === "pageBreak") continue;
-    if (block.type === "table") {
-      for (const row of block.rows) {
-        for (const cell of row.cells) visitBlocks(cell.blocks, onText);
-      }
-      continue;
-    }
-    onText(block.runs.map((run) => run.text).join(""));
+    if (kind === "contained" && contained == null) contained = item;
+    else if (kind === "contains" && contains == null) contains = item;
+    else if (kind === "probe" && probe == null) probe = item;
   }
+  return contained ?? contains ?? probe;
 }
 
-function visitCells(rows: SheetCell[][], onText: (text: string) => void) {
+function paragraphBlocks(blocks: DocBlock[]): ParagraphBlock[] {
+  const out: ParagraphBlock[] = [];
+  const walk = (list: DocBlock[]) => {
+    for (const block of list) {
+      if (block.type === "pageBreak") continue;
+      if (block.type === "table") {
+        for (const row of block.rows) {
+          for (const cell of row.cells) walk(cell.blocks);
+        }
+        continue;
+      }
+      out.push(block);
+    }
+  };
+  walk(blocks);
+  return out;
+}
+
+function sheetCells(rows: SheetCell[][]): SheetCell[] {
+  const out: SheetCell[] = [];
   for (const row of rows) {
     for (const cell of row) {
-      if (cell.covered) continue;
-      onText(cell.text);
+      if (!cell.covered) out.push(cell);
     }
   }
+  return out;
 }
 
 function escapeRegExp(text: string): string {
@@ -231,9 +224,14 @@ function Workbook({
   const [localIndex, setLocalIndex] = useState(0);
   const index = sheetIndex ?? localIndex;
   const sheet = doc.sheets[Math.min(index, Math.max(doc.sheets.length - 1, 0))];
-  const anchor = makeAnchor(anchorId, anchorText, query, highlightTerms, (onText) => {
-    if (sheet) visitCells(sheet.rows, onText);
-  });
+  const winner = pickWinner(
+    anchorId ?? "",
+    anchorText ?? "",
+    query,
+    highlightTerms,
+    sheet ? sheetCells(sheet.rows) : [],
+    (cell) => cell.text,
+  );
   const select = (next: number) => {
     setLocalIndex(next);
     onSheetIndex?.(next);
@@ -259,7 +257,9 @@ function Workbook({
                         colSpan={cell.colspan > 1 ? cell.colspan : undefined}
                         rowSpan={cell.rowspan > 1 ? cell.rowspan : undefined}
                         className={sheetCellClass(cell)}
-                        data-preview-unit={claimSlot(anchor)}
+                        data-preview-unit={
+                          anchorId && winner === cell ? anchorId : undefined
+                        }
                       >
                         {cell.text ? (
                           cell.spill ? (
@@ -305,8 +305,13 @@ function Blocks({
   blocks,
   query,
   highlightTerms,
-  anchor,
-}: { blocks: DocBlock[]; anchor: Anchor } & MarkProps) {
+  anchorId,
+  winner,
+}: {
+  blocks: DocBlock[];
+  anchorId: string;
+  winner: ParagraphBlock | null;
+} & MarkProps) {
   return (
     <>
       {blocks.map((block, index) => {
@@ -333,7 +338,8 @@ function Blocks({
                           blocks={cell.blocks}
                           query={query}
                           highlightTerms={highlightTerms}
-                          anchor={anchor}
+                          anchorId={anchorId}
+                          winner={winner}
                         />
                       </td>
                     ))}
@@ -353,7 +359,7 @@ function Blocks({
           <p
             key={index}
             className={`office-p${heading}${align}`}
-            data-preview-unit={claimSlot(anchor)}
+            data-preview-unit={anchorId && winner === block ? anchorId : undefined}
           >
             {block.runs.length === 0 ? (
               "\u00a0"
