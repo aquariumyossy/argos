@@ -262,6 +262,32 @@ describe("rendered preview for indexed files", () => {
     expect(await screen.findByRole("tab", { name: "別紙" })).toBeTruthy();
   });
 
+  it("stays on the layout when a sheet tab has no hit", async () => {
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/表.xlsx",
+          title: "表",
+          query: "項目",
+        }}
+      />,
+    );
+    expect(await screen.findByRole("tab", { name: "一覧" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "一覧" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "別紙" }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "別紙" }).getAttribute("aria-selected")).toBe(
+        "true",
+      );
+    });
+    expect(screen.getByText("備考")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "テキストで表示" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "レイアウトで表示" })).toBeNull();
+  });
+
   it("moves next and previous between short Excel cells", async () => {
     const scrolled: Element[] = [];
     Element.prototype.scrollIntoView = function () {

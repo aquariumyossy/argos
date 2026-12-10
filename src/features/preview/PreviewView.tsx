@@ -523,7 +523,14 @@ export default function PreviewView({
   );
 
   useEffect(() => {
-    if (preferLayout.current || textMode || officePhase !== "ready" || !previewUnitId) {
+    // A sheet opened from the tabs stays on the layout, even with no hit there.
+    if (
+      sheetPick !== null ||
+      preferLayout.current ||
+      textMode ||
+      officePhase !== "ready" ||
+      !previewUnitId
+    ) {
       return;
     }
     const root = previewScrollRef.current;
@@ -537,7 +544,7 @@ export default function PreviewView({
     if (!has && (previewFile?.matchIds.length ?? 0) > 0) {
       setTextMode(true);
     }
-  }, [previewUnitId, textMode, officePhase, office, previewFile, sheetIndex]);
+  }, [previewUnitId, textMode, officePhase, office, previewFile, sheetPick]);
 
   const showKeepNotice = useCallback((text: string) => {
     setKeepNotice(text);
