@@ -5,6 +5,7 @@
 
 mod docx;
 mod xlsx;
+mod xlsx_format;
 mod xmlutil;
 
 use std::path::Path;
@@ -91,6 +92,19 @@ pub struct SheetCell {
     pub colspan: u32,
     pub rowspan: u32,
     pub covered: bool,
+    /// `wrapText` from the cell style. Omitted when the cell does not wrap.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wrap: bool,
+    /// Explicit horizontal alignment. Omitted for General.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align: Option<Align>,
+    /// `red` when the number format's section asks for red text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub fn load(path: &Path) -> Result<OfficePreview, String> {

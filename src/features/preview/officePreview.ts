@@ -31,6 +31,11 @@ export type SheetCell = {
   colspan: number;
   rowspan: number;
   covered: boolean;
+  /** True when the cell style asks for wrap. Missing means the text does not wrap. */
+  wrap?: boolean;
+  align?: OfficeAlign;
+  /** `red` when the number format paints the text red. */
+  color?: string;
 };
 
 export type SheetPreview = {

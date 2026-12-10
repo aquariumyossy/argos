@@ -58,6 +58,11 @@ const REASON_PANIC: &str = "extract panicked";
 const REASON_CRASH: &str = "extract crashed";
 const REASON_TOO_BIG: &str = "file is larger than 100MB";
 
+/// Set after every indexed text PDF has been re-read with per-page extraction.
+const PDF_PAGES_V2_DONE: &str = "pdf_pages_v2_done";
+/// Last indexed path the page migration finished. A restart continues after it.
+const PDF_PAGES_V2_CURSOR: &str = "pdf_pages_v2_cursor";
+
 /// `reindex_kind` while a startup or periodic diff holds the index.
 const KIND_STARTUP: u8 = 1;
 /// `reindex_kind` while a user reindex, folder load, or relink holds the index.
@@ -587,6 +592,107 @@ impl Indexer {
             Ok(stats)
         })();
         result
+    }
+
+    /// Re-read indexed text PDFs once so each page keeps its real page number.
+    ///
+    /// Does not bump the Tantivy schema. Size and mtime are ignored: the bytes
+    /// did not change, only the extractor did. A restart continues after the
+    /// last path stored in `pdf_pages_v2_cursor`. Search keeps using the reader
+    /// while this walks; it waits out a crawl instead of taking the index lock.
+    pub fn migrate_pdf_page_numbers(&self) -> Result<u32, String> {
+        if self
+            .db
+            .get_setting_value(PDF_PAGES_V2_DONE)
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            == Some("1")
+        {
+            return Ok(0);
+        }
+        #[cfg(windows)]
+        lower_migration_priority();
+        let cursor = self
+            .db
+            .get_setting_value(PDF_PAGES_V2_CURSOR)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let files = self.db.list_text_pdfs().map_err(|e| e.to_string())?;
+        let mut updated = 0u32;
+        for (folder_id, path) in files {
+            if !cursor.is_empty() && path.as_str() <= cursor.as_str() {
+                continue;
+            }
+            self.wait_while_reindex_busy();
+            match self.reextract_pdf_pages(folder_id, &path) {
+                Ok(true) => updated += 1,
+                Ok(false) => {}
+                Err(err) => eprintln!("argos: pdf page migration skipped {path}: {err}"),
+            }
+            self.db
+                .set_setting_value(PDF_PAGES_V2_CURSOR, &path)
+                .map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.db
+            .set_setting_value(PDF_PAGES_V2_DONE, "1")
+            .map_err(|e| e.to_string())?;
+        let _ = self.db.set_setting_value(PDF_PAGES_V2_CURSOR, "");
+        if updated > 0 {
+            eprintln!("argos: pdf page migration updated {updated} files");
+        }
+        Ok(updated)
+    }
+
+    fn wait_while_reindex_busy(&self) {
+        while self.reindex_busy.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// `Ok(true)` when the search document was rewritten.
+    fn reextract_pdf_pages(&self, folder_id: i64, store_path: &str) -> Result<bool, String> {
+        let folder = self
+            .db
+            .get_folder(folder_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "索引フォルダが見つかりません。".to_string())?;
+        let fs_path = crate::indexed_read::filesystem_path_for_indexed(store_path, &folder)?;
+        let display = pathutil::simplify_windows_path(&fs_path.to_string_lossy());
+        let io_path = extended_length_path(Path::new(&display));
+        #[cfg(test)]
+        self.read_count.fetch_add(1, Ordering::SeqCst);
+        let max_bytes = self.max_index_bytes();
+        let loaded = self
+            .host_call(false, true, |host, timeout| host.extract(&io_path, timeout, max_bytes))
+            .map_err(|_| "PDF を読めませんでした。".to_string())?;
+        match loaded.outcome {
+            ExtractOutcome::Text { title, pages } => {
+                let extracted = extractor::ExtractedDoc { title, pages };
+                let mtime = loaded.mtime.unwrap_or(0);
+                self.backend.stage_extracted(
+                    &fs_path,
+                    store_path,
+                    &folder.path,
+                    mtime,
+                    loaded.size,
+                    &extracted,
+                )?;
+                self.backend.publish_staged()?;
+                self.db
+                    .upsert_file(
+                        folder_id,
+                        store_path,
+                        "pdf",
+                        loaded.size as i64,
+                        mtime as i64,
+                        &loaded.hash,
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            ExtractOutcome::NoText | ExtractOutcome::TooBig | ExtractOutcome::Failed(_) => Ok(false),
+        }
     }
 
     /// Same incremental crawl as [`Self::sync_enabled_folders`], on a fixed cadence.
@@ -2241,6 +2347,16 @@ impl Indexer {
 
 /// `\\?\` / `\\?\UNC\` so a child path longer than MAX_PATH can be opened
 /// without the process being longPathAware.
+#[cfg(windows)]
+fn lower_migration_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 fn extended_length_path(path: &Path) -> PathBuf {
     #[cfg(not(windows))]
     {
@@ -4563,6 +4679,49 @@ mod tests {
             grew < 250 * 1024 * 1024,
             "commit charge grew by {grew} bytes indexing 1000 tiny files (before {before}, after {after})"
         );
+    }
+
+    #[test]
+    fn pdf_page_migration_rereads_unchanged_files_once() {
+        let env = Env::new("pdf-pages");
+        let body_a = "ALPHA page body is long enough that this paragraph stays on page one alone.";
+        let body_b = "BETA page body is long enough that this paragraph stays on page two alone.";
+        let bytes = crate::extractor::pdf_with_page_texts(&[body_a, body_b]);
+        let path = env.files.join("memo.pdf");
+        fs::write(&path, bytes).unwrap();
+        env.index_all();
+        let after_index = env.indexer().read_count.load(Ordering::SeqCst);
+        env.index_all();
+        assert_eq!(
+            env.indexer().read_count.load(Ordering::SeqCst),
+            after_index,
+            "unchanged size and mtime skip the file"
+        );
+        let updated = env.indexer().migrate_pdf_page_numbers().unwrap();
+        assert_eq!(updated, 1);
+        assert!(
+            env.indexer().read_count.load(Ordering::SeqCst) > after_index,
+            "migration re-reads a PDF whose size and mtime did not change"
+        );
+        let after_migrate = env.indexer().read_count.load(Ordering::SeqCst);
+        let units = env
+            .backend()
+            .units_for_path(&env.stored("memo.pdf"), 10)
+            .unwrap();
+        assert!(
+            units
+                .iter()
+                .any(|hit| hit.page == Some(1) && hit.preview_text.contains("ALPHA")),
+            "page 1 missing: {units:?}"
+        );
+        assert!(
+            units
+                .iter()
+                .any(|hit| hit.page == Some(2) && hit.preview_text.contains("BETA")),
+            "page 2 missing: {units:?}"
+        );
+        assert_eq!(env.indexer().migrate_pdf_page_numbers().unwrap(), 0);
+        assert_eq!(env.indexer().read_count.load(Ordering::SeqCst), after_migrate);
     }
 
     fn blank_pdf_bytes() -> Vec<u8> {

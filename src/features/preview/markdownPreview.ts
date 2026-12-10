@@ -39,6 +39,35 @@ function prepareMarkdownChunk(text: string): string {
     .replace(/([^\n])(-\s+[^\s\-])/g, "$1\n$2");
 }
 
+/** Continuous page when the full file was read. Remote hits and failures stay on chunks. */
+export function markdownPreviewKind(
+  remote: boolean,
+  loaded: { tooLarge: boolean } | null,
+): "page" | "chunks" | "pending" {
+  if (remote) return "chunks";
+  if (!loaded) return "pending";
+  if (loaded.tooLarge) return "chunks";
+  return "page";
+}
+
+/** Scroll a rendered markdown page so the character offset is in view. */
+export function scrollToTextOffset(root: HTMLElement, offset: number): boolean {
+  if (offset < 0) return false;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let pos = 0;
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    const len = node.data.length;
+    if (pos + len > offset) {
+      const target = node.parentElement ?? root;
+      target.scrollIntoView?.({ block: "center", inline: "nearest" });
+      return true;
+    }
+    pos += len;
+  }
+  return false;
+}
+
 export function isMarkdownPath(path: string): boolean {
   const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
   const i = base.lastIndexOf(".");

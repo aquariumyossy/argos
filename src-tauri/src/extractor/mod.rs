@@ -50,13 +50,23 @@ fn extension_of(path: &Path) -> String {
 pub fn is_supported(path: &Path) -> bool {
     matches!(
         extension_of(path).as_str(),
-        "txt" | "md" | "markdown" | "json" | "html" | "htm" | "pdf" | "docx" | "doc" | "jtd"
-            | "xls" | "xlsx"
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "html"
+            | "htm"
+            | "pdf"
+            | "docx"
+            | "doc"
+            | "jtd"
+            | "xls"
+            | "xlsx"
     )
 }
 
 fn extract_text_bytes(path: &Path, bytes: &[u8]) -> Result<ExtractedDoc, String> {
-    let content = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
+    let content = decode_indexed_text(bytes)?;
     let title = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -98,33 +108,35 @@ fn extract_pdf_bytes(path: &Path, bytes: &[u8]) -> Result<ExtractedDoc, String> 
 }
 
 /// PDF text from in-memory bytes (chat URL fetch). Panics in pdf-extract are isolated.
+///
+/// Each page keeps its own string, including an empty page between text pages,
+/// so the index `page` field is the PDF page number. A scanned PDF with no text
+/// is still [`SKIP_NO_TEXT`].
 pub fn extract_pdf_pages_from_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
     let extract_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pdf_extract::extract_text_from_mem(bytes)
+        pdf_extract::extract_text_from_mem_by_pages(bytes)
     }));
-    let text = match extract_result {
-        Ok(Ok(t)) => t,
+    let pages = match extract_result {
+        Ok(Ok(pages)) => pages,
         Ok(Err(e)) => return Err(format!("pdf extract failed: {e}")),
         Err(_) => {
-            return Err(
-                "pdf extract panicked (unsupported encoding or corrupt PDF)".into(),
-            );
+            return Err("pdf extract panicked (unsupported encoding or corrupt PDF)".into());
         }
     };
-    let pages: Vec<String> = if text.contains('\u{c}') {
-        text.split('\u{c}')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else if text.chars().any(|c| !c.is_whitespace()) {
-        vec![text]
-    } else {
-        Vec::new()
-    };
+    let pages: Vec<String> = pages
+        .into_iter()
+        .map(|page| page.trim().to_string())
+        .collect();
     if pages.is_empty() || pages.iter().all(|p| !p.chars().any(|c| !c.is_whitespace())) {
         return Err(SKIP_NO_TEXT.into());
     }
     Ok(pages)
+}
+
+/// Same decoding the indexer uses for `.txt` / `.md` / `.json`: UTF-8.
+/// HTML is the format that also accepts Shift_JIS; markdown does not.
+pub fn decode_indexed_text(bytes: &[u8]) -> Result<String, String> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| "UTF-8 として読めません。".to_string())
 }
 
 /// Extract errors that should count as skipped (not hard failures).
@@ -248,6 +260,84 @@ pub fn content_hash(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
+/// One-page blank PDF. Used by the page-number tests.
+#[cfg(test)]
+pub(crate) fn blank_pdf_bytes() -> Vec<u8> {
+    pdf_with_page_texts(&[])
+}
+
+/// Minimal PDF whose pages draw `texts` with Helvetica. An empty slice is a blank page.
+#[cfg(test)]
+pub(crate) fn pdf_with_page_texts(texts: &[&str]) -> Vec<u8> {
+    let page_texts: Vec<&str> = if texts.is_empty() {
+        vec![""]
+    } else {
+        texts.to_vec()
+    };
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    // 1 catalog, 2 pages, then pairs of page+content, then font.
+    let font_id = 3 + page_texts.len() * 2;
+    let mut kids = Vec::new();
+    for (i, text) in page_texts.iter().enumerate() {
+        let page_id = 3 + i * 2;
+        let content_id = page_id + 1;
+        kids.push(format!("{page_id} 0 R"));
+        let stream = if text.is_empty() {
+            b" ".to_vec()
+        } else {
+            let escaped = text
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
+            format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n").into_bytes()
+        };
+        let content = format!(
+            "{content_id} 0 obj\n<< /Length {} >>\nstream\n",
+            stream.len()
+        );
+        let mut content_obj = content.into_bytes();
+        content_obj.extend_from_slice(&stream);
+        content_obj.extend_from_slice(b"endstream\nendobj\n");
+        let page_obj = format!(
+            "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_id} 0 R /Resources << /Font << /F1 {font_id} 0 R >> >> >>\nendobj\n"
+        );
+        objects.push(page_obj.into_bytes());
+        objects.push(content_obj);
+    }
+    let pages_obj = format!(
+        "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
+        kids.join(" "),
+        page_texts.len()
+    );
+    let catalog = b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec();
+    let font = format!(
+        "{font_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+    );
+    let mut ordered = vec![catalog, pages_obj.into_bytes()];
+    ordered.extend(objects);
+    ordered.push(font.into_bytes());
+
+    let header = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n";
+    let mut data = Vec::new();
+    data.extend_from_slice(header);
+    let mut offsets = vec![0usize];
+    for obj in &ordered {
+        offsets.push(data.len());
+        data.extend_from_slice(obj);
+    }
+    let xref_pos = data.len();
+    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", ordered.len() + 1);
+    for offset in offsets.iter().skip(1) {
+        xref.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    xref.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+        ordered.len() + 1
+    ));
+    data.extend_from_slice(xref.as_bytes());
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,7 +345,30 @@ mod tests {
 
     #[test]
     fn file_title_keeps_html_extension() {
-        assert_eq!(file_title(Path::new("C:\\docs\\report.html")), "report.html");
+        assert_eq!(
+            file_title(Path::new("C:\\docs\\report.html")),
+            "report.html"
+        );
         assert_eq!(file_title(Path::new("C:\\docs\\index.htm")), "index.htm");
+    }
+
+    #[test]
+    fn multi_page_pdf_keeps_each_page_number() {
+        let bytes = pdf_with_page_texts(&[
+            "ALPHA page body is long enough that this paragraph stays on page one alone.",
+            "BETA page body is long enough that this paragraph stays on page two alone.",
+        ]);
+        let pages = extract_pdf_pages_from_bytes(&bytes).unwrap();
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        assert!(pages[0].contains("ALPHA"), "{pages:?}");
+        assert!(!pages[0].contains("BETA"), "{pages:?}");
+        assert!(pages[1].contains("BETA"), "{pages:?}");
+        assert!(!pages[1].contains("ALPHA"), "{pages:?}");
+    }
+
+    #[test]
+    fn blank_pdf_still_has_no_text() {
+        let err = extract_pdf_pages_from_bytes(&blank_pdf_bytes()).unwrap_err();
+        assert_eq!(err, SKIP_NO_TEXT);
     }
 }

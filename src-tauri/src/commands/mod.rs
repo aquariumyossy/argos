@@ -633,6 +633,103 @@ pub async fn office_layout_preview(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedMarkdown {
+    pub text: String,
+    pub too_large: bool,
+}
+
+/// Full text of an indexed local Markdown file. Too-large files set `tooLarge`
+/// and leave `text` empty so the preview can stay on the chunk view.
+#[tauri::command]
+pub async fn read_indexed_markdown(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<IndexedMarkdown, String> {
+    let db = state.db.clone();
+    let read = tauri::async_runtime::spawn_blocking(move || {
+        crate::indexed_read::read_markdown(&db, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(IndexedMarkdown {
+        text: read.text,
+        too_large: read.too_large,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfPreviewInfo {
+    pub page_count: u32,
+    pub pages: Vec<PdfPageSize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfPageSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfPreviewPage {
+    pub mime: String,
+    pub data_url: String,
+}
+
+/// Page count and sizes for an indexed local PDF. Non-Windows builds return an error.
+#[tauri::command]
+pub async fn pdf_preview_info(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<PdfPreviewInfo, String> {
+    let db = state.db.clone();
+    let info = tauri::async_runtime::spawn_blocking(move || {
+        let file = crate::indexed_read::resolve_indexed_file(&db, &path, &["pdf"])?;
+        let info = crate::llm::pdf_win::pdf_preview_info(&file)?;
+        Ok::<_, String>(info)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(PdfPreviewInfo {
+        page_count: info.page_count,
+        pages: info
+            .pages
+            .into_iter()
+            .map(|page| PdfPageSize {
+                width: page.width,
+                height: page.height,
+            })
+            .collect(),
+    })
+}
+
+/// One rendered page of an indexed local PDF, as a JPEG data URL.
+#[tauri::command]
+pub async fn pdf_preview_page(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    index: u32,
+    target_width: u32,
+) -> Result<PdfPreviewPage, String> {
+    let db = state.db.clone();
+    let jpeg = tauri::async_runtime::spawn_blocking(move || {
+        let file = crate::indexed_read::resolve_indexed_file(&db, &path, &["pdf"])?;
+        crate::llm::pdf_win::pdf_preview_page(&file, index, target_width)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+    Ok(PdfPreviewPage {
+        mime: "image/jpeg".into(),
+        data_url: format!("data:image/jpeg;base64,{b64}"),
+    })
+}
+
 /// Let the sandboxed HTML preview read one indexed .html / .htm file.
 ///
 /// Canonicalizing a path on a slow or disconnected drive must not run on the UI thread.
