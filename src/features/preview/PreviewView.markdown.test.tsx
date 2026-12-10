@@ -602,4 +602,30 @@ describe("markdown and pdf preview", () => {
     expect(screen.queryByText("第三条の本文。")).toBeNull();
     expect(document.querySelector('[data-preview-unit="p3"]')).toBeNull();
   });
+
+  it("shows interim text when the same hit is opened again", async () => {
+    setUserAgent("Windows");
+    const hit = {
+      origin: "search" as const,
+      path: "C:/docs/遅い.pdf",
+      title: "遅い",
+      paragraphId: "p3",
+      query: "",
+    };
+    const { rerender } = render(<PreviewView target={hit} />);
+    expect(await screen.findByRole("button", { name: "ページ画像で表示" })).toBeTruthy();
+    await act(async () => {
+      releasePdfInfo?.();
+    });
+    await act(async () => {
+      releasePdfPage?.();
+    });
+    expect(await screen.findByText("3 / 4")).toBeTruthy();
+
+    rerender(<PreviewView target={{ ...hit }} />);
+    expect(await screen.findByText("第三条の本文。")).toBeTruthy();
+    expect(screen.queryByText("読み込み中…")).toBeNull();
+    expect(document.querySelector(".pdf-pages")).toBeNull();
+    expect(screen.getByRole("button", { name: "ページ画像で表示" })).toBeTruthy();
+  });
 });

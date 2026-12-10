@@ -169,12 +169,9 @@ export default function PreviewView({
   const [pdfError, setPdfError] = useState("");
   const [pdfScrollNonce, setPdfScrollNonce] = useState(0);
   const [pdfImagePhase, setPdfImagePhase] = useState<"idle" | "ready">("idle");
-  const pdfTargetKey = target
-    ? `${(target.source || "").toLowerCase()}|${(target.kind ?? "").toLowerCase()}|${target.path}|${target.paragraphId ?? ""}`
-    : "";
-  const [pdfPhaseKey, setPdfPhaseKey] = useState(pdfTargetKey);
-  if (pdfPhaseKey !== pdfTargetKey) {
-    setPdfPhaseKey(pdfTargetKey);
+  const [pdfPhaseTarget, setPdfPhaseTarget] = useState(target);
+  if (pdfPhaseTarget !== target) {
+    setPdfPhaseTarget(target);
     setPdfImagePhase("idle");
   }
   const previewScrollRef = useRef<HTMLDivElement>(null);

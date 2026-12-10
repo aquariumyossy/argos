@@ -213,6 +213,7 @@ export function PdfPages({
             next[index] = img.dataUrl;
             return next;
           });
+          if (index === focusRef.current) onReadyRef.current?.();
         })
         .catch((err) => {
           if (flights.get(index) === token) flights.delete(index);
