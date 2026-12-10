@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { highlightText } from "../search/highlightText";
+import { collectHighlightTerms, highlightText } from "../search/highlightText";
 import type { DocBlock, OfficePreview, TextRun } from "./officePreview";
 
 type MarkProps = {
@@ -58,10 +58,27 @@ export function OfficeLayout({
   );
 }
 
-function claimAnchor(anchor: Anchor, text: string): string | undefined {
+const MIN_ANCHOR_CHARS = 8;
+
+function textHasMark(text: string, query: string, highlightTerms?: string[]): boolean {
+  const lower = text.toLowerCase();
+  return collectHighlightTerms(query, highlightTerms).some(
+    (term) => term.length > 0 && lower.includes(term.toLowerCase()),
+  );
+}
+
+function claimAnchor(
+  anchor: Anchor,
+  text: string,
+  query: string,
+  highlightTerms?: string[],
+): string | undefined {
   if (anchor.taken || !anchor.id || !anchor.text) return undefined;
   const needle = text.trim();
-  if (!needle || !anchor.text.includes(needle)) return undefined;
+  // Short labels such as 「記」 sit inside the hit's text and would steal the scroll target.
+  if (Array.from(needle).length < MIN_ANCHOR_CHARS) return undefined;
+  if (!anchor.text.includes(needle)) return undefined;
+  if (!textHasMark(needle, query, highlightTerms)) return undefined;
   anchor.taken = true;
   return anchor.id;
 }
@@ -108,7 +125,12 @@ function Workbook({
                         key={ci}
                         colSpan={cell.colspan > 1 ? cell.colspan : undefined}
                         rowSpan={cell.rowspan > 1 ? cell.rowspan : undefined}
-                        data-preview-unit={claimAnchor(anchor, cell.text)}
+                        data-preview-unit={claimAnchor(
+                          anchor,
+                          cell.text,
+                          query,
+                          highlightTerms,
+                        )}
                       >
                         {cell.text
                           ? highlightText(cell.text, query, highlightTerms)
@@ -192,7 +214,7 @@ function Blocks({
           <p
             key={index}
             className={`office-p${heading}${align}`}
-            data-preview-unit={claimAnchor(anchor, text)}
+            data-preview-unit={claimAnchor(anchor, text, query, highlightTerms)}
           >
             {block.runs.length === 0 ? (
               "\u00a0"

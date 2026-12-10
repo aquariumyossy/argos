@@ -1,7 +1,11 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PreviewView from "./PreviewView";
 import type { OfficePreview } from "./officePreview";
+
+const gate = vi.hoisted(() => ({
+  office: null as null | Promise<OfficePreview>,
+}));
 
 const word: OfficePreview = {
   kind: "docx",
@@ -56,6 +60,19 @@ vi.mock("@tauri-apps/api/core", () => ({
     const path = args?.path ?? "";
     if (cmd === "get_settings") return { fontSize: 14 };
     if (cmd === "preview_file") {
+      if (path.endsWith("遅い.docx")) {
+        return {
+          units: [
+            unit(
+              "late",
+              path,
+              "記\n前文の説明がここに続きます\n本契約の解除条件は書面で通知します",
+            ),
+          ],
+          excerpt: false,
+          matchIds: ["late"],
+        };
+      }
       if (path.endsWith(".xlsx")) {
         return {
           units: [
@@ -79,7 +96,10 @@ vi.mock("@tauri-apps/api/core", () => ({
         matchIds: ["u1"],
       };
     }
-    if (cmd === "office_layout_preview") return path.endsWith(".xlsx") ? book : word;
+    if (cmd === "office_layout_preview") {
+      if (path.endsWith("遅い.docx") && gate.office) return gate.office;
+      return path.endsWith(".xlsx") ? book : word;
+    }
     if (cmd === "register_indexed_html_preview") return { token: "tok en" };
     return null;
   }),
@@ -99,7 +119,35 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = () => {};
 });
 
+const lateWord: OfficePreview = {
+  kind: "docx",
+  partial: false,
+  notice: null,
+  blocks: [
+    {
+      type: "paragraph",
+      heading: 0,
+      align: "left",
+      runs: [{ text: "記", bold: false, italic: false }],
+    },
+    {
+      type: "paragraph",
+      heading: 0,
+      align: "left",
+      runs: [{ text: "前文の説明がここに続きます", bold: false, italic: false }],
+    },
+    {
+      type: "paragraph",
+      heading: 0,
+      align: "left",
+      runs: [{ text: "本契約の解除条件は書面で通知します", bold: false, italic: false }],
+    },
+  ],
+  sheets: [],
+};
+
 afterEach(() => {
+  gate.office = null;
   cleanup();
 });
 
@@ -180,6 +228,42 @@ describe("rendered preview for indexed files", () => {
     expect(screen.queryByRole("tab", { name: "別紙" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "レイアウトで表示" }));
     expect(await screen.findByRole("tab", { name: "別紙" })).toBeTruthy();
+  });
+
+  it("scrolls to the hit after the office layout arrives", async () => {
+    let resolveOffice: (doc: OfficePreview) => void = () => {};
+    gate.office = new Promise((resolve) => {
+      resolveOffice = resolve;
+    });
+    const scrolled: Element[] = [];
+    Element.prototype.scrollIntoView = function () {
+      scrolled.push(this);
+    };
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/遅い.docx",
+          title: "契約",
+          query: "解除",
+        }}
+      />,
+    );
+    expect(await screen.findByText("読み込み中…")).toBeTruthy();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(scrolled).toEqual([]);
+    resolveOffice(lateWord);
+    const hit = await screen.findByText(
+      (_, node) =>
+        node?.tagName === "P" &&
+        node.textContent === "本契約の解除条件は書面で通知します",
+    );
+    await waitFor(() => {
+      expect(hit.getAttribute("data-preview-unit")).toBe("late");
+      expect(scrolled.some((el) => el === hit)).toBe(true);
+    });
   });
 
   it("keeps a remote hit on the text excerpt", async () => {

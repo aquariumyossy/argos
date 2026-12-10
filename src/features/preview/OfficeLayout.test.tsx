@@ -117,4 +117,88 @@ describe("office layout preview", () => {
     expect(screen.getByText("備考")).toBeTruthy();
     expect(screen.queryByText("手数料")).toBeNull();
   });
+
+  it("anchors the highlighted passage, not a short label before it", () => {
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [{ text: "記", bold: false, italic: false }],
+        },
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [{ text: "以上", bold: false, italic: false }],
+        },
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [{ text: "前文の説明がここに続きます", bold: false, italic: false }],
+        },
+        {
+          type: "table",
+          rows: [
+            {
+              cells: [
+                {
+                  blocks: [
+                    {
+                      type: "paragraph",
+                      heading: 0,
+                      align: "left",
+                      runs: [{ text: "1", bold: false, italic: false }],
+                    },
+                  ],
+                  colspan: 1,
+                  rowspan: 1,
+                },
+                {
+                  blocks: [
+                    {
+                      type: "paragraph",
+                      heading: 0,
+                      align: "left",
+                      runs: [
+                        {
+                          text: "損害賠償の範囲は契約書に従います",
+                          bold: false,
+                          italic: false,
+                        },
+                      ],
+                    },
+                  ],
+                  colspan: 1,
+                  rowspan: 1,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      sheets: [],
+    };
+    const unitText = "記\n以上\n前文の説明がここに続きます\n1\n損害賠償の範囲は契約書に従います";
+    render(
+      <OfficeLayout
+        doc={doc}
+        query="損害賠償"
+        anchorId="hit-1"
+        anchorText={unitText}
+      />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.textContent).toBe("損害賠償の範囲は契約書に従います");
+    expect(anchors[0]?.closest("td")?.textContent).toBe(
+      "損害賠償の範囲は契約書に従います",
+    );
+    expect(screen.getByText("記").closest("[data-preview-unit]")).toBeNull();
+  });
 });

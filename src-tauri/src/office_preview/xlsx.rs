@@ -509,9 +509,22 @@ fn format_datetime(dt: &ExcelDateTime) -> String {
         return format!("{sign}{h}:{m:02}:{s:02}");
     }
     let (y, m, d, h, min, s, milli) = dt.to_ymd_hms_milli();
+    // A fraction of a day is a time-only cell (h:mm), not 1899/12/31 plus a clock.
+    let serial = dt.as_f64();
+    if serial >= 0.0 && serial < 1.0 {
+        return format_clock(h as u32, min as u32, s as u32, milli);
+    }
     format_ymd(
         y as u32, m as u32, d as u32, h as u32, min as u32, s as u32, milli,
     )
+}
+
+fn format_clock(h: u32, min: u32, s: u32, milli: u16) -> String {
+    if s == 0 && milli == 0 {
+        format!("{h}:{min:02}")
+    } else {
+        format!("{h}:{min:02}:{s:02}")
+    }
 }
 
 fn format_ymd(y: u32, m: u32, d: u32, h: u32, min: u32, s: u32, milli: u16) -> String {
@@ -998,14 +1011,17 @@ mod tests {
     fn xlsx_dates_percent_thousands_and_rounded_numbers() {
         assert_eq!(format_number(1100.0000000000002), "1100");
         assert_eq!(format_number(0.30000000000000004), "0.3");
+        let clock = ExcelDateTime::new(0.5625, ExcelDateTimeType::DateTime, false);
+        assert_eq!(format_datetime(&clock), "13:30");
         let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <cellXfs count="5">
+  <cellXfs count="6">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="11" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="20" fontId="0" fillId="0" borderId="0" xfId="0"/>
   </cellXfs>
 </styleSheet>"#;
         let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1018,6 +1034,7 @@ mod tests {
       <c r="D1" s="3"><v>1500</v></c>
       <c r="E1" s="0"><v>1100.0000000000002</v></c>
       <c r="F1" s="4"><v>1234</v></c>
+      <c r="G1" s="5"><v>0.5625</v></c>
     </row>
   </sheetData>
 </worksheet>"#;
@@ -1030,6 +1047,7 @@ mod tests {
         assert_eq!(row[3].text, "1,500");
         assert_eq!(row[4].text, "1100");
         assert_eq!(row[5].text, "1234");
+        assert_eq!(row[6].text, "13:30");
         assert!(doc.partial, "scientific format is not reproduced");
         assert_eq!(doc.notice.as_deref(), Some(super::super::PARTIAL_NOTICE));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

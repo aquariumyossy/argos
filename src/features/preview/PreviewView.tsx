@@ -154,7 +154,6 @@ export default function PreviewView({
   const [sheetPick, setSheetPick] = useState<number | null>(null);
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const layoutSeq = useRef(0);
-  const preferLayout = useRef(false);
   const previewSeq = useRef(0);
   const keepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -361,7 +360,6 @@ export default function PreviewView({
     const seq = ++layoutSeq.current;
     setTextMode(false);
     setSheetPick(null);
-    preferLayout.current = false;
     if (!path || remote) {
       setOffice(null);
       setOfficePhase("off");
@@ -471,17 +469,33 @@ export default function PreviewView({
       root.querySelectorAll<HTMLElement>("[data-preview-unit]"),
     ).find((node) => node.dataset.previewUnit === unitId);
     if (el) {
-      el.scrollIntoView({ block: "center", inline: "nearest" });
+      el.scrollIntoView?.({ block: "center", inline: "nearest" });
       return;
     }
     const mark = root.querySelector<HTMLElement>("mark");
-    mark?.scrollIntoView({ block: "center", inline: "nearest" });
+    mark?.scrollIntoView?.({ block: "center", inline: "nearest" });
   }, []);
 
-  useEffect(() => {
+  const hitSheet = office && preview ? sheetIndexForUnit(office, preview) : 0;
+  const sheetIndex = sheetPick ?? hitSheet;
+
+  useLayoutEffect(() => {
     if (!preview || !previewFile || !previewUnitId) return;
-    requestAnimationFrame(() => scrollToMatch(previewUnitId));
-  }, [preview, previewFile, previewUnitId, scrollToMatch]);
+    // preview_file often finishes while the office layout is still loading.
+    // Scrolling then finds nothing, so wait until the layout is on screen.
+    if (officePhase === "loading" || htmlPhase === "loading") return;
+    scrollToMatch(previewUnitId);
+  }, [
+    preview,
+    previewFile,
+    previewUnitId,
+    scrollToMatch,
+    officePhase,
+    office,
+    textMode,
+    sheetIndex,
+    htmlPhase,
+  ]);
 
   const stepMatch = useCallback(
     (delta: number) => {
@@ -489,7 +503,6 @@ export default function PreviewView({
       if (ids.length === 0) return;
       // The HTML frame is another origin, so the hit is shown in the text view.
       if (htmlPhase === "ready" && !textMode) setTextMode(true);
-      preferLayout.current = false;
       setSheetPick(null);
       setMatchNavIndex((i) => {
         const next = (i + delta + ids.length) % ids.length;
@@ -505,23 +518,6 @@ export default function PreviewView({
     },
     [previewFile, scrollToMatch, htmlPhase, textMode],
   );
-
-  useEffect(() => {
-    if (preferLayout.current || textMode || officePhase !== "ready" || !previewUnitId) {
-      return;
-    }
-    const root = previewScrollRef.current;
-    if (!root) return;
-    const id =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(previewUnitId)
-        : previewUnitId;
-    const has =
-      root.querySelector(`[data-preview-unit="${id}"]`) || root.querySelector("mark");
-    if (!has && (previewFile?.matchIds.length ?? 0) > 0) {
-      setTextMode(true);
-    }
-  }, [previewUnitId, textMode, officePhase, office, previewFile]);
 
   const showKeepNotice = useCallback((text: string) => {
     setKeepNotice(text);
@@ -783,8 +779,6 @@ export default function PreviewView({
   const richOffice = showOffice && !textMode;
   const richHtml = showHtml && !textMode;
   const richPending = officePhase === "loading" || htmlPhase === "loading";
-  const hitSheet = office && preview ? sheetIndexForUnit(office, preview) : 0;
-  const sheetIndex = sheetPick ?? hitSheet;
   const windows =
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 
@@ -929,11 +923,7 @@ export default function PreviewView({
               type="button"
               className="preview-open-app"
               onClick={() => {
-                setTextMode((current) => {
-                  const next = !current;
-                  preferLayout.current = !next;
-                  return next;
-                });
+                setTextMode((current) => !current)
               }}
             >
               {textMode ? "レイアウトで表示" : "テキストで表示"}
