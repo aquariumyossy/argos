@@ -7,7 +7,7 @@ type MarkProps = {
   highlightTerms?: string[];
 };
 
-type Anchor = { id: string; text: string; taken: boolean };
+type Anchor = { id: string; cursor: number; winner: number };
 
 export function OfficeLayout({
   doc,
@@ -26,11 +26,6 @@ export function OfficeLayout({
   anchorId?: string | null;
   anchorText?: string;
 }) {
-  const anchor: Anchor = {
-    id: anchorId ?? "",
-    text: anchorText ?? "",
-    taken: false,
-  };
   if (doc.kind === "xlsx") {
     return (
       <Workbook
@@ -39,10 +34,14 @@ export function OfficeLayout({
         highlightTerms={highlightTerms}
         sheetIndex={sheetIndex}
         onSheetIndex={onSheetIndex}
-        anchor={anchor}
+        anchorId={anchorId}
+        anchorText={anchorText}
       />
     );
   }
+  const anchor = makeAnchor(anchorId, anchorText, query, highlightTerms, (onText) =>
+    visitBlocks(doc.blocks, onText),
+  );
   return (
     <div className="office-doc">
       {doc.notice ? <p className="preview-excerpt-note">{doc.notice}</p> : null}
@@ -65,28 +64,141 @@ function textHasMark(text: string, query: string, highlightTerms?: string[]): bo
   );
 }
 
-function textMatchesUnit(needle: string, unitText: string): boolean {
-  // A short cell is only this hit when it is its own line or column, not a piece of a longer one.
-  if (Array.from(needle).length < 8) {
-    return unitText
-      .split(/[\n\t]/)
-      .some((part) => part.trim() === needle);
-  }
-  return unitText.includes(needle);
+const MIN_ANCHOR_CHARS = 8;
+const ANCHOR_PROBE_CHARS = 16;
+
+function compactText(text: string): string {
+  return text.replace(/\s+/g, "");
 }
 
-function claimAnchor(
-  anchor: Anchor,
+/** Indexed Word keeps 〔+挿入〕 / 〔-削除〕 / 〔注〕. The layout shows inserted text only. */
+function stripIndexedDocxMarkup(text: string): string {
+  return text.replace(/〔([+\-注])([^〕]*)〕/g, (_all, sign: string, inner: string) => {
+    if (sign !== "+") return "";
+    if (inner.startsWith(" ")) return inner.slice(1);
+    const sep = inner.indexOf(": ");
+    return sep >= 0 ? inner.slice(sep + 2) : inner;
+  });
+}
+
+/**
+ * How this layout block relates to the indexed hit.
+ * A short cell must be its own line, not a piece of a longer one.
+ * Longer text may be the whole block, a window inside it, or the start of it.
+ */
+function matchKind(
+  blockText: string,
+  unitText: string,
+): "contained" | "contains" | "probe" | null {
+  const raw = blockText.trim();
+  const unit = stripIndexedDocxMarkup(unitText);
+  if (!raw || !unit.trim()) return null;
+  if (Array.from(raw).length < MIN_ANCHOR_CHARS) {
+    const needle = compactText(raw);
+    if (!needle) return null;
+    const exact = unit.split(/[\n\t]/).some((part) => compactText(part) === needle);
+    return exact ? "contained" : null;
+  }
+  const block = compactText(raw);
+  const hit = compactText(unit);
+  if (!block || !hit) return null;
+  if (hit.includes(block)) return "contained";
+  if (hit.length >= MIN_ANCHOR_CHARS && block.includes(hit)) return "contains";
+  const probeLen = Math.min(ANCHOR_PROBE_CHARS, hit.length);
+  if (probeLen >= MIN_ANCHOR_CHARS && block.includes(hit.slice(0, probeLen))) {
+    return "probe";
+  }
+  return null;
+}
+
+function pickWinner(
+  id: string,
+  unitText: string,
+  query: string,
+  highlightTerms: string[] | undefined,
+  visit: (onText: (text: string) => void) => void,
+): number {
+  if (!id || !unitText.trim()) return -1;
+  let cursor = 0;
+  let contained: number | null = null;
+  let contains: number | null = null;
+  let probe: number | null = null;
+  visit((text) => {
+    const index = cursor++;
+    if (!textHasMark(text, query, highlightTerms)) return;
+    const kind = matchKind(text, unitText);
+    if (kind === "contained" && contained == null) contained = index;
+    else if (kind === "contains" && contains == null) contains = index;
+    else if (kind === "probe" && probe == null) probe = index;
+  });
+  return contained ?? contains ?? probe ?? -1;
+}
+
+function makeAnchor(
+  id: string | null | undefined,
+  unitText: string | null | undefined,
+  query: string,
+  highlightTerms: string[] | undefined,
+  visit: (onText: (text: string) => void) => void,
+): Anchor {
+  const anchorId = id ?? "";
+  return {
+    id: anchorId,
+    cursor: 0,
+    winner: pickWinner(anchorId, unitText ?? "", query, highlightTerms, visit),
+  };
+}
+
+function claimSlot(anchor: Anchor): string | undefined {
+  const index = anchor.cursor++;
+  if (!anchor.id || index !== anchor.winner) return undefined;
+  return anchor.id;
+}
+
+function visitBlocks(blocks: DocBlock[], onText: (text: string) => void) {
+  for (const block of blocks) {
+    if (block.type === "pageBreak") continue;
+    if (block.type === "table") {
+      for (const row of block.rows) {
+        for (const cell of row.cells) visitBlocks(cell.blocks, onText);
+      }
+      continue;
+    }
+    onText(block.runs.map((run) => run.text).join(""));
+  }
+}
+
+function visitCells(rows: SheetCell[][], onText: (text: string) => void) {
+  for (const row of rows) {
+    for (const cell of row) {
+      if (cell.covered) continue;
+      onText(cell.text);
+    }
+  }
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function termRanges(
   text: string,
   query: string,
   highlightTerms?: string[],
-): string | undefined {
-  if (anchor.taken || !anchor.id || !anchor.text) return undefined;
-  const needle = text.trim();
-  if (!needle || !textHasMark(needle, query, highlightTerms)) return undefined;
-  if (!textMatchesUnit(needle, anchor.text)) return undefined;
-  anchor.taken = true;
-  return anchor.id;
+): Array<[number, number]> {
+  const terms = collectHighlightTerms(query, highlightTerms);
+  if (!text || terms.length === 0) return [];
+  const re = new RegExp(terms.map(escapeRegExp).join("|"), "gi");
+  const ranges: Array<[number, number]> = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text))) {
+    if (match[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
+    ranges.push([match.index, match.index + match[0].length]);
+  }
+  return ranges;
 }
 
 function sheetCellClass(cell: SheetCell): string | undefined {
@@ -105,18 +217,23 @@ function Workbook({
   highlightTerms,
   sheetIndex,
   onSheetIndex,
-  anchor,
+  anchorId,
+  anchorText,
 }: {
   doc: OfficePreview;
   query: string;
   highlightTerms?: string[];
   sheetIndex?: number;
   onSheetIndex?: (index: number) => void;
-  anchor: Anchor;
+  anchorId?: string | null;
+  anchorText?: string;
 }) {
   const [localIndex, setLocalIndex] = useState(0);
   const index = sheetIndex ?? localIndex;
   const sheet = doc.sheets[Math.min(index, Math.max(doc.sheets.length - 1, 0))];
+  const anchor = makeAnchor(anchorId, anchorText, query, highlightTerms, (onText) => {
+    if (sheet) visitCells(sheet.rows, onText);
+  });
   const select = (next: number) => {
     setLocalIndex(next);
     onSheetIndex?.(next);
@@ -142,12 +259,7 @@ function Workbook({
                         colSpan={cell.colspan > 1 ? cell.colspan : undefined}
                         rowSpan={cell.rowspan > 1 ? cell.rowspan : undefined}
                         className={sheetCellClass(cell)}
-                        data-preview-unit={claimAnchor(
-                          anchor,
-                          cell.text,
-                          query,
-                          highlightTerms,
-                        )}
+                        data-preview-unit={claimSlot(anchor)}
                       >
                         {cell.text ? (
                           cell.spill ? (
@@ -235,23 +347,22 @@ function Blocks({
           block.heading > 0 ? ` office-h${Math.min(block.heading, 6)}` : "";
         const align = block.align !== "left" ? ` office-align-${block.align}` : "";
         const text = block.runs.map((run) => run.text).join("");
+        const ranges = termRanges(text, query, highlightTerms);
+        let pos = 0;
         return (
           <p
             key={index}
             className={`office-p${heading}${align}`}
-            data-preview-unit={claimAnchor(anchor, text, query, highlightTerms)}
+            data-preview-unit={claimSlot(anchor)}
           >
             {block.runs.length === 0 ? (
               "\u00a0"
             ) : (
-              block.runs.map((run, ri) => (
-                <RunSpan
-                  key={ri}
-                  run={run}
-                  query={query}
-                  highlightTerms={highlightTerms}
-                />
-              ))
+              block.runs.map((run, ri) => {
+                const start = pos;
+                pos += run.text.length;
+                return <RunSpan key={ri} run={run} start={start} ranges={ranges} />;
+              })
             )}
           </p>
         );
@@ -262,21 +373,49 @@ function Blocks({
 
 function RunSpan({
   run,
-  query,
-  highlightTerms,
-}: { run: TextRun } & MarkProps) {
+  start,
+  ranges,
+}: {
+  run: TextRun;
+  start: number;
+  ranges: Array<[number, number]>;
+}) {
   const className = [
     run.bold ? "office-bold" : "",
     run.italic ? "office-italic" : "",
   ]
     .filter(Boolean)
     .join(" ");
+  const end = start + run.text.length;
+  const pieces: { text: string; mark: boolean }[] = [];
+  let cursor = start;
+  for (const [from, to] of ranges) {
+    if (to <= cursor || from >= end) continue;
+    const cutFrom = Math.max(from, cursor);
+    const cutTo = Math.min(to, end);
+    if (cutFrom > cursor) {
+      pieces.push({ text: run.text.slice(cursor - start, cutFrom - start), mark: false });
+    }
+    if (cutTo > cutFrom) {
+      pieces.push({ text: run.text.slice(cutFrom - start, cutTo - start), mark: true });
+    }
+    cursor = cutTo;
+  }
+  if (cursor < end && pieces.length > 0) {
+    pieces.push({ text: run.text.slice(cursor - start), mark: false });
+  }
+  const body =
+    pieces.length === 0
+      ? run.text
+      : pieces.map((piece, i) =>
+          piece.mark ? <mark key={i}>{piece.text}</mark> : <span key={i}>{piece.text}</span>,
+        );
   return (
     <span
       className={className || undefined}
       style={run.fontSizePt ? { fontSize: `${run.fontSizePt}pt` } : undefined}
     >
-      {highlightText(run.text, query, highlightTerms)}
+      {body}
     </span>
   );
 }

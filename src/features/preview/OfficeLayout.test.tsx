@@ -201,4 +201,50 @@ describe("office layout preview", () => {
     );
     expect(screen.getByText("記").closest("[data-preview-unit]")).toBeNull();
   });
+
+  it("anchors a later paragraph when the indexed hit has revision marks", () => {
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [
+            { text: "表題の清", bold: false, italic: false },
+            { text: "算報告書です", bold: false, italic: false },
+          ],
+        },
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [
+            { text: "経過表の清", bold: false, italic: false },
+            { text: "算は次のとおり", bold: false, italic: false },
+          ],
+        },
+      ],
+      sheets: [],
+    };
+    render(
+      <OfficeLayout
+        doc={doc}
+        query="清算"
+        anchorId="hit-2"
+        anchorText="経過表の〔+山田: 清〕算は次のとおり"
+      />,
+    );
+    const anchors = document.querySelectorAll("[data-preview-unit]");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.getAttribute("data-preview-unit")).toBe("hit-2");
+    expect(anchors[0]?.textContent).toBe("経過表の清算は次のとおり");
+    const marks = anchors[0]?.querySelectorAll("mark") ?? [];
+    expect(Array.from(marks).map((mark) => mark.textContent).join("")).toBe("清算");
+    const title = document.querySelector(".office-page p");
+    expect(title?.textContent).toBe("表題の清算報告書です");
+    expect(title?.hasAttribute("data-preview-unit")).toBe(false);
+  });
 });
