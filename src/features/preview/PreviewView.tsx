@@ -895,6 +895,8 @@ export default function PreviewView({
   );
   const windows =
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  // Windows local PDFs open on page images, including ones that have text.
+  // "text" is the 文字で表示 switch; "image" is ページ画像で表示.
   const showPdfImages =
     windows &&
     isPdf &&
@@ -903,7 +905,11 @@ export default function PreviewView({
     !pdfError &&
     !loading &&
     previewFile != null &&
-    (pdfMode === "image" || (pdfMode === "auto" && !pdfHasText));
+    pdfMode !== "text";
+  const pdfUnit =
+    previewFile?.units.find((unit) => unit.id === previewUnitId) ?? preview;
+  const pdfScrollPage =
+    pdfUnit?.page != null && pdfUnit.page >= 1 ? pdfUnit.page : null;
   const showMdPage = mdKind === "page" && mdText != null && !remote;
 
   return (
@@ -1128,6 +1134,7 @@ export default function PreviewView({
               key={target.path}
               path={target.path}
               scrollRef={previewScrollRef}
+              page={pdfScrollPage}
               onError={(message) => {
                 setPdfError(message);
                 setPdfMode("text");

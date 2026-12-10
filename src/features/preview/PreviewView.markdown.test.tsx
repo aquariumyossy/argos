@@ -1,5 +1,5 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PreviewView from "./PreviewView";
 
 let markdownGate: ((doc: { text: string; tooLarge: boolean }) => void) | null = null;
@@ -16,6 +16,32 @@ vi.mock("@tauri-apps/api/core", () => ({
     const path = args?.path ?? "";
     if (cmd === "get_settings") return { fontSize: 14 };
     if (cmd === "preview_file") {
+      if (path.endsWith("複数.pdf")) {
+        const hit = (
+          id: string,
+          page: number,
+          body: string,
+        ) => ({
+          id,
+          title: "文書",
+          snippet: body,
+          path,
+          score: 1,
+          source: "local",
+          previewText: body,
+          page,
+          unitLabel: `${page}ページ`,
+        });
+        return {
+          units: [
+            hit("h1", 2, "第一条の本文。"),
+            hit("h2", 6, "第六条の本文。"),
+            hit("h3", 3, "第三条の本文。"),
+          ],
+          excerpt: false,
+          matchIds: ["h1", "h2", "h3"],
+        };
+      }
       const text = path.endsWith("空.pdf") ? "" : "損害賠償の定め。";
       return {
         units: [
@@ -46,7 +72,11 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
     if (cmd === "pdf_preview_close") return null;
     if (cmd === "pdf_preview_info") {
-      return { pageCount: 1, pages: [{ width: 200, height: 280 }] };
+      const count = path.endsWith("複数.pdf") ? 6 : 1;
+      return {
+        pageCount: count,
+        pages: Array.from({ length: count }, () => ({ width: 200, height: 280 })),
+      };
     }
     if (cmd === "pdf_preview_page") {
       return { mime: "image/jpeg", dataUrl: "data:image/jpeg;base64,AA==" };
@@ -64,6 +94,10 @@ vi.mock("@tauri-apps/api/window", () => ({
     setTitle: async () => {},
   }),
 }));
+
+beforeEach(() => {
+  Element.prototype.scrollIntoView = () => {};
+});
 
 afterEach(() => {
   cleanup();
@@ -146,7 +180,7 @@ describe("markdown and pdf preview", () => {
     globalThis.Highlight = previousHighlight;
   });
 
-  it("offers page images for a text PDF and stacks them for a scan", async () => {
+  it("shows page images by default for a text PDF and still for a scan", async () => {
     setUserAgent("Windows");
     const { unmount } = render(
       <PreviewView
@@ -158,16 +192,17 @@ describe("markdown and pdf preview", () => {
         }}
       />,
     );
-    expect(await screen.findByRole("button", { name: "ページ画像で表示" })).toBeTruthy();
-    expect(document.querySelector(".preview-unit .preview-body")?.textContent).toContain(
-      "損害賠償",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "ページ画像で表示" }));
+    expect(await screen.findByRole("button", { name: "文字で表示" })).toBeTruthy();
     expect(await screen.findByText("1 / 1")).toBeTruthy();
+    expect(document.querySelector(".preview-unit")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "文字で表示" }));
     expect(document.querySelector(".preview-unit .preview-body")?.textContent).toContain(
       "損害賠償",
     );
+    expect(screen.queryByText("1 / 1")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "ページ画像で表示" }));
+    expect(await screen.findByText("1 / 1")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "文字で表示" })).toBeTruthy();
     unmount();
     render(
       <PreviewView
@@ -186,7 +221,7 @@ describe("markdown and pdf preview", () => {
 
   it("does not offer page images outside Windows", async () => {
     setUserAgent("Linux");
-    render(
+    const { unmount } = render(
       <PreviewView
         target={{
           origin: "search",
@@ -199,5 +234,75 @@ describe("markdown and pdf preview", () => {
     expect(await screen.findByText("本文を表示できませんでした")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "ページ画像で表示" })).toBeNull();
     expect(screen.queryByText("PDFのページ画像は Windows のみです。")).toBeNull();
+    unmount();
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/契約.pdf",
+          title: "契約",
+          query: "",
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(document.querySelector(".preview-unit .preview-body")?.textContent).toContain(
+        "損害賠償",
+      );
+    });
+    expect(document.querySelector(".pdf-pages")).toBeNull();
+    expect(screen.queryByRole("button", { name: "ページ画像で表示" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "文字で表示" })).toBeNull();
+  });
+
+  it("scrolls a Windows text PDF to the opened hit and follows ← →", async () => {
+    setUserAgent("Windows");
+    const scrolled: Element[] = [];
+    Element.prototype.scrollIntoView = function () {
+      scrolled.push(this);
+    };
+    const lastPage = () => {
+      for (let i = scrolled.length - 1; i >= 0; i--) {
+        const page = (scrolled[i] as HTMLElement).dataset.pdfPage;
+        if (page != null) return page;
+      }
+      return undefined;
+    };
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/複数.pdf",
+          title: "複数",
+          paragraphId: "h2",
+          query: "条",
+        }}
+      />,
+    );
+    expect(await screen.findByText("マッチ 2 / 3 · p.6")).toBeTruthy();
+    expect(await screen.findByText("6 / 6")).toBeTruthy();
+    await waitFor(() => {
+      expect(lastPage()).toBe("5");
+    });
+    expect(screen.queryByText("第六条の本文。")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "次のマッチ" }));
+    expect(await screen.findByText("マッチ 3 / 3 · p.3")).toBeTruthy();
+    await waitFor(() => {
+      expect(lastPage()).toBe("2");
+    });
+    expect(document.querySelector(".pdf-pages")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "前のマッチ" }));
+    expect(await screen.findByText("マッチ 2 / 3 · p.6")).toBeTruthy();
+    await waitFor(() => {
+      expect(lastPage()).toBe("5");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "前のマッチ" }));
+    expect(await screen.findByText("マッチ 1 / 3 · p.2")).toBeTruthy();
+    await waitFor(() => {
+      expect(lastPage()).toBe("1");
+    });
   });
 });

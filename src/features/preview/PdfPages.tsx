@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 type PageSize = { width: number; height: number };
@@ -24,10 +24,13 @@ export function PdfPages({
   path,
   scrollRef,
   onError,
+  page = null,
 }: {
   path: string;
   scrollRef: RefObject<HTMLDivElement | null>;
   onError: (message: string) => void;
+  /** 1-based PDF page to bring into view. Null stays at the top. */
+  page?: number | null;
 }) {
   const [pages, setPages] = useState<PageSize[] | null>(null);
   const [urls, setUrls] = useState<(string | null)[]>([]);
@@ -72,6 +75,15 @@ export function PdfPages({
       void invoke("pdf_preview_close", { path }).catch(() => {});
     };
   }, [path]);
+
+  useLayoutEffect(() => {
+    if (!pages || page == null || page < 1) return;
+    const index = page - 1;
+    const el = frameRef.current?.querySelector<HTMLElement>(
+      `[data-pdf-page="${index}"]`,
+    );
+    el?.scrollIntoView({ block: "start", inline: "nearest" });
+  }, [pages, page]);
 
   useEffect(() => {
     const root = scrollRef.current;
