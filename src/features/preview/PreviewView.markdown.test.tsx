@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PreviewView from "./PreviewView";
 
 let markdownGate: ((doc: { text: string; tooLarge: boolean }) => void) | null = null;
+let releasePdfInfo: (() => void) | null = null;
 const originalScrollIntoView = Element.prototype.scrollIntoView;
 
 function setUserAgent(value: string) {
@@ -65,6 +66,28 @@ vi.mock("@tauri-apps/api/core", () => ({
           matchIds: ["s1", "s2", "s3"],
         };
       }
+      if (path.endsWith("遅い.pdf")) {
+        const hit = (id: string, page: number, body: string) => ({
+          id,
+          title: "文書",
+          snippet: body,
+          path,
+          score: 1,
+          source: "local",
+          previewText: body,
+          page,
+          unitLabel: `${page}ページ`,
+        });
+        return {
+          units: [
+            hit("a", 1, "第一条の本文。"),
+            hit("b", 2, "第二条の本文。"),
+            hit("p3", 3, "第三条の本文。"),
+          ],
+          excerpt: false,
+          matchIds: ["a", "b", "p3"],
+        };
+      }
       const text = path.endsWith("空.pdf") ? "" : "損害賠償の定め。";
       return {
         units: [
@@ -97,13 +120,19 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (cmd === "pdf_preview_info") {
       const count = path.endsWith("複数.pdf")
         ? 6
-        : path.endsWith("同ページ.pdf")
+        : path.endsWith("同ページ.pdf") || path.endsWith("遅い.pdf")
           ? 4
           : 1;
-      return {
+      const info = {
         pageCount: count,
         pages: Array.from({ length: count }, () => ({ width: 200, height: 280 })),
       };
+      if (path.endsWith("遅い.pdf")) {
+        return new Promise<typeof info>((resolve) => {
+          releasePdfInfo = () => resolve(info);
+        });
+      }
+      return info;
     }
     if (cmd === "pdf_preview_page") {
       return { mime: "image/jpeg", dataUrl: "data:image/jpeg;base64,AA==" };
@@ -366,5 +395,85 @@ describe("markdown and pdf preview", () => {
     await waitFor(() => {
       expect(pageCalls("1")).toBeGreaterThan(before);
     });
+  });
+
+  it("shows indexed text while page images load, then the hit page", async () => {
+    setUserAgent("Windows");
+    const scrolled: Element[] = [];
+    Element.prototype.scrollIntoView = function () {
+      scrolled.push(this);
+    };
+    const lastPdfPage = () => {
+      for (let i = scrolled.length - 1; i >= 0; i--) {
+        const page = (scrolled[i] as HTMLElement).dataset.pdfPage;
+        if (page != null) return page;
+      }
+      return undefined;
+    };
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/遅い.pdf",
+          title: "遅い",
+          paragraphId: "p3",
+          query: "第三条",
+        }}
+      />,
+    );
+    expect(
+      await screen.findByText((_, node) => {
+        return (
+          node?.classList.contains("preview-body") === true &&
+          (node.textContent ?? "").includes("第三条の本文。")
+        );
+      }),
+    ).toBeTruthy();
+    expect(screen.queryByText("読み込み中…")).toBeNull();
+    expect(document.querySelector(".pdf-pages")).toBeNull();
+    expect(screen.getByRole("button", { name: "文字で表示" })).toBeTruthy();
+
+    await act(async () => {
+      releasePdfInfo?.();
+    });
+    expect(await screen.findByText("3 / 4")).toBeTruthy();
+    await waitFor(() => {
+      expect(lastPdfPage()).toBe("2");
+    });
+    expect(document.querySelector('[data-preview-unit="p3"]')).toBeNull();
+  });
+
+  it("stays on text when 文字で表示 is chosen while page images load", async () => {
+    setUserAgent("Windows");
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/遅い.pdf",
+          title: "遅い",
+          paragraphId: "p3",
+          query: "第三条",
+        }}
+      />,
+    );
+    expect(
+      await screen.findByText((_, node) => {
+        return (
+          node?.classList.contains("preview-body") === true &&
+          (node.textContent ?? "").includes("第三条の本文。")
+        );
+      }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "文字で表示" }));
+    expect(screen.getByRole("button", { name: "ページ画像で表示" })).toBeTruthy();
+
+    await act(async () => {
+      releasePdfInfo?.();
+    });
+    expect(screen.queryByText("3 / 4")).toBeNull();
+    expect(document.querySelector(".pdf-pages")).toBeNull();
+    expect(
+      document.querySelector('[data-preview-unit="p3"] .preview-body')?.textContent,
+    ).toContain("第三条");
   });
 });

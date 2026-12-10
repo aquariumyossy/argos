@@ -166,6 +166,8 @@ export default function PreviewView({
   const [pdfMode, setPdfMode] = useState<"auto" | "text" | "image">("auto");
   const [pdfError, setPdfError] = useState("");
   const [pdfScrollNonce, setPdfScrollNonce] = useState(0);
+  const [pdfImagePhase, setPdfImagePhase] = useState<"idle" | "ready">("idle");
+  const pdfWatchRef = useRef("");
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const layoutSeq = useRef(0);
   const mdSeq = useRef(0);
@@ -898,22 +900,61 @@ export default function PreviewView({
   );
   const windows =
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  const pdfWatchKey = `${(target.source || "").toLowerCase()}|${(target.kind ?? "").toLowerCase()}|${target.path}`;
+  if (pdfWatchRef.current !== pdfWatchKey) {
+    pdfWatchRef.current = pdfWatchKey;
+    if (pdfImagePhase !== "idle") setPdfImagePhase("idle");
+  }
   // Windows local PDFs open on page images, including ones that have text.
-  // "text" is the 文字で表示 switch; "image" is ページ画像で表示.
-  const showPdfImages =
+  // Until page info arrives, a text PDF stays on the indexed text. "text" and
+  // "image" are manual choices and win over that automatic switch.
+  const canPdfImages =
     windows &&
     isPdf &&
     !remote &&
     !isImage &&
     !pdfError &&
     !loading &&
-    previewFile != null &&
-    pdfMode !== "text";
+    previewFile != null;
+  const showInterimText =
+    canPdfImages &&
+    pdfHasText &&
+    pdfImagePhase !== "ready" &&
+    pdfMode !== "image";
+  const showPdfImages = canPdfImages && pdfMode !== "text" && !showInterimText;
+  const mountPdf = showPdfImages || showInterimText;
   const pdfUnit =
     previewFile?.units.find((unit) => unit.id === previewUnitId) ?? preview;
   const pdfScrollPage =
     pdfUnit?.page != null && pdfUnit.page >= 1 ? pdfUnit.page : null;
   const showMdPage = mdKind === "page" && mdText != null && !remote;
+  const indexedUnits =
+    previewFile && previewFile.units.length > 0 && (pdfHasText || !isPdf)
+      ? previewFile.units.map((unit) => {
+          const isMatch = previewFile.matchIds.includes(unit.id);
+          const isActive = unit.id === previewUnitId;
+          return (
+            <article
+              key={unit.id}
+              data-preview-unit={unit.id}
+              className={`preview-unit${isMatch ? " is-match" : ""}${isActive ? " is-active" : ""}`}
+              onClick={() => {
+                setPreviewUnitId(unit.id);
+                setPreview(unit);
+              }}
+            >
+              {unit.unitLabel ? (
+                <div className="preview-unit-label">{unit.unitLabel}</div>
+              ) : null}
+              <PreviewBody
+                hit={unit}
+                query={query}
+                highlightTerms={previewHighlightTerms}
+              />
+            </article>
+          );
+        })
+      : null;
 
   return (
     <div className="preview-window" style={{ fontSize: `${fontSize}px` }}>
@@ -1072,11 +1113,9 @@ export default function PreviewView({
             <button
               type="button"
               className="preview-open-app"
-              onClick={() =>
-                setPdfMode(showPdfImages ? "text" : "image")
-              }
+              onClick={() => setPdfMode(pdfMode === "text" ? "image" : "text")}
             >
-              {showPdfImages ? "文字で表示" : "ページ画像で表示"}
+              {pdfMode === "text" ? "ページ画像で表示" : "文字で表示"}
             </button>
           </div>
         ) : null}
@@ -1132,18 +1171,23 @@ export default function PreviewView({
             </div>
           ) : richPending ? (
             <div className="preview-empty">読み込み中…</div>
-          ) : showPdfImages ? (
-            <PdfPages
-              key={target.path}
-              path={target.path}
-              scrollRef={previewScrollRef}
-              page={pdfScrollPage}
-              scrollNonce={pdfScrollNonce}
-              onError={(message) => {
-                setPdfError(message);
-                setPdfMode("text");
-              }}
-            />
+          ) : mountPdf ? (
+            <>
+              {showInterimText ? indexedUnits : null}
+              <PdfPages
+                key={target.path}
+                path={target.path}
+                scrollRef={previewScrollRef}
+                page={pdfScrollPage}
+                scrollNonce={pdfScrollNonce}
+                quiet={showInterimText}
+                onReady={() => setPdfImagePhase("ready")}
+                onError={(message) => {
+                  setPdfError(message);
+                  setPdfMode("text");
+                }}
+              />
+            </>
           ) : showMdPage && mdText != null ? (
             <div className="office-doc">
               <article className="office-page preview-md-page">
@@ -1214,33 +1258,8 @@ export default function PreviewView({
               query={query}
               highlightTerms={previewHighlightTerms}
             />
-          ) : previewFile &&
-            previewFile.units.length > 0 &&
-            (pdfHasText || !isPdf) ? (
-            previewFile.units.map((unit) => {
-              const isMatch = previewFile.matchIds.includes(unit.id);
-              const isActive = unit.id === previewUnitId;
-              return (
-                <article
-                  key={unit.id}
-                  data-preview-unit={unit.id}
-                  className={`preview-unit${isMatch ? " is-match" : ""}${isActive ? " is-active" : ""}`}
-                  onClick={() => {
-                    setPreviewUnitId(unit.id);
-                    setPreview(unit);
-                  }}
-                >
-                  {unit.unitLabel ? (
-                    <div className="preview-unit-label">{unit.unitLabel}</div>
-                  ) : null}
-                  <PreviewBody
-                    hit={unit}
-                    query={query}
-                    highlightTerms={previewHighlightTerms}
-                  />
-                </article>
-              );
-            })
+          ) : indexedUnits ? (
+            indexedUnits
           ) : (
             <div className="preview-empty">本文を表示できませんでした</div>
           )}
