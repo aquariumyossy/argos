@@ -1430,6 +1430,8 @@ pub struct VisionImage<'a> {
 #[derive(Debug, Clone)]
 pub struct VisionReply {
     pub content: String,
+    /// Set when the server puts the trace in `reasoning_content` instead of `content`.
+    pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
 }
 
@@ -1442,7 +1444,9 @@ pub(crate) fn vision_call_failure(status: u16, body: &str) -> String {
 }
 
 /// One non-streaming call that may include page images and `edit_office`.
-/// Thinking stays off. Cancellation uses the same flag as OCR.
+/// Thinking follows the chat setting. A 400 that is not an image or context
+/// error is retried once without the thinking flag. Cancellation uses the
+/// same flag as OCR.
 pub async fn complete_vision(
     settings: &Settings,
     prompt: &str,
@@ -1483,7 +1487,7 @@ pub async fn complete_vision(
     let timeout_ms = settings.llm_timeout_ms.max(120_000);
     let client = client_for(timeout_ms)?;
     let messages = serde_json::json!([{ "role": "user", "content": parts }]);
-    let mut include_thinking = true;
+    let mut send_thinking_flag = true;
     let resp = loop {
         if cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
@@ -1500,10 +1504,8 @@ pub async fn complete_vision(
                 body["tool_choice"] = json!("auto");
             }
         }
-        if include_thinking {
-            let mut off = settings.clone();
-            off.llm_thinking = "off".into();
-            apply_thinking_params(&mut body, &off);
+        if send_thinking_flag {
+            apply_thinking_params(&mut body, settings);
         }
         let req = apply_auth(client.post(&url).json(&body), &settings.llm_api_key);
         let resp = tokio::select! {
@@ -1515,7 +1517,7 @@ pub async fn complete_vision(
         if cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
-        if resp.status() == reqwest::StatusCode::BAD_REQUEST && include_thinking {
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST && send_thinking_flag {
             let text = resp.text().await.map_err(|e| map_reqwest_error(&e))?;
             let classified = vision_call_failure(400, &text);
             if classified == http_error::VISION_UNSUPPORTED_ERROR
@@ -1524,7 +1526,7 @@ pub async fn complete_vision(
             {
                 return Err(classified);
             }
-            include_thinking = false;
+            send_thinking_flag = false;
             continue;
         }
         break resp;
@@ -1546,7 +1548,8 @@ pub async fn complete_vision(
         .pointer("/choices/0/message")
         .cloned()
         .unwrap_or(Value::Null);
-    let mut content = first_text(&[message.get("content")]);
+    let mut content = first_text(&[message.get("content"), value.pointer("/choices/0/text")]);
+    let reasoning = first_text(&[message.get("reasoning_content"), message.get("reasoning")]);
     let mut tool_calls = tool_calls_from_message(&message);
     if tool_calls.is_empty() {
         let (stripped, embedded) = pull_embedded_tool_calls(&content);
@@ -1564,7 +1567,11 @@ pub async fn complete_vision(
                 .collect();
         }
     }
-    Ok(VisionReply { content, tool_calls })
+    Ok(VisionReply {
+        content,
+        reasoning,
+        tool_calls,
+    })
 }
 
 fn tool_calls_from_message(message: &Value) -> Vec<ToolCall> {
@@ -2593,8 +2600,14 @@ mod tests {
         .to_string();
         let (port, captured) = serve_capture(200, "OK", &reply);
         let images = [
-            VisionImage { mime: "image/jpeg", bytes: &[0xFF, 0xD8, 1] },
-            VisionImage { mime: "image/jpeg", bytes: &[0xFF, 0xD8, 2] },
+            VisionImage {
+                mime: "image/jpeg",
+                bytes: &[0xFF, 0xD8, 1],
+            },
+            VisionImage {
+                mime: "image/jpeg",
+                bytes: &[0xFF, 0xD8, 2],
+            },
         ];
         let tools = serde_json::json!([{
             "type": "function",
@@ -2613,7 +2626,11 @@ mod tests {
         assert!(out.content.starts_with("不一致"), "{out:?}");
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].name, "edit_office");
-        assert!(out.tool_calls[0].arguments.contains("portrait"), "{}", out.tool_calls[0].arguments);
+        assert!(
+            out.tool_calls[0].arguments.contains("portrait"),
+            "{}",
+            out.tool_calls[0].arguments
+        );
         let req = captured.lock().expect("capture").clone();
         assert_eq!(req.matches("data:image/jpeg;base64,").count(), 2, "{req}");
         assert!(req.contains("edit_office"), "{req}");
@@ -2632,6 +2649,42 @@ mod tests {
         .await
         .expect_err("already cancelled");
         assert!(is_cancelled_error(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn complete_vision_keeps_a_reasoning_only_reply() {
+        let reply = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning_content": "{\"判定\":\"一致\",\"ページ数\":1,\"向き\":\"縦\"}"
+                }
+            }]
+        })
+        .to_string();
+        let (port, captured) = serve_capture(200, "OK", &reply);
+        let images = [VisionImage {
+            mime: "image/jpeg",
+            bytes: &[0xFF, 0xD8, 1],
+        }];
+        let mut settings = local_llm_settings(port);
+        settings.llm_thinking = "on".into();
+        let out = complete_vision(
+            &settings,
+            "確認",
+            &images,
+            None,
+            4_096,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("reasoning reply");
+        assert!(out.content.trim().is_empty(), "{out:?}");
+        assert!(out.reasoning.contains("判定"), "{}", out.reasoning);
+        let req = captured.lock().expect("capture").clone();
+        assert!(req.contains("\"enable_thinking\":true"), "{req}");
+        assert!(req.contains("\"max_tokens\":4096"), "{req}");
+        assert_eq!(req.matches("data:image/jpeg;base64,").count(), 1, "{req}");
     }
 
     #[test]

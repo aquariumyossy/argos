@@ -11,7 +11,8 @@
 //! - 96 KiB per JPEG, 160 KiB across the images that are sent
 //! - the user's request text is 2,000 characters
 //! - at most 2 fix rounds, 3 `edit_office` calls in a round, 8 model calls per file
-//! - a fix call asks for at most 1,200 tokens; a report-only call, 400
+//! - a fix call asks for at most 1,200 tokens, or 4,096 when thinking is on
+//! - a report-only call asks for 400, or 2,048 when thinking is on
 //!
 //! If the image set still does not fit, one retry sends the first page only.
 //! A further context error skips the check.
@@ -40,6 +41,8 @@ pub const MAX_EDIT_ARG_CHARS: usize = 20_000;
 pub const MAX_MODEL_CALLS_PER_FILE: u32 = 8;
 pub const FIX_MAX_TOKENS: u32 = 1_200;
 pub const REPORT_MAX_TOKENS: u32 = 400;
+pub const THINKING_FIX_MAX_TOKENS: u32 = 4_096;
+pub const THINKING_REPORT_MAX_TOKENS: u32 = 2_048;
 
 pub const STATUS_REVIEW: &str = "出力の書式を確認しています…";
 pub const STATUS_FIX: &str = "出力の書式を直しています…";
@@ -74,6 +77,8 @@ pub enum VerdictKind {
     Match,
     Differ,
     Unclear,
+    /// The reply had no verdict the checker could read.
+    Unparsed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +86,7 @@ pub enum Verdict {
     Match,
     Differ(String),
     Unclear,
+    Unparsed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +147,7 @@ pub fn after_review(
     }
     match verdict {
         VerdictKind::Match => AfterReview::Matched,
-        VerdictKind::Unclear => AfterReview::Report,
+        VerdictKind::Unclear | VerdictKind::Unparsed => AfterReview::Report,
         VerdictKind::Differ => {
             if fix_calls > 0 && fixes_done < MAX_FIX_ROUNDS {
                 AfterReview::Fix
@@ -173,31 +179,44 @@ pub fn select_page_count(jpeg_lens: &[usize], max_pages: usize, max_total: usize
     count
 }
 
+pub fn review_max_tokens(allow_fix: bool, thinking: bool) -> u32 {
+    match (allow_fix, thinking) {
+        (true, true) => THINKING_FIX_MAX_TOKENS,
+        (false, true) => THINKING_REPORT_MAX_TOKENS,
+        (true, false) => FIX_MAX_TOKENS,
+        (false, false) => REPORT_MAX_TOKENS,
+    }
+}
+
+/// Verdict from the visible reply and, when the server split them, the reasoning field.
+pub fn verdict_from_parts(content: &str, reasoning: &str) -> Verdict {
+    parse_verdict(&join_reply(reasoning, content))
+}
+
+pub fn join_reply(reasoning: &str, content: &str) -> String {
+    match (reasoning.trim().is_empty(), content.trim().is_empty()) {
+        (true, _) => content.to_string(),
+        (_, true) => reasoning.to_string(),
+        _ => format!("{reasoning}\n{content}"),
+    }
+}
+
 pub fn parse_verdict(text: &str) -> Verdict {
-    let cleaned = strip_model_wrapping(text);
-    let line = cleaned
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(strip_verdict_decor)
-        .unwrap_or("");
-    if line.is_empty() {
-        return Verdict::Unclear;
+    let prepared = prepare_verdict_text(text);
+    let json = last_verdict_json(&prepared);
+    let line = last_line_verdict(&prepared);
+    match (json, line) {
+        (Some((json_end, from_json)), Some((line_end, from_line))) => {
+            if line_end >= json_end {
+                from_line
+            } else {
+                from_json
+            }
+        }
+        (Some((_, from_json)), None) => from_json,
+        (None, Some((_, from_line))) => from_line,
+        (None, None) => Verdict::Unparsed,
     }
-    if line.contains("不一致") {
-        let summary = line
-            .trim_start_matches("不一致")
-            .trim_start_matches([':', '：', ' ', '　'])
-            .trim();
-        return Verdict::Differ(summary.to_string());
-    }
-    if line.contains("判定できない") || line.contains("分からない") {
-        return Verdict::Unclear;
-    }
-    if looks_like_match(line) {
-        return Verdict::Match;
-    }
-    Verdict::Unclear
 }
 
 fn looks_like_match(line: &str) -> bool {
@@ -286,29 +305,62 @@ pub fn page_is_landscape(width: u32, height: u32) -> Option<bool> {
 
 fn stated_page_count(text: &str) -> Option<u32> {
     let flat = text.replace(['\n', '\r'], " ");
-    for label in ["ページ数", "見えているページ"] {
-        if let Some(rest) = flat.split(label).nth(1) {
-            let rest = rest.trim_start().trim_start_matches([':', '：', ' ']);
+    for label in ["ページ数", "見えているページ", "page_count", "pages"] {
+        if let Some(rest) = after_label(&flat, label) {
             if let Some(n) = leading_u32(rest) {
                 return Some(n);
             }
         }
     }
-    None
+    let mut last = None;
+    let mut rest = flat.as_str();
+    while let Some(pos) = rest.find("ページ") {
+        let before = &rest[..pos];
+        let digits: String = before
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            if !digits.is_empty() {
+                last = Some(n);
+            }
+        }
+        rest = &rest[pos + "ページ".len()..];
+    }
+    last
 }
 
 fn stated_landscape(text: &str) -> Option<bool> {
     let flat = text.replace(['\n', '\r'], " ");
-    if let Some(rest) = flat.split("向き").nth(1) {
-        let rest = rest.trim_start().trim_start_matches([':', '：', ' ']);
-        if rest.starts_with('横') {
-            return Some(true);
-        }
-        if rest.starts_with('縦') {
-            return Some(false);
+    for label in ["向き", "orientation"] {
+        if let Some(rest) = after_label(&flat, label) {
+            if rest.starts_with('横') || rest.starts_with("landscape") {
+                return Some(true);
+            }
+            if rest.starts_with('縦') || rest.starts_with("portrait") {
+                return Some(false);
+            }
         }
     }
-    None
+    let land = flat.contains("横向き") || flat.contains("横長");
+    let port = flat.contains("縦向き") || flat.contains("縦長");
+    match (land, port) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+fn after_label<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    let rest = text.split(label).nth(1)?;
+    Some(
+        rest.trim_start()
+            .trim_start_matches([':', '：', '=', '"', '\'', ' ', '　']),
+    )
 }
 
 fn leading_u32(text: &str) -> Option<u32> {
@@ -320,13 +372,21 @@ fn leading_u32(text: &str) -> Option<u32> {
     }
 }
 
-fn strip_model_wrapping(text: &str) -> String {
-    let without_think = strip_tag_blocks(text, "<think>", "</think>");
-    let without_fence = strip_fenced(&without_think);
-    without_fence.replace('`', "")
+fn prepare_verdict_text(text: &str) -> String {
+    let closed = strip_closed_think(text);
+    let unwrapped = unwrap_fences(&closed).replace('`', "");
+    if unwrapped.trim().is_empty() {
+        unwrap_fences(&text.replace("<think>", "").replace("</think>", "")).replace('`', "")
+    } else {
+        unwrapped
+    }
 }
 
-fn strip_tag_blocks(text: &str, open: &str, close: &str) -> String {
+/// Drop finished think blocks. An unclosed block is kept, without the tag,
+/// because a token limit often cuts the reply before `</think>`.
+fn strip_closed_think(text: &str) -> String {
+    let open = "<think>";
+    let close = "</think>";
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find(open) {
@@ -335,6 +395,7 @@ fn strip_tag_blocks(text: &str, open: &str, close: &str) -> String {
         if let Some(end) = after.find(close) {
             rest = &after[end + close.len()..];
         } else {
+            out.push_str(after);
             rest = "";
         }
     }
@@ -342,20 +403,145 @@ fn strip_tag_blocks(text: &str, open: &str, close: &str) -> String {
     out
 }
 
-fn strip_fenced(text: &str) -> String {
+fn unwrap_fences(text: &str) -> String {
     let mut out = String::new();
-    let mut inside = false;
     for line in text.lines() {
         if line.trim().starts_with("```") {
-            inside = !inside;
             continue;
         }
-        if !inside {
-            out.push_str(line);
-            out.push('\n');
-        }
+        out.push_str(line);
+        out.push('\n');
     }
     out
+}
+
+fn last_line_verdict(text: &str) -> Option<(usize, Verdict)> {
+    let mut last = None;
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let end = offset + line.len();
+        if let Some(verdict) = classify_line(strip_verdict_decor(line.trim())) {
+            last = Some((end, verdict));
+        }
+        offset = end;
+    }
+    last
+}
+
+fn classify_line(line: &str) -> Option<Verdict> {
+    if line.is_empty() || line.starts_with('{') {
+        return None;
+    }
+    if line.contains("不一致") {
+        let summary = line
+            .trim_start_matches("不一致")
+            .trim_start_matches([':', '：', ' ', '　'])
+            .trim();
+        return Some(Verdict::Differ(summary.to_string()));
+    }
+    if line.contains("判定できない") || line.contains("分からない") {
+        return Some(Verdict::Unclear);
+    }
+    if looks_like_match(line) {
+        return Some(Verdict::Match);
+    }
+    None
+}
+
+fn last_verdict_json(text: &str) -> Option<(usize, Verdict)> {
+    let bytes = text.as_bytes();
+    let mut last = None;
+    let mut i = 0usize;
+    while i < text.len() {
+        if bytes[i] == b'{' {
+            if let Some(end) = json_object_end(text, i) {
+                if let Ok(value) = serde_json::from_str::<Value>(&text[i..end]) {
+                    if let Some(verdict) = verdict_from_json(&value) {
+                        last = Some((end, verdict));
+                    }
+                }
+                i = end.max(i + 1);
+                continue;
+            }
+        }
+        i += text[i..]
+            .chars()
+            .next()
+            .map(|ch| ch.len_utf8())
+            .unwrap_or(1);
+    }
+    last
+}
+
+fn json_object_end(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut i = start;
+    while i < text.len() {
+        let ch = text[i..].chars().next()?;
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + ch.len_utf8());
+            }
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn verdict_from_json(value: &Value) -> Option<Verdict> {
+    let obj = value.as_object()?;
+    let raw = ["判定", "verdict", "結果", "result"]
+        .iter()
+        .find_map(|key| obj.get(*key))?;
+    let text = match raw {
+        Value::String(text) => text.trim().to_string(),
+        Value::Bool(true) => "一致".to_string(),
+        Value::Bool(false) => "不一致".to_string(),
+        other => other.to_string(),
+    };
+    let lower = text.to_ascii_lowercase();
+    if text.contains("不一致") || lower == "mismatch" || lower == "differ" || lower == "different"
+    {
+        return Some(Verdict::Differ(json_summary(obj)));
+    }
+    if text.contains("判定できない")
+        || text.contains("分からない")
+        || lower == "unclear"
+        || lower == "unknown"
+    {
+        return Some(Verdict::Unclear);
+    }
+    if looks_like_match(&text) || lower == "match" || lower == "matched" || lower == "ok" {
+        return Some(Verdict::Match);
+    }
+    None
+}
+
+fn json_summary(obj: &serde_json::Map<String, Value>) -> String {
+    for key in ["違い", "summary", "detail", "reason", "内容"] {
+        if let Some(Value::String(text)) = obj.get(key) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return text.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 fn strip_verdict_decor(line: &str) -> &str {
@@ -381,6 +567,7 @@ impl Verdict {
             Self::Match => VerdictKind::Match,
             Self::Differ(_) => VerdictKind::Differ,
             Self::Unclear => VerdictKind::Unclear,
+            Self::Unparsed => VerdictKind::Unparsed,
         }
     }
 
@@ -772,9 +959,10 @@ pub fn review_prompt(
 画像に写っている範囲だけで見てください。見る点は、用紙の向き、1ページに収まっているか、見出しと本文の大きさの違い、表の罫線と塗り、はっきり読めるページ番号、数値や日付の表示の概要です。\n\
 書体の名前や正確なポイント数は、この画像からは断定できません。読めないことは推測せず、判定できないと書いてください。推測で一致にしないでください。\n\
 見えているページ数を「ページ数: N」、1ページ目の向きを「向き: 縦」または「向き: 横」と書いてください。この2つが画像と合わないときは一致と書かないでください。\n\n\
-返答の1行目は、次のどちらかにしてください。\n\
+答えの最後は、次のどちらかにしてください。その前に説明を書いても構いません。\n\
 一致\n\
-不一致: 違いを短く\n\n\
+不一致: 違いを短く\n\
+JSON で返すときは、最後のオブジェクトに「判定」（一致 または 不一致）、「ページ数」、「向き」（縦 または 横）を入れてください。\n\n\
 {fix_line}"
     )
 }
@@ -872,6 +1060,18 @@ pub fn user_note_unclear(filename: &str) -> String {
         "「{}」の画像を確認しましたが、依頼と一致するか判定できませんでした。",
         display_name(filename)
     )
+}
+
+pub fn user_note_unparsed(filename: &str) -> String {
+    format!(
+        "「{}」の書式確認は、確認用モデルの返答を読み取れなかったため完了できませんでした。画像を読めなかった、という結果ではありません。",
+        display_name(filename)
+    )
+}
+
+fn log_unparsed_reply(text: &str) {
+    let clipped = cap_chars(&one_line(text), 400);
+    eprintln!("argos: office self-check reply unparsed: {clipped}");
 }
 
 pub fn user_note_fix_failed(filename: &str, error: &str) -> String {
@@ -1013,16 +1213,13 @@ where
                 .collect();
             let tools = if allow_fix { Some(&schema) } else { None };
             let settings = state.settings.read().clone();
+            let thinking_on = settings.llm_thinking.trim() != "off";
             match llm::complete_vision(
                 &settings,
                 &prompt,
                 &images,
                 tools,
-                if allow_fix {
-                    FIX_MAX_TOKENS
-                } else {
-                    REPORT_MAX_TOKENS
-                },
+                review_max_tokens(allow_fix, thinking_on),
                 cancel.clone(),
             )
             .await
@@ -1073,12 +1270,11 @@ where
             .first()
             .and_then(|jpeg| jpeg_size(jpeg))
             .and_then(|(width, height)| page_is_landscape(width, height));
-        let verdict = confirm_observed(
-            parse_verdict(&reply.content),
-            &reply.content,
-            send_count as u32,
-            landscape,
-        );
+        let raw = join_reply(&reply.reasoning, &reply.content);
+        let verdict = confirm_observed(parse_verdict(&raw), &raw, send_count as u32, landscape);
+        if matches!(verdict, Verdict::Unparsed) {
+            log_unparsed_reply(&raw);
+        }
         let calls: Vec<ModelCall> = reply
             .tool_calls
             .iter()
@@ -1099,6 +1295,7 @@ where
             }
             AfterReview::Report => {
                 run.user_notice = Some(match verdict.kind() {
+                    VerdictKind::Unparsed => user_note_unparsed(&run.name),
                     VerdictKind::Unclear => user_note_unclear(&run.name),
                     _ => user_note_differs(&run.name, verdict.summary(), fixes_done),
                 });
@@ -1509,8 +1706,11 @@ mod tests {
             parse_verdict("不一致：見出し番号が無い").summary(),
             "見出し番号が無い"
         );
-        assert!(matches!(parse_verdict("   \n"), Verdict::Unclear));
-        assert_eq!(parse_verdict("余白が広いです").kind(), VerdictKind::Unclear);
+        assert!(matches!(parse_verdict("   \n"), Verdict::Unparsed));
+        assert_eq!(
+            parse_verdict("余白が広いです").kind(),
+            VerdictKind::Unparsed
+        );
         assert_eq!(parse_verdict("一致しています").kind(), VerdictKind::Match);
         assert_eq!(
             parse_verdict("<think>下書き</think>\n```\n無視\n```\n判定: 一致").kind(),
@@ -1540,6 +1740,51 @@ mod tests {
             confirm_observed(parse_verdict("一致"), "一致", 1, Some(false)).kind(),
             VerdictKind::Unclear
         );
+        assert_eq!(review_max_tokens(true, false), FIX_MAX_TOKENS);
+        assert_eq!(review_max_tokens(false, false), REPORT_MAX_TOKENS);
+        assert!(review_max_tokens(true, true) >= 4_096);
+        assert!(review_max_tokens(false, true) >= 2_048);
+    }
+
+    #[test]
+    fn verdict_reads_thinking_fenced_json_and_reasoning_only() {
+        let thought = "\
+<think>余白と表を見ている。書体の名前は断定しない。</think>
+```json
+{\"判定\":\"不一致\",\"違い\":\"表がはみ出している\",\"ページ数\":1,\"向き\":\"縦\"}
+```";
+        assert_eq!(parse_verdict(thought).summary(), "表がはみ出している");
+        let fenced = "\
+説明です。
+```json
+{\"verdict\":\"match\",\"pages\":1,\"orientation\":\"portrait\"}
+```";
+        assert_eq!(parse_verdict(fenced).kind(), VerdictKind::Match);
+        assert_eq!(
+            confirm_observed(parse_verdict(fenced), fenced, 1, Some(false)).kind(),
+            VerdictKind::Match
+        );
+        let reasoning =
+            "<think>1ページで横。</think>\n{\"判定\":\"一致\",\"ページ数\":1,\"向き\":\"横\"}";
+        let from_reason = verdict_from_parts("", reasoning);
+        assert_eq!(
+            confirm_observed(from_reason, reasoning, 1, Some(true)).kind(),
+            VerdictKind::Match
+        );
+        let later = "\
+{\"判定\":\"不一致\",\"違い\":\"下書き\"}
+一致
+ページ数: 1
+向き: 縦";
+        assert_eq!(parse_verdict(later).kind(), VerdictKind::Match);
+        let note = user_note_unparsed("メモ.docx");
+        assert_one_line(&note);
+        assert!(note.contains("読み取れなかった"), "{note}");
+        assert!(
+            note.contains("画像を読めなかった、という結果ではありません"),
+            "{note}"
+        );
+        assert!(!note.contains("このモデルが画像を読めない"), "{note}");
     }
 
     #[test]
@@ -1690,6 +1935,7 @@ mod tests {
             user_note_differs("メモ.docx", "用紙が横", 2),
             user_note_differs("メモ.docx", "", 0),
             user_note_unclear("メモ.docx"),
+            user_note_unparsed("メモ.docx"),
             user_note_fix_failed("メモ.docx", r"C:\secret\a.docx を開けません"),
             user_note_failed("メモ.docx"),
             user_note_left_open("メモ.docx"),
