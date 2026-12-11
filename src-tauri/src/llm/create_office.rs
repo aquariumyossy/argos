@@ -354,7 +354,7 @@ fn docx_schema() -> Value {
                     "size": { "type": "number", "description": "本文の文字サイズ（ポイント）。例: 12。見出しのサイズは変えない。" },
                     "page": {
                         "type": "object",
-                        "description": "用紙・余白・字数×行数。行数を指定すると本文は1行送り、段落後は0。字数と行数は、この用紙と向きのセクションに入る。",
+                        "description": "用紙・余白・字数×行数。行数を指定すると本文は1行送り、段落後は0。字数と行数は、この用紙のセクションに、その幅で入ります。",
                         "properties": {
                             "paper": { "type": "string", "description": "A4, A3, B5（JIS B5）, Letter。省略時は A4。" },
                             "orientation": { "type": "string", "description": "portrait または landscape。省略時は portrait。" },

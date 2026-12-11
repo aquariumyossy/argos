@@ -4321,23 +4321,22 @@ fn word_grid_follows_each_sections_paper() {
     let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
     let document = read_entry(&outcome.path, "word/document.xml");
     let styles = read_entry(&outcome.path, "word/styles.xml");
-    let good = crate::docx_fmt::char_space_for(11906 - 2880, 37, 12.0).unwrap();
-    let bad = crate::docx_fmt::char_space_for(16838 - 2880, 37, 12.0).unwrap();
-    assert_ne!(good, bad);
+    let portrait = crate::docx_fmt::char_space_for(11906 - 2880, 37, 12.0).unwrap();
+    let landscape = crate::docx_fmt::char_space_for(16838 - 2880, 37, 12.0).unwrap();
+    assert_ne!(portrait, landscape);
     assert!(
-        document.contains(&format!("w:charSpace=\"{good}\"")),
+        document.contains(&format!("w:charSpace=\"{portrait}\"")),
         "{document}"
     );
     assert!(
-        !document.contains(&format!("w:charSpace=\"{bad}\"")),
+        document.contains(&format!("w:charSpace=\"{landscape}\"")),
         "{document}"
     );
-    assert!(document.contains("w:orient=\"landscape\""));
     let at = document.find("w:orient=\"landscape\"").unwrap();
     let start = document[..at].rfind("<w:sectPr").unwrap();
     let end = document[at..].find("</w:sectPr>").unwrap() + at;
     assert!(
-        !document[start..end].contains("docGrid"),
+        document[start..end].contains(&format!("w:charSpace=\"{landscape}\"")),
         "{}",
         &document[start..end]
     );
@@ -4477,4 +4476,140 @@ fn word_legal_numbering_does_not_reuse_an_existing_num_id() {
     assert!(abs_at > numbering.rfind("<w:abstractNum ").unwrap());
     assert!(numbering.contains("startOverride"));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_size_reads_short_based_on_styles_without_panicking() {
+    let dir = temp_dir("based-on");
+    let src = dir.join("様式.docx");
+    write_zip(
+        &src,
+        &[
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:pStyle w:val="ListParagraph"/></w:pPr><w:r><w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t>箇条</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>題名</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="表題"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>表題文</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="リスト段落"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>和文</w:t></w:r></w:p>
+<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+</w:body></w:document>"#,
+            ),
+            (
+                "word/styles.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="21"/></w:rPr></w:rPrDefault></w:docDefaults>
+<w:style w:type="paragraph" w:styleId="a"><w:name w:val="a"/></w:style>
+<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="a"/><w:pPr><w:ind w:left="720"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="a"/></w:style>
+<w:style w:type="paragraph" w:styleId="表題"><w:name w:val="表題"/><w:basedOn w:val="a"/></w:style>
+<w:style w:type="paragraph" w:styleId="リスト段落"><w:name w:val="リスト段落"/><w:basedOn w:val="a"/></w:style>
+</w:styles>"#,
+            ),
+        ],
+    );
+    let req = EditRequest::from_args(&json!({"size": 12})).unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    let document = read_entry(&outcome.path, "word/document.xml");
+    let list = paragraph_with(&document, "箇条");
+    let title = paragraph_with(&document, "題名");
+    let hyodai = paragraph_with(&document, "表題文");
+    let kana = paragraph_with(&document, "和文");
+    assert!(list.contains("w:val=\"24\""), "{list}");
+    assert!(!list.contains("w:val=\"21\""), "{list}");
+    assert!(title.contains("w:val=\"22\""), "{title}");
+    assert!(!title.contains("w:val=\"24\""), "{title}");
+    assert!(hyodai.contains("w:val=\"22\""), "{hyodai}");
+    assert!(kana.contains("w:val=\"24\""), "{kana}");
+    assert!(!kana.contains("w:val=\"22\""), "{kana}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_size_shrinks_a_16pt_body_to_12pt() {
+    let dir = temp_dir("shrink-body");
+    let src = dir.join("本文.docx");
+    write_zip(
+        &src,
+        &[
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:rPr><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr><w:t>本文</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:rPr><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr><w:t>題名</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:sz w:val="44"/><w:szCs w:val="44"/></w:rPr><w:t>特大</w:t></w:r></w:p>
+<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+</w:body></w:document>"#,
+            ),
+            (
+                "word/styles.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr></w:rPrDefault></w:docDefaults>
+<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:sz w:val="32"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:sz w:val="56"/></w:rPr></w:style>
+</w:styles>"#,
+            ),
+        ],
+    );
+    let req = EditRequest::from_args(&json!({"size": 12})).unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    let document = read_entry(&outcome.path, "word/document.xml");
+    let body = paragraph_with(&document, "本文");
+    let title = paragraph_with(&document, "題名");
+    let large = paragraph_with(&document, "特大");
+    assert!(body.contains("w:val=\"24\""), "{body}");
+    assert!(!body.contains("w:val=\"32\""), "{body}");
+    assert!(title.contains("w:val=\"32\""), "{title}");
+    assert!(!title.contains("w:val=\"24\""), "{title}");
+    assert!(large.contains("w:val=\"44\""), "{large}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_grid_applies_to_an_all_landscape_a4() {
+    let dir = temp_dir("landscape-only");
+    let src = dir.join("横.docx");
+    write_zip(
+        &src,
+        &[(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>横書き</w:t></w:r></w:p>
+<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>
+</w:body></w:document>"#,
+        )],
+    );
+    let req = EditRequest::from_args(&json!({
+        "size": 12,
+        "page": {"chars_per_line": 37, "lines_per_page": 26}
+    }))
+    .unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    let document = read_entry(&outcome.path, "word/document.xml");
+    let space = crate::docx_fmt::char_space_for(16838 - 2880, 37, 12.0).unwrap();
+    let portrait = crate::docx_fmt::char_space_for(11906 - 2880, 37, 12.0).unwrap();
+    assert_ne!(space, portrait);
+    assert!(
+        document.contains(&format!("w:charSpace=\"{space}\"")),
+        "{document}"
+    );
+    assert!(
+        !document.contains(&format!("w:charSpace=\"{portrait}\"")),
+        "{document}"
+    );
+    assert!(document.contains("w:docGrid"), "{document}");
+    assert!(document.contains("w:orient=\"landscape\""));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn paragraph_with<'a>(document: &'a str, text: &str) -> &'a str {
+    let at = document.find(text).expect(text);
+    let start = document[..at].rfind("<w:p").expect("paragraph");
+    let end = document[at..].find("</w:p>").expect("paragraph end") + at;
+    &document[start..end]
 }

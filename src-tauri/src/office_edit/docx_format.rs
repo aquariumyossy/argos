@@ -87,6 +87,8 @@ fn patch_typeface(
     size_hp: Option<u32>,
 ) -> Result<bool, String> {
     let mut changed = false;
+    // Read this before styles are rewritten, or the baseline becomes the new size.
+    let body_hp = current_size_hp(entries).unwrap_or(21);
     if let Some(index) = find_entry(entries, |name| file_name(name) == "styles.xml") {
         let xml = decode_owned(&entries[index].1, "styles.xml")?;
         let patched = patch_styles(&xml, font, size_hp);
@@ -120,7 +122,7 @@ fn patch_typeface(
                 if paragraph_keeps_size(paragraph, &styles) {
                     return None;
                 }
-                let next = resize_direct_runs(paragraph, hp);
+                let next = resize_direct_runs(paragraph, hp, body_hp);
                 if next == paragraph {
                     None
                 } else {
@@ -221,12 +223,12 @@ fn is_normal_style(full: &str) -> bool {
     full.contains("<w:name w:val=\"Normal\"") || full.contains("<w:name w:val=\"normal\"")
 }
 
-fn resize_direct_runs(paragraph: &str, hp: u32) -> String {
+fn resize_direct_runs(paragraph: &str, hp: u32, body_hp: u32) -> String {
     let with_runs = transform_elements(paragraph, "r", &mut |run| {
         if run_is_symbol_or_code(run) {
             return None;
         }
-        let next = resize_size_elements(run, hp);
+        let next = resize_size_elements(run, hp, body_hp);
         if next == run {
             None
         } else {
@@ -234,7 +236,7 @@ fn resize_direct_runs(paragraph: &str, hp: u32) -> String {
         }
     });
     transform_elements(&with_runs, "pPr", &mut |ppr| {
-        let next = resize_size_elements(ppr, hp);
+        let next = resize_size_elements(ppr, hp, body_hp);
         if next == ppr {
             None
         } else {
@@ -243,16 +245,17 @@ fn resize_direct_runs(paragraph: &str, hp: u32) -> String {
     })
 }
 
-fn resize_size_elements(xml: &str, hp: u32) -> String {
-    let sized = transform_elements(xml, "sz", &mut |el| resize_one_size(el, hp));
-    transform_elements(&sized, "szCs", &mut |el| resize_one_size(el, hp))
+fn resize_size_elements(xml: &str, hp: u32, body_hp: u32) -> String {
+    let sized = transform_elements(xml, "sz", &mut |el| resize_one_size(el, hp, body_hp));
+    transform_elements(&sized, "szCs", &mut |el| resize_one_size(el, hp, body_hp))
 }
 
-/// Body text moves to `hp`. A run already 4pt or more larger stays (a title set
-/// directly on the run, not only through a style).
-fn resize_one_size(el: &str, hp: u32) -> Option<String> {
+/// Body text moves to `hp`. A run 4pt or more above the document's current body
+/// size stays. Comparing with the requested size would keep a 16pt body when
+/// the request is 12pt.
+fn resize_one_size(el: &str, hp: u32, body_hp: u32) -> Option<String> {
     let current = attr_u32_local(el, "val")?;
-    if current == hp || current >= hp.saturating_add(8) {
+    if current == hp || current >= body_hp.saturating_add(8) {
         return None;
     }
     Some(set_val(el, hp))
@@ -364,12 +367,12 @@ fn patch_page(
     if spec.chars.is_some() || spec.lines.is_some() {
         if grid_applied {
             notes.push(
-                "書式: 字数と行数は、指定した用紙・向きのセクションに入れました。幅や向きが違うセクションはそのままです。行数を指定したときは本文を1行送り、段落後を0にしました。\n"
+                "書式: 字数と行数は、指定した用紙のセクションに、そのセクションの幅で入れました。用紙が違うセクションはそのままです。行数を指定したときは本文を1行送り、段落後を0にしました。\n"
                     .into(),
             );
-        } else if spec.paper.is_none() && spec.landscape.is_none() {
+        } else {
             return Err(
-                "字数と行数は、指定した用紙と向きのセクションにだけ入れます。この文書にそのセクションがありません。"
+                "字数と行数を入れられるセクションがありません。指定した用紙（縦でも横でも）のセクションだけが対象です。"
                     .into(),
             );
         }
@@ -427,7 +430,7 @@ fn patch_sect(
         font_pt,
     )?;
     let grid = match reference {
-        Some(reference) if width == reference.width && height == reference.height => {
+        Some(reference) if same_paper(width, height, reference.width, reference.height) => {
             finish_page(
                 paper, landscape, width, height, top, right, bottom, left, header, footer,
                 spec.chars, spec.lines, font_pt,
@@ -533,6 +536,22 @@ fn overlay_paper(existing: Option<&str>, spec: &PageSpec) -> (i32, i32, bool, Pa
         (width, height, landscape, paper)
     } else {
         (existing_w, existing_h, existing_landscape, paper)
+    }
+}
+
+/// A4 landscape is the same paper as A4 portrait. The grid then uses this
+/// section's own width, so a wide page is not given the portrait pitch.
+fn same_paper(width: i32, height: i32, other_w: i32, other_h: i32) -> bool {
+    let (a, b) = ordered_pair(width, height);
+    let (c, d) = ordered_pair(other_w, other_h);
+    a == c && b == d
+}
+
+fn ordered_pair(width: i32, height: i32) -> (i32, i32) {
+    if width <= height {
+        (width, height)
+    } else {
+        (height, width)
     }
 }
 
@@ -1326,15 +1345,10 @@ fn normal_style_slice(styles: &str) -> Option<&str> {
 }
 
 fn first_sz(xml: &str) -> Option<u32> {
-    let key = "w:val=\"";
     let at = xml.find("<w:sz ")?;
-    let slice = &xml[at..at.saturating_add(80)];
-    let val = slice.find(key)? + key.len();
-    let digits: String = slice[val..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
+    let tag = &xml[at..];
+    let end = tag.find('>').unwrap_or(tag.len());
+    attr_raw(&tag[..end], "w:val")?.parse().ok()
 }
 
 fn styles_text(entries: &[(String, Vec<u8>)]) -> String {
@@ -1553,8 +1567,11 @@ fn attr_raw(tag: &str, name: &str) -> Option<String> {
 
 fn attr_after(xml: &str, start_marker: &str, name: &str) -> Option<String> {
     let at = xml.find(start_marker)?;
-    let tail = &xml[at..at.saturating_add(200)];
-    attr_raw(tail, name)
+    let tail = &xml[at..];
+    // The start tag only. A fixed window panics on a short style, and can split
+    // a multibyte character such as a Japanese style name.
+    let end = tail.find('>').unwrap_or(tail.len());
+    attr_raw(&tail[..end], name)
 }
 
 fn story_indexes(entries: &[(String, Vec<u8>)]) -> Vec<usize> {
