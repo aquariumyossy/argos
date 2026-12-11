@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "argos"
-version = "1.32.2"
+version = "1.33.0"
 dependencies = [
  "arboard",
  "axum",
