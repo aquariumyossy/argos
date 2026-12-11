@@ -17,6 +17,12 @@ import {
 import { handlePreviewLinkClick } from "./previewLinks";
 import type { SearchHit } from "./types";
 
+// jsdom often has no scrollIntoView. A late animation frame must not fail the test run.
+function scrollElementIntoView(el: Element | null | undefined) {
+  if (typeof el?.scrollIntoView !== "function") return;
+  el.scrollIntoView({ block: "center", inline: "nearest" });
+}
+
 export function PreviewBody({
   hit,
   query,
@@ -127,19 +133,13 @@ export function PreviewBody({
             const node = walker.currentNode as Text;
             const len = node.data.length;
             if (pos + len > offset) {
-              node.parentElement?.scrollIntoView({
-                block: "center",
-                inline: "nearest",
-              });
+              scrollElementIntoView(node.parentElement);
               return;
             }
             pos += len;
           }
         }
-        root.querySelector("dd, .preview-json-string, p")?.scrollIntoView({
-          block: "center",
-          inline: "nearest",
-        });
+        scrollElementIntoView(root.querySelector("dd, .preview-json-string, p"));
         return;
       }
 
@@ -162,16 +162,13 @@ export function PreviewBody({
               node.parentElement?.closest("mark") ??
               node.parentElement ??
               pre;
-            target.scrollIntoView({ block: "center", inline: "nearest" });
+            scrollElementIntoView(target);
             return;
           }
           pos += len;
         }
       }
-      pre.querySelector("mark")?.scrollIntoView({
-        block: "center",
-        inline: "nearest",
-      });
+      scrollElementIntoView(pre.querySelector("mark"));
     };
 
     const frame = requestAnimationFrame(scrollToOffset);
