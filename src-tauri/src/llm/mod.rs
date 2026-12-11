@@ -577,24 +577,26 @@ fn tool_call_from_value(v: &Value, index: i64) -> Option<ToolCallAcc> {
     })
 }
 
-fn strip_closed_think_blocks(text: &str) -> String {
+/// Closed think blocks are dropped. An unclosed `<think>` through the end is
+/// returned as reasoning so it is not treated as the answer or as a tool call.
+fn peel_think(text: &str) -> (String, String) {
     let open = "<think>";
     let close = "</think>";
-    let mut out = String::new();
+    let mut content = String::new();
+    let mut reasoning = String::new();
     let mut rest = text;
     while let Some(start) = rest.find(open) {
-        out.push_str(&rest[..start]);
+        content.push_str(&rest[..start]);
         let after = &rest[start + open.len()..];
         if let Some(end) = after.find(close) {
             rest = &after[end + close.len()..];
         } else {
-            out.push_str(open);
-            out.push_str(after);
+            reasoning.push_str(after);
             rest = "";
         }
     }
-    out.push_str(rest);
-    out
+    content.push_str(rest);
+    (content, reasoning)
 }
 
 /// Qwen / Hermes sometimes write `<tool_call>{...}</tool_call>` in content instead of `tool_calls`.
@@ -1504,9 +1506,12 @@ pub async fn complete_vision(
         }));
     }
     let url = join_url(&base, "chat/completions");
-    let timeout_ms = settings.llm_timeout_ms.max(1_000);
-    let client = client_for(timeout_ms)?;
+    let timeout_ms = settings.llm_timeout_ms.max(120_000);
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let mut client = client_for(timeout_ms)?;
     let messages = serde_json::json!([{ "role": "user", "content": parts }]);
+    let mut checker = settings.clone();
+    checker.llm_thinking = "off".into();
     let mut send_thinking_flag = true;
     let resp = loop {
         if cancel.load(Ordering::SeqCst) {
@@ -1525,7 +1530,7 @@ pub async fn complete_vision(
             }
         }
         if send_thinking_flag {
-            apply_thinking_params(&mut body, settings);
+            apply_thinking_params(&mut body, &checker);
         }
         let req = apply_auth(client.post(&url).json(&body), &settings.llm_api_key);
         let resp = tokio::select! {
@@ -1547,6 +1552,12 @@ pub async fn complete_vision(
                 return Err(classified);
             }
             send_thinking_flag = false;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left < Duration::from_secs(1) {
+                return Err(http_error::TIMEOUT_MESSAGE.into());
+            }
+            let left_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+            client = client_for(left_ms.max(1_000))?;
             continue;
         }
         break resp;
@@ -1569,11 +1580,18 @@ pub async fn complete_vision(
         .cloned()
         .unwrap_or(Value::Null);
     let mut content = first_text(&[message.get("content"), value.pointer("/choices/0/text")]);
-    let reasoning = first_text(&[message.get("reasoning_content"), message.get("reasoning")]);
+    let (content_answer, think_tail) = peel_think(&content);
+    content = content_answer;
+    let mut reasoning = first_text(&[message.get("reasoning_content"), message.get("reasoning")]);
+    if !think_tail.trim().is_empty() {
+        if !reasoning.is_empty() {
+            reasoning.push('\n');
+        }
+        reasoning.push_str(&think_tail);
+    }
     let mut tool_calls = tool_calls_from_message(&message);
     if tool_calls.is_empty() {
-        let visible = strip_closed_think_blocks(&content);
-        let (stripped, embedded) = pull_embedded_tool_calls(&visible);
+        let (stripped, embedded) = pull_embedded_tool_calls(&content);
         if !embedded.is_empty() {
             content = stripped;
             tool_calls = embedded
@@ -2703,7 +2721,7 @@ mod tests {
         assert!(out.content.trim().is_empty(), "{out:?}");
         assert!(out.reasoning.contains("判定"), "{}", out.reasoning);
         let req = captured.lock().expect("capture").clone();
-        assert!(req.contains("\"enable_thinking\":true"), "{req}");
+        assert!(req.contains("\"enable_thinking\":false"), "{req}");
         assert!(req.contains("\"max_tokens\":4096"), "{req}");
         assert_eq!(req.matches("data:image/jpeg;base64,").count(), 1, "{req}");
     }
@@ -2711,12 +2729,18 @@ mod tests {
     #[test]
     fn draft_tool_calls_inside_think_are_not_executed() {
         let raw = "<think><tool_call>{\"name\":\"edit_office\",\"arguments\":\"{\\\"filename\\\":\\\"a.docx\\\"}\"}</tool_call></think>\n一致";
-        let visible = strip_closed_think_blocks(raw);
+        let (visible, _) = peel_think(raw);
         let (_text, calls) = pull_embedded_tool_calls(&visible);
         assert!(calls.is_empty(), "{calls:?}");
         let (_text, raw_calls) = pull_embedded_tool_calls(raw);
         assert_eq!(raw_calls.len(), 1);
         assert_eq!(raw_calls[0].name, "edit_office");
+        let open = "<think><tool_call>{\"name\":\"edit_office\",\"arguments\":\"{}\"}</tool_call>";
+        let (content, tail) = peel_think(open);
+        assert!(content.trim().is_empty(), "{content}");
+        assert!(tail.contains("edit_office"), "{tail}");
+        let (_text, open_calls) = pull_embedded_tool_calls(&content);
+        assert!(open_calls.is_empty(), "{open_calls:?}");
     }
 
     #[test]

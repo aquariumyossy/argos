@@ -11,10 +11,11 @@
 //! - 96 KiB per JPEG, 160 KiB across the images that are sent
 //! - the user's request text is 2,000 characters
 //! - at most 2 fix rounds, 3 `edit_office` calls in a round, 8 model calls per file
-//! - a fix call asks for at most 1,200 tokens, or 4,096 when thinking is on
-//! - a report-only call asks for 400, or 2,048 when thinking is on
+//! - a fix call asks for at most 1,200 tokens; a report-only call, 400
 //! - those caps are clamped so the prompt plus `max_tokens` fits the context
-//! - model calls for one file stop after 90 seconds; a timeout skips the rest of the session
+//! - checker calls always disable thinking
+//! - model-call time for one file stops after 90 seconds (that file is 未検証)
+//! - a checker transport timeout skips later checks for the rest of the session
 //!
 //! If the image set still does not fit, one retry sends the first page only.
 //! A further context error skips the check.
@@ -44,9 +45,7 @@ pub const MAX_EDIT_ARG_CHARS: usize = 20_000;
 pub const MAX_MODEL_CALLS_PER_FILE: u32 = 8;
 pub const FIX_MAX_TOKENS: u32 = 1_200;
 pub const REPORT_MAX_TOKENS: u32 = 400;
-pub const THINKING_FIX_MAX_TOKENS: u32 = 4_096;
-pub const THINKING_REPORT_MAX_TOKENS: u32 = 2_048;
-/// All checker model calls for one file share this wall clock.
+/// Accumulated checker model-call time for one file. Render and edits are not counted.
 pub const CHECK_MODEL_WALL: Duration = Duration::from_secs(90);
 
 pub const STATUS_REVIEW: &str = "出力の書式を確認しています…";
@@ -184,12 +183,11 @@ pub fn select_page_count(jpeg_lens: &[usize], max_pages: usize, max_total: usize
     count
 }
 
-pub fn review_max_tokens(allow_fix: bool, thinking: bool) -> u32 {
-    match (allow_fix, thinking) {
-        (true, true) => THINKING_FIX_MAX_TOKENS,
-        (false, true) => THINKING_REPORT_MAX_TOKENS,
-        (true, false) => FIX_MAX_TOKENS,
-        (false, false) => REPORT_MAX_TOKENS,
+pub fn review_max_tokens(allow_fix: bool) -> u32 {
+    if allow_fix {
+        FIX_MAX_TOKENS
+    } else {
+        REPORT_MAX_TOKENS
     }
 }
 
@@ -247,15 +245,37 @@ fn pick_verdict(json: Option<(usize, Verdict)>, line: Option<(usize, Verdict)>) 
     }
 }
 
-/// Match only an exact verdict token. Negations and questions are not a match.
-fn is_exact_match_token(line: &str) -> bool {
+/// Affirmative verdict lines. Negations and questions are not a match.
+fn is_match_line(line: &str) -> bool {
+    if mentions_negation_or_question(line) {
+        return false;
+    }
     let token = line.trim().trim_matches(|ch: char| {
         ch.is_ascii_punctuation() || matches!(ch, '。' | '、' | '！' | '？' | '…' | '・' | ' ')
     });
-    matches!(
+    if matches!(
         token,
-        "一致" | "一致です" | "一致しています" | "一致しました"
-    )
+        "一致" | "一致です" | "一致します" | "一致しています" | "一致しました"
+    ) {
+        return true;
+    }
+    let Some(rest) = line.trim().strip_prefix("一致") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.starts_with(':') || rest.starts_with('：')
+}
+
+fn mentions_negation_or_question(line: &str) -> bool {
+    line.contains("しない")
+        || line.contains("しません")
+        || line.contains("していない")
+        || line.contains("していません")
+        || line.contains("できない")
+        || line.contains("確認")
+        || line.contains('か')
+        || line.contains('？')
+        || line.contains('?')
 }
 
 pub fn clamp_review_tokens(requested: u32, context_tokens: u32, prompt: &str) -> u32 {
@@ -268,9 +288,9 @@ pub fn checker_budget_expired(elapsed: Duration) -> bool {
     elapsed >= CHECK_MODEL_WALL
 }
 
+/// Transport timeout only. An HTTP body that mentions "timeout" (such as 504) is not one.
 pub fn is_checker_timeout(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    err.contains("時間切れ") || lower.contains("timed out") || lower.contains("timeout")
+    err == crate::llm::http_error::TIMEOUT_MESSAGE
 }
 
 /// A bare 一致 is kept only when the reply also states the page count we sent
@@ -347,11 +367,7 @@ pub fn page_is_landscape(width: u32, height: u32) -> Option<bool> {
 }
 
 fn stated_page_count(text: &str) -> Option<u32> {
-    let flat = text.replace(['\n', '\r'], " ");
-    if let Some(n) = labeled_page_count(&flat) {
-        return Some(n);
-    }
-    fallback_page_count(&flat)
+    labeled_page_count(&text.replace(['\n', '\r'], " "))
 }
 
 fn labeled_page_count(text: &str) -> Option<u32> {
@@ -372,11 +388,7 @@ fn labeled_page_count(text: &str) -> Option<u32> {
 }
 
 fn stated_landscape(text: &str) -> Option<bool> {
-    let flat = text.replace(['\n', '\r'], " ");
-    if let Some(value) = labeled_orientation(&flat) {
-        return Some(value);
-    }
-    fallback_orientation(&flat)
+    labeled_orientation(&text.replace(['\n', '\r'], " "))
 }
 
 fn labeled_orientation(text: &str) -> Option<bool> {
@@ -421,82 +433,6 @@ fn orientation_word(text: &str) -> Option<bool> {
     }
 }
 
-fn fallback_page_count(text: &str) -> Option<u32> {
-    let mut last = None;
-    let mut rest = text;
-    while let Some(pos) = rest.find("ページ") {
-        let before = &rest[..pos];
-        let digits: String = before
-            .chars()
-            .rev()
-            .take_while(|ch| ch.is_ascii_digit())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if !digits.is_empty() {
-            if let Ok(n) = digits.parse::<u32>() {
-                if !nearby_is_negation_or_question(rest, pos) {
-                    last = Some(n);
-                }
-            }
-        }
-        rest = &rest[pos + "ページ".len()..];
-    }
-    last
-}
-
-fn fallback_orientation(text: &str) -> Option<bool> {
-    let mut land = false;
-    let mut port = false;
-    for (needle, is_land) in [
-        ("横向き", true),
-        ("横長", true),
-        ("縦向き", false),
-        ("縦長", false),
-    ] {
-        let mut rest = text;
-        while let Some(pos) = rest.find(needle) {
-            if !nearby_is_negation_or_question(rest, pos) {
-                if is_land {
-                    land = true;
-                } else {
-                    port = true;
-                }
-            }
-            rest = &rest[pos + needle.len()..];
-        }
-    }
-    match (land, port) {
-        (true, false) => Some(true),
-        (false, true) => Some(false),
-        _ => None,
-    }
-}
-
-fn nearby_is_negation_or_question(text: &str, at: usize) -> bool {
-    let after: String = text[at..].chars().take(12).collect();
-    if after.contains("ではなく")
-        || after.contains("ではない")
-        || after.contains("ません")
-        || after.contains('か')
-        || after.contains('？')
-        || after.contains('?')
-        || after.contains("確認")
-    {
-        return true;
-    }
-    let before: String = text[..at]
-        .chars()
-        .rev()
-        .take(8)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    before.contains('非') || before.contains("ない")
-}
-
 fn leading_u32(text: &str) -> Option<u32> {
     let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
     if digits.is_empty() {
@@ -507,18 +443,12 @@ fn leading_u32(text: &str) -> Option<u32> {
 }
 
 fn prepare_verdict_text(text: &str) -> String {
-    let closed = strip_closed_think(text);
-    let unwrapped = unwrap_fences(&closed).replace('`', "");
-    if unwrapped.trim().is_empty() {
-        unwrap_fences(&text.replace("<think>", "").replace("</think>", "")).replace('`', "")
-    } else {
-        unwrapped
-    }
+    unwrap_fences(&strip_think_from_answer(text)).replace('`', "")
 }
 
-/// Drop finished think blocks. An unclosed block is kept, without the tag,
-/// because a token limit often cuts the reply before `</think>`.
-fn strip_closed_think(text: &str) -> String {
+/// Drop closed think blocks and an unclosed `<think>` through the end of the text.
+/// That tail is reasoning, not the answer.
+fn strip_think_from_answer(text: &str) -> String {
     let open = "<think>";
     let close = "</think>";
     let mut out = String::new();
@@ -529,7 +459,6 @@ fn strip_closed_think(text: &str) -> String {
         if let Some(end) = after.find(close) {
             rest = &after[end + close.len()..];
         } else {
-            out.push_str(after);
             rest = "";
         }
     }
@@ -578,7 +507,8 @@ fn line_is_reasoning_noise(line: &str) -> bool {
     {
         return true;
     }
-    line.contains("一致") && line.contains("不一致")
+    let without_differ = line.replace("不一致", "");
+    without_differ.contains("一致") && line.contains("不一致")
 }
 
 fn classify_line(line: &str) -> Option<Verdict> {
@@ -595,7 +525,7 @@ fn classify_line(line: &str) -> Option<Verdict> {
     if line.contains("判定できない") || line.contains("分からない") {
         return Some(Verdict::Unclear);
     }
-    if is_exact_match_token(line) {
+    if is_match_line(line) {
         return Some(Verdict::Match);
     }
     None
@@ -679,7 +609,7 @@ fn verdict_from_json(value: &Value) -> Option<Verdict> {
     {
         return Some(Verdict::Unclear);
     }
-    if is_exact_match_token(&text) || lower == "match" || lower == "matched" || lower == "ok" {
+    if is_match_line(&text) || lower == "match" || lower == "matched" || lower == "ok" {
         return Some(Verdict::Match);
     }
     None
@@ -911,6 +841,8 @@ pub struct CheckSession {
     pub word_down: bool,
     pub excel_down: bool,
     pub timed_out: bool,
+    /// The checker model did not answer in time. Separate from an Office render timeout.
+    pub checker_timed_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -925,6 +857,7 @@ pub enum SessionFault {
     Word,
     Excel,
     Timeout,
+    CheckerTimeout,
 }
 
 pub fn vision_session_key(base_url: &str, model: &str) -> String {
@@ -955,7 +888,7 @@ pub fn start_plan(enabled: bool, block: SessionBlock) -> StartPlan {
 }
 
 pub fn session_block(session: &CheckSession, kind: &str, vision_key: &str) -> SessionBlock {
-    if session.timed_out || session.vision.contains(vision_key) {
+    if session.timed_out || session.checker_timed_out || session.vision.contains(vision_key) {
         return SessionBlock::Silent;
     }
     if kind == "xlsx" && session.excel_down {
@@ -992,6 +925,14 @@ pub fn remember_fault(session: &mut CheckSession, fault: SessionFault, vision_ke
                 false
             } else {
                 session.timed_out = true;
+                true
+            }
+        }
+        SessionFault::CheckerTimeout => {
+            if session.checker_timed_out {
+                false
+            } else {
+                session.checker_timed_out = true;
                 true
             }
         }
@@ -1112,16 +1053,29 @@ pub fn review_prompt(
 画像に写っている範囲だけで見てください。見る点は、用紙の向き、1ページに収まっているか、見出しと本文の大きさの違い、表の罫線と塗り、はっきり読めるページ番号、数値や日付の表示の概要です。\n\
 書体の名前や正確なポイント数は、この画像からは断定できません。読めないことは推測せず、判定できないと書いてください。推測で一致にしないでください。\n\
 見えているページ数を「ページ数: N」、1ページ目の向きを「向き: 縦」または「向き: 横」と書いてください。この2つが画像と合わないときは一致と書かないでください。\n\n\
-答えの最後は、次のどちらかにしてください。その前に説明を書いても構いません。\n\
-一致\n\
-不一致: 違いを短く\n\
-JSON で返すときは、最後のオブジェクトに「判定」（一致 または 不一致）、「ページ数」、「向き」（縦 または 横）を入れてください。\n\n\
+返答は短く、次の3行だけにしてください。\n\
+1行目: 一致\n\
+または 不一致: 違いを短く\n\
+2行目: ページ数: N\n\
+3行目: 向き: 縦\n\
+または 向き: 横\n\n\
 {fix_line}"
     )
 }
 
 pub fn user_note_timeout() -> &'static str {
     "Office の起動が時間内に終わらなかったため、この起動中は書式確認を省きます。"
+}
+
+pub fn user_note_checker_timeout() -> &'static str {
+    "書式を確認するモデルが時間内に答えなかったため、この起動中は書式確認を省きます。"
+}
+
+pub fn user_note_unverified(filename: &str) -> String {
+    format!(
+        "「{}」は未検証です。確認用のモデル呼び出しが時間内に終わりませんでした。",
+        display_name(filename)
+    )
 }
 
 pub fn user_note_office_down(filename: &str, excel: bool) -> String {
@@ -1224,9 +1178,9 @@ pub fn user_note_unparsed(filename: &str) -> String {
 
 fn remember_checker_timeout(run: &mut Run) {
     with_session(|session| {
-        remember_fault(session, SessionFault::Timeout, "");
+        remember_fault(session, SessionFault::CheckerTimeout, "");
     });
-    run.user_notice = Some(user_note_timeout().to_string());
+    run.user_notice = Some(user_note_checker_timeout().to_string());
 }
 
 fn log_unparsed_reply(content: &str) {
@@ -1302,7 +1256,7 @@ where
     let schema = tools::edit_office_only_schema();
     let mut fixes_done = 0u32;
     let mut model_calls = 0u32;
-    let mut model_started: Option<Instant> = None;
+    let mut model_spent = Duration::ZERO;
     loop {
         if cancel.load(Ordering::SeqCst) {
             run.cancelled = true;
@@ -1373,25 +1327,23 @@ where
                 })
                 .collect();
             let tools = if allow_fix { Some(&schema) } else { None };
-            let mut settings = state.settings.read().clone();
-            let thinking_on = settings.llm_thinking.trim() != "off";
-            let started = model_started.get_or_insert_with(Instant::now);
-            if checker_budget_expired(started.elapsed()) {
-                remember_checker_timeout(&mut run);
+            let settings = state.settings.read().clone();
+            if checker_budget_expired(model_spent) {
+                run.user_notice = Some(user_note_unverified(&run.name));
                 return run.finish();
             }
-            let left = CHECK_MODEL_WALL.saturating_sub(started.elapsed());
-            let left_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
-            settings.llm_timeout_ms = settings.llm_timeout_ms.min(left_ms).max(1_000);
-            let asked = review_max_tokens(allow_fix, thinking_on);
+            let asked = review_max_tokens(allow_fix);
             let budget = clamp_review_tokens(asked, settings.llm_max_context_tokens, &prompt);
             if budget < 32 {
                 run.user_notice = Some(user_note_context(&run.name));
                 return run.finish();
             }
-            match llm::complete_vision(&settings, &prompt, &images, tools, budget, cancel.clone())
-                .await
-            {
+            let call_started = Instant::now();
+            let call =
+                llm::complete_vision(&settings, &prompt, &images, tools, budget, cancel.clone())
+                    .await;
+            model_spent += call_started.elapsed();
+            match call {
                 Err(err) if is_checker_timeout(&err) => {
                     remember_checker_timeout(&mut run);
                     return run.finish();
@@ -1913,10 +1865,8 @@ mod tests {
             confirm_observed(parse_verdict("一致"), "一致", 1, Some(false)).kind(),
             VerdictKind::Unclear
         );
-        assert_eq!(review_max_tokens(true, false), FIX_MAX_TOKENS);
-        assert_eq!(review_max_tokens(false, false), REPORT_MAX_TOKENS);
-        assert!(review_max_tokens(true, true) >= 4_096);
-        assert!(review_max_tokens(false, true) >= 2_048);
+        assert_eq!(review_max_tokens(true), FIX_MAX_TOKENS);
+        assert_eq!(review_max_tokens(false), REPORT_MAX_TOKENS);
     }
 
     #[test]
@@ -1976,7 +1926,15 @@ mod tests {
                 "{line}"
             );
         }
-        for line in ["一致", "一致です。", "一致しています", "一致しました"] {
+        for line in [
+            "一致",
+            "一致。",
+            "一致です。",
+            "一致します",
+            "一致しています",
+            "一致しました",
+            "一致: 余白は依頼どおり",
+        ] {
             assert_eq!(parse_verdict(line).kind(), VerdictKind::Match, "{line}");
         }
     }
@@ -2010,15 +1968,34 @@ mod tests {
             confirm_observed(parse_verdict(labeled), labeled, 1, Some(false)).kind(),
             VerdictKind::Match
         );
-        let asked = "一致\n1ページかどうか\n向き: 縦";
-        assert_ne!(
+        let asked = "一致します\n1ページです\n縦向きです";
+        assert_eq!(
             confirm_observed(parse_verdict(asked), asked, 1, Some(false)).kind(),
-            VerdictKind::Match
+            VerdictKind::Unclear
         );
-        assert!(is_checker_timeout(
-            "LLM サーバへの接続が時間切れになりました。"
+        let reasoning_differ = "一致するか確認する\n一致\n不一致: 表がはみ出している";
+        assert_eq!(
+            verdict_from_parts("", reasoning_differ).summary(),
+            "表がはみ出している"
+        );
+        assert!(is_checker_timeout(crate::llm::http_error::TIMEOUT_MESSAGE));
+        assert!(!is_checker_timeout(
+            "LLM サーバがエラーを返しました（HTTP 504）。"
         ));
+        assert!(!is_checker_timeout("Gateway Timeout"));
         assert!(!is_checker_timeout("接続できません"));
+        let mut checker = CheckSession::default();
+        assert!(remember_fault(
+            &mut checker,
+            SessionFault::CheckerTimeout,
+            ""
+        ));
+        assert!(checker.checker_timed_out);
+        assert!(!checker.timed_out);
+        assert_eq!(session_block(&checker, "docx", "k"), SessionBlock::Silent);
+        assert_eq!(user_note_checker_timeout().contains("モデル"), true);
+        assert!(!user_note_checker_timeout().contains("Office の起動"));
+        assert!(user_note_unverified("メモ.docx").contains("未検証"));
         assert!(!checker_budget_expired(Duration::from_secs(89)));
         assert!(checker_budget_expired(CHECK_MODEL_WALL));
         let prompt = "あ".repeat(1600);
@@ -2179,6 +2156,8 @@ mod tests {
             user_note_fix_failed("メモ.docx", r"C:\secret\a.docx を開けません"),
             user_note_failed("メモ.docx"),
             user_note_left_open("メモ.docx"),
+            user_note_checker_timeout().to_string(),
+            user_note_unverified("メモ.docx"),
         ] {
             assert_one_line(&note);
         }
