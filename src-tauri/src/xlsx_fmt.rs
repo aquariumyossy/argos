@@ -109,13 +109,78 @@ impl NumFmt {
                 id,
                 14 | 15 | 16 | 17 | 22 | 27 | 28 | 30 | 31 | 34 | 35 | 50 | 51 | 57 | 58
             ),
-            NumFmt::Custom(code) => {
-                let lower = code.to_ascii_lowercase();
-                (lower.contains('y') || lower.contains('g') || lower.contains('d'))
-                    && !lower.contains("h:")
+            NumFmt::Custom(code) => is_date_code(code),
+        }
+    }
+}
+
+/// Date tokens after brackets, quotes, and backslash escapes are removed.
+/// `e` before `+` or `-` is an exponent, not an era year.
+fn is_date_code(code: &str) -> bool {
+    let body = strip_format_literals(code).to_ascii_lowercase();
+    if body == "general" {
+        return false;
+    }
+    let chars: Vec<char> = body.chars().collect();
+    let mut date = false;
+    for (index, ch) in chars.iter().enumerate() {
+        match ch {
+            'y' | 'g' | 'd' => date = true,
+            'e' => {
+                let next = chars.get(index + 1).copied();
+                if !matches!(next, Some('+' | '-')) {
+                    date = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    date && !body.contains("h:")
+}
+
+fn strip_format_literals(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let mut index = 0;
+    let mut out = String::new();
+    while index < chars.len() {
+        match chars[index] {
+            '[' => {
+                index += 1;
+                while index < chars.len() && chars[index] != ']' {
+                    index += 1;
+                }
+                if index < chars.len() {
+                    index += 1;
+                }
+            }
+            '"' => {
+                index += 1;
+                while index < chars.len() {
+                    if chars[index] == '"' {
+                        if chars.get(index + 1) == Some(&'"') {
+                            index += 2;
+                        } else {
+                            index += 1;
+                            break;
+                        }
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            '\\' => {
+                index += 1;
+                if index < chars.len() {
+                    index += 1;
+                }
+            }
+            ch => {
+                out.push(ch);
+                index += 1;
             }
         }
     }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1147,6 +1212,7 @@ fn apply_sheet(
     shared: &[String],
 ) -> Result<(String, Vec<String>), String> {
     let mut xml = xml.to_string();
+    let mut dates = 0u32;
     if !format.columns.is_empty() {
         xml = apply_columns(&xml, &format.columns);
     }
@@ -1161,12 +1227,19 @@ fn apply_sheet(
                 let xf = styles.xf_for(base, look)?;
                 xml = set_cell_xf(&xml, col, row, xf)?;
                 if xf_is_date(styles, xf) {
-                    xml = write_date_serial(&xml, col, row, shared)?;
+                    let (next, converted) = write_date_serial(&xml, col, row, shared);
+                    xml = next;
+                    if converted {
+                        dates += 1;
+                    }
                 }
             }
         }
     }
     let mut notes = Vec::new();
+    if dates > 0 {
+        notes.push(format!("{dates}個のセルの日付を数値にしました"));
+    }
     if !format.merges.is_empty() {
         let (next, removed) = apply_merges(&xml, &format.merges);
         xml = next;
@@ -1706,27 +1779,74 @@ fn xf_is_date(styles: &StyleDoc, xf: usize) -> bool {
         .is_some_and(|code| NumFmt::Custom(code).is_date())
 }
 
-fn write_date_serial(
-    xml: &str,
-    col: u32,
-    row: u32,
-    shared: &[String],
-) -> Result<String, String> {
+fn write_date_serial(xml: &str, col: u32, row: u32, shared: &[String]) -> (String, bool) {
     let refer = format!("{}{}", col_letters(col), row);
     let Some(cell) = find_cell(xml, &refer) else {
-        return Ok(xml.to_string());
+        return (xml.to_string(), false);
     };
     let Some(text) = cell_stored_text(&cell, shared) else {
-        return Ok(xml.to_string());
+        return (xml.to_string(), false);
     };
-    let Some(serial) = date_serial(&text)? else {
-        return Ok(xml.to_string());
+    let Some(serial) = edit_date_serial(&text) else {
+        return (xml.to_string(), false);
     };
     let mark = attr_value(&cell, "s")
         .map(|id| format!(" s=\"{id}\""))
         .unwrap_or_default();
     let next = format!("<c r=\"{refer}\"{mark}><v>{}</v></c>", num(serial));
-    Ok(replace_once(xml, &cell, &next))
+    (replace_once(xml, &cell, &next), true)
+}
+
+/// Edit converts only a whole ISO date, optionally with a time and nothing else.
+/// Unreadable dates stay as text instead of failing the edit.
+fn edit_date_serial(text: &str) -> Option<f64> {
+    let folded = fold_width(text).trim().to_string();
+    let chars: Vec<char> = folded.chars().collect();
+    if !iso_date_prefix(&chars, '-') || digits_at(&chars, 8, 10).is_none() {
+        return None;
+    }
+    let timed = chars.len() > 10
+        && matches!(chars.get(10), Some(' ' | 'T' | 't'))
+        && is_pure_time(&chars[11..]);
+    if chars.len() != 10 && !timed {
+        return None;
+    }
+    date_serial(&folded).ok().flatten()
+}
+
+fn is_pure_time(chars: &[char]) -> bool {
+    let mut index = 0;
+    if !take_digits(chars, &mut index, 1, 2) || !take_char(chars, &mut index, ':') {
+        return false;
+    }
+    if !take_digits(chars, &mut index, 2, 2) {
+        return false;
+    }
+    if take_char(chars, &mut index, ':') && !take_digits(chars, &mut index, 2, 2) {
+        return false;
+    }
+    if take_char(chars, &mut index, '.') && !take_digits(chars, &mut index, 1, 6) {
+        return false;
+    }
+    index == chars.len()
+}
+
+fn take_char(chars: &[char], index: &mut usize, expect: char) -> bool {
+    if chars.get(*index) == Some(&expect) {
+        *index += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn take_digits(chars: &[char], index: &mut usize, min: usize, max: usize) -> bool {
+    let start = *index;
+    while *index < chars.len() && *index - start < max && chars[*index].is_ascii_digit() {
+        *index += 1;
+    }
+    let count = *index - start;
+    count >= min && count <= max
 }
 
 fn cell_stored_text(cell: &str, shared: &[String]) -> Option<String> {
@@ -3502,7 +3622,15 @@ mod tests {
             }
         }))
         .unwrap();
-        apply_package(&mut entries, &edit).unwrap();
+        let report = apply_package(&mut entries, &edit).unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note == "2個のセルの日付を数値にしました"),
+            "{:?}",
+            report.notes
+        );
         let sheet = String::from_utf8(entries[3].1.clone()).unwrap();
         let a1 = find_cell(&sheet, "A1").unwrap();
         assert!(a1.contains("<v>43586</v>") && !a1.contains("t=\"s\""), "{a1}");
@@ -3515,6 +3643,78 @@ mod tests {
         );
         assert!(sheet.contains("paperSize=\"9\""), "{sheet}");
         assert!(sheet.contains("orientation=\"landscape\""), "{sheet}");
+    }
+
+    #[test]
+    fn number_formats_with_literals_are_not_dates() {
+        assert!(!NumFmt::Custom("#,##0;[Red]-#,##0".into()).is_date());
+        assert!(!NumFmt::Custom("General\"円\"".into()).is_date());
+        assert!(!NumFmt::Custom("0.00E+00".into()).is_date());
+        assert!(!NumFmt::Custom("[$¥-411]#,##0".into()).is_date());
+        assert!(NumFmt::Custom("[$-ja-JP-x-gannen]ggge\"年\"m\"月\"d\"日\"".into()).is_date());
+        assert!(NumFmt::Custom("yyyy/mm/dd".into()).is_date());
+        assert!(NumFmt::Custom("\\d".into()).is_date() == false);
+        assert!(NumFmt::Builtin(14).is_date());
+        assert!(!NumFmt::Builtin(3).is_date());
+    }
+
+    #[test]
+    fn editing_keeps_text_that_is_not_a_pure_iso_date() {
+        let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="1"><numFmt numFmtId="164" formatCode="[$-ja-JP-x-gannen]ggge&quot;年&quot;m&quot;月&quot;d&quot;日&quot;"/></numFmts>
+<fonts count="1"><font><sz val="11"/><name val="游ゴシック"/></font></fonts>
+<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>
+</styleSheet>"#;
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetData><row r="1"><c r="A1" s="1" t="s"><v>0</v></c><c r="B1" s="1" t="s"><v>1</v></c></row><row r="2"><c r="A2" s="1" t="s"><v>2</v></c><c r="B2" s="1" t="s"><v>3</v></c></row><row r="3"><c r="A3" s="1" t="s"><v>4</v></c><c r="B3" t="s"><v>5</v></c></row></sheetData>
+</worksheet>"#;
+        let shared = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>令和6年4月1日</t></si><si><t>2025/03/01(土)</t></si><si><t>1800-01-01</t></si><si><t>2025-05-01 (月)</t></si><si><t>2025年4月1日〜30日</t></si><si><t>メモ</t></si></sst>"#;
+        let workbook = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#;
+        let mut entries = vec![
+            ("xl/styles.xml".into(), styles.as_bytes().to_vec()),
+            ("xl/workbook.xml".into(), workbook.as_bytes().to_vec()),
+            ("xl/_rels/workbook.xml.rels".into(), rels.as_bytes().to_vec()),
+            ("xl/worksheets/sheet1.xml".into(), sheet.as_bytes().to_vec()),
+            ("xl/sharedStrings.xml".into(), shared.as_bytes().to_vec()),
+        ];
+        let edit = parse_excel_edit(&json!({
+            "xlsx": { "sheets": [{ "name": "S", "cells": [
+                {"range": "A1:B2", "bold": true},
+                {"range": "B3", "bold": true}
+            ]}] }
+        }))
+        .unwrap();
+        let report = apply_package(&mut entries, &edit).unwrap();
+        assert!(
+            report.notes.iter().all(|note| !note.contains("日付を数値")),
+            "{:?}",
+            report.notes
+        );
+        let sheet = String::from_utf8(entries[3].1.clone()).unwrap();
+        for refer in ["A1", "B1", "A2", "B2", "B3"] {
+            let cell = find_cell(&sheet, refer).unwrap();
+            assert!(cell.contains("t=\"s\""), "{refer} stayed text: {cell}");
+        }
+        let strings = String::from_utf8(entries[4].1.clone()).unwrap();
+        assert!(strings.contains("令和6年4月1日"), "{strings}");
+        assert!(strings.contains("2025/03/01(土)"), "{strings}");
+        assert!(strings.contains("1800-01-01"), "{strings}");
+        assert!(strings.contains("2025-05-01 (月)"), "{strings}");
+        assert!(strings.contains("2025年4月1日〜30日"), "{strings}");
     }
 
     #[test]
