@@ -159,10 +159,10 @@ fn render_section(
         return Rendered::ok(plain_number(value), false);
     }
     if section_is_system_long_date(section) {
-        return render_date_code("yyyy\"年\"m\"月\"d\"日\"", value, is_1904, false);
+        return render_date_code("yyyy\"年\"m\"月\"d\"日\"", value, is_1904, false, false);
     }
     if section_is_system_long_time(section) {
-        return render_date_code("h:mm:ss", value, is_1904, false);
+        return render_date_code("h:mm:ss", value, is_1904, false, false);
     }
     if section_has_elapsed(section) {
         return render_elapsed(section, value);
@@ -179,11 +179,13 @@ fn render_section(
         return Rendered::ok(shown, red);
     }
     if is_date_body(&body) {
-        return render_date_code(&body, value, is_1904, red);
+        return render_date_code(&body, value, is_1904, red, section_has_gannen(section));
     }
     match system {
-        SystemFormat::LongDate => render_date_code("yyyy\"年\"m\"月\"d\"日\"", value, is_1904, red),
-        SystemFormat::LongTime => render_date_code("h:mm:ss", value, is_1904, red),
+        SystemFormat::LongDate => {
+            render_date_code("yyyy\"年\"m\"月\"d\"日\"", value, is_1904, red, false)
+        }
+        SystemFormat::LongTime => render_date_code("h:mm:ss", value, is_1904, red, false),
         SystemFormat::None => match render_number_body(&body, value, from_negative_section, single_section)
         {
             Some(text) => Rendered::ok(text, red),
@@ -895,11 +897,15 @@ fn literals_only(body: &str) -> String {
     out
 }
 
-fn render_date_code(body: &str, serial: f64, is_1904: bool, red: bool) -> Rendered {
+fn section_has_gannen(section: &str) -> bool {
+    section.to_ascii_lowercase().contains("x-gannen")
+}
+
+fn render_date_code(body: &str, serial: f64, is_1904: bool, red: bool, gannen: bool) -> Rendered {
     let Some(parts) = ymd_hms(serial, is_1904) else {
         return Rendered::unsupported(plain_number(serial));
     };
-    Rendered::ok(format_date_body(body, parts), red)
+    Rendered::ok(format_date_body(body, parts, gannen), red)
 }
 
 #[derive(Clone, Copy)]
@@ -966,7 +972,7 @@ enum Tok {
     AmPm,
 }
 
-fn format_date_body(body: &str, parts: YmdHms) -> String {
+fn format_date_body(body: &str, parts: YmdHms, gannen: bool) -> String {
     let mut toks = tokenize_date(body);
     resolve_minutes(&mut toks);
     let am = toks.iter().any(|t| matches!(t, Tok::AmPm));
@@ -981,7 +987,7 @@ fn format_date_body(body: &str, parts: YmdHms) -> String {
             Tok::WeekJa(n) => out.push_str(ja_weekday(parts, n >= 4)),
             Tok::WeekEn(n) => out.push_str(en_weekday(parts, n >= 4)),
             Tok::Era(n) => out.push_str(&era_name(parts, n)),
-            Tok::EraYear(n) => out.push_str(&fmt_era_year(parts, n)),
+            Tok::EraYear(n) => out.push_str(&fmt_era_year(parts, n, gannen)),
             Tok::Hour(n) => out.push_str(&fmt_hour(parts.h, n, am)),
             Tok::Sec(n) => out.push_str(&pad_num(parts.s, n)),
             Tok::AmPm => out.push_str(if parts.h < 12 { "AM" } else { "PM" }),
@@ -1188,10 +1194,13 @@ fn fmt_hour(h: u32, width: u8, ampm: bool) -> String {
     pad_num(h, width)
 }
 
-fn fmt_era_year(parts: YmdHms, width: u8) -> String {
+fn fmt_era_year(parts: YmdHms, width: u8, gannen: bool) -> String {
     let year = era_of(parts)
         .map(|era| era.year(parts.y))
         .unwrap_or(parts.y);
+    if gannen && year == 1 {
+        return "元".into();
+    }
     if width >= 2 {
         format!("{year:02}")
     } else {
@@ -1918,6 +1927,14 @@ mod tests {
         assert_eq!(text_of("ggge", 9855.0), "大正15");
         assert_eq!(text_of("ggge", 4595.0), "大正1");
         assert_eq!(text_of("ggge", 4594.0), "明治45");
+        assert_eq!(
+            text_of("[$-ja-JP-x-gannen]ggge\"年\"m\"月\"d\"日\"", 43586.0),
+            "令和元年5月1日"
+        );
+        assert_eq!(
+            text_of("[$-ja-JP-x-gannen]ggge\"年\"m\"月\"d\"日\"", 46113.0),
+            "令和8年4月1日"
+        );
         assert_eq!(text_of("g", 4594.0), "M");
         assert_eq!(text_of("gg", 4594.0), "明");
     }

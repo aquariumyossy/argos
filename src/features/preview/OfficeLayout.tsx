@@ -318,6 +318,12 @@ function sheetCellStyle(
   if (look?.fontSizePt && look.fontSizePt > 0) {
     style.fontSize = `${look.fontSizePt}pt`;
   }
+  if (look?.fontFamily) {
+    style.fontFamily = fontStack(look.fontFamily);
+  }
+  if (cell.valign === "top") style.verticalAlign = "top";
+  if (cell.valign === "center") style.verticalAlign = "middle";
+  if (cell.valign === "bottom") style.verticalAlign = "bottom";
   const border = look?.border;
   if (border) {
     const top = borderLine(border.top);

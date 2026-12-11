@@ -180,6 +180,12 @@ fn edit_office_authored(args: &Value) -> Vec<String> {
         push_field(&mut out, &item, "text");
         push_runs(&mut out, item.get("runs"));
     }
+    if let Some(xlsx) = args.get("xlsx") {
+        push_field(&mut out, xlsx, "font");
+        for sheet in objects_of(xlsx.get("sheets")) {
+            push_field(&mut out, &sheet, "name");
+        }
+    }
     out
 }
 
@@ -221,8 +227,32 @@ fn xlsx_authored(args: &Value) -> Vec<String> {
     for sheet in objects_of(args.get("sheets")) {
         push_field(&mut out, &sheet, "name");
         push_rows(&mut out, sheet.get("rows"));
+        push_cell_values(&mut out, sheet.get("rows"));
+    }
+    if let Some(xlsx) = args.get("xlsx") {
+        for sheet in objects_of(xlsx.get("sheets")) {
+            push_field(&mut out, &sheet, "name");
+        }
     }
     out
+}
+
+fn push_cell_values(out: &mut Vec<String>, rows: Option<&Value>) {
+    let Some(rows) = rows.and_then(|value| value.as_array()) else {
+        return;
+    };
+    for row in rows {
+        let Some(cells) = row.as_array() else {
+            continue;
+        };
+        for cell in cells {
+            let Some(obj) = cell.as_object() else {
+                continue;
+            };
+            push_field(out, &Value::Object(obj.clone()), "v");
+            push_field(out, &Value::Object(obj.clone()), "value");
+        }
+    }
 }
 
 fn push_rows(out: &mut Vec<String>, rows: Option<&Value>) {

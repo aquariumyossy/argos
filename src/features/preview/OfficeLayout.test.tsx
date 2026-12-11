@@ -176,6 +176,62 @@ describe("office layout preview", () => {
     expect(document.querySelector(".office-page")?.getAttribute("style")).toContain("794px");
   });
 
+  it("paints Excel column width, bold, fill, border, alignment, wrap and a merge", () => {
+    const formatted: OfficePreview = {
+      kind: "xlsx",
+      partial: false,
+      notice: null,
+      blocks: [],
+      sheets: [
+        {
+          name: "売上",
+          colWidthsPx: [180, 90],
+          rowHeightsPx: [40, 20],
+          styles: [
+            {
+              bold: true,
+              fill: "#FFF2CC",
+              fontFamily: "游明朝",
+              border: {
+                left: { style: "thin", weight: 1, color: "#000000" },
+                right: { style: "thin", weight: 1, color: "#000000" },
+                top: { style: "thin", weight: 1, color: "#000000" },
+                bottom: { style: "thin", weight: 1, color: "#000000" },
+              },
+            },
+          ],
+          rows: [
+            [
+              {
+                text: "見出し",
+                colspan: 2,
+                rowspan: 1,
+                covered: false,
+                wrap: true,
+                align: "center",
+                valign: "top",
+                style: 0,
+              },
+              { text: "", colspan: 1, rowspan: 1, covered: true },
+            ],
+          ],
+        },
+      ],
+    };
+    render(<OfficeLayout doc={formatted} query="" />);
+    const cell = screen.getByText("見出し").closest("td");
+    expect(cell?.getAttribute("colspan")).toBe("2");
+    expect(cell?.className).toContain("office-bold");
+    expect(cell?.className).toContain("office-cell-wrap");
+    expect(cell?.className).toContain("office-align-center");
+    expect(cell?.getAttribute("style")).toContain("background-color");
+    expect(cell?.getAttribute("style")).toContain("border-top");
+    expect(cell?.getAttribute("style")).toContain("vertical-align: top");
+    expect(cell?.getAttribute("style")).toContain("游明朝");
+    const col = document.querySelector("col");
+    expect(col?.getAttribute("style")).toContain("180px");
+  });
+
   it("switches Excel sheets and keeps a merged cell", () => {
     render(<OfficeLayout doc={book} query="" />);
     expect(screen.getByRole("tab", { name: "一覧" }).getAttribute("aria-selected")).toBe(
