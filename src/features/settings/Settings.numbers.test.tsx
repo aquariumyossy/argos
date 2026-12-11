@@ -145,6 +145,41 @@ describe("settings numeric fields", () => {
     expect(context.value).toBe("16384");
   });
 
+  it("uses the same on/off selector as thinking for the office self-check", async () => {
+    install();
+    render(<Settings />);
+    await openTab("ローカルLLM");
+
+    const selfCheck = screen.getByRole("combobox", {
+      name: "仕上がりの画像セルフチェック（Word/Excel）",
+    }) as HTMLSelectElement;
+    expect(selfCheck.value).toBe("on");
+    expect(
+      Array.from(selfCheck.options).map((option) => option.textContent),
+    ).toEqual(["オン", "オフ"]);
+    expect(
+      screen.queryByRole("checkbox", {
+        name: "仕上がりの画像セルフチェック（Word/Excel）",
+      }),
+    ).toBeNull();
+    expect(
+      screen.queryByText("Word・Excelの仕上がりを画像で確かめる（画像を読めるモデルのみ）"),
+    ).toBeNull();
+    expect(
+      screen.getByText(
+        "オンのとき、作成または編集のあとページ画像を見て書式を確かめます。オフでは Office も画像も使いません。",
+      ),
+    ).toBeTruthy();
+
+    fireEvent.change(selfCheck, { target: { value: "off" } });
+    expect(selfCheck.value).toBe("off");
+    fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
+    const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
+    expect(saves[saves.length - 1]?.[1]).toMatchObject({
+      settings: { officeSelfCheck: false },
+    });
+  });
+
   it("clamps font size and popup width on blur, and a cleared sync interval becomes 0", async () => {
     install();
     render(<Settings />);

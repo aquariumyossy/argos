@@ -3133,15 +3133,21 @@ export default function Settings() {
               <p className="field-hint">
                 Word を変更履歴として直すときと、そのコメントに付く名前です。空なら Argos。
               </p>
-              <label className="row-check">
-                <input
-                  type="checkbox"
-                  checked={settings.officeSelfCheck}
+              <label>
+                <span className="field-label">仕上がりの画像セルフチェック（Word/Excel）</span>
+                <span className="field-leader" aria-hidden="true" />
+                <select
+                  value={settings.officeSelfCheck ? "on" : "off"}
                   onChange={(e) =>
-                    setSettings({ ...settings, officeSelfCheck: e.target.checked })
+                    setSettings({
+                      ...settings,
+                      officeSelfCheck: e.target.value === "off" ? false : true,
+                    })
                   }
-                />
-                Word・Excelの仕上がりを画像で確かめる（画像を読めるモデルのみ）
+                >
+                  <option value="on">オン</option>
+                  <option value="off">オフ</option>
+                </select>
               </label>
               <p className="field-hint">
                 オンのとき、作成または編集のあとページ画像を見て書式を確かめます。オフでは Office も画像も使いません。
