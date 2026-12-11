@@ -344,14 +344,14 @@ fn docx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_DOCX,
-            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。見出し1〜3、本文、箇条書き、番号、表、改ページが使える。訴訟文書の第1・1・(1)・ア・(ア) は heading の legal_level（1〜5。飛ばさない）。本文の paragraph には番号を付けない。例: {\"type\":\"heading\",\"level\":1,\"legal_level\":1,\"text\":\"趣旨\"}。書体・サイズ・用紙・37字×26行・ページ番号は各項目。省略は従来どおり。既存は edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。見出し1〜3、本文、箇条書き、番号、表、改ページが使える。訴訟文書の第1・1・(1)・ア・(ア) は heading の legal_level（1〜5。飛ばさない）。level 省略時の見出しは 1→1、2→2、3〜5→3。本文の paragraph には番号を付けない。例: {\"type\":\"heading\",\"legal_level\":1,\"text\":\"趣旨\"}。書体・サイズ・用紙・37字×26行・ページ番号は各項目。省略は従来どおり。既存は edit_office。保存したファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 打ち合わせメモ" },
                     "font": { "type": "string", "description": "文書と見出しスタイルの書体。日本語は東アジアのフォントになる。例: 游明朝" },
                     "east_asia_font": { "type": "string", "description": "日本語用の書体。省略時は font と同じ。font と違うときだけ指定する。" },
-                    "size": { "type": "number", "description": "本文の文字サイズ（ポイント）。例: 12。見出しのサイズは変えない。" },
+                    "size": { "type": "number", "description": "本文の文字サイズ（ポイント）。例: 12。legal_level の見出しもこのサイズ。番号なし見出しは変えない。" },
                     "page": {
                         "type": "object",
                         "description": "用紙・余白・字数×行数。行数を指定すると本文は1行送り、段落後は0。字数と行数は、この用紙のセクションに、その幅で入ります。",
@@ -372,15 +372,15 @@ fn docx_schema() -> Value {
                     },
                     "blocks": {
                         "type": "array",
-                        "description": "上から順。訴訟文書は番号付き heading と番号なし paragraph。type は heading, paragraph, bullets, numbered, legal, table, page_break。",
+                        "description": "上から順。訴訟文書は番号付き heading と番号なし paragraph。type は heading, paragraph, bullets, numbered, table, page_break。",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "type": { "type": "string", "description": "heading, paragraph, bullets, numbered, legal, table, page_break" },
-                                "level": { "type": "integer", "description": "見出しの見た目 1〜3。訴訟番号は legal_level。" },
-                                "legal_level": { "type": "integer", "description": "同じ heading の番号。1=第1, 2=1, 3=(1), 4=ア, 5=(ア)。本文には付けない。1→2→3→4→5 の順。飛ばさない。" },
-                                "text": { "type": "string", "description": "heading、paragraph、legal の本文。" },
-                                "restart": { "type": "boolean", "description": "legal だけ。true ならこの段落から番号を 1 に戻す。" },
+                                "type": { "type": "string", "description": "heading, paragraph, bullets, numbered, table, page_break" },
+                                "level": { "type": "integer", "description": "見出しの見た目 1〜3。省略時は legal_level（最大3）。" },
+                                "legal_level": { "type": "integer", "description": "見出しの番号。1=第1, 2=1, 3=(1), 4=ア, 5=(ア)。本文には付けない。飛ばさない。level 省略時は 1→見出し1、2→2、3〜5→3。" },
+                                "text": { "type": "string", "description": "heading と paragraph の本文。" },
+                                "restart": { "type": "boolean", "description": "true なら番号を 1 に戻す。" },
                                 "items": {
                                     "type": "array",
                                     "description": "bullets または numbered の項目。文字列、または text を持つオブジェクト。",
@@ -601,7 +601,7 @@ fn parse_block(item: &Value, used: &mut usize, fallback_hp: u32) -> Result<Block
                 return Err("heading の text が空です。".into());
             }
             charge_block(used, &text, &patch)?;
-            let level = heading_level(obj.get("level"), &key);
+            let level = heading_level(obj.get("level"), &key, patch.legal_level);
             Ok(Block::Heading { level, text, patch })
         }
         "paragraph" | "p" | "text" | "段落" | "本文" => {
@@ -634,7 +634,8 @@ fn parse_block(item: &Value, used: &mut usize, fallback_hp: u32) -> Result<Block
                 return Err("legal の text が空です。".into());
             }
             charge_block(used, &text, &patch)?;
-            let level = match obj.get("level").or_else(|| obj.get("legal_level")) {
+            // `legal_level` wins. `level` remains for calls that only set that field.
+            let level = match obj.get("legal_level").or_else(|| obj.get("level")) {
                 Some(value) => crate::docx_fmt::parse_legal_level(value)?,
                 None => 1,
             };
@@ -652,7 +653,7 @@ fn parse_block(item: &Value, used: &mut usize, fallback_hp: u32) -> Result<Block
             Ok(Block::Table { rows, opts })
         }
         other => Err(format!(
-            "未知のブロックです: {other}。heading, paragraph, bullets, numbered, legal, table, page_break のいずれかを指定してください。"
+            "未知のブロックです: {other}。heading, paragraph, bullets, numbered, table, page_break のいずれかを指定してください。"
         )),
     }
 }
@@ -684,9 +685,25 @@ fn charge_block(
     }
 }
 
-fn heading_level(level: Option<&Value>, key: &str) -> u8 {
+/// Numbered headings use the body size. An explicit `size` on the heading stays.
+fn legal_heading_at_body_size(
+    patch: &crate::docx_fmt::ParagraphPatch,
+    doc_size_hp: Option<u32>,
+) -> Option<crate::docx_fmt::ParagraphPatch> {
+    if patch.legal_level.is_none() || patch.style.run.size_hp.is_some() {
+        return None;
+    }
+    let mut sized = patch.clone();
+    sized.style.run.size_hp = Some(doc_size_hp.unwrap_or(21));
+    Some(sized)
+}
+
+fn heading_level(level: Option<&Value>, key: &str, legal_level: Option<u8>) -> u8 {
     if let Some(n) = json_u8(level) {
         return n.clamp(1, 3);
+    }
+    if let Some(legal) = legal_level {
+        return legal.clamp(1, 3);
     }
     match key {
         "h2" | "heading2" => 2,
@@ -1012,7 +1029,14 @@ fn build_docx_rich(
                 let style = format!("Heading{level}");
                 let outline = level.saturating_sub(1);
                 let num = legal_num(patch, &mut current_legal, &mut next_legal, &mut legal_nums);
-                body.push_str(&emit_styled(Some(&style), Some(outline), num, text, patch));
+                let sized = legal_heading_at_body_size(patch, doc.size_hp);
+                body.push_str(&emit_styled(
+                    Some(&style),
+                    Some(outline),
+                    num,
+                    text,
+                    sized.as_ref().unwrap_or(patch),
+                ));
             }
             Block::Paragraph { text, patch } => {
                 let num = legal_num(patch, &mut current_legal, &mut next_legal, &mut legal_nums);
@@ -3786,6 +3810,103 @@ mod tests {
         let at = paragraph.find(key).expect(paragraph);
         let tail = &paragraph[at + key.len()..];
         tail[..tail.find('"').unwrap()].to_string()
+    }
+
+    #[test]
+    fn omitted_heading_level_follows_legal_level() {
+        let tmp = Tmp::new();
+        let saved = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "階層",
+                "blocks": [
+                    {"type": "heading", "legal_level": 1, "text": "大"},
+                    {"type": "heading", "legal_level": 2, "text": "中"},
+                    {"type": "heading", "legal_level": 5, "text": "小"},
+                    {"type": "heading", "level": 1, "legal_level": 4, "text": "指定"}
+                ]
+            }),
+        )
+        .unwrap();
+        let document = zip_text(Path::new(&saved.path), "word/document.xml");
+        let large = paragraph_xml(&document, "大");
+        let mid = paragraph_xml(&document, "中");
+        let small = paragraph_xml(&document, "小");
+        let chosen = paragraph_xml(&document, "指定");
+        assert!(large.contains("w:val=\"Heading1\""), "{large}");
+        assert!(mid.contains("w:val=\"Heading2\""), "{mid}");
+        assert!(
+            small.contains("w:val=\"Heading3\"") && small.contains("w:ilvl w:val=\"4\""),
+            "{small}"
+        );
+        assert!(
+            chosen.contains("w:val=\"Heading1\"") && chosen.contains("w:ilvl w:val=\"3\""),
+            "{chosen}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp.0);
+    }
+
+    #[test]
+    fn schema_hides_the_legal_block_but_legal_level_still_wins() {
+        let schema = docx_schema().to_string();
+        assert!(!schema.contains("numbered, legal"));
+        assert!(!schema.contains("page_break, legal"));
+        assert!(schema.contains("legal_level"));
+        let tmp = Tmp::new();
+        let saved = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "旧",
+                "blocks": [
+                    {"type": "legal", "level": 1, "legal_level": 4, "text": "判例"}
+                ]
+            }),
+        )
+        .unwrap();
+        let document = zip_text(Path::new(&saved.path), "word/document.xml");
+        let para = paragraph_xml(&document, "判例");
+        assert!(para.contains("w:ilvl w:val=\"3\""), "{para}");
+        assert!(!para.contains("w:ilvl w:val=\"0\""), "{para}");
+        assert!(!para.contains("Heading"), "{para}");
+        let _ = std::fs::remove_dir_all(&tmp.0);
+    }
+
+    #[test]
+    fn numbered_headings_use_the_body_size() {
+        let tmp = Tmp::new();
+        let saved = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "サイズ",
+                "size": 12,
+                "blocks": [
+                    {"type": "heading", "legal_level": 1, "text": "趣旨"},
+                    {"type": "heading", "level": 1, "text": "番号なし"}
+                ]
+            }),
+        )
+        .unwrap();
+        let document = zip_text(Path::new(&saved.path), "word/document.xml");
+        let styles = zip_text(Path::new(&saved.path), "word/styles.xml");
+        let numbered = paragraph_xml(&document, "趣旨");
+        let plain = paragraph_xml(&document, "番号なし");
+        assert!(numbered.contains("w:sz w:val=\"24\""), "{numbered}");
+        assert!(numbered.contains("w:val=\"Heading1\""), "{numbered}");
+        assert!(!plain.contains("w:sz "), "{plain}");
+        assert!(styles.contains("w:styleId=\"Heading1\""));
+        assert!(styles.contains("w:sz w:val=\"32\""), "{styles}");
+        assert!(styles.contains("<w:b/>"), "{styles}");
+        let bare = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "既定",
+                "blocks": [{"type": "heading", "legal_level": 1, "text": "既定"}]
+            }),
+        )
+        .unwrap();
+        let bare_doc = zip_text(Path::new(&bare.path), "word/document.xml");
+        assert!(paragraph_xml(&bare_doc, "既定").contains("w:sz w:val=\"21\""));
+        let _ = std::fs::remove_dir_all(&tmp.0);
     }
 
     #[test]
