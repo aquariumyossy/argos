@@ -144,8 +144,13 @@ pub fn exe_name_matches(path: &str, expected: &str) -> bool {
         .eq_ignore_ascii_case(expected)
 }
 
+/// How long the next render waits for a timed-out export thread. A thread
+/// still inside hung COM after this is left in place, and the render is skipped.
+pub const LEFTOVER_JOIN_LIMIT: Duration = Duration::from_secs(3);
+
 /// One Office export at a time. A render that timed out leaves its thread
-/// here so the next render waits until that thread has left.
+/// here so the next render waits until that thread has left, but only up to
+/// [`LEFTOVER_JOIN_LIMIT`].
 pub struct RenderQueue {
     leftover: Option<std::thread::JoinHandle<()>>,
 }
@@ -155,10 +160,31 @@ impl RenderQueue {
         Self { leftover: None }
     }
 
-    pub fn prepare(&mut self) {
-        if let Some(handle) = self.leftover.take() {
-            let _ = handle.join();
+    /// `true` when no previous export is still running. `false` when that
+    /// thread is still alive after the limit; the handle stays queued.
+    pub fn prepare(&mut self) -> bool {
+        self.prepare_for(LEFTOVER_JOIN_LIMIT)
+    }
+
+    pub fn prepare_for(&mut self, limit: Duration) -> bool {
+        let Some(handle) = self.leftover.take() else {
+            return true;
+        };
+        let started = std::time::Instant::now();
+        while !handle.is_finished() {
+            if started.elapsed() >= limit {
+                self.leftover = Some(handle);
+                return false;
+            }
+            let slice = Duration::from_millis(50).min(limit.saturating_sub(started.elapsed()));
+            if slice.is_zero() {
+                self.leftover = Some(handle);
+                return false;
+            }
+            std::thread::sleep(slice);
         }
+        let _ = handle.join();
+        true
     }
 
     pub fn complete(&mut self, handle: std::thread::JoinHandle<()>, abandon: bool) {
@@ -202,7 +228,9 @@ fn render_on_windows(path: &Path, caps: RasterCaps) -> Result<RenderedPages, Ren
 #[cfg(windows)]
 fn render_inner(path: &Path, caps: RasterCaps) -> Result<RenderedPages, RenderFail> {
     let mut queue = render_queue().lock().unwrap_or_else(|err| err.into_inner());
-    queue.prepare();
+    if !queue.prepare() {
+        return Err(RenderFail::TimedOut);
+    }
     clean_old_check_dirs();
     let ext = path
         .extension()
@@ -1139,7 +1167,40 @@ mod tests {
         assert!(!joiner.is_finished());
         *release.lock().unwrap() = true;
         joiner.join().unwrap();
-        queue.lock().unwrap().prepare();
+        assert!(queue.lock().unwrap().prepare());
+    }
+
+    #[test]
+    fn render_queue_releases_the_mutex_when_a_leftover_stays_stuck() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::thread;
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let mut queue = RenderQueue::new();
+        queue.complete(handle, true);
+        let queue = Arc::new(Mutex::new(queue));
+        let waiting = queue.clone();
+        let limit = Duration::from_millis(200);
+        let joiner = thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut guard = waiting.lock().unwrap();
+            let ready = guard.prepare_for(limit);
+            let elapsed = started.elapsed();
+            drop(guard);
+            (ready, elapsed)
+        });
+        let (ready, elapsed) = joiner.join().unwrap();
+        assert!(!ready);
+        assert!(elapsed >= limit);
+        assert!(elapsed < Duration::from_secs(2));
+        let started = std::time::Instant::now();
+        assert!(!queue.lock().unwrap().prepare_for(Duration::ZERO));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        drop(tx);
+        assert!(queue.lock().unwrap().prepare_for(Duration::from_secs(2)));
     }
 
     #[test]
