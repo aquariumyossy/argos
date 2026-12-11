@@ -68,6 +68,7 @@ const baseSettings = {
   searxngTimeoutMs: 8000,
   llmWebSearchTopK: 5,
   officeRevisionAuthor: "",
+  officeSelfCheck: true,
 };
 
 function install(overrides: Partial<typeof baseSettings> = {}) {

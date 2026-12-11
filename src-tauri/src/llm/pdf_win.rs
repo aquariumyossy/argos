@@ -110,7 +110,8 @@ pub fn rasterize_pdf(_path: &Path) -> Result<RasterizePdf, String> {
 pub fn rasterize_pdf_limited(
     _path: &Path,
     _max_pages: u32,
-    _max_edge_px: f32,
+    _later_edge_px: f32,
+    _first_edge_px: f32,
     _max_jpeg_bytes: u64,
 ) -> Result<RasterizePdf, String> {
     Err("スキャンPDFの画像化は Windows のみです。".into())
@@ -140,10 +141,17 @@ pub fn rasterize_pdf(path: &Path) -> Result<RasterizePdf, String> {
 pub fn rasterize_pdf_limited(
     path: &Path,
     max_pages: u32,
-    max_edge_px: f32,
+    later_edge_px: f32,
+    first_edge_px: f32,
     max_jpeg_bytes: u64,
 ) -> Result<RasterizePdf, String> {
-    win::rasterize_pdf_limited(path, max_pages, max_edge_px, max_jpeg_bytes)
+    win::rasterize_pdf_limited(
+        path,
+        max_pages,
+        later_edge_px,
+        first_edge_px,
+        max_jpeg_bytes,
+    )
 }
 
 #[cfg(windows)]
@@ -273,6 +281,7 @@ mod win {
             path,
             MAX_PDF_OCR_PAGES,
             PDF_MAX_EDGE_PX,
+            PDF_MAX_EDGE_PX,
             IMAGE_MAX_BYTES,
             PDF_MIN_EDGE_PX,
             &too_big,
@@ -282,16 +291,16 @@ mod win {
     pub fn rasterize_pdf_limited(
         path: &Path,
         max_pages: u32,
-        max_edge_px: f32,
+        later_edge_px: f32,
+        first_edge_px: f32,
         max_jpeg_bytes: u64,
     ) -> Result<RasterizePdf, String> {
         let max_pages = max_pages.max(1);
-        let max_edge = if max_edge_px.is_finite() && max_edge_px >= 64.0 {
-            max_edge_px
-        } else {
-            PDF_MAX_EDGE_PX
-        };
-        let min_edge = (max_edge * 0.5).round().clamp(64.0, max_edge) as u32;
+        let later_edge = finite_edge(later_edge_px);
+        let first_edge = finite_edge(first_edge_px);
+        let min_edge = (later_edge.min(first_edge) * 0.5)
+            .round()
+            .clamp(64.0, later_edge.min(first_edge)) as u32;
         let too_big = format!(
             "ページ画像が大きすぎます（{} KBまで）。",
             max_jpeg_bytes.max(1) / 1024
@@ -299,17 +308,27 @@ mod win {
         rasterize_with(
             path,
             max_pages,
-            max_edge,
+            later_edge,
+            first_edge,
             max_jpeg_bytes.max(1),
             min_edge,
             &too_big,
         )
     }
 
+    fn finite_edge(edge: f32) -> f32 {
+        if edge.is_finite() && edge >= 64.0 {
+            edge
+        } else {
+            PDF_MAX_EDGE_PX
+        }
+    }
+
     fn rasterize_with(
         path: &Path,
         max_pages: u32,
-        max_edge: f32,
+        later_edge: f32,
+        first_edge: f32,
         max_bytes: u64,
         min_edge: u32,
         too_big: &str,
@@ -345,7 +364,8 @@ mod win {
         let mut pages = Vec::with_capacity(take as usize);
         for i in 0..take {
             let page = doc.GetPage(i).map_err(win_err)?;
-            let jpeg = match render_page_limited(&page, max_edge, max_bytes, min_edge, too_big) {
+            let edge = if i == 0 { first_edge } else { later_edge };
+            let jpeg = match render_page_limited(&page, edge, max_bytes, min_edge, too_big) {
                 Ok(j) => j,
                 Err(e) => {
                     close_page(&page);

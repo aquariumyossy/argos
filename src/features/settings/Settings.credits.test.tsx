@@ -68,6 +68,7 @@ const settings = {
   searxngTimeoutMs: 8000,
   llmWebSearchTopK: 5,
   officeRevisionAuthor: "",
+  officeSelfCheck: true,
 };
 
 function noticeText(name: string) {

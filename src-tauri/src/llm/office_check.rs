@@ -7,7 +7,7 @@
 //! image request returns that error. There is no separate model-name list.
 //!
 //! Caps, so a small local context still has a chance:
-//! - 2 pages, print order, longest edge 512 px
+//! - 2 pages, print order. Page 1 long edge 768 px, later pages 512 px
 //! - 96 KiB per JPEG, 160 KiB across the images that are sent
 //! - the user's request text is 2,000 characters
 //! - at most 2 fix rounds, 3 `edit_office` calls in a round, 8 model calls per file
@@ -16,7 +16,6 @@
 //! If the image set still does not fit, one retry sends the first page only.
 //! A further context error skips the check.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -30,7 +29,8 @@ use crate::state::AppState;
 
 pub const MAX_FIX_ROUNDS: u32 = 2;
 pub const MAX_CHECK_PAGES: usize = 2;
-pub const MAX_EDGE_PX: u32 = 512;
+pub const FIRST_EDGE_PX: u32 = 768;
+pub const LATER_EDGE_PX: u32 = 512;
 pub const MAX_JPEG_BYTES: u64 = 96 * 1024;
 pub const MAX_TOTAL_JPEG_BYTES: usize = 160 * 1024;
 pub const MAX_REQUEST_CHARS: usize = 2_000;
@@ -141,7 +141,8 @@ pub fn after_review(
     }
     match verdict {
         VerdictKind::Match => AfterReview::Matched,
-        VerdictKind::Differ | VerdictKind::Unclear => {
+        VerdictKind::Unclear => AfterReview::Report,
+        VerdictKind::Differ => {
             if fix_calls > 0 && fixes_done < MAX_FIX_ROUNDS {
                 AfterReview::Fix
             } else {
@@ -173,25 +174,205 @@ pub fn select_page_count(jpeg_lens: &[usize], max_pages: usize, max_total: usize
 }
 
 pub fn parse_verdict(text: &str) -> Verdict {
-    let line = text
+    let cleaned = strip_model_wrapping(text);
+    let line = cleaned
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
+        .map(strip_verdict_decor)
         .unwrap_or("");
-    if line.starts_with("不一致") {
+    if line.is_empty() {
+        return Verdict::Unclear;
+    }
+    if line.contains("不一致") {
         let summary = line
             .trim_start_matches("不一致")
             .trim_start_matches([':', '：', ' ', '　'])
             .trim();
         return Verdict::Differ(summary.to_string());
     }
-    if line.starts_with("一致") {
-        return Verdict::Match;
-    }
-    if line.is_empty() {
+    if line.contains("判定できない") || line.contains("分からない") {
         return Verdict::Unclear;
     }
-    Verdict::Differ(line.to_string())
+    if looks_like_match(line) {
+        return Verdict::Match;
+    }
+    Verdict::Unclear
+}
+
+fn looks_like_match(line: &str) -> bool {
+    if line.contains("不一致") {
+        return false;
+    }
+    line.starts_with("一致")
+        || line.contains("一致します")
+        || line.contains("一致している")
+        || line.contains("一致しました")
+        || (line.contains("はい") && line.contains("一致"))
+}
+
+/// A bare 一致 is kept only when the reply also states the page count we sent
+/// and, when the first page's shape is known, its orientation.
+pub fn confirm_observed(
+    verdict: Verdict,
+    text: &str,
+    shown_pages: u32,
+    landscape: Option<bool>,
+) -> Verdict {
+    if !matches!(verdict, Verdict::Match) {
+        return verdict;
+    }
+    let pages_ok = stated_page_count(text) == Some(shown_pages);
+    let orient_ok = match landscape {
+        Some(is_landscape) => stated_landscape(text) == Some(is_landscape),
+        None => true,
+    };
+    if pages_ok && orient_ok {
+        verdict
+    } else {
+        Verdict::Unclear
+    }
+}
+
+pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut index = 2usize;
+    while index + 8 < bytes.len() {
+        if bytes[index] != 0xFF {
+            return None;
+        }
+        let marker = bytes[index + 1];
+        if marker == 0xD8 || marker == 0xD9 {
+            index += 2;
+            continue;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            index += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]) as usize;
+        if len < 2 || index + 2 + len > bytes.len() {
+            return None;
+        }
+        if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+            let height = u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]) as u32;
+            let width = u16::from_be_bytes([bytes[index + 7], bytes[index + 8]]) as u32;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            return Some((width, height));
+        }
+        index += 2 + len;
+    }
+    None
+}
+
+pub fn page_is_landscape(width: u32, height: u32) -> Option<bool> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let width = width as f32;
+    let height = height as f32;
+    if width > height * 1.05 {
+        Some(true)
+    } else if height > width * 1.05 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn stated_page_count(text: &str) -> Option<u32> {
+    let flat = text.replace(['\n', '\r'], " ");
+    for label in ["ページ数", "見えているページ"] {
+        if let Some(rest) = flat.split(label).nth(1) {
+            let rest = rest.trim_start().trim_start_matches([':', '：', ' ']);
+            if let Some(n) = leading_u32(rest) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn stated_landscape(text: &str) -> Option<bool> {
+    let flat = text.replace(['\n', '\r'], " ");
+    if let Some(rest) = flat.split("向き").nth(1) {
+        let rest = rest.trim_start().trim_start_matches([':', '：', ' ']);
+        if rest.starts_with('横') {
+            return Some(true);
+        }
+        if rest.starts_with('縦') {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn leading_u32(text: &str) -> Option<u32> {
+    let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn strip_model_wrapping(text: &str) -> String {
+    let without_think = strip_tag_blocks(text, "<think>", "</think>");
+    let without_fence = strip_fenced(&without_think);
+    without_fence.replace('`', "")
+}
+
+fn strip_tag_blocks(text: &str, open: &str, close: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(open) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + open.len()..];
+        if let Some(end) = after.find(close) {
+            rest = &after[end + close.len()..];
+        } else {
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_fenced(text: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line.trim().starts_with("```") {
+            inside = !inside;
+            continue;
+        }
+        if !inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn strip_verdict_decor(line: &str) -> &str {
+    let line = line.trim().trim_matches('`').trim();
+    let line = line.trim_start_matches(['#', '*', '-', '>', '・', ' ']);
+    let line = line.trim();
+    let line = line.trim_matches(|ch| matches!(ch, '「' | '」' | '"' | '“' | '”'));
+    let line = line.trim();
+    for label in ["判定", "結果", "結論", "答え", "評価"] {
+        if let Some(rest) = line.strip_prefix(label) {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')) {
+                return rest.trim();
+            }
+        }
+    }
+    line
 }
 
 impl Verdict {
@@ -224,35 +405,261 @@ pub fn accepted_fix_calls(calls: &[ModelCall], allow_fix: bool) -> Vec<usize> {
         .collect()
 }
 
-/// Force the edit onto the file just rendered. Drop path, cite, author, and rename fields.
+/// Formatting only, on the file just rendered. Text replacement and paragraph
+/// or cell text are dropped so a check cannot rewrite the document.
 pub fn pin_edit_args(arguments: &str, filename: &str) -> String {
     if arguments.chars().count() > MAX_EDIT_ARG_CHARS {
         return json!({ "filename": filename }).to_string();
     }
-    let mut value: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
-    if !value.is_object() {
-        value = json!({});
-    }
-    let Some(obj) = value.as_object_mut() else {
+    let value: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+    let Some(obj) = value.as_object() else {
         return json!({ "filename": filename }).to_string();
     };
-    obj.insert("filename".into(), json!(filename));
+    let mut kept = serde_json::Map::new();
+    kept.insert("filename".into(), json!(filename));
     for key in [
-        "path",
-        "file",
-        "cite_no",
-        "fresh",
-        "tracked",
-        "new_filename",
-        "overwrite",
-        "creator",
-        "clear_creator",
-        "last_modified_by",
-        "clear_last_modified_by",
+        "font",
+        "east_asia_font",
+        "size",
+        "page",
+        "page_number",
+        "pageNumber",
     ] {
-        obj.remove(key);
+        if let Some(item) = obj.get(key) {
+            if key == "page" {
+                if let Some(page) = format_only_page(item) {
+                    kept.insert(key.into(), page);
+                }
+            } else if key == "page_number" || key == "pageNumber" {
+                if let Some(number) = format_only_page_number(item) {
+                    kept.insert("page_number".into(), number);
+                }
+            } else {
+                kept.insert(key.into(), item.clone());
+            }
+        }
     }
-    value.to_string()
+    if let Some(xlsx) = obj.get("xlsx").and_then(format_only_xlsx) {
+        kept.insert("xlsx".into(), xlsx);
+    }
+    Value::Object(kept).to_string()
+}
+
+fn format_only_page(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let mut kept = serde_json::Map::new();
+    for key in [
+        "paper",
+        "orientation",
+        "margin_mm",
+        "margin_top_mm",
+        "margin_bottom_mm",
+        "margin_left_mm",
+        "margin_right_mm",
+        "chars_per_line",
+        "lines_per_page",
+    ] {
+        if let Some(item) = obj.get(key) {
+            kept.insert(key.into(), item.clone());
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(Value::Object(kept))
+    }
+}
+
+fn format_only_page_number(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(_) => Some(value.clone()),
+        Value::Object(obj) => {
+            let mut kept = serde_json::Map::new();
+            for key in ["position", "format"] {
+                if let Some(item) = obj.get(key) {
+                    kept.insert(key.into(), item.clone());
+                }
+            }
+            if kept.is_empty() {
+                None
+            } else {
+                Some(Value::Object(kept))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn format_only_xlsx(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let mut kept = serde_json::Map::new();
+    for key in ["font", "size"] {
+        if let Some(item) = obj.get(key) {
+            kept.insert(key.into(), item.clone());
+        }
+    }
+    if let Some(sheets) = obj.get("sheets").and_then(|item| item.as_array()) {
+        let sheets: Vec<Value> = sheets.iter().filter_map(format_only_sheet).collect();
+        if !sheets.is_empty() {
+            kept.insert("sheets".into(), Value::Array(sheets));
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(Value::Object(kept))
+    }
+}
+
+fn format_only_sheet(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let mut kept = serde_json::Map::new();
+    for key in ["name", "columns", "heights", "freeze", "merges", "print"] {
+        if let Some(item) = obj.get(key) {
+            kept.insert(key.into(), item.clone());
+        }
+    }
+    if let Some(cells) = obj.get("cells").and_then(|item| item.as_array()) {
+        let cells: Vec<Value> = cells.iter().filter_map(format_only_cell).collect();
+        if !cells.is_empty() {
+            kept.insert("cells".into(), Value::Array(cells));
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(Value::Object(kept))
+    }
+}
+
+fn format_only_cell(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let mut kept = serde_json::Map::new();
+    for key in [
+        "range", "ref", "bold", "fill", "border", "align", "valign", "wrap", "format", "font",
+        "size",
+    ] {
+        if let Some(item) = obj.get(key) {
+            kept.insert(key.into(), item.clone());
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(Value::Object(kept))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckSession {
+    pub vision: std::collections::BTreeSet<String>,
+    pub word_down: bool,
+    pub excel_down: bool,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionBlock {
+    None,
+    Silent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionFault {
+    Vision,
+    Word,
+    Excel,
+    Timeout,
+}
+
+pub fn vision_session_key(base_url: &str, model: &str) -> String {
+    format!(
+        "{}|{}",
+        crate::llm::normalize_base_url(base_url),
+        model.trim()
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartPlan {
+    /// The setting is off. Do not launch Office, send images, or write a note.
+    Off,
+    /// This session already learned the check cannot run. Stay quiet.
+    Silent,
+    Run,
+}
+
+pub fn start_plan(enabled: bool, block: SessionBlock) -> StartPlan {
+    if !enabled {
+        return StartPlan::Off;
+    }
+    if block == SessionBlock::Silent {
+        return StartPlan::Silent;
+    }
+    StartPlan::Run
+}
+
+pub fn session_block(session: &CheckSession, kind: &str, vision_key: &str) -> SessionBlock {
+    if session.timed_out || session.vision.contains(vision_key) {
+        return SessionBlock::Silent;
+    }
+    if kind == "xlsx" && session.excel_down {
+        return SessionBlock::Silent;
+    }
+    if kind != "xlsx" && session.word_down {
+        return SessionBlock::Silent;
+    }
+    SessionBlock::None
+}
+
+/// `true` the first time this fault is recorded. Later calls stay quiet.
+pub fn remember_fault(session: &mut CheckSession, fault: SessionFault, vision_key: &str) -> bool {
+    match fault {
+        SessionFault::Vision => session.vision.insert(vision_key.to_string()),
+        SessionFault::Word => {
+            if session.word_down {
+                false
+            } else {
+                session.word_down = true;
+                true
+            }
+        }
+        SessionFault::Excel => {
+            if session.excel_down {
+                false
+            } else {
+                session.excel_down = true;
+                true
+            }
+        }
+        SessionFault::Timeout => {
+            if session.timed_out {
+                false
+            } else {
+                session.timed_out = true;
+                true
+            }
+        }
+    }
+}
+
+/// Neither Word nor Excel can render on this machine. The first call is noted.
+pub fn remember_platform_down(session: &mut CheckSession) -> bool {
+    let fresh = !session.word_down || !session.excel_down;
+    session.word_down = true;
+    session.excel_down = true;
+    fresh
+}
+
+fn app_session() -> &'static std::sync::Mutex<CheckSession> {
+    static SESSION: std::sync::OnceLock<std::sync::Mutex<CheckSession>> =
+        std::sync::OnceLock::new();
+    SESSION.get_or_init(|| std::sync::Mutex::new(CheckSession::default()))
+}
+
+fn with_session<T>(update: impl FnOnce(&mut CheckSession) -> T) -> T {
+    let mut guard = app_session().lock().unwrap_or_else(|err| err.into_inner());
+    update(&mut guard)
 }
 
 pub fn output_target(
@@ -347,12 +754,32 @@ pub fn review_prompt(
     format!(
         "利用者の書式の依頼:\n{request}\n\n\
 これは、いま出力した{kind_label}「{filename}」のページ画像です。{page_line}\n\
-画像に写っている範囲だけで、依頼と合っているか見てください。見る点は、用紙のサイズと向き、1ページに収める指定、フォントとサイズ、見出しと番号、表、罫線、塗り、数値や日付の表示形式、ページ番号です。\n\
-画像に写っていないページや、画像から読めない指定は、分からないと書いてください。推測で一致にしないでください。\n\n\
+画像に写っている範囲だけで見てください。見る点は、用紙の向き、1ページに収まっているか、見出しと本文の大きさの違い、表の罫線と塗り、はっきり読めるページ番号、数値や日付の表示の概要です。\n\
+書体の名前や正確なポイント数は、この画像からは断定できません。読めないことは推測せず、判定できないと書いてください。推測で一致にしないでください。\n\
+見えているページ数を「ページ数: N」、1ページ目の向きを「向き: 縦」または「向き: 横」と書いてください。この2つが画像と合わないときは一致と書かないでください。\n\n\
 返答の1行目は、次のどちらかにしてください。\n\
 一致\n\
 不一致: 違いを短く\n\n\
 {fix_line}"
+    )
+}
+
+pub fn user_note_timeout() -> &'static str {
+    "Office の起動が時間内に終わらなかったため、この起動中は書式確認を省きます。"
+}
+
+pub fn user_note_office_down(filename: &str, excel: bool) -> String {
+    let app = if excel { "Excel" } else { "Word" };
+    format!(
+        "「{}」は、{app} を起動できないため書式確認を省きました。",
+        display_name(filename)
+    )
+}
+
+pub fn user_note_shared(filename: &str) -> String {
+    format!(
+        "「{}」は、Office が別の書類を開いているため書式確認を省きました。",
+        display_name(filename)
     )
 }
 
@@ -443,7 +870,7 @@ pub fn user_note_fix_failed(filename: &str, error: &str) -> String {
 pub async fn review_saved_office<F>(
     state: &Arc<AppState>,
     thread_id: &str,
-    request_id: &str,
+    _request_id: &str,
     user_request: &str,
     target: &OfficeTarget,
     cancel: Arc<AtomicBool>,
@@ -458,20 +885,36 @@ where
         run.cancelled = true;
         return run.finish();
     }
-    match gate(vision, office_raster::platform_can_render(), false, 0) {
-        Gate::Cancelled => {
-            run.cancelled = true;
-            return run.finish();
-        }
-        Gate::SkipNoVision => {
-            run.user_notice = Some(user_note_no_vision(&run.name));
-            return run.finish();
-        }
-        Gate::SkipNoRender => {
+    let (enabled, vision_key) = {
+        let settings = state.settings.read();
+        (
+            settings.office_self_check,
+            vision_session_key(&settings.llm_base_url, &settings.llm_model),
+        )
+    };
+    let block = if enabled {
+        with_session(|session| session_block(session, &run.kind, &vision_key))
+    } else {
+        SessionBlock::None
+    };
+    if start_plan(enabled, block) != StartPlan::Run {
+        return run.finish();
+    }
+    if !office_raster::platform_can_render() {
+        let first = with_session(remember_platform_down);
+        if first {
             run.user_notice = Some(user_note_no_render(&run.name));
-            return run.finish();
         }
-        Gate::Review { .. } => {}
+        return run.finish();
+    }
+    if !vision {
+        let first =
+            with_session(|session| remember_fault(session, SessionFault::Vision, &vision_key));
+        if first {
+            run.user_notice = Some(user_note_no_vision(&run.name));
+            run.vision_unsupported = true;
+        }
+        return run.finish();
     }
 
     let schema = tools::edit_office_only_schema();
@@ -487,16 +930,18 @@ where
             return run.finish();
         };
         on_status(STATUS_REVIEW);
-        let rendered = match await_render(state, &run.name, &cancel).await {
+        let rendered = match await_render(state, &run.kind, &run.name, &cancel).await {
             Wait::Cancelled => {
                 run.cancelled = true;
                 return run.finish();
             }
-            Wait::Unavailable => {
-                run.user_notice = Some(user_note_no_render(&run.name));
+            Wait::Ready(pages) => pages,
+            Wait::Failed(fail) => {
+                if let Some(note) = note_for_render_fail(&run.name, &run.kind, fail) {
+                    run.user_notice = Some(note);
+                }
                 return run.finish();
             }
-            Wait::Ready(pages) => pages,
         };
         if cancel.load(Ordering::SeqCst) {
             run.cancelled = true;
@@ -601,7 +1046,17 @@ where
             run.cancelled = true;
             return run.finish();
         }
-        let verdict = parse_verdict(&reply.content);
+        let landscape = rendered
+            .jpegs
+            .first()
+            .and_then(|jpeg| jpeg_size(jpeg))
+            .and_then(|(width, height)| page_is_landscape(width, height));
+        let verdict = confirm_observed(
+            parse_verdict(&reply.content),
+            &reply.content,
+            send_count as u32,
+            landscape,
+        );
         let calls: Vec<ModelCall> = reply
             .tool_calls
             .iter()
@@ -644,33 +1099,24 @@ where
                     let arguments = pin_edit_args(&calls[index].arguments, &run.name);
                     let state_edit = Arc::clone(state);
                     let thread_edit = thread_id.to_string();
-                    let request_edit = request_id.to_string();
                     let edited = tokio::task::spawn_blocking(move || {
-                        tools::execute_tool(
-                            &state_edit,
-                            &thread_edit,
-                            tools::TOOL_EDIT_OFFICE,
-                            &arguments,
-                            None,
-                            false,
-                            &request_edit,
-                            &HashMap::new(),
-                        )
+                        let args = serde_json::from_str(&arguments).unwrap_or_else(|_| json!({}));
+                        crate::office_edit::edit_checked_output(&state_edit, &thread_edit, &args)
                     })
                     .await;
                     if cancel.load(Ordering::SeqCst) {
-                        if let Ok(exec) = &edited {
-                            run.note_saved_edit(&exec.content);
+                        if let Ok(report) = &edited {
+                            run.note_saved_edit(report);
                         }
                         run.cancelled = true;
                         return run.finish();
                     }
                     match edited {
-                        Ok(exec) => {
-                            if run.note_saved_edit(&exec.content) {
+                        Ok(report) => {
+                            if run.note_saved_edit(&report) {
                                 saved = true;
                             } else {
-                                error_line = exec.content;
+                                error_line = report;
                             }
                         }
                         Err(_) => {
@@ -689,18 +1135,54 @@ where
 
 enum Wait {
     Cancelled,
-    Unavailable,
+    Failed(office_raster::RenderFail),
     Ready(office_raster::RenderedPages),
 }
 
-async fn await_render(state: &AppState, filename: &str, cancel: &AtomicBool) -> Wait {
+fn note_for_render_fail(
+    filename: &str,
+    kind: &str,
+    fail: office_raster::RenderFail,
+) -> Option<String> {
+    let excel = kind == "xlsx";
+    let fault = match fail {
+        office_raster::RenderFail::TimedOut => Some(SessionFault::Timeout),
+        office_raster::RenderFail::WordDown => Some(SessionFault::Word),
+        office_raster::RenderFail::ExcelDown => Some(SessionFault::Excel),
+        office_raster::RenderFail::Shared => Some(if excel {
+            SessionFault::Excel
+        } else {
+            SessionFault::Word
+        }),
+        office_raster::RenderFail::Unavailable => None,
+    };
+    let first = if let Some(fault) = fault {
+        with_session(|session| remember_fault(session, fault, ""))
+    } else {
+        true
+    };
+    if !first {
+        return None;
+    }
+    Some(match fail {
+        office_raster::RenderFail::TimedOut => user_note_timeout().to_string(),
+        office_raster::RenderFail::WordDown => user_note_office_down(filename, false),
+        office_raster::RenderFail::ExcelDown => user_note_office_down(filename, true),
+        office_raster::RenderFail::Shared => user_note_shared(filename),
+        office_raster::RenderFail::Unavailable => user_note_no_render(filename),
+    })
+}
+
+async fn await_render(state: &AppState, kind: &str, filename: &str, cancel: &AtomicBool) -> Wait {
+    let _ = kind;
     let path = match create_office::output_file_path(&state.data_dir, filename) {
         Ok(path) => create_office::strip_verbatim_prefix(&path),
-        Err(_) => return Wait::Unavailable,
+        Err(_) => return Wait::Failed(office_raster::RenderFail::Unavailable),
     };
     let caps = RasterCaps {
         max_pages: MAX_CHECK_PAGES as u32,
-        max_edge_px: MAX_EDGE_PX as f32,
+        later_edge_px: LATER_EDGE_PX as f32,
+        first_edge_px: FIRST_EDGE_PX as f32,
         max_jpeg_bytes: MAX_JPEG_BYTES,
     };
     let task = tokio::task::spawn_blocking(move || office_raster::render_office_pages(&path, caps));
@@ -718,7 +1200,8 @@ async fn await_render(state: &AppState, filename: &str, cancel: &AtomicBool) -> 
     }
     match task.await {
         Ok(Ok(pages)) if !pages.jpegs.is_empty() => Wait::Ready(pages),
-        _ => Wait::Unavailable,
+        Ok(Err(fail)) => Wait::Failed(fail),
+        _ => Wait::Failed(office_raster::RenderFail::Unavailable),
     }
 }
 
@@ -752,18 +1235,34 @@ impl Run {
         true
     }
 
+    fn relate(&self, note: &str) -> String {
+        if self.name == self.original_name {
+            return note.to_string();
+        }
+        format!(
+            "{note}「{}」はそのままです。直したファイルは「{}」です。",
+            display_name(&self.original_name),
+            display_name(&self.name)
+        )
+    }
+
     fn finish(self) -> CheckResult {
         let file_notice = if self.name != self.original_name && is_bare_office_name(&self.name) {
             Some(create_office::notice_body(&SavedOfficeFile {
-                kind: self.kind,
-                name: self.name,
+                kind: self.kind.clone(),
+                name: self.name.clone(),
                 path: String::new(),
                 notes: String::new(),
             }))
         } else {
             None
         };
-        let user_notice = self.user_notice.filter(|note| !note.trim().is_empty());
+        let user_notice = self
+            .user_notice
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .map(|note| self.relate(note));
         let tool_note = if self.cancelled {
             None
         } else {
@@ -933,7 +1432,7 @@ mod tests {
         );
         assert_eq!(
             after_review(false, 0, VerdictKind::Unclear, 1),
-            AfterReview::Fix
+            AfterReview::Report
         );
         assert_eq!(
             after_review(false, 0, VerdictKind::Unclear, 0),
@@ -958,7 +1457,9 @@ mod tests {
         assert_eq!(select_page_count(&[200_000], 2, 160_000), 1);
         assert_eq!(select_page_count(&[], 2, 160_000), 0);
         assert_eq!(MAX_CHECK_PAGES, 2);
-        assert_eq!(MAX_EDGE_PX, 512);
+        assert_eq!(FIRST_EDGE_PX, 768);
+        assert_eq!(LATER_EDGE_PX, 512);
+        assert!(FIRST_EDGE_PX > LATER_EDGE_PX);
         assert_eq!(MAX_JPEG_BYTES, 96 * 1024);
         assert_eq!(MAX_TOTAL_JPEG_BYTES, 160 * 1024);
     }
@@ -975,14 +1476,42 @@ mod tests {
             "見出し番号が無い"
         );
         assert!(matches!(parse_verdict("   \n"), Verdict::Unclear));
-        assert_eq!(parse_verdict("余白が広いです").summary(), "余白が広いです");
+        assert_eq!(parse_verdict("余白が広いです").kind(), VerdictKind::Unclear);
         assert_eq!(parse_verdict("一致しています").kind(), VerdictKind::Match);
+        assert_eq!(
+            parse_verdict("<think>下書き</think>\n```\n無視\n```\n判定: 一致").kind(),
+            VerdictKind::Match
+        );
+        assert_eq!(
+            parse_verdict("「はい、一致します」").kind(),
+            VerdictKind::Match
+        );
+        assert_eq!(parse_verdict("判定できない").kind(), VerdictKind::Unclear);
+        let observed = "一致\nページ数: 2\n向き: 横";
+        assert_eq!(
+            confirm_observed(parse_verdict(observed), observed, 2, Some(true)).kind(),
+            VerdictKind::Match
+        );
+        assert_eq!(
+            confirm_observed(
+                parse_verdict("一致\nページ数: 9\n向き: 横"),
+                "一致\nページ数: 9\n向き: 横",
+                2,
+                Some(true)
+            )
+            .kind(),
+            VerdictKind::Unclear
+        );
+        assert_eq!(
+            confirm_observed(parse_verdict("一致"), "一致", 1, Some(false)).kind(),
+            VerdictKind::Unclear
+        );
     }
 
     #[test]
     fn pin_edit_args_stays_on_the_output_file() {
         let pinned = pin_edit_args(
-            r#"{"filename":"other.docx","path":"C:\\secret\\a.docx","cite_no":3,"fresh":true,"creator":"山田","new_filename":"x.docx","page":{"paper":"A4"}}"#,
+            r#"{"filename":"other.docx","path":"C:\\secret\\a.docx","cite_no":3,"fresh":true,"tracked":true,"creator":"山田","new_filename":"x.docx","replacements":[{"find":"甲","replace":"乙"}],"paragraphs":[{"match":"本文","text":"改ざん"}],"page":{"paper":"A4","note":"本文"},"xlsx":{"font":"游明朝","sheets":[{"name":"一覧","cells":[{"range":"A1","bold":true,"v":"金額","text":"金額"}]}]}}"#,
             "メモ.docx",
         );
         let value: Value = serde_json::from_str(&pinned).unwrap();
@@ -990,9 +1519,23 @@ mod tests {
         assert!(value.get("path").is_none(), "{pinned}");
         assert!(value.get("cite_no").is_none(), "{pinned}");
         assert!(value.get("fresh").is_none(), "{pinned}");
+        assert!(value.get("tracked").is_none(), "{pinned}");
         assert!(value.get("creator").is_none(), "{pinned}");
         assert!(value.get("new_filename").is_none(), "{pinned}");
+        assert!(value.get("replacements").is_none(), "{pinned}");
+        assert!(value.get("paragraphs").is_none(), "{pinned}");
         assert_eq!(value["page"]["paper"], "A4");
+        assert!(value["page"].get("note").is_none(), "{pinned}");
+        assert_eq!(value["xlsx"]["font"], "游明朝");
+        assert_eq!(value["xlsx"]["sheets"][0]["cells"][0]["bold"], true);
+        assert!(
+            value["xlsx"]["sheets"][0]["cells"][0].get("v").is_none(),
+            "{pinned}"
+        );
+        assert!(
+            value["xlsx"]["sheets"][0]["cells"][0].get("text").is_none(),
+            "{pinned}"
+        );
         let calls = vec![
             ModelCall {
                 name: "search_index".into(),
@@ -1078,6 +1621,8 @@ mod tests {
         assert!(prompt.contains("先頭1ページ"), "{prompt}");
         assert!(prompt.contains("全3ページ"), "{prompt}");
         assert!(prompt.contains("edit_office"), "{prompt}");
+        assert!(prompt.contains("ページ数"), "{prompt}");
+        assert!(prompt.contains("書体の名前"), "{prompt}");
         assert!(!prompt.contains("Yoshida"), "{prompt}");
         assert!(!prompt.contains("吉田"), "{prompt}");
         let report = review_prompt("A4", "メモ.docx", "Word", 1, 1, false);
@@ -1106,5 +1651,68 @@ mod tests {
             "{card}"
         );
         assert!(!card.contains(":\\"), "{card}");
+    }
+
+    #[test]
+    fn the_switch_off_does_no_work_and_every_save_still_triggers_when_on() {
+        assert_eq!(start_plan(false, SessionBlock::None), StartPlan::Off);
+        assert_eq!(start_plan(false, SessionBlock::Silent), StartPlan::Off);
+        assert_eq!(start_plan(true, SessionBlock::Silent), StartPlan::Silent);
+        assert_eq!(start_plan(true, SessionBlock::None), StartPlan::Run);
+        let plain = SavedOfficeFile {
+            kind: "docx".into(),
+            name: "文書.docx".into(),
+            path: String::new(),
+            notes: String::new(),
+        };
+        assert!(output_target("create_docx", Some(&plain), "保存しました").is_some());
+        let sheet = SavedOfficeFile {
+            kind: "xlsx".into(),
+            name: "表.xlsx".into(),
+            path: String::new(),
+            notes: String::new(),
+        };
+        assert!(output_target("create_xlsx", Some(&sheet), "").is_some());
+        assert!(output_target("edit_office", None, "[[argos-office]]\txlsx\t表.xlsx").is_some());
+    }
+
+    #[test]
+    fn negative_results_and_a_timeout_stay_quiet_for_the_session() {
+        let mut session = CheckSession::default();
+        let key = vision_session_key("http://127.0.0.1:11434", "vision");
+        assert_eq!(session_block(&session, "docx", &key), SessionBlock::None);
+        assert!(remember_fault(&mut session, SessionFault::Vision, &key));
+        assert!(!remember_fault(&mut session, SessionFault::Vision, &key));
+        assert_eq!(session_block(&session, "docx", &key), SessionBlock::Silent);
+        assert_eq!(session_block(&session, "xlsx", &key), SessionBlock::Silent);
+        let other = vision_session_key("http://127.0.0.1:11434", "text");
+        assert_eq!(session_block(&session, "docx", &other), SessionBlock::None);
+
+        let mut office = CheckSession::default();
+        assert!(remember_fault(&mut office, SessionFault::Word, ""));
+        assert_eq!(session_block(&office, "docx", &other), SessionBlock::Silent);
+        assert_eq!(session_block(&office, "xlsx", &other), SessionBlock::None);
+        assert!(remember_fault(&mut office, SessionFault::Excel, ""));
+        assert!(!remember_fault(&mut office, SessionFault::Excel, ""));
+        assert_eq!(session_block(&office, "xlsx", &other), SessionBlock::Silent);
+
+        let mut timed = CheckSession::default();
+        assert!(remember_fault(&mut timed, SessionFault::Timeout, ""));
+        assert!(!remember_fault(&mut timed, SessionFault::Timeout, ""));
+        assert_eq!(session_block(&timed, "docx", &other), SessionBlock::Silent);
+        assert_eq!(session_block(&timed, "xlsx", &other), SessionBlock::Silent);
+        assert_eq!(
+            user_note_timeout(),
+            "Office の起動が時間内に終わらなかったため、この起動中は書式確認を省きます。"
+        );
+        assert!(!user_note_timeout().contains('\n'));
+
+        let mut platform = CheckSession::default();
+        assert!(remember_platform_down(&mut platform));
+        assert!(!remember_platform_down(&mut platform));
+        assert_eq!(
+            session_block(&platform, "docx", &other),
+            SessionBlock::Silent
+        );
     }
 }
