@@ -445,6 +445,17 @@ pub fn pin_edit_args(arguments: &str, filename: &str) -> String {
     Value::Object(kept).to_string()
 }
 
+/// True when the pinned edit still changes formatting. Number formats and
+/// merged cells are not formatting this check is allowed to apply.
+pub fn pinned_has_change(arguments: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(arguments) else {
+        return false;
+    };
+    value
+        .as_object()
+        .is_some_and(|obj| obj.keys().any(|key| key != "filename"))
+}
+
 fn format_only_page(value: &Value) -> Option<Value> {
     let obj = value.as_object()?;
     let mut kept = serde_json::Map::new();
@@ -514,7 +525,7 @@ fn format_only_xlsx(value: &Value) -> Option<Value> {
 fn format_only_sheet(value: &Value) -> Option<Value> {
     let obj = value.as_object()?;
     let mut kept = serde_json::Map::new();
-    for key in ["name", "columns", "heights", "freeze", "merges", "print"] {
+    for key in ["name", "columns", "heights", "freeze", "print"] {
         if let Some(item) = obj.get(key) {
             kept.insert(key.into(), item.clone());
         }
@@ -536,14 +547,18 @@ fn format_only_cell(value: &Value) -> Option<Value> {
     let obj = value.as_object()?;
     let mut kept = serde_json::Map::new();
     for key in [
-        "range", "ref", "bold", "fill", "border", "align", "valign", "wrap", "format", "font",
-        "size",
+        "range", "ref", "bold", "fill", "border", "align", "valign", "wrap", "font", "size",
     ] {
         if let Some(item) = obj.get(key) {
             kept.insert(key.into(), item.clone());
         }
     }
-    if kept.is_empty() {
+    let has_style = [
+        "bold", "fill", "border", "align", "valign", "wrap", "font", "size",
+    ]
+    .iter()
+    .any(|key| kept.contains_key(*key));
+    if !has_style {
         None
     } else {
         Some(Value::Object(kept))
@@ -779,6 +794,13 @@ pub fn user_note_office_down(filename: &str, excel: bool) -> String {
 pub fn user_note_shared(filename: &str) -> String {
     format!(
         "「{}」は、Office が別の書類を開いているため書式確認を省きました。",
+        display_name(filename)
+    )
+}
+
+pub fn user_note_left_open(filename: &str) -> String {
+    format!(
+        "「{}」の確認中に Office へ別の書類が開かれたため、画面に残して終了しませんでした。",
         display_name(filename)
     )
 }
@@ -1083,6 +1105,15 @@ where
                 return run.finish();
             }
             AfterReview::Fix => {
+                let pinned: Vec<String> = fix_indexes
+                    .iter()
+                    .map(|index| pin_edit_args(&calls[*index].arguments, &run.name))
+                    .collect();
+                if !pinned.iter().any(|args| pinned_has_change(args)) {
+                    run.user_notice =
+                        Some(user_note_differs(&run.name, verdict.summary(), fixes_done));
+                    return run.finish();
+                }
                 if !try_consume_fix_round(&mut fixes_done) {
                     run.user_notice =
                         Some(user_note_differs(&run.name, verdict.summary(), fixes_done));
@@ -1091,12 +1122,14 @@ where
                 on_status(STATUS_FIX);
                 let mut saved = false;
                 let mut error_line = String::new();
-                for index in fix_indexes {
+                for arguments in pinned {
+                    if !pinned_has_change(&arguments) {
+                        continue;
+                    }
                     if cancel.load(Ordering::SeqCst) {
                         run.cancelled = true;
                         return run.finish();
                     }
-                    let arguments = pin_edit_args(&calls[index].arguments, &run.name);
                     let state_edit = Arc::clone(state);
                     let thread_edit = thread_id.to_string();
                     let edited = tokio::task::spawn_blocking(move || {
@@ -1154,7 +1187,7 @@ fn note_for_render_fail(
         } else {
             SessionFault::Word
         }),
-        office_raster::RenderFail::Unavailable => None,
+        office_raster::RenderFail::LeftOpen | office_raster::RenderFail::Unavailable => None,
     };
     let first = if let Some(fault) = fault {
         with_session(|session| remember_fault(session, fault, ""))
@@ -1169,6 +1202,7 @@ fn note_for_render_fail(
         office_raster::RenderFail::WordDown => user_note_office_down(filename, false),
         office_raster::RenderFail::ExcelDown => user_note_office_down(filename, true),
         office_raster::RenderFail::Shared => user_note_shared(filename),
+        office_raster::RenderFail::LeftOpen => user_note_left_open(filename),
         office_raster::RenderFail::Unavailable => user_note_no_render(filename),
     })
 }
@@ -1536,6 +1570,30 @@ mod tests {
             value["xlsx"]["sheets"][0]["cells"][0].get("text").is_none(),
             "{pinned}"
         );
+        let display = pin_edit_args(
+            r#"{"page_number":{"position":"center","format":"dash"},"xlsx":{"sheets":[{"name":"一覧","merges":["A1:B1"],"cells":[{"range":"A1","format":"yen"},{"range":"C1","format":"date","bold":true}]}]}}"#,
+            "表.xlsx",
+        );
+        let display: Value = serde_json::from_str(&display).unwrap();
+        assert_eq!(display["page_number"]["format"], "dash");
+        assert!(display["xlsx"]["sheets"][0].get("merges").is_none());
+        assert_eq!(
+            display["xlsx"]["sheets"][0]["cells"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(display["xlsx"]["sheets"][0]["cells"][0]
+            .get("format")
+            .is_none());
+        assert_eq!(display["xlsx"]["sheets"][0]["cells"][0]["bold"], true);
+        let numbers_only = pin_edit_args(
+            r#"{"xlsx":{"sheets":[{"merges":["A1:B1"],"cells":[{"range":"A1","format":"yen"}]}]}}"#,
+            "表.xlsx",
+        );
+        assert!(!pinned_has_change(&numbers_only), "{numbers_only}");
+        assert!(pinned_has_change(&pinned));
         let calls = vec![
             ModelCall {
                 name: "search_index".into(),
@@ -1634,6 +1692,7 @@ mod tests {
             user_note_unclear("メモ.docx"),
             user_note_fix_failed("メモ.docx", r"C:\secret\a.docx を開けません"),
             user_note_failed("メモ.docx"),
+            user_note_left_open("メモ.docx"),
         ] {
             assert_one_line(&note);
         }
