@@ -767,8 +767,8 @@ pub fn legal_abstract_xml(id: u32, em: i32, font: Option<&FontChoice>) -> String
         (0, "decimal", "第%1\u{3000}", 3, 3),
         (1, "decimal", "%2\u{3000}", 5, 2),
         (2, "decimal", "(%3)\u{3000}", 8, 3),
-        (3, "aiueo", "%4\u{3000}", 10, 2),
-        (4, "aiueo", "(%5)\u{3000}", 13, 3),
+        (3, "aiueoFullWidth", "%4\u{3000}", 10, 2),
+        (4, "aiueoFullWidth", "(%5)\u{3000}", 13, 3),
     ];
     let rpr = match font {
         Some(font) => format!("<w:rPr>{}</w:rPr>", rfonts_xml(font)),
@@ -789,7 +789,169 @@ pub fn legal_abstract_xml(id: u32, em: i32, font: Option<&FontChoice>) -> String
 }
 
 pub fn legal_num_xml(num_id: u32, abstract_id: u32) -> String {
-    format!("<w:num w:numId=\"{num_id}\"><w:abstractNumId w:val=\"{abstract_id}\"/></w:num>")
+    // A new `w:num` without startOverride keeps counting from the previous instance.
+    let mut body =
+        format!("<w:num w:numId=\"{num_id}\"><w:abstractNumId w:val=\"{abstract_id}\"/>");
+    for ilvl in 0..5 {
+        body.push_str(&format!(
+            "<w:lvlOverride w:ilvl=\"{ilvl}\"><w:startOverride w:val=\"1\"/></w:lvlOverride>"
+        ));
+    }
+    body.push_str("</w:num>");
+    body
+}
+
+/// Single spacing and no space after a paragraph, so a document grid's line
+/// count is the number of lines Word actually lays out.
+pub const BODY_GRID_SPACING: &str =
+    "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>";
+
+/// `Normal` and `docDefaults` use one line and no space after the paragraph.
+pub fn apply_grid_paragraph_spacing(xml: &str) -> String {
+    let xml = if xml.contains("pPrDefault") {
+        transform_elements(xml, "pPrDefault", &mut |full| {
+            Some(fill_spacing_holder(full))
+        })
+    } else if xml.contains("docDefaults") {
+        transform_elements(xml, "docDefaults", &mut |full| {
+            Some(set_element_children(
+                full,
+                vec![Piece {
+                    local: "pPrDefault".into(),
+                    raw: format!("<w:pPrDefault><w:pPr>{BODY_GRID_SPACING}</w:pPr></w:pPrDefault>"),
+                }],
+                defaults_rank,
+            ))
+        })
+    } else {
+        xml.to_string()
+    };
+    transform_elements(&xml, "style", &mut |full| {
+        if !style_element_is_normal(full) {
+            return None;
+        }
+        Some(fill_style_spacing(full))
+    })
+}
+
+fn defaults_rank(local: &str) -> i32 {
+    match local {
+        "rPrDefault" => 10,
+        "pPrDefault" => 20,
+        _ => 10_000,
+    }
+}
+
+fn fill_spacing_holder(holder: &str) -> String {
+    if holder.contains("<w:pPr") || holder.contains(":pPr") {
+        return transform_elements(holder, "pPr", &mut |ppr| Some(set_single_spacing(ppr)));
+    }
+    let insert = format!("<w:pPr>{BODY_GRID_SPACING}</w:pPr>");
+    insert_before_last_close_tag(holder, &insert)
+}
+
+fn fill_style_spacing(style: &str) -> String {
+    if style.contains("<w:pPr") || style.contains(":pPr") {
+        return transform_elements(style, "pPr", &mut |ppr| Some(set_single_spacing(ppr)));
+    }
+    set_element_children(
+        style,
+        vec![Piece {
+            local: "pPr".into(),
+            raw: format!("<w:pPr>{BODY_GRID_SPACING}</w:pPr>"),
+        }],
+        style_rank,
+    )
+}
+
+fn set_single_spacing(ppr: &str) -> String {
+    set_element_children(
+        ppr,
+        vec![Piece {
+            local: "spacing".into(),
+            raw: BODY_GRID_SPACING.into(),
+        }],
+        ppr_rank,
+    )
+}
+
+fn style_element_is_normal(full: &str) -> bool {
+    let open_end = full.find('>').unwrap_or(full.len());
+    let open = &full[..open_end];
+    if open.to_ascii_lowercase().contains("styleid=\"normal\"") {
+        return true;
+    }
+    full.contains("<w:name w:val=\"Normal\"") || full.contains("<w:name w:val=\"normal\"")
+}
+
+fn insert_before_last_close_tag(full: &str, piece: &str) -> String {
+    let Some(at) = full.rfind("</") else {
+        return format!("{full}{piece}");
+    };
+    let mut out = String::with_capacity(full.len() + piece.len());
+    out.push_str(&full[..at]);
+    out.push_str(piece);
+    out.push_str(&full[at..]);
+    out
+}
+
+/// Symbol, dingbat, and monospace faces must stay, or bullets and code change typeface.
+pub fn rfonts_is_preserved(el: &str) -> bool {
+    for key in ["w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"] {
+        if let Some(name) = attr_raw(el, key) {
+            if font_name_is_preserved(&name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn font_name_is_preserved(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    if n.starts_with("wingdings") || n.starts_with("webdings") {
+        return true;
+    }
+    if n.contains("symbol") || n.contains("dingbat") || n.contains("emoji") {
+        return true;
+    }
+    matches!(
+        n.as_str(),
+        "ms outlook"
+            | "marlett"
+            | "mt extra"
+            | "bookshelvesymbol7"
+            | "monotype sorts"
+            | "consolas"
+            | "courier"
+            | "courier new"
+            | "lucida console"
+            | "cascadia mono"
+            | "cascadia code"
+            | "source code pro"
+            | "menlo"
+            | "monaco"
+            | "dejavu sans mono"
+            | "liberation mono"
+            | "inconsolata"
+            | "fira code"
+            | "fira mono"
+            | "jetbrains mono"
+    ) || n.contains(" mono")
+        || n.contains("monospace")
+        || n.contains("courier")
+}
+
+pub fn is_bullet_level(lvl: &str) -> bool {
+    let Some(at) = lvl.find("numFmt") else {
+        return false;
+    };
+    let start = lvl[..at].rfind('<').unwrap_or(at);
+    let end = lvl[at..].find('>').map(|i| at + i).unwrap_or(lvl.len());
+    attr_raw(&lvl[start..end], "w:val").as_deref() == Some("bullet")
 }
 
 pub fn em_twips(size_hp: Option<u32>) -> i32 {
@@ -2236,7 +2398,11 @@ mod tests {
         let abs = legal_abstract_xml(2, 240, Some(&font));
         assert!(abs.contains("第%1\u{3000}"));
         assert!(abs.contains("(%3)\u{3000}"));
-        assert!(abs.contains("w:val=\"aiueo\""));
+        assert!(abs.contains("w:val=\"aiueoFullWidth\""));
+        assert!(!abs.contains("w:val=\"aiueo\""));
+        let num = legal_num_xml(1, 2);
+        assert_eq!(num.matches("startOverride").count(), 5);
+        assert!(num.contains("w:ilvl=\"4\""));
         assert!(abs.contains("w:eastAsia=\"游明朝\""));
         let numbering = format!(
             "<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">{abs}{}</w:numbering>",

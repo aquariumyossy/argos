@@ -506,7 +506,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_EDIT_OFFICE,
-            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。指定しなかった書式・表・フォントは残す。Word は font、size、配置、行間、インデント、太字・斜体・下線、用紙（A4・B5・A3・Letter）、余白、37字×26行、ページ番号、改ページ、第1・1・(1)・ア・(ア) を指定できる。例: 游明朝 12pt。見出しのサイズは残る。Excel の書式は失敗する。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
+            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。指定しなかった書式は残す。Word の書式は font、size、page、page_number。見出しの書体は変える。記号・コード用フォント、箇条書きの記号、見出しとタイトルの文字サイズは残す。行数を指定すると本文は1行送りで段落後は0。字数と行数は同じ用紙・向きのセクションだけ。Excel の書式は失敗する。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -521,12 +521,12 @@ pub fn tools_schema_with(
                     "clear_creator": { "type": "boolean", "description": "true なら作成者（dc:creator）を空にする。" },
                     "last_modified_by": { "type": "string", "description": "Word の最終更新者（cp:lastModifiedBy）。渡したときだけ。" },
                     "clear_last_modified_by": { "type": "boolean", "description": "true なら最終更新者（cp:lastModifiedBy）を空にする。" },
-                    "font": { "type": "string", "description": "Word だけ。文書の書体。例: 游明朝。見出しを含む直接指定もこの書体にする。文字サイズは本文だけ。" },
+                    "font": { "type": "string", "description": "Word だけ。文書と見出しスタイルの書体。例: 游明朝。記号フォント・コード用フォント・箇条書きの記号は変えない。" },
                     "east_asia_font": { "type": "string", "description": "Word だけ。日本語用の書体。省略時は font と同じ。" },
-                    "size": { "type": "number", "description": "Word だけ。本文の文字サイズ（ポイント）。例: 12。見出しスタイルのサイズは変えない。" },
+                    "size": { "type": "number", "description": "Word だけ。本文の文字サイズ（ポイント）。例: 12。見出し・タイトルと、本文より 4pt 以上大きい文字は変えない。" },
                     "page": {
                         "type": "object",
-                        "description": "Word だけ。用紙・余白・字数×行数。指定した項目だけ変える。",
+                        "description": "Word だけ。用紙・余白・字数×行数。行数を指定すると本文は1行送り、段落後は0。字数と行数は同じ用紙・向きのセクションだけ。",
                         "properties": {
                             "paper": { "type": "string", "description": "A4, A3, B5（JIS）, Letter" },
                             "orientation": { "type": "string", "description": "portrait または landscape" },
@@ -540,8 +540,7 @@ pub fn tools_schema_with(
                         }
                     },
                     "page_number": {
-                        "description": "Word だけ。フッターのページ番号。\"center\"、\"right\"、または {position, format}。format は plain、dash（- 1 -）、fraction（1 / N）。",
-                        "type": "object"
+                        "description": "Word だけ。フッターのページ番号。\"center\"、\"right\"、または {position, format}。format は plain、dash（- 1 -）、fraction（1 / N）。"
                     },
                     "replacements": {
                         "type": "array",
@@ -2369,7 +2368,9 @@ fn tool_create_note(state: &AppState, thread_id: &str, args: &Value) -> ToolExec
             ToolExec {
                 content,
                 consumed: Vec::new(),
-                saved_file: None, wrote_note_id: Some(note.id), removed_keep_keys: Vec::new(),
+                saved_file: None,
+                wrote_note_id: Some(note.id),
+                removed_keep_keys: Vec::new(),
             }
         }
         Err(e) => ToolExec::text(format!("ノートの作成に失敗しました: {e}")),

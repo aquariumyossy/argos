@@ -36,10 +36,17 @@ pub(crate) fn apply(
             }
         }
         if !bits.is_empty() {
-            notes.push(format!(
-                "書式: {}にしました。見出しの文字サイズは残しています。\n",
-                bits.join("、")
-            ));
+            let mut note = format!("書式: {}にしました。", bits.join("、"));
+            if req.word_format.font.is_some() {
+                note.push_str("見出しの書体も変えています。記号フォント・コード用フォント・箇条書きの記号は残しています。");
+            }
+            if req.word_format.size_hp.is_some() {
+                note.push_str(
+                    "見出しとタイトル、本文より 4pt 以上大きい文字のサイズは残しています。",
+                );
+            }
+            note.push('\n');
+            notes.push(note);
         }
     }
     if req.word_format.page.touched() || req.word_format.page_number.is_some() {
@@ -92,14 +99,15 @@ fn patch_typeface(
     }
     if let Some(font) = font {
         let fonts = rfonts_xml(font);
-        let mut indexes = story_indexes(entries);
-        if let Some(index) = find_entry(entries, |name| file_name(name) == "numbering.xml") {
-            indexes.push(index);
-        }
-        for index in indexes {
+        for index in story_indexes(entries) {
             let name = entries[index].0.clone();
             let xml = decode_owned(&entries[index].1, &name)?;
-            let patched = transform_elements(&xml, "rFonts", &mut |_| Some(fonts.clone()));
+            let patched = rewrite_story_fonts(&xml, &fonts);
+            changed |= write_entry(entries, index, &patched);
+        }
+        if let Some(index) = find_entry(entries, |name| file_name(name) == "numbering.xml") {
+            let xml = decode_owned(&entries[index].1, "numbering.xml")?;
+            let patched = rewrite_numbering_fonts(&xml, &fonts);
             changed |= write_entry(entries, index, &patched);
         }
     }
@@ -109,7 +117,7 @@ fn patch_typeface(
             let name = entries[index].0.clone();
             let xml = decode_owned(&entries[index].1, &name)?;
             let patched = transform_elements(&xml, "p", &mut |paragraph| {
-                if paragraph_is_heading(paragraph, &styles) {
+                if paragraph_keeps_size(paragraph, &styles) {
                     return None;
                 }
                 let next = resize_direct_runs(paragraph, hp);
@@ -128,7 +136,13 @@ fn patch_typeface(
 fn patch_styles(xml: &str, font: Option<&FontChoice>, size_hp: Option<u32>) -> String {
     let mut xml = if let Some(font) = font {
         let fonts = rfonts_xml(font);
-        transform_elements(xml, "rFonts", &mut |_| Some(fonts.clone()))
+        transform_elements(xml, "rFonts", &mut |el| {
+            if docx_fmt::rfonts_is_preserved(el) {
+                None
+            } else {
+                Some(fonts.clone())
+            }
+        })
     } else {
         xml.to_string()
     };
@@ -208,17 +222,44 @@ fn is_normal_style(full: &str) -> bool {
 }
 
 fn resize_direct_runs(paragraph: &str, hp: u32) -> String {
-    transform_elements(paragraph, "sz", &mut |el| Some(set_val(el, hp))).replace_sz_cs(hp)
+    let with_runs = transform_elements(paragraph, "r", &mut |run| {
+        if run_is_symbol_or_code(run) {
+            return None;
+        }
+        let next = resize_size_elements(run, hp);
+        if next == run {
+            None
+        } else {
+            Some(next)
+        }
+    });
+    transform_elements(&with_runs, "pPr", &mut |ppr| {
+        let next = resize_size_elements(ppr, hp);
+        if next == ppr {
+            None
+        } else {
+            Some(next)
+        }
+    })
 }
 
-trait SzCs {
-    fn replace_sz_cs(self, hp: u32) -> String;
+fn resize_size_elements(xml: &str, hp: u32) -> String {
+    let sized = transform_elements(xml, "sz", &mut |el| resize_one_size(el, hp));
+    transform_elements(&sized, "szCs", &mut |el| resize_one_size(el, hp))
 }
 
-impl SzCs for String {
-    fn replace_sz_cs(self, hp: u32) -> String {
-        transform_elements(&self, "szCs", &mut |el| Some(set_val(el, hp)))
+/// Body text moves to `hp`. A run already 4pt or more larger stays (a title set
+/// directly on the run, not only through a style).
+fn resize_one_size(el: &str, hp: u32) -> Option<String> {
+    let current = attr_u32_local(el, "val")?;
+    if current == hp || current >= hp.saturating_add(8) {
+        return None;
     }
+    Some(set_val(el, hp))
+}
+
+fn attr_u32_local(tag: &str, local: &str) -> Option<u32> {
+    attr_raw(tag, &format!("w:{local}"))?.parse().ok()
 }
 
 fn set_val(el: &str, hp: u32) -> String {
@@ -251,6 +292,16 @@ fn patch_page(
         .or_else(|| current_size_hp(entries))
         .map(|hp| hp as f64 / 2.0)
         .unwrap_or(10.5);
+    let spec = req.word_format.page.clone();
+    let xml = decode_owned(&entries[index].1, "document.xml")?;
+    if !xml.contains("<w:body") && !xml.contains(":body") {
+        return Err("Word の本文がありません。".into());
+    }
+    let reference = if spec.chars.is_some() || spec.lines.is_some() {
+        Some(docx_fmt::resolve_created_page(&spec, font_pt)?)
+    } else {
+        None
+    };
     let footer_rid = if let Some(number) = &req.word_format.page_number {
         Some(install_page_number(
             entries,
@@ -261,19 +312,27 @@ fn patch_page(
     } else {
         None
     };
-    let spec = req.word_format.page.clone();
-    let xml = decode_owned(&entries[index].1, "document.xml")?;
     let mut page_changed = false;
     let mut failure = None;
+    let mut saw_sect = false;
+    let mut grid_applied = false;
     let patched = transform_elements(&xml, "sectPr", &mut |sect| {
+        saw_sect = true;
         if failure.is_some() {
             return None;
         }
-        match patch_sect(sect, &spec, font_pt, footer_rid.as_deref()) {
-            Ok(next) => {
+        match patch_sect(
+            sect,
+            &spec,
+            font_pt,
+            footer_rid.as_deref(),
+            reference.as_ref(),
+        ) {
+            Ok((next, gridded)) => {
                 if next != sect {
                     page_changed = true;
                 }
+                grid_applied |= gridded;
                 Some(next)
             }
             Err(message) => {
@@ -285,8 +344,50 @@ fn patch_page(
     if let Some(message) = failure {
         return Err(message);
     }
+    let mut patched = patched;
+    if !saw_sect {
+        let page = docx_fmt::resolve_created_page(&spec, font_pt)?;
+        if page.grid.is_some() {
+            grid_applied = true;
+        }
+        let sect = docx_fmt::sect_pr_xml(&page, footer_rid.as_deref());
+        patched = insert_before_body_close(&patched, &sect);
+        page_changed = true;
+    }
+    if footer_rid.is_some() {
+        patched = ensure_xmlns_r(&patched);
+    }
     let wrote = write_entry(entries, index, &patched);
-    if req.word_format.page.touched() {
+    if spec.lines.is_some() && grid_applied {
+        page_changed |= apply_body_grid_spacing(entries)?;
+    }
+    if spec.chars.is_some() || spec.lines.is_some() {
+        if grid_applied {
+            notes.push(
+                "書式: 字数と行数は、指定した用紙・向きのセクションに入れました。幅や向きが違うセクションはそのままです。行数を指定したときは本文を1行送り、段落後を0にしました。\n"
+                    .into(),
+            );
+        } else if spec.paper.is_none() && spec.landscape.is_none() {
+            return Err(
+                "字数と行数は、指定した用紙と向きのセクションにだけ入れます。この文書にそのセクションがありません。"
+                    .into(),
+            );
+        }
+    }
+    if req.word_format.page.touched()
+        && (spec.paper.is_some()
+            || spec.landscape.is_some()
+            || spec.margin_top.is_some()
+            || spec.margin_right.is_some()
+            || spec.margin_bottom.is_some()
+            || spec.margin_left.is_some())
+    {
+        notes.push("書式: 用紙または余白を更新しました。\n".into());
+    } else if req.word_format.page.touched()
+        && !grid_applied
+        && spec.chars.is_none()
+        && spec.lines.is_none()
+    {
         notes.push("書式: 用紙、余白、または行数・字数を更新しました。\n".into());
     }
     if req.word_format.page_number.is_some() {
@@ -295,12 +396,25 @@ fn patch_page(
     Ok(wrote || page_changed || footer_rid.is_some())
 }
 
+fn apply_body_grid_spacing(entries: &mut Vec<(String, Vec<u8>)>) -> Result<bool, String> {
+    if let Some(index) = find_entry(entries, |name| file_name(name) == "styles.xml") {
+        let xml = decode_owned(&entries[index].1, "styles.xml")?;
+        let patched = docx_fmt::apply_grid_paragraph_spacing(&xml);
+        return Ok(write_entry(entries, index, &patched));
+    }
+    let xml = docx_fmt::apply_grid_paragraph_spacing(&fresh_styles(None, None));
+    entries.push(("word/styles.xml".into(), xml.into_bytes()));
+    ensure_styles_part(entries);
+    Ok(true)
+}
+
 fn patch_sect(
     sect: &str,
     spec: &PageSpec,
     font_pt: f64,
     footer_rid: Option<&str>,
-) -> Result<String, String> {
+    reference: Option<&docx_fmt::ResolvedPage>,
+) -> Result<(String, bool), String> {
     let inner = inner_of(sect);
     let children = direct_children(inner);
     let sz = children.iter().find(|piece| piece.local == "pgSz");
@@ -309,15 +423,21 @@ fn patch_sect(
     let (top, right, bottom, left, header, footer) =
         overlay_margins(mar.map(|piece| piece.raw.as_str()), spec, width, height);
     let resolved = finish_page(
-        paper, landscape, width, height, top, right, bottom, left, header, footer, spec.chars,
-        spec.lines, font_pt,
+        paper, landscape, width, height, top, right, bottom, left, header, footer, None, None,
+        font_pt,
     )?;
+    let grid = match reference {
+        Some(reference) if width == reference.width && height == reference.height => {
+            finish_page(
+                paper, landscape, width, height, top, right, bottom, left, header, footer,
+                spec.chars, spec.lines, font_pt,
+            )?
+            .grid
+        }
+        _ => None,
+    };
     let mut updates = Vec::new();
-    if spec.paper.is_some()
-        || spec.landscape.is_some()
-        || spec.chars.is_some()
-        || spec.lines.is_some()
-    {
+    if spec.paper.is_some() || spec.landscape.is_some() {
         updates.push(Piece {
             local: "pgSz".into(),
             raw: docx_fmt::pg_sz_xml(&resolved),
@@ -327,21 +447,18 @@ fn patch_sect(
         || spec.margin_right.is_some()
         || spec.margin_bottom.is_some()
         || spec.margin_left.is_some()
-        || spec.chars.is_some()
-        || spec.lines.is_some()
     {
         updates.push(Piece {
             local: "pgMar".into(),
             raw: docx_fmt::pg_mar_xml(&resolved),
         });
     }
-    if spec.chars.is_some() || spec.lines.is_some() {
-        if let Some((pitch, space)) = resolved.grid {
-            updates.push(Piece {
-                local: "docGrid".into(),
-                raw: docx_fmt::doc_grid_xml(pitch, space),
-            });
-        }
+    let gridded = grid.is_some();
+    if let Some((pitch, space)) = grid {
+        updates.push(Piece {
+            local: "docGrid".into(),
+            raw: docx_fmt::doc_grid_xml(pitch, space),
+        });
     }
     let mut next = if updates.is_empty() {
         sect.to_string()
@@ -360,7 +477,38 @@ fn patch_sect(
             );
         }
     }
-    Ok(next)
+    Ok((next, gridded))
+}
+
+fn insert_before_body_close(xml: &str, sect: &str) -> String {
+    if let Some(at) = xml.rfind("</w:body>") {
+        let mut out = String::with_capacity(xml.len() + sect.len());
+        out.push_str(&xml[..at]);
+        out.push_str(sect);
+        out.push_str(&xml[at..]);
+        return out;
+    }
+    format!("{xml}{sect}")
+}
+
+fn ensure_xmlns_r(xml: &str) -> String {
+    if xml.contains("xmlns:r=") {
+        return xml.to_string();
+    }
+    let Some(start) = xml.find("<w:document") else {
+        return xml.to_string();
+    };
+    let Some(rel) = xml[start..].find('>') else {
+        return xml.to_string();
+    };
+    let gt = start + rel;
+    let mut out = String::with_capacity(xml.len() + 80);
+    out.push_str(&xml[..gt]);
+    out.push_str(
+        " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"",
+    );
+    out.push_str(&xml[gt..]);
+    out
 }
 
 fn overlay_paper(existing: Option<&str>, spec: &PageSpec) -> (i32, i32, bool, Paper) {
@@ -448,6 +596,7 @@ fn install_page_number(
             let patched = upsert_page_paragraph(&xml, number, font, size_hp);
             let _ = write_entry(entries, index, &patched);
             if let Some(rid) = footer_rid_for_target(entries, &target) {
+                refresh_extra_page_footers(entries, &document_xml, number, font, size_hp);
                 return Ok(rid);
             }
         }
@@ -462,7 +611,60 @@ fn install_page_number(
         docx_fmt::FOOTER_CONTENT_TYPE,
     );
     let rid = ensure_document_rel(entries, docx_fmt::FOOTER_REL, &target);
+    refresh_extra_page_footers(entries, &document_xml, number, font, size_hp);
     Ok(rid)
+}
+
+fn refresh_extra_page_footers(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    document: &str,
+    number: &PageNumber,
+    font: Option<&FontChoice>,
+    size_hp: Option<u32>,
+) {
+    for kind in ["first", "even"] {
+        let Some(target) = footer_target_of_type(entries, document, kind) else {
+            continue;
+        };
+        let Some(index) = find_entry(entries, |name| same_part(name, &target)) else {
+            continue;
+        };
+        let Ok(xml) = decode_owned(&entries[index].1, &target) else {
+            continue;
+        };
+        if !has_page_field(&xml) {
+            continue;
+        }
+        let patched = upsert_page_paragraph(&xml, number, font, size_hp);
+        let _ = write_entry(entries, index, &patched);
+    }
+}
+
+fn footer_target_of_type(
+    entries: &[(String, Vec<u8>)],
+    document: &str,
+    kind: &str,
+) -> Option<String> {
+    let rid = footer_id_of_type(document, kind)?;
+    let rels = document_rels(entries)?;
+    rel_target(&rels, &rid)
+}
+
+fn footer_id_of_type(xml: &str, kind: &str) -> Option<String> {
+    let mut rest = xml;
+    while let Some(at) = rest.find("<w:footerReference") {
+        let tail = &rest[at..];
+        let end = tail
+            .find("/>")
+            .or_else(|| tail.find('>'))
+            .unwrap_or(tail.len());
+        let tag = &tail[..end];
+        if attr_raw(tag, "w:type").as_deref() == Some(kind) {
+            return attr_raw(tag, "r:id");
+        }
+        rest = &tail[end..];
+    }
+    None
 }
 
 fn upsert_page_paragraph(
@@ -893,6 +1095,71 @@ fn merge_rpr(rpr: &str, style: &RunStyle, with_size: bool) -> String {
     set_element_children(rpr, updates, rpr_rank)
 }
 
+fn rewrite_story_fonts(xml: &str, fonts: &str) -> String {
+    transform_elements(xml, "r", &mut |run| {
+        if run_is_symbol_or_code(run) {
+            return None;
+        }
+        let next = replace_plain_rfonts(run, fonts);
+        if next == run {
+            None
+        } else {
+            Some(next)
+        }
+    })
+}
+
+fn rewrite_numbering_fonts(xml: &str, fonts: &str) -> String {
+    transform_elements(xml, "lvl", &mut |lvl| {
+        if docx_fmt::is_bullet_level(lvl) {
+            return None;
+        }
+        let next = replace_plain_rfonts(lvl, fonts);
+        if next == lvl {
+            None
+        } else {
+            Some(next)
+        }
+    })
+}
+
+fn replace_plain_rfonts(xml: &str, fonts: &str) -> String {
+    transform_elements(xml, "rFonts", &mut |el| {
+        if docx_fmt::rfonts_is_preserved(el) {
+            None
+        } else {
+            Some(fonts.to_string())
+        }
+    })
+}
+
+fn run_is_symbol_or_code(run: &str) -> bool {
+    run.contains("<w:sym") || run.contains(":sym ") || transform_has_preserved_font(run)
+}
+
+fn transform_has_preserved_font(xml: &str) -> bool {
+    let mut found = false;
+    let _ = transform_elements(xml, "rFonts", &mut |el| {
+        if docx_fmt::rfonts_is_preserved(el) {
+            found = true;
+        }
+        None
+    });
+    found
+}
+
+fn paragraph_keeps_size(paragraph: &str, styles: &str) -> bool {
+    if paragraph_is_heading(paragraph, styles) {
+        return true;
+    }
+    if let Some(id) = pstyle_of(paragraph) {
+        if style_is_title(styles, &id, 0) {
+            return true;
+        }
+    }
+    false
+}
+
 fn paragraph_is_heading(paragraph: &str, styles: &str) -> bool {
     if let Some(id) = pstyle_of(paragraph) {
         if style_is_heading(styles, &id, 0) {
@@ -900,6 +1167,53 @@ fn paragraph_is_heading(paragraph: &str, styles: &str) -> bool {
         }
     }
     ppr_child(paragraph, "outlineLvl").is_some()
+}
+
+fn style_is_title(styles: &str, id: &str, depth: u8) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let lower = id.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "title" | "subtitle" | "タイトル" | "サブタイトル" | "表題" | "副題"
+    ) {
+        return true;
+    }
+    let needle = format!("w:styleId=\"{id}\"");
+    let Some(at) = styles.find(&needle) else {
+        return false;
+    };
+    let end = styles[at..]
+        .find("</w:style>")
+        .map(|i| at + i)
+        .unwrap_or(styles.len());
+    let body = &styles[at..end];
+    if style_name_is_title(body) {
+        return true;
+    }
+    if let Some(based) = attr_after(body, "<w:basedOn", "w:val") {
+        return style_is_title(styles, &based, depth + 1);
+    }
+    false
+}
+
+fn style_name_is_title(style_xml: &str) -> bool {
+    for name in [
+        "Title",
+        "Subtitle",
+        "title",
+        "subtitle",
+        "表題",
+        "副題",
+        "タイトル",
+        "サブタイトル",
+    ] {
+        if style_xml.contains(&format!("<w:name w:val=\"{name}\"")) {
+            return true;
+        }
+    }
+    false
 }
 
 fn pstyle_of(paragraph: &str) -> Option<String> {

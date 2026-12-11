@@ -1400,7 +1400,10 @@ fn properties_people_and_initials_are_replaced_and_revisions_stay() {
         core.contains("<dc:subject>件名は佐藤花子</dc:subject>"),
         "{core}"
     );
-    assert!(core.contains("<dc:creator>山田 太郎</dc:creator>"), "{core}");
+    assert!(
+        core.contains("<dc:creator>山田 太郎</dc:creator>"),
+        "{core}"
+    );
     assert!(
         core.contains("<cp:keywords>佐藤花子</cp:keywords>"),
         "{core}"
@@ -1531,7 +1534,10 @@ fn xlsx_replacements_follow_whitespace_and_properties_and_mark_charts() {
     assert!(workbook.contains(r#"name="新シート""#), "{workbook}");
     assert!(!workbook.contains("旧"), "{workbook}");
     let core = read_entry(&edited.path, "docProps/core.xml");
-    assert!(core.contains("<dc:creator>山田　太郎</dc:creator>"), "{core}");
+    assert!(
+        core.contains("<dc:creator>山田　太郎</dc:creator>"),
+        "{core}"
+    );
     let app = read_entry(&edited.path, "docProps/app.xml");
     assert!(app.contains("<Company>佐藤花子</Company>"), "{app}");
     assert!(app.contains("<Manager>担当</Manager>"), "{app}");
@@ -2659,7 +2665,11 @@ fn text_box_whitespace_follows_body_rules_and_reports_the_source_bytes() {
         "{}",
         edited.report
     );
-    assert!(edited.report.contains("甲\u{3000}\u{3000}\u{3000}乙"), "{}", edited.report);
+    assert!(
+        edited.report.contains("甲\u{3000}\u{3000}\u{3000}乙"),
+        "{}",
+        edited.report
+    );
     assert!(edited.report.contains("日\u{3000}本"), "{}", edited.report);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -3919,7 +3929,11 @@ fn xlsx_body_replacement_notes_an_author_field_that_still_holds_the_old_text() {
         "{}",
         edited.report
     );
-    assert!(!edited.report.contains("creator を指定"), "{}", edited.report);
+    assert!(
+        !edited.report.contains("creator を指定"),
+        "{}",
+        edited.report
+    );
     assert!(!edited.report.contains("最終更新者欄"), "{}", edited.report);
     assert!(edited.report.contains("残存: なし"), "{}", edited.report);
     let _ = fs::remove_dir_all(&dir);
@@ -4081,6 +4095,14 @@ fn word_format_edit_keeps_other_markup_and_does_not_touch_the_source() {
     let footer = read_zip_text(&outcome.path, "word/footer1.xml");
     assert!(styles.contains("w:eastAsia=\"游明朝\""), "{styles}");
     assert!(styles.contains("w:sz w:val=\"24\""));
+    assert!(styles.contains("w:line=\"240\""), "{styles}");
+    assert!(styles.contains("w:after=\"0\""));
+    assert!(!styles.contains("w:line=\"276\""));
+    assert_edit_order(
+        &document,
+        "sectPr",
+        &["footerReference", "pgSz", "pgMar", "docGrid"],
+    );
     assert!(document.contains("本文です。"));
     assert!(document.contains("残す段落。"));
     assert!(document.contains("w:val=\"center\""));
@@ -4116,5 +4138,343 @@ fn excel_rejects_word_formatting_without_writing() {
     assert!(err.contains("Word"), "{err}");
     assert_eq!(fs::read(&src).unwrap(), b"not a workbook");
     assert!(!dir.join("out").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn assert_edit_order(xml: &str, parent: &str, expected: &[&str]) {
+    let open = format!("<w:{parent}");
+    let close = format!("</w:{parent}>");
+    let mut rest = xml;
+    let mut found = false;
+    while let Some(at) = rest.find(&open) {
+        let after = &rest[at..];
+        let gt = after.find('>').unwrap_or(after.len());
+        if after[..gt].trim_end().ends_with('/') {
+            rest = &after[gt + 1..];
+            continue;
+        }
+        let Some(end) = after.find(&close) else {
+            break;
+        };
+        let names: Vec<String> = crate::docx_fmt::direct_children(&after[gt + 1..end])
+            .into_iter()
+            .map(|piece| piece.local)
+            .collect();
+        let present: Vec<&str> = expected
+            .iter()
+            .copied()
+            .filter(|name| names.iter().any(|item| item == name))
+            .collect();
+        if present.len() >= 2 {
+            found = true;
+            let mut last = 0usize;
+            for name in &present {
+                let pos = names.iter().position(|item| item == name).unwrap();
+                assert!(pos >= last, "{name} out of order in {names:?}");
+                last = pos;
+            }
+        }
+        rest = &after[end + close.len()..];
+    }
+    assert!(found, "no <w:{parent}> carried the expected children");
+}
+
+#[test]
+fn word_font_keeps_symbol_bullets_code_and_sym_runs() {
+    let dir = temp_dir("symbol-font");
+    let src = dir.join("記号.docx");
+    write_zip(
+        &src,
+        &[
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="游ゴシック"/></w:rPr><w:t>見出し</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="游ゴシック"/></w:rPr><w:t>本文の字</w:t></w:r>
+<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/></w:rPr><w:t>code</w:t></w:r>
+<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><w:sym w:font="Calibri" w:char="F0B7"/></w:r></w:p>
+<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+</w:body></w:document>"#,
+            ),
+            (
+                "word/numbering.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="hybridMultilevel"/>
+<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val=""/><w:lvlJc w:val="left"/>
+<w:rPr><w:rFonts w:ascii="Symbol" w:hAnsi="Symbol" w:hint="default"/></w:rPr></w:lvl></w:abstractNum>
+<w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="hybridMultilevel"/>
+<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>
+<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="游ゴシック"/></w:rPr></w:lvl></w:abstractNum>
+<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#,
+            ),
+            (
+                "word/styles.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="游ゴシック"/></w:rPr></w:rPrDefault></w:docDefaults>
+<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/>
+<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="游ゴシック"/><w:sz w:val="32"/></w:rPr></w:style>
+</w:styles>"#,
+            ),
+        ],
+    );
+    let before = fs::read(&src).unwrap();
+    let req = EditRequest::from_args(&json!({"font": "游明朝"})).unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    assert_eq!(fs::read(&src).unwrap(), before);
+    let document = read_entry(&outcome.path, "word/document.xml");
+    let numbering = read_entry(&outcome.path, "word/numbering.xml");
+    let styles = read_entry(&outcome.path, "word/styles.xml");
+    assert!(document.contains("w:eastAsia=\"游明朝\""), "{document}");
+    assert!(document.contains("w:ascii=\"Consolas\""), "{document}");
+    assert!(
+        document.contains("<w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/></w:rPr><w:sym"),
+        "{document}"
+    );
+    assert!(numbering.contains("w:ascii=\"Symbol\""), "{numbering}");
+    assert!(numbering.contains("w:val=\"bullet\""));
+    assert!(numbering.contains("w:eastAsia=\"游明朝\""), "{numbering}");
+    assert!(styles.contains("w:eastAsia=\"游明朝\""), "{styles}");
+    assert!(styles.contains("w:val=\"heading 1\""));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_size_keeps_title_and_clearly_larger_runs() {
+    let dir = temp_dir("title-size");
+    let src = dir.join("題.docx");
+    write_zip(
+        &src,
+        &[
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:rPr><w:sz w:val="40"/><w:szCs w:val="40"/></w:rPr><w:t>題名</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:sz w:val="48"/><w:szCs w:val="48"/></w:rPr><w:t>大きい</w:t></w:r>
+<w:r><w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t>本文の字</w:t></w:r></w:p>
+<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+</w:body></w:document>"#,
+            ),
+            (
+                "word/styles.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr></w:rPrDefault></w:docDefaults>
+<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:sz w:val="56"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+</w:styles>"#,
+            ),
+        ],
+    );
+    let req = EditRequest::from_args(&json!({"size": 12})).unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    let document = read_entry(&outcome.path, "word/document.xml");
+    let styles = read_entry(&outcome.path, "word/styles.xml");
+    assert!(document.contains("w:val=\"40\""), "{document}");
+    assert!(document.contains("w:val=\"48\""), "{document}");
+    assert!(document.contains("w:val=\"24\""), "{document}");
+    assert!(!document.contains("w:val=\"21\""), "{document}");
+    assert!(styles.contains("w:val=\"56\""), "{styles}");
+    assert!(styles.contains("w:val=\"24\""));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_grid_follows_each_sections_paper() {
+    let dir = temp_dir("two-sections");
+    let src = dir.join("節.docx");
+    write_zip(
+        &src,
+        &[
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:pPr><w:r><w:t>縦</w:t></w:r></w:p>
+<w:p><w:r><w:t>横</w:t></w:r></w:p>
+<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>
+</w:body></w:document>"#,
+            ),
+            (
+                "word/styles.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="21"/></w:rPr></w:rPrDefault>
+<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>
+<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>
+</w:styles>"#,
+            ),
+        ],
+    );
+    let req = EditRequest::from_args(&json!({
+        "size": 12,
+        "page": {"chars_per_line": 37, "lines_per_page": 26}
+    }))
+    .unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    let document = read_entry(&outcome.path, "word/document.xml");
+    let styles = read_entry(&outcome.path, "word/styles.xml");
+    let good = crate::docx_fmt::char_space_for(11906 - 2880, 37, 12.0).unwrap();
+    let bad = crate::docx_fmt::char_space_for(16838 - 2880, 37, 12.0).unwrap();
+    assert_ne!(good, bad);
+    assert!(
+        document.contains(&format!("w:charSpace=\"{good}\"")),
+        "{document}"
+    );
+    assert!(
+        !document.contains(&format!("w:charSpace=\"{bad}\"")),
+        "{document}"
+    );
+    assert!(document.contains("w:orient=\"landscape\""));
+    let at = document.find("w:orient=\"landscape\"").unwrap();
+    let start = document[..at].rfind("<w:sectPr").unwrap();
+    let end = document[at..].find("</w:sectPr>").unwrap() + at;
+    assert!(
+        !document[start..end].contains("docGrid"),
+        "{}",
+        &document[start..end]
+    );
+    assert!(styles.contains("w:line=\"240\""));
+    assert!(styles.contains("w:after=\"0\""));
+    assert!(!styles.contains("w:line=\"276\""));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_page_number_updates_existing_footers_and_keeps_their_text() {
+    let dir = temp_dir("old-footer");
+    let src = dir.join("頁.docx");
+    let footer_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer";
+    write_zip(
+        &src,
+        &[
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<w:body><w:p><w:r><w:t>本文</w:t></w:r></w:p>
+<w:sectPr>
+<w:footerReference w:type="default" r:id="rId2"/>
+<w:footerReference w:type="first" r:id="rId3"/>
+<w:pgSz w:w="11906" w:h="16838"/>
+</w:sectPr></w:body></w:document>"#,
+            ),
+            (
+                "word/footer1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>既存</w:t></w:r></w:p></w:ftr>"#,
+            ),
+            (
+                "word/footer2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>9</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>"#,
+            ),
+            (
+                "word/_rels/document.xml.rels",
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId2" Type="{footer_rel}" Target="footer1.xml"/>
+<Relationship Id="rId3" Type="{footer_rel}" Target="footer2.xml"/>
+</Relationships>"#
+                ),
+            ),
+        ],
+    );
+    let req =
+        EditRequest::from_args(&json!({"page_number": {"position": "center", "format": "dash"}}))
+            .unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    let document = read_entry(&outcome.path, "word/document.xml");
+    let footer1 = read_entry(&outcome.path, "word/footer1.xml");
+    let footer2 = read_entry(&outcome.path, "word/footer2.xml");
+    assert!(footer1.contains("既存"), "{footer1}");
+    assert!(footer1.contains("> PAGE <"), "{footer1}");
+    assert!(footer2.contains("- "), "{footer2}");
+    assert!(footer2.contains("> PAGE <"));
+    assert!(!zip_contains(&outcome.path, "word/footer3.xml"));
+    assert!(document.contains("r:id=\"rId2\""));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_page_setup_creates_a_missing_sect_pr_and_namespace() {
+    let dir = temp_dir("no-sect");
+    let src = dir.join("裸.docx");
+    write_zip(
+        &src,
+        &[(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>本文</w:t></w:r></w:p></w:body></w:document>"#,
+        )],
+    );
+    let before = fs::read(&src).unwrap();
+    let req = EditRequest::from_args(&json!({
+        "size": 12,
+        "page": {"chars_per_line": 37, "lines_per_page": 26},
+        "page_number": "center"
+    }))
+    .unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    assert_eq!(fs::read(&src).unwrap(), before);
+    let document = read_entry(&outcome.path, "word/document.xml");
+    assert!(document.contains("xmlns:r="), "{document}");
+    assert!(document.contains("<w:sectPr"), "{document}");
+    assert!(document.contains("footerReference"), "{document}");
+    assert!(document.contains("w:docGrid"), "{document}");
+    assert!(document.rfind("</w:body>").unwrap() > document.rfind("<w:sectPr").unwrap());
+    assert!(zip_contains(&outcome.path, "word/footer1.xml"));
+    assert!(zip_contains(&outcome.path, "word/styles.xml"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_legal_numbering_does_not_reuse_an_existing_num_id() {
+    let dir = temp_dir("num-id");
+    let src = dir.join("番号.docx");
+    write_zip(
+        &src,
+        &[
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>本文だけ</w:t></w:r></w:p>
+<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+</w:body></w:document>"#,
+            ),
+            (
+                "word/numbering.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:abstractNum w:abstractNumId="3"><w:nsid w:val="00AA00BB"/><w:multiLevelType w:val="hybridMultilevel"/>
+<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>
+<w:num w:numId="5"><w:abstractNumId w:val="3"/></w:num>
+</w:numbering>"#,
+            ),
+        ],
+    );
+    let req = EditRequest::from_args(&json!({
+        "paragraphs": [{"match": "本文だけ", "legal_level": 1}]
+    }))
+    .unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    let numbering = read_entry(&outcome.path, "word/numbering.xml");
+    assert_eq!(numbering.matches("w:numId=\"5\"").count(), 1, "{numbering}");
+    assert!(numbering.contains("w:numId=\"6\""), "{numbering}");
+    assert!(numbering.contains("w:abstractNumId=\"4\""), "{numbering}");
+    let num_at = numbering.find("<w:num ").unwrap();
+    let abs_at = numbering.find("w:abstractNumId=\"4\"").unwrap();
+    assert!(numbering.find("<w:abstractNum ").unwrap() < num_at);
+    assert!(abs_at > numbering.rfind("<w:abstractNum ").unwrap());
+    assert!(numbering.contains("startOverride"));
     let _ = fs::remove_dir_all(&dir);
 }

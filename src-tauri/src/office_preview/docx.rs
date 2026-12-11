@@ -1755,10 +1755,21 @@ fn format_num(format: &str, value: i64) -> String {
     let n = value.max(1);
     match format {
         "bullet" | "none" => String::new(),
-        "aiueo" | "aiueoFullWidth" => aiueo(n),
+        "aiueo" => aiueo_half(n),
+        "aiueoFullWidth" => aiueo(n),
         "japaneseCounting" | "japaneseLegal" | "ideographTraditional" => kanji_count(n),
         _ => n.to_string(),
     }
+}
+
+fn aiueo_half(n: i64) -> String {
+    const MARKS: &[&str] = &[
+        "ｱ", "ｲ", "ｳ", "ｴ", "ｵ", "ｶ", "ｷ", "ｸ", "ｹ", "ｺ", "ｻ", "ｼ", "ｽ", "ｾ", "ｿ", "ﾀ", "ﾁ", "ﾂ",
+        "ﾃ", "ﾄ", "ﾅ", "ﾆ", "ﾇ", "ﾈ", "ﾉ", "ﾊ", "ﾋ", "ﾌ", "ﾍ", "ﾎ", "ﾏ", "ﾐ", "ﾑ", "ﾒ", "ﾓ", "ﾔ",
+        "ﾕ", "ﾖ", "ﾗ", "ﾘ", "ﾙ", "ﾚ", "ﾛ", "ﾜ", "ｦ", "ﾝ",
+    ];
+    let index = (n as usize).saturating_sub(1);
+    MARKS.get(index).copied().unwrap_or("ﾝ").to_string()
 }
 
 fn aiueo(n: i64) -> String {
@@ -1894,40 +1905,59 @@ fn read_num_instance(reader: &mut XmlReader<'_>) -> Result<(u32, Vec<(u32, i64)>
     let mut abstract_id = 0u32;
     let mut starts = Vec::new();
     let mut override_level = 0u32;
+    // The `num` start tag is already consumed. `lvlOverride` has its own end.
+    let mut depth = 1i32;
     loop {
         match reader.next()? {
             Ev::Start(name, attrs) => {
-                if name == "lvlOverride" {
-                    override_level = attr(&attrs, "ilvl")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
-                }
-                if name == "abstractNumId" {
-                    abstract_id = attr(&attrs, "val")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
-                }
-                if name == "startOverride" {
-                    if let Some(start) = attr(&attrs, "val").and_then(|v| v.parse().ok()) {
-                        starts.push((override_level, start));
-                    }
-                }
-                reader.skip_rest()?;
+                depth += 1;
+                note_num_child(
+                    &name,
+                    &attrs,
+                    &mut abstract_id,
+                    &mut override_level,
+                    &mut starts,
+                );
             }
             Ev::Empty(name, attrs) => {
-                if name == "abstractNumId" {
-                    abstract_id = attr(&attrs, "val")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
-                }
-                if name == "startOverride" {
-                    if let Some(start) = attr(&attrs, "val").and_then(|v| v.parse().ok()) {
-                        starts.push((override_level, start));
-                    }
+                note_num_child(
+                    &name,
+                    &attrs,
+                    &mut abstract_id,
+                    &mut override_level,
+                    &mut starts,
+                );
+            }
+            Ev::End(_) => {
+                depth -= 1;
+                if depth <= 0 {
+                    return Ok((abstract_id, starts));
                 }
             }
-            Ev::End(_) | Ev::Eof => return Ok((abstract_id, starts)),
+            Ev::Eof => return Ok((abstract_id, starts)),
             _ => {}
+        }
+    }
+}
+
+fn note_num_child(
+    name: &str,
+    attrs: &[(String, String)],
+    abstract_id: &mut u32,
+    override_level: &mut u32,
+    starts: &mut Vec<(u32, i64)>,
+) {
+    if name == "lvlOverride" {
+        *override_level = attr(attrs, "ilvl")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+    }
+    if name == "abstractNumId" {
+        *abstract_id = attr(attrs, "val").and_then(|v| v.parse().ok()).unwrap_or(0);
+    }
+    if name == "startOverride" {
+        if let Some(start) = attr(attrs, "val").and_then(|v| v.parse().ok()) {
+            starts.push((*override_level, start));
         }
     }
 }
@@ -2171,7 +2201,7 @@ mod tests {
 <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:abstractNum w:abstractNumId="2">
     <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="第%1　"/></w:lvl>
-    <w:lvl w:ilvl="3"><w:start w:val="1"/><w:numFmt w:val="aiueo"/><w:suff w:val="nothing"/><w:lvlText w:val="%4　"/></w:lvl>
+    <w:lvl w:ilvl="3"><w:start w:val="1"/><w:numFmt w:val="aiueoFullWidth"/><w:suff w:val="nothing"/><w:lvlText w:val="%4　"/></w:lvl>
   </w:abstractNum>
   <w:num w:numId="1"><w:abstractNumId w:val="2"/></w:num>
 </w:numbering>"#;
@@ -2218,6 +2248,34 @@ mod tests {
         assert_eq!(paragraph_text(&rows[0].cells[0].blocks[0]), "品目");
         assert_eq!(doc.pages[0].width_px, 794);
         assert_eq!(doc.pages[0].height_px, 1123);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_uses_halfwidth_kana_for_aiueo() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>項目</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="aiueo"/><w:lvlText w:val="%1"/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", document),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        let DocBlock::Paragraph { runs, .. } = &doc.blocks[0] else {
+            panic!("paragraph");
+        };
+        assert!(runs[0].text.starts_with("ｱ"), "{}", runs[0].text);
+        assert!(!runs[0].text.starts_with("ア"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
