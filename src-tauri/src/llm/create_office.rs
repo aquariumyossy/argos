@@ -686,6 +686,22 @@ fn charge_block(
 }
 
 /// Numbered headings use the body size. An explicit `size` on the heading stays.
+/// The numbering label follows `pPr/rPr`, not the text runs. Size always matches
+/// the runs. Bold is copied when it is turned off, or when the heading set its
+/// own size (so an explicit bold travels with that size).
+fn paragraph_mark_rpr(style: &crate::docx_fmt::RunStyle, explicit_size: bool) -> String {
+    let bold = if style.bold == Some(false) || (explicit_size && style.bold.is_some()) {
+        style.bold
+    } else {
+        None
+    };
+    crate::docx_fmt::rpr_xml(&crate::docx_fmt::RunStyle {
+        size_hp: style.size_hp,
+        bold,
+        ..crate::docx_fmt::RunStyle::default()
+    })
+}
+
 fn legal_heading_at_body_size(
     patch: &crate::docx_fmt::ParagraphPatch,
     doc_size_hp: Option<u32>,
@@ -1029,19 +1045,27 @@ fn build_docx_rich(
                 let style = format!("Heading{level}");
                 let outline = level.saturating_sub(1);
                 let num = legal_num(patch, &mut current_legal, &mut next_legal, &mut legal_nums);
+                let explicit_size = patch.style.run.size_hp.is_some();
                 let sized = legal_heading_at_body_size(patch, doc.size_hp);
+                let used = sized.as_ref().unwrap_or(patch);
+                let mark = if patch.legal_level.is_some() {
+                    paragraph_mark_rpr(&used.style.run, explicit_size)
+                } else {
+                    String::new()
+                };
                 body.push_str(&emit_styled(
                     Some(&style),
                     Some(outline),
                     num,
                     text,
-                    sized.as_ref().unwrap_or(patch),
+                    used,
+                    if mark.is_empty() { None } else { Some(&mark) },
                 ));
             }
             Block::Paragraph { text, patch } => {
                 let num = legal_num(patch, &mut current_legal, &mut next_legal, &mut legal_nums);
                 if patch.requested() || num.is_some() {
-                    body.push_str(&emit_styled(None, None, num, text, patch));
+                    body.push_str(&emit_styled(None, None, num, text, patch, None));
                 } else {
                     for line in text.split('\n') {
                         body.push_str(&paragraph("", line, false));
@@ -1061,6 +1085,7 @@ fn build_docx_rich(
                         Some((0, num_id)),
                         &item.text,
                         &item.patch,
+                        None,
                     ));
                 }
             }
@@ -1082,6 +1107,7 @@ fn build_docx_rich(
                     Some((u32::from(level.saturating_sub(1)), num_id)),
                     text,
                     patch,
+                    None,
                 ));
             }
             Block::Table { rows, opts } => {
@@ -1169,6 +1195,7 @@ fn emit_styled(
     num: Option<(u32, u32)>,
     text: &str,
     patch: &crate::docx_fmt::ParagraphPatch,
+    mark_rpr: Option<&str>,
 ) -> String {
     let ppr = crate::docx_fmt::ppr_xml(crate::docx_fmt::PPrParts {
         style_id,
@@ -1179,6 +1206,7 @@ fn emit_styled(
         indent: patch.style.indent.as_ref(),
         align: patch.style.align,
         outline,
+        mark_rpr,
     });
     let runs = patch.runs.as_deref().unwrap_or(&[]);
     let inner = crate::docx_fmt::render_runs(text, runs, &patch.style.run);
@@ -3936,6 +3964,68 @@ mod tests {
         let document = zip_text(Path::new(&saved.path), "word/document.xml");
         assert!(document.contains("w:numId w:val=\"1\""), "{document}");
         assert!(document.contains("w:numId w:val=\"2\""), "{document}");
+    }
+
+    #[test]
+    fn numbered_heading_label_uses_the_paragraph_mark_size() {
+        let tmp = Tmp::new();
+        let saved = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "番号の大きさ",
+                "size": 12,
+                "blocks": [
+                    {"type": "heading", "legal_level": 1, "text": "趣旨"},
+                    {"type": "heading", "level": 1, "text": "番号なし"},
+                    {"type": "heading", "legal_level": 2, "bold": false, "text": "要件"},
+                    {"type": "heading", "legal_level": 1, "size": 14, "bold": true, "text": "指定"}
+                ]
+            }),
+        )
+        .unwrap();
+        let document = zip_text(Path::new(&saved.path), "word/document.xml");
+        let shushi = paragraph_xml(&document, "趣旨");
+        let plain = paragraph_xml(&document, "番号なし");
+        let youken = paragraph_xml(&document, "要件");
+        let chosen = paragraph_xml(&document, "指定");
+        let mark = ppr_xml_of(&shushi);
+        let run = &shushi[shushi.find("</w:pPr>").unwrap() + "</w:pPr>".len()..];
+        assert!(
+            mark.contains("w:sz w:val=\"24\"") && mark.contains("w:szCs w:val=\"24\""),
+            "{mark}"
+        );
+        assert!(
+            run.contains("w:sz w:val=\"24\"") && run.contains("w:szCs w:val=\"24\""),
+            "{run}"
+        );
+        assert!(
+            mark.find("w:outlineLvl").unwrap() < mark.find("<w:rPr>").unwrap(),
+            "{mark}"
+        );
+        assert!(mark.ends_with("</w:rPr></w:pPr>"), "{mark}");
+        assert!(!ppr_xml_of(&plain).contains("<w:rPr>"), "{plain}");
+        let youken_mark = ppr_xml_of(&youken);
+        assert!(youken_mark.contains("<w:b w:val=\"0\"/>"), "{youken_mark}");
+        assert!(youken_mark.find("<w:b ").unwrap() < youken_mark.find("<w:sz ").unwrap());
+        let chosen_mark = ppr_xml_of(&chosen);
+        assert!(chosen_mark.contains("w:sz w:val=\"28\""), "{chosen_mark}");
+        let mark_end = chosen.find("</w:pPr>").unwrap() + "</w:pPr>".len();
+        assert!(chosen[mark_end..].contains("w:sz w:val=\"28\""));
+        assert!(chosen_mark.contains("<w:b/>"), "{chosen_mark}");
+        crate::docx_fmt::check_element_order(&shushi).unwrap();
+        crate::docx_fmt::check_element_order(&youken).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp.0);
+    }
+
+    fn ppr_xml_of(paragraph: &str) -> &str {
+        // `paragraph_xml` may start at `pStyle`, because `<w:pStyle` also matches `<w:p`.
+        let start = paragraph.find("<w:pPr").unwrap_or(0);
+        let end = paragraph[start..]
+            .find("</w:pPr>")
+            .expect(paragraph)
+            + start
+            + "</w:pPr>".len();
+        &paragraph[start..end]
     }
 
     #[test]
