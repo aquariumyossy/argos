@@ -487,15 +487,33 @@ pub fn date_serial(text: &str) -> Result<Option<f64>, String> {
     let folded = fold_width(text).trim().to_string();
     let chars: Vec<char> = folded.chars().collect();
     if iso_date_prefix(&chars, '-') || iso_date_prefix(&chars, '/') {
-        let y = digits_at(&chars, 0, 4);
-        let m = digits_at(&chars, 5, 7);
-        let d = digits_at(&chars, 8, chars.len());
-        return match (y, m, d) {
-            (Some(y), Some(m), Some(d)) => excel_serial(y as i32, m, d)
-                .map(Some)
-                .ok_or_else(|| date_error(text)),
-            _ => Err(date_error(text)),
-        };
+        let y = digits_at(&chars, 0, 4)
+            .ok_or_else(|| date_part_error(text, "年", &char_slice(&chars, 0, 4)))?;
+        let m = digits_at(&chars, 5, 7)
+            .ok_or_else(|| date_part_error(text, "月", &char_slice(&chars, 5, 7)))?;
+        let day_end = (8..chars.len())
+            .find(|&index| !chars[index].is_ascii_digit())
+            .unwrap_or(chars.len());
+        if day_end == 8 {
+            return Err(date_part_error(text, "日", &char_slice(&chars, 8, chars.len())));
+        }
+        // 10文字の日付の直後が空白か T なら、時刻は読まず日付だけ使う。
+        let time_sep = day_end == 10 && matches!(chars.get(10), Some(' ' | 'T' | 't'));
+        if day_end != chars.len() && !time_sep {
+            let (label, from) = if day_end == 10 {
+                ("後ろ", day_end)
+            } else {
+                ("日", 8)
+            };
+            return Err(date_part_error(
+                text,
+                label,
+                &char_slice(&chars, from, chars.len()),
+            ));
+        }
+        let d = digits_at(&chars, 8, day_end)
+            .ok_or_else(|| date_part_error(text, "日", &char_slice(&chars, 8, day_end)))?;
+        return finish_date(text, y, m, d);
     }
     let year = chars.iter().position(|c| *c == '年');
     let month = chars.iter().position(|c| *c == '月');
@@ -504,24 +522,48 @@ pub fn date_serial(text: &str) -> Result<Option<f64>, String> {
         if year == 0 || month <= year || day <= month {
             return Ok(None);
         }
-        let y = digits_at(&chars, 0, year);
-        let m = digits_at(&chars, year + 1, month);
-        let d = digits_at(&chars, month + 1, day);
-        return match (y, m, d) {
-            (Some(y), Some(m), Some(d)) => excel_serial(y as i32, m, d)
-                .map(Some)
-                .ok_or_else(|| date_error(text)),
-            _ => Err(date_error(text)),
-        };
+        let y = digits_at(&chars, 0, year).ok_or_else(|| {
+            date_part_error(text, "年", &char_slice(&chars, 0, year))
+        })?;
+        let m = digits_at(&chars, year + 1, month).ok_or_else(|| {
+            date_part_error(text, "月", &char_slice(&chars, year + 1, month))
+        })?;
+        let d = digits_at(&chars, month + 1, day).ok_or_else(|| {
+            date_part_error(text, "日", &char_slice(&chars, month + 1, day))
+        })?;
+        return finish_date(text, y, m, d);
     }
     Ok(None)
 }
 
-fn date_error(text: &str) -> String {
-    format!(
-        "日付「{}」を読めません。年-月-日 の形にしてください。",
-        text.trim()
-    )
+fn finish_date(text: &str, year: u32, month: u32, day: u32) -> Result<Option<f64>, String> {
+    excel_serial(year as i32, month, day)
+        .map(Some)
+        .ok_or_else(|| invalid_calendar(text, year, month, day))
+}
+
+fn date_part_error(text: &str, part: &str, value: &str) -> String {
+    if value.is_empty() {
+        format!("日付「{}」の{part}を読めません。", text.trim())
+    } else {
+        format!("日付「{}」の{part}「{value}」を読めません。", text.trim())
+    }
+}
+
+fn invalid_calendar(text: &str, year: u32, month: u32, day: u32) -> String {
+    if !(1..=12).contains(&month) {
+        return date_part_error(text, "月", &month.to_string());
+    }
+    if chrono::NaiveDate::from_ymd_opt(year as i32, month, day).is_none() {
+        return date_part_error(text, "日", &day.to_string());
+    }
+    format!("日付「{}」は Excel の日付にできません。", text.trim())
+}
+
+fn char_slice(chars: &[char], start: usize, end: usize) -> String {
+    let start = start.min(chars.len());
+    let end = end.min(chars.len()).max(start);
+    chars[start..end].iter().collect()
 }
 
 fn iso_date_prefix(chars: &[char], sep: char) -> bool {
@@ -909,19 +951,30 @@ impl StyleDoc {
         }
         let old_name = font_child_val(&self.fonts[0], "name");
         let old_scheme = font_child_val(&self.fonts[0], "scheme");
-        let look = CellLook {
-            font: font.name.clone(),
-            size_pt: font.size_pt,
-            ..CellLook::default()
-        };
+        let old_size = font_child_val(&self.fonts[0], "sz");
         for slot in &mut self.fonts {
             let name = font_child_val(slot, "name");
             let scheme = font_child_val(slot, "scheme");
             let same_name = old_name.is_some() && name == old_name;
             let same_scheme = old_scheme.is_some() && scheme == old_scheme;
-            if same_name || same_scheme {
-                *slot = patch_font(slot, &look)?;
+            if !(same_name || same_scheme) {
+                continue;
             }
+            let size_pt = match font.size_pt {
+                Some(size) if same_point_size(&font_child_val(slot, "sz"), &old_size) => {
+                    Some(size)
+                }
+                _ => None,
+            };
+            if font.name.is_none() && size_pt.is_none() {
+                continue;
+            }
+            let look = CellLook {
+                font: font.name.clone(),
+                size_pt,
+                ..CellLook::default()
+            };
+            *slot = patch_font(slot, &look)?;
         }
         Ok(())
     }
@@ -2301,6 +2354,20 @@ fn fold_width(text: &str) -> String {
         .collect()
 }
 
+fn same_point_size(left: &Option<String>, right: &Option<String>) -> bool {
+    match (left.as_deref(), right.as_deref()) {
+        (Some(left), Some(right)) => {
+            left == right
+                || matches!(
+                    (left.parse::<f64>(), right.parse::<f64>()),
+                    (Ok(left), Ok(right)) if (left - right).abs() < 1e-4
+                )
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn font_child_val(font: &str, local: &str) -> Option<String> {
     let inner = element_inner(font)?;
     direct_children(&inner)
@@ -3205,8 +3272,74 @@ mod tests {
         assert_eq!(date_serial("2026-04-01").unwrap(), Some(46113.0));
         assert_eq!(date_serial("2026年4月1日").unwrap(), Some(46113.0));
         let err = date_serial("2025-03-末日").unwrap_err();
-        assert!(err.contains("日付"), "{err}");
+        assert!(err.contains("日") && err.contains("末日"), "{err}");
+        assert!(!err.contains("形にして"), "{err}");
         assert!(date_serial("見出し").unwrap().is_none());
+        let day = date_serial("2025-03-01").unwrap();
+        assert_eq!(date_serial("2025-03-01 12:00").unwrap(), day);
+        assert_eq!(date_serial("2025-03-01T00:00:00").unwrap(), day);
+        let month = date_serial("2025-13-01").unwrap_err();
+        assert!(month.contains("月") && month.contains("13"), "{month}");
+        assert!(!month.contains("形にして"), "{month}");
+        let tail = date_serial("2025-03-01x").unwrap_err();
+        assert!(tail.contains('x'), "{tail}");
+    }
+
+    #[test]
+    fn book_font_size_keeps_sizes_other_than_the_default() {
+        let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<fonts count="4"><font><sz val="11"/><name val="Calibri"/><scheme val="minor"/></font><font><b/><sz val="16"/><name val="Calibri"/><scheme val="minor"/></font><font><sz val="9"/><name val="Calibri"/></font><font><sz val="11"/><name val="Arial"/></font></fonts>
+<fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>"#;
+        let workbook = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets/></workbook>"#;
+        let mut entries = vec![
+            ("xl/styles.xml".into(), styles.as_bytes().to_vec()),
+            ("xl/workbook.xml".into(), workbook.as_bytes().to_vec()),
+        ];
+        let edit = parse_excel_edit(&json!({
+            "xlsx": { "font": "游明朝", "size": 12 }
+        }))
+        .unwrap();
+        apply_package(&mut entries, &edit).unwrap();
+        let styles = String::from_utf8(entries[0].1.clone()).unwrap();
+        let fonts = font_elements(&styles);
+        assert_eq!(fonts.len(), 4, "{styles}");
+        assert!(
+            fonts[0].contains("val=\"12\"") && fonts[0].contains("游明朝") && !fonts[0].contains("scheme"),
+            "default size changes with the name: {}",
+            fonts[0]
+        );
+        assert!(
+            fonts[1].contains("val=\"16\"")
+                && fonts[1].contains("游明朝")
+                && fonts[1].contains("<b")
+                && !fonts[1].contains("val=\"12\""),
+            "a larger title keeps its size: {}",
+            fonts[1]
+        );
+        assert!(
+            fonts[2].contains("val=\"9\"") && fonts[2].contains("游明朝") && !fonts[2].contains("val=\"12\""),
+            "a smaller note keeps its size: {}",
+            fonts[2]
+        );
+        assert!(
+            fonts[3].contains("val=\"11\"") && fonts[3].contains("Arial") && !fonts[3].contains("游明朝"),
+            "a different face is left alone: {}",
+            fonts[3]
+        );
+    }
+
+    fn font_elements(styles: &str) -> Vec<String> {
+        let start = styles.find("<fonts").expect("fonts");
+        let inner = element_inner(&styles[start..]).unwrap_or_default();
+        direct_children(&inner)
+            .into_iter()
+            .map(|child| child.raw)
+            .collect()
     }
 
     #[test]
