@@ -1,5 +1,6 @@
 import { marked } from "marked";
 import { collectHighlightTerms } from "../search/highlightTerms";
+import { sanitizePreviewElement } from "./sanitizePreviewHtml";
 
 const PREVIEW_HIGHLIGHT_NAME = "argos-preview";
 
@@ -268,7 +269,10 @@ export function splitProseParagraphs(text: string): string[] {
 export function renderMarkdownHtml(text: string): string {
   const prepared = prepareMarkdownChunk(text);
   const html = marked.parse(prepared, { breaks: true, gfm: true, async: false }) as string;
-  return enhanceArticleListItemsHtml(html);
+  const root = sanitizePreviewElement(html);
+  if (!root) return "";
+  enhanceArticleListItemsHtml(root);
+  return root.innerHTML;
 }
 
 function isArticleNumber(text: string): boolean {
@@ -276,11 +280,12 @@ function isArticleNumber(text: string): boolean {
   return /^[\d０-９]+$/.test(t);
 }
 
-/** Split list item label (e.g. １) from body so the label stays top-aligned when text wraps. */
-export function enhanceArticleListItemsHtml(html: string): string {
-  const doc = new DOMParser().parseFromString(`<div id="root">${html}</div>`, "text/html");
-  const root = doc.getElementById("root");
-  if (!root) return html;
+/**
+ * Split list item label (e.g. １) from body so the label stays top-aligned when text wraps.
+ * `root` is the already-sanitized DOMPurify body. Do not parse the Markdown HTML again.
+ */
+export function enhanceArticleListItemsHtml(root: HTMLElement): void {
+  const doc = root.ownerDocument;
 
   for (const li of Array.from(root.querySelectorAll("ul > li"))) {
     const strong =
@@ -303,8 +308,6 @@ export function enhanceArticleListItemsHtml(html: string): string {
   }
 
   wrapMarkdownTables(root, doc);
-
-  return root.innerHTML;
 }
 
 export function wrapMarkdownTables(root: HTMLElement, doc: Document): void {

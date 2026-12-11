@@ -14,6 +14,7 @@ import {
   isMarkdownPath,
   splitProseParagraphs,
 } from "./markdownPreview";
+import { handlePreviewLinkClick } from "./previewLinks";
 import type { SearchHit } from "./types";
 
 export function PreviewBody({
@@ -196,6 +197,8 @@ export function PreviewBody({
       <div
         className="preview-body preview-body--markdown md-body md-body--hierarchy"
         dangerouslySetInnerHTML={{ __html: markdownHtml }}
+        onClick={handlePreviewLinkClick}
+        onAuxClick={handlePreviewLinkClick}
       />
     );
   }
@@ -220,6 +223,8 @@ export function PreviewBody({
           ref={jsonHtmlRef}
           className={jsonView.className}
           dangerouslySetInnerHTML={{ __html: jsonView.html }}
+          onClick={handlePreviewLinkClick}
+          onAuxClick={handlePreviewLinkClick}
         />
       );
     }
