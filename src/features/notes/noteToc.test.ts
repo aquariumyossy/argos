@@ -190,3 +190,40 @@ describe("scrollTextareaToOffset", () => {
     }
   });
 });
+
+describe("note memo html", () => {
+  it("does not turn embedded html or javascript links into active markup", () => {
+    resetNoteMemoCheckboxSeq();
+    const html = renderNoteMemoHtml(
+      [
+        "前文",
+        '<img src=x onerror="alert(1)">',
+        "<script>alert(1)</script>",
+        '<iframe src="https://evil.example"></iframe>',
+        "",
+        "[危険](javascript:alert(1))",
+        "",
+        "[安全](https://example.com/ok)",
+        "",
+        "- [x] 済",
+      ].join("\n"),
+    );
+    const doc = new DOMParser().parseFromString(`<div id="root">${html}</div>`, "text/html");
+    const root = doc.getElementById("root");
+    expect(root?.querySelector("script, iframe, object, embed, img")).toBeNull();
+    const hrefs = [...(root?.querySelectorAll("a") ?? [])].map(
+      (a) => a.getAttribute("href") ?? "",
+    );
+    expect(hrefs).toContain("https://example.com/ok");
+    expect(hrefs.some((href) => href.toLowerCase().includes("javascript:"))).toBe(false);
+    for (const el of root?.querySelectorAll("*") ?? []) {
+      for (const attr of el.attributes) {
+        expect(attr.name.toLowerCase().startsWith("on")).toBe(false);
+      }
+    }
+    expect(root?.textContent).toContain("前文");
+    expect(root?.textContent).toContain("危険");
+    expect(root?.querySelector("input[type='checkbox']")).toBeTruthy();
+    expect(root?.querySelector("[data-note-check]")).toBeTruthy();
+  });
+});

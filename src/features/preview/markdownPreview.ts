@@ -1,5 +1,6 @@
 import { marked } from "marked";
 import { collectHighlightTerms } from "../search/highlightTerms";
+import { sanitizePreviewHtml } from "./sanitizePreviewHtml";
 
 const PREVIEW_HIGHLIGHT_NAME = "argos-preview";
 
@@ -268,7 +269,7 @@ export function splitProseParagraphs(text: string): string[] {
 export function renderMarkdownHtml(text: string): string {
   const prepared = prepareMarkdownChunk(text);
   const html = marked.parse(prepared, { breaks: true, gfm: true, async: false }) as string;
-  return enhanceArticleListItemsHtml(html);
+  return sanitizePreviewHtml(enhanceArticleListItemsHtml(html));
 }
 
 function isArticleNumber(text: string): boolean {
