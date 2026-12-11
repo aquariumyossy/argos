@@ -4,6 +4,7 @@
 
 mod authors;
 pub(crate) mod docx;
+mod docx_format;
 mod revise;
 mod text;
 mod xlsx;
@@ -67,6 +68,9 @@ pub struct Replacement {
 pub struct ParagraphEdit {
     pub match_text: String,
     pub text: String,
+    /// The text key was omitted and a format change should keep the paragraph text.
+    pub keep_text: bool,
+    pub patch: crate::docx_fmt::ParagraphPatch,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +85,8 @@ pub struct EditRequest {
     pub revision_date: String,
     /// `dc:creator` and `cp:lastModifiedBy`. Unchanged unless the tool asked.
     pub(crate) core_authors: authors::CoreAuthorEdit,
+    /// Document-wide Word formatting. Ignored for Excel.
+    pub word_format: crate::docx_fmt::DocumentFormat,
 }
 
 /// Blank settings use this author on revisions and comments.
@@ -131,11 +137,16 @@ pub(crate) struct ChangeStats {
     pub near_misses: Vec<Vec<text::NearMiss>>,
     /// `dc:creator` or `cp:lastModifiedBy` was written to a different value.
     pub core_authors: bool,
+    /// Word formatting (font, page, paragraph look) changed the package.
+    pub formatting: bool,
 }
 
 impl ChangeStats {
     fn changed(&self) -> bool {
-        self.core_authors || self.paragraphs > 0 || self.hits.iter().any(|(_, _, count)| *count > 0)
+        self.core_authors
+            || self.formatting
+            || self.paragraphs > 0
+            || self.hits.iter().any(|(_, _, count)| *count > 0)
     }
 
     pub(crate) fn from_request(req: &EditRequest) -> Self {
@@ -153,6 +164,7 @@ impl ChangeStats {
             exact_hits: vec![0; count],
             near_misses: vec![Vec::new(); count],
             core_authors: false,
+            formatting: false,
         }
     }
 }
@@ -327,8 +339,9 @@ pub(crate) fn edit_path_mode_as(
     if request.replacements.is_empty()
         && request.paragraphs.is_empty()
         && !request.core_authors.requested()
+        && !request.word_format.requested()
     {
-        return Err("replacements か paragraphs を指定してください。".into());
+        return Err("replacements、paragraphs、書式のいずれかを指定してください。".into());
     }
     let mut request = request.clone();
     if request.revision_author.trim().is_empty() {
@@ -351,6 +364,9 @@ pub(crate) fn edit_path_mode_as(
     if request.core_authors.requested() && ext != "docx" {
         return Err("作成者と最終更新者を変えられるのは Word (.docx) だけです。".into());
     }
+    if request.has_word_formatting() && ext != "docx" {
+        return Err("フォント、ページ、段落の書式を変えられるのは Word だけです。".into());
+    }
     let meta = fs::metadata(src).map_err(|_| "ファイルが見つかりません。".to_string())?;
     if !meta.is_file() {
         return Err("ファイルが見つかりません。".into());
@@ -372,6 +388,11 @@ pub(crate) fn edit_path_mode_as(
             return Err(
                 "作成者と最終更新者は、指定した内容と同じでした。ファイルは保存していません。"
                     .into(),
+            );
+        }
+        if request.format_only() {
+            return Err(
+                "指定した書式は、すでにその内容でした。ファイルは保存していません。".into(),
             );
         }
         let mut message = String::from("指定した文字列は見つかりませんでした。");
@@ -605,6 +626,18 @@ fn output_error_is_final(message: &str) -> bool {
 }
 
 impl EditRequest {
+    pub(crate) fn has_word_formatting(&self) -> bool {
+        self.word_format.requested() || self.paragraphs.iter().any(|item| item.patch.requested())
+    }
+
+    /// Formatting only: no text replacement and no author change.
+    pub(crate) fn format_only(&self) -> bool {
+        self.has_word_formatting()
+            && self.replacements.is_empty()
+            && self.paragraphs.iter().all(|item| item.keep_text)
+            && !self.core_authors.requested()
+    }
+
     pub fn from_args(args: &Value) -> Result<Self, String> {
         let mut replacements = Vec::new();
         for item in value_list(args.get("replacements")) {
@@ -627,18 +660,35 @@ impl EditRequest {
                 )?;
             }
         }
+        let word_format = crate::docx_fmt::parse_document_format(args)?;
+        let fallback_hp = word_format.size_hp.unwrap_or(21);
         let mut paragraphs = Vec::new();
         for item in value_list(args.get("paragraphs")) {
             let match_text = first_text(&item, &["match", "find", "paragraph"]);
+            let patch = paragraph_patch(&item, fallback_hp)?;
+            let text_set = ["text", "replace", "body"]
+                .iter()
+                .any(|key| item.get(*key).is_some());
             let text = text_or_empty(&item, &["text", "replace", "body"]);
-            if match_text.is_empty() && text.is_empty() {
+            let keep_text = !text_set && patch.requested();
+            if match_text.is_empty() && text.is_empty() && !patch.requested() {
                 continue;
             }
-            push_paragraph(&mut paragraphs, match_text, text)?;
+            if text_set && text.is_empty() && patch.requested() {
+                return Err(
+                    "書式を付ける段落の text が空です。文字を残すか、text を省略してください。"
+                        .into(),
+                );
+            }
+            push_paragraph(&mut paragraphs, match_text, text, keep_text, patch)?;
         }
         let core_authors = authors::core_authors_from_args(args)?;
-        if replacements.is_empty() && paragraphs.is_empty() && !core_authors.requested() {
-            return Err("replacements か paragraphs を指定してください。".into());
+        if replacements.is_empty()
+            && paragraphs.is_empty()
+            && !core_authors.requested()
+            && !word_format.requested()
+        {
+            return Err("replacements、paragraphs、書式のいずれかを指定してください。".into());
         }
         if replacements.len() > MAX_REPLACEMENTS {
             return Err(format!(
@@ -657,8 +707,19 @@ impl EditRequest {
             revision_author: office_revision_author(""),
             revision_date: String::new(),
             core_authors,
+            word_format,
         })
     }
+}
+
+fn paragraph_patch(
+    item: &Value,
+    fallback_hp: u32,
+) -> Result<crate::docx_fmt::ParagraphPatch, String> {
+    let Some(obj) = item.as_object() else {
+        return Ok(crate::docx_fmt::ParagraphPatch::default());
+    };
+    crate::docx_fmt::parse_paragraph_patch(obj, fallback_hp)
 }
 
 fn arg_bool(value: Option<&Value>) -> bool {
@@ -700,6 +761,8 @@ fn push_paragraph(
     out: &mut Vec<ParagraphEdit>,
     match_text: String,
     text: String,
+    keep_text: bool,
+    patch: crate::docx_fmt::ParagraphPatch,
 ) -> Result<(), String> {
     if match_text.is_empty() {
         return Err("段落を特定する match が空です。".into());
@@ -707,7 +770,24 @@ fn push_paragraph(
     if match_text.chars().count() > MAX_FIND_CHARS || text.chars().count() > MAX_PARAGRAPH_CHARS {
         return Err("段落の文字列が長すぎます。".into());
     }
-    out.push(ParagraphEdit { match_text, text });
+    let run_chars = patch
+        .runs
+        .as_ref()
+        .map(|runs| {
+            runs.iter()
+                .map(|run| run.text.chars().count())
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+    if run_chars > MAX_PARAGRAPH_CHARS {
+        return Err("段落の文字列が長すぎます。".into());
+    }
+    out.push(ParagraphEdit {
+        match_text,
+        text,
+        keep_text,
+        patch,
+    });
     Ok(())
 }
 

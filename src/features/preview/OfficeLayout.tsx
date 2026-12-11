@@ -462,7 +462,17 @@ function Blocks({
         }
         if (block.type === "table") {
           return (
-            <table key={index} className="office-table">
+            <table
+              key={index}
+              className={block.borders === false ? "office-table office-table-plain" : "office-table"}
+            >
+              {block.colWidthsPx && block.colWidthsPx.length > 0 ? (
+                <colgroup>
+                  {block.colWidthsPx.map((px, i) => (
+                    <col key={i} style={{ width: `${px}px` }} />
+                  ))}
+                </colgroup>
+              ) : null}
               <tbody>
                 {block.rows.map((row, ri) => (
                   <tr key={ri}>
@@ -515,6 +525,24 @@ function Blocks({
   );
 }
 
+function fontStack(name: string): string {
+  const safe = name.replace(/["<>]/g, "");
+  if (safe.includes("明朝") || /mincho/i.test(safe)) {
+    return `"${safe}", "Yu Mincho", "YuMincho", serif`;
+  }
+  if (safe.includes("ゴシック") || /gothic/i.test(safe) || safe.includes("メイリオ")) {
+    return `"${safe}", "Yu Gothic", "YuGothic", "Meiryo", sans-serif`;
+  }
+  return `"${safe}", "Yu Mincho", "Yu Gothic", sans-serif`;
+}
+
+function runStyle(run: TextRun): CSSProperties | undefined {
+  const style: CSSProperties = {};
+  if (run.fontSizePt) style.fontSize = `${run.fontSizePt}pt`;
+  if (run.fontFamily) style.fontFamily = fontStack(run.fontFamily);
+  return Object.keys(style).length ? style : undefined;
+}
+
 function RunSpan({
   run,
   start,
@@ -527,6 +555,7 @@ function RunSpan({
   const className = [
     run.bold ? "office-bold" : "",
     run.italic ? "office-italic" : "",
+    run.underline ? "office-underline" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -557,7 +586,7 @@ function RunSpan({
   return (
     <span
       className={className || undefined}
-      style={run.fontSizePt ? { fontSize: `${run.fontSizePt}pt` } : undefined}
+      style={runStyle(run)}
     >
       {body}
     </span>

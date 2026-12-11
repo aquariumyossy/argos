@@ -4027,3 +4027,94 @@ fn asking_again_for_the_same_author_does_not_save_a_file() {
     assert!(!dir.join("out").exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn read_zip_text(path: &Path, name: &str) -> String {
+    let file = fs::File::open(path).unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    let mut entry = zip.by_name(name).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut entry, &mut text).unwrap();
+    text
+}
+
+#[test]
+fn word_format_edit_keeps_other_markup_and_does_not_touch_the_source() {
+    let dir = temp_dir("word-format");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let saved = crate::llm::create_office::write_docx(
+        &data,
+        &json!({
+            "filename": "メモ",
+            "blocks": [
+                {"type": "paragraph", "text": "本文です。"},
+                {"type": "paragraph", "text": "残す段落。"}
+            ]
+        }),
+    )
+    .unwrap();
+    let src = PathBuf::from(&saved.path);
+    let before = fs::read(&src).unwrap();
+    let req = EditRequest::from_args(&json!({
+        "font": "游明朝",
+        "size": 12,
+        "page": {"paper": "A4", "chars_per_line": 37, "lines_per_page": 26},
+        "page_number": {"position": "right", "format": "fraction"},
+        "paragraphs": [{
+            "match": "本文です",
+            "align": "center",
+            "bold": true,
+            "legal_level": 1
+        }]
+    }))
+    .unwrap();
+    let outcome = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap();
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        before,
+        "the original file stays untouched"
+    );
+    assert_ne!(outcome.path, src);
+    let document = read_zip_text(&outcome.path, "word/document.xml");
+    let styles = read_zip_text(&outcome.path, "word/styles.xml");
+    let numbering = read_zip_text(&outcome.path, "word/numbering.xml");
+    let footer = read_zip_text(&outcome.path, "word/footer1.xml");
+    assert!(styles.contains("w:eastAsia=\"游明朝\""), "{styles}");
+    assert!(styles.contains("w:sz w:val=\"24\""));
+    assert!(document.contains("本文です。"));
+    assert!(document.contains("残す段落。"));
+    assert!(document.contains("w:val=\"center\""));
+    assert!(document.contains("<w:b/>") || document.contains("<w:b "));
+    assert!(document.contains("w:numPr"));
+    assert!(document.contains("w:docGrid"));
+    assert!(numbering.contains("第%1\u{3000}"));
+    assert!(footer.contains("> PAGE <") && footer.contains("> NUMPAGES <"));
+    assert!(footer.contains("w:val=\"right\""));
+    let kept = document.split("残す段落。").next().unwrap_or("");
+    assert!(
+        !document[document.find("残す段落。").unwrap()..]
+            .split("</w:p>")
+            .next()
+            .unwrap_or("")
+            .contains("w:val=\"center\""),
+        "the other paragraph keeps its alignment"
+    );
+    let _ = kept;
+    for xml in [&document, &styles, &numbering, &footer] {
+        crate::docx_fmt::check_element_order(xml).unwrap();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn excel_rejects_word_formatting_without_writing() {
+    let dir = temp_dir("xlsx-format");
+    let src = dir.join("表.xlsx");
+    fs::write(&src, b"not a workbook").unwrap();
+    let req = EditRequest::from_args(&json!({"font": "游明朝", "size": 12})).unwrap();
+    let err = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap_err();
+    assert!(err.contains("Word"), "{err}");
+    assert_eq!(fs::read(&src).unwrap(), b"not a workbook");
+    assert!(!dir.join("out").exists());
+    let _ = fs::remove_dir_all(&dir);
+}

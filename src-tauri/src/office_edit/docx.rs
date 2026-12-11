@@ -94,6 +94,10 @@ pub fn edit(
 
     for (index, edit) in req.paragraphs.iter().enumerate() {
         let hit = &hits[index];
+        let rewrite = !edit.keep_text && edit.patch.runs.is_none();
+        if !rewrite {
+            continue;
+        }
         let story = stories
             .iter_mut()
             .find(|story| story.entry == hit.entry)
@@ -226,6 +230,9 @@ pub fn edit(
             "ヘッダー、フッター、脚注、文末脚注にはコメントを付けられないため、その箇所のコメントは付けませんでした。"
                 .into(),
         );
+    }
+    if req.word_format.requested() || req.paragraphs.iter().any(|item| item.patch.requested()) {
+        stats.formatting = super::docx_format::apply(entries, req, &mut stats.notes)?;
     }
     super::edit_doc_props(entries, req, &mut stats);
     super::authors::apply(entries, &req.core_authors, &mut stats)?;

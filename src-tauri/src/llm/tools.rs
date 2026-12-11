@@ -506,7 +506,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_EDIT_OFFICE,
-            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。書式・表・フォントは残す。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
+            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。指定しなかった書式・表・フォントは残す。Word は font、size、配置、行間、インデント、太字・斜体・下線、用紙（A4・B5・A3・Letter）、余白、37字×26行、ページ番号、改ページ、第1・1・(1)・ア・(ア) を指定できる。例: 游明朝 12pt。見出しのサイズは残る。Excel の書式は失敗する。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -521,6 +521,28 @@ pub fn tools_schema_with(
                     "clear_creator": { "type": "boolean", "description": "true なら作成者（dc:creator）を空にする。" },
                     "last_modified_by": { "type": "string", "description": "Word の最終更新者（cp:lastModifiedBy）。渡したときだけ。" },
                     "clear_last_modified_by": { "type": "boolean", "description": "true なら最終更新者（cp:lastModifiedBy）を空にする。" },
+                    "font": { "type": "string", "description": "Word だけ。文書の書体。例: 游明朝。見出しを含む直接指定もこの書体にする。文字サイズは本文だけ。" },
+                    "east_asia_font": { "type": "string", "description": "Word だけ。日本語用の書体。省略時は font と同じ。" },
+                    "size": { "type": "number", "description": "Word だけ。本文の文字サイズ（ポイント）。例: 12。見出しスタイルのサイズは変えない。" },
+                    "page": {
+                        "type": "object",
+                        "description": "Word だけ。用紙・余白・字数×行数。指定した項目だけ変える。",
+                        "properties": {
+                            "paper": { "type": "string", "description": "A4, A3, B5（JIS）, Letter" },
+                            "orientation": { "type": "string", "description": "portrait または landscape" },
+                            "margin_mm": { "type": "number", "description": "上下左右を同じ余白（mm）" },
+                            "margin_top_mm": { "type": "number" },
+                            "margin_bottom_mm": { "type": "number" },
+                            "margin_left_mm": { "type": "number" },
+                            "margin_right_mm": { "type": "number" },
+                            "chars_per_line": { "type": "integer", "description": "1行の字数。例: 37" },
+                            "lines_per_page": { "type": "integer", "description": "1ページの行数。例: 26" }
+                        }
+                    },
+                    "page_number": {
+                        "description": "Word だけ。フッターのページ番号。\"center\"、\"right\"、または {position, format}。format は plain、dash（- 1 -）、fraction（1 / N）。",
+                        "type": "object"
+                    },
                     "replacements": {
                         "type": "array",
                         "description": "find を replace にすべて置き換える。comment はその箇所のコメント。",
@@ -536,14 +558,37 @@ pub fn tools_schema_with(
                     },
                     "paragraphs": {
                         "type": "array",
-                        "description": "match を含む段落（Excel はセル）を text にする。",
+                        "description": "match を含む段落（Excel はセル）を text にする。Word では text を省略して書式だけ変えられる。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "match": { "type": "string" },
-                                "text": { "type": "string" }
+                                "text": { "type": "string", "description": "省略すると本文は残し、書式だけ変える。" },
+                                "font": { "type": "string" },
+                                "size": { "type": "number", "description": "ポイント" },
+                                "bold": { "type": "boolean" },
+                                "italic": { "type": "boolean" },
+                                "underline": { "type": "boolean" },
+                                "align": { "type": "string", "description": "left, center, right, justify" },
+                                "line_spacing": { "type": "number", "description": "倍率。例: 1.5" },
+                                "line_spacing_pt": { "type": "number", "description": "固定行間（ポイント）" },
+                                "indent_left_mm": { "type": "number" },
+                                "indent_right_mm": { "type": "number" },
+                                "first_line_mm": { "type": "number" },
+                                "hanging_mm": { "type": "number" },
+                                "indent_left_chars": { "type": "number" },
+                                "indent_right_chars": { "type": "number" },
+                                "first_line_chars": { "type": "number" },
+                                "hanging_chars": { "type": "number" },
+                                "page_break_before": { "type": "boolean" },
+                                "legal_level": { "type": "integer", "description": "1=第1, 2=1, 3=(1), 4=ア, 5=(ア)。Word の番号なので編集すると振り直される。" },
+                                "runs": {
+                                    "type": "array",
+                                    "description": "この段落の文字を run ごとに置き換える。図や欄がある段落では使わない。",
+                                    "items": { "type": "object" }
+                                }
                             },
-                            "required": ["match", "text"]
+                            "required": ["match"]
                         }
                     }
                 }

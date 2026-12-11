@@ -5,6 +5,9 @@ export type TextRun = {
   bold: boolean;
   italic: boolean;
   fontSizePt?: number;
+  /** Typeface from the run or the document default. East Asian names included. */
+  fontFamily?: string;
+  underline?: boolean;
 };
 
 export type DocBlock =
@@ -19,6 +22,9 @@ export type DocBlock =
   | {
       type: "table";
       rows: { cells: TableCell[] }[];
+      colWidthsPx?: number[];
+      /** False when the file turns every border off. Absent keeps the grid lines. */
+      borders?: boolean;
     }
   | { type: "pageBreak" };
 

@@ -431,6 +431,10 @@
   vertical-align: top;
 }
 
+.office-table-plain td {
+  border: none;
+}
+
 .preview-md-page .md-body h1,
 .preview-md-page .md-body h2 {
   border-bottom: none;

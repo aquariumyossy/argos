@@ -21,7 +21,9 @@ pub const OFFICE_MARKER: &str = "[[argos-office]]";
 
 pub const LLM_OFFICE_SENTINEL: &str = "新しい Word と Excel を作るツールがあります";
 pub const LLM_OFFICE_HINT: &str = "\
-新しい Word と Excel を作るツールがあります。作成を求められたときだけ create_docx と create_xlsx を使います。";
+新しい Word と Excel を作るツールがあります。作成を求められたときだけ create_docx と create_xlsx を使います。\
+Word はフォント（例: 游明朝。日本語は東アジアのフォントになる）、文字サイズ、配置、行間、インデント、太字・斜体・下線、用紙と余白、1行の字数と1ページの行数（例: A4 で 37字×26行）、ページ番号、改ページ、第1・1・(1)・ア・(ア) の番号、表の列幅と配置を指定できます。\
+既存の Word の書式を変えるときは edit_office を使います。指定しなかった書式は残します。";
 
 const MAX_DOCX_BLOCKS: usize = 80;
 const MAX_TABLE_ROWS: usize = 40;
@@ -296,8 +298,9 @@ fn bare_output_name(raw: &str) -> Result<&str, String> {
 
 pub fn write_docx(data_dir: &Path, args: &Value) -> Result<SavedOfficeFile, String> {
     let stem = file_stem(args, "文書")?;
-    let blocks = parse_blocks(args)?;
-    let package = build_docx(&blocks)?;
+    let doc = crate::docx_fmt::parse_document_format(args)?;
+    let blocks = parse_blocks(args, doc.size_hp.unwrap_or(21))?;
+    let package = build_docx(&blocks, &doc)?;
     let path = save_package(&output_dir(data_dir), &stem, "docx", &package)?;
     saved("docx", &path)
 }
@@ -332,30 +335,82 @@ fn docx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_DOCX,
-            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。見出し・段落・表・箇条書き・番号付きリストが使える。既存ファイルの編集やひな型はできない。保存したファイル名を回答に書く。",
+            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。見出し1〜3（Word の Heading 1〜3）・本文（Normal）・箇条書き・番号・表・改ページ・訴訟文書の番号（第1、1、(1)、ア、(ア)）が使える。フォントと文字サイズは文書全体と、段落や run ごとに指定できる。配置、行間、インデント、太字・斜体・下線、用紙（A4 が既定。B5 は JIS、A3、Letter）、向き、余白、1行の字数と1ページの行数、フッターのページ番号も指定できる。例: 本文を游明朝 12pt、A4 で 37字×26行にするなら font を「游明朝」、size を 12、page.chars_per_line を 37、page.lines_per_page を 26。東アジアのフォントも設定するので日本語がその書体になる。省略した項目は従来どおり（游ゴシック 10.5pt、A4、余白 25.4mm）。既存ファイルの編集は edit_office。保存したファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 打ち合わせメモ" },
+                    "font": { "type": "string", "description": "文書の書体。ascii / hAnsi / eastAsia / cs すべてに使う。例: 游明朝" },
+                    "east_asia_font": { "type": "string", "description": "日本語用の書体。省略時は font と同じ。font と違うときだけ指定する。" },
+                    "size": { "type": "number", "description": "本文の文字サイズ（ポイント）。例: 12。見出しのサイズは変えない。" },
+                    "page": {
+                        "type": "object",
+                        "description": "用紙と原稿用紙の設定。省略時は A4 縦、余白 25.4mm。字数と行数は Word のページ設定に出る値（docGrid）。",
+                        "properties": {
+                            "paper": { "type": "string", "description": "A4, A3, B5（JIS B5）, Letter。省略時は A4。" },
+                            "orientation": { "type": "string", "description": "portrait または landscape。省略時は portrait。" },
+                            "margin_mm": { "type": "number", "description": "上下左右を同じ余白（mm）。" },
+                            "margin_top_mm": { "type": "number" },
+                            "margin_bottom_mm": { "type": "number" },
+                            "margin_left_mm": { "type": "number" },
+                            "margin_right_mm": { "type": "number" },
+                            "chars_per_line": { "type": "integer", "description": "1行の字数。例: 37。本文の文字サイズで計算する。" },
+                            "lines_per_page": { "type": "integer", "description": "1ページの行数。例: 26。" }
+                        }
+                    },
+                    "page_number": {
+                        "description": "フッターのページ番号。\"center\" や \"right\"、または {position, format}。format は plain、dash（- 1 -）、fraction（1 / N）、または {page} と {pages}。",
+                        "type": "object"
+                    },
                     "blocks": {
                         "type": "array",
-                        "description": "上から順。type は heading, paragraph, bullets, numbered, table。",
+                        "description": "上から順。type は heading, paragraph, bullets, numbered, legal, table, page_break。",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "type": { "type": "string", "description": "heading, paragraph, bullets, numbered, table" },
-                                "level": { "type": "integer", "description": "heading の階層。1〜3。省略時は 1。" },
-                                "text": { "type": "string", "description": "heading と paragraph の本文。" },
+                                "type": { "type": "string", "description": "heading, paragraph, bullets, numbered, legal, table, page_break" },
+                                "level": { "type": "integer", "description": "heading は 1〜3（見出し1〜3）。legal は 1=第1, 2=1, 3=(1), 4=ア, 5=(ア)。" },
+                                "text": { "type": "string", "description": "heading、paragraph、legal の本文。" },
+                                "restart": { "type": "boolean", "description": "legal だけ。true ならこの段落から番号を 1 に戻す。" },
                                 "items": {
                                     "type": "array",
-                                    "items": { "type": "string" },
-                                    "description": "bullets または numbered の項目。"
+                                    "description": "bullets または numbered の項目。文字列、または text と書式を持つオブジェクト。",
+                                    "items": {}
                                 },
                                 "rows": {
                                     "type": "array",
-                                    "description": "table の行。各行はセル文字列の配列。先頭行が見出し。",
-                                    "items": { "type": "array", "items": { "type": "string" } }
-                                }
+                                    "description": "table の行。セルは文字列か、text / align / bold を持つオブジェクト。先頭行は header を false にしない限り太字の見出し。",
+                                    "items": { "type": "array" }
+                                },
+                                "header": { "type": "boolean", "description": "table の先頭行を見出しにする。省略時は true。" },
+                                "borders": { "type": "string", "description": "table の罫線。single（省略時）、double、none。" },
+                                "widths_mm": {
+                                    "type": "array",
+                                    "items": { "type": "number" },
+                                    "description": "table の列幅（mm）。列数と一致させる。"
+                                },
+                                "runs": {
+                                    "type": "array",
+                                    "description": "段落内の部分書式。text の代わり。各要素は {text, font, size, bold, italic, underline}。",
+                                    "items": { "type": "object" }
+                                },
+                                "font": { "type": "string", "description": "この段落の書体。省略時は文書の書体。" },
+                                "size": { "type": "number", "description": "この段落の文字サイズ（ポイント）。" },
+                                "bold": { "type": "boolean" },
+                                "italic": { "type": "boolean" },
+                                "underline": { "type": "boolean" },
+                                "align": { "type": "string", "description": "left, center, right, justify。表ではセルの配置。" },
+                                "line_spacing": { "type": "number", "description": "行間の倍率。例: 1.5。" },
+                                "line_spacing_pt": { "type": "number", "description": "固定の行間（ポイント）。line_spacing とは同時に使わない。" },
+                                "indent_left_mm": { "type": "number" },
+                                "indent_right_mm": { "type": "number" },
+                                "first_line_mm": { "type": "number", "description": "最初の行の字下げ（mm）。hanging とは同時に使わない。" },
+                                "hanging_mm": { "type": "number", "description": "ぶら下げ（mm）。" },
+                                "indent_left_chars": { "type": "number", "description": "左インデント（文字数）。mm 指定とは同時に使わない。" },
+                                "indent_right_chars": { "type": "number" },
+                                "first_line_chars": { "type": "number" },
+                                "hanging_chars": { "type": "number" },
+                                "page_break_before": { "type": "boolean", "description": "この段落の前で改ページする。" }
                             },
                             "required": ["type"]
                         }
@@ -400,14 +455,91 @@ fn xlsx_schema() -> Value {
     })
 }
 
-enum Block {
-    Heading { level: u8, text: String },
-    Paragraph { text: String },
-    List { numbered: bool, items: Vec<String> },
-    Table { rows: Vec<Vec<String>> },
+struct ListItem {
+    text: String,
+    patch: crate::docx_fmt::ParagraphPatch,
 }
 
-fn parse_blocks(args: &Value) -> Result<Vec<Block>, String> {
+#[derive(Clone)]
+struct TableCell {
+    text: String,
+    align: Option<crate::docx_fmt::Jc>,
+    bold: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableBorders {
+    Unspecified,
+    Single,
+    Double,
+    None,
+}
+
+struct TableOpts {
+    /// `None` keeps the historical header row (bold, shaded, repeating).
+    header: Option<bool>,
+    borders: TableBorders,
+    widths_twips: Option<Vec<i32>>,
+    align: Option<crate::docx_fmt::Jc>,
+}
+
+impl TableOpts {
+    fn is_plain(&self) -> bool {
+        self.header.unwrap_or(true)
+            && matches!(
+                self.borders,
+                TableBorders::Unspecified | TableBorders::Single
+            )
+            && self.widths_twips.is_none()
+            && self.align.is_none()
+    }
+}
+
+enum Block {
+    Heading {
+        level: u8,
+        text: String,
+        patch: crate::docx_fmt::ParagraphPatch,
+    },
+    Paragraph {
+        text: String,
+        patch: crate::docx_fmt::ParagraphPatch,
+    },
+    List {
+        numbered: bool,
+        items: Vec<ListItem>,
+    },
+    Legal {
+        level: u8,
+        text: String,
+        patch: crate::docx_fmt::ParagraphPatch,
+        restart: bool,
+    },
+    Table {
+        rows: Vec<Vec<TableCell>>,
+        opts: TableOpts,
+    },
+    PageBreak,
+}
+
+impl Block {
+    fn is_plain(&self) -> bool {
+        match self {
+            Block::Heading { patch, .. } | Block::Paragraph { patch, .. } => !patch.requested(),
+            Block::List { items, .. } => items.iter().all(|item| !item.patch.requested()),
+            Block::Table { rows, opts } => {
+                opts.is_plain()
+                    && rows.iter().all(|row| {
+                        row.iter()
+                            .all(|cell| cell.align.is_none() && cell.bold.is_none())
+                    })
+            }
+            Block::Legal { .. } | Block::PageBreak => false,
+        }
+    }
+}
+
+fn parse_blocks(args: &Value, fallback_hp: u32) -> Result<Vec<Block>, String> {
     let raw = args
         .get("blocks")
         .ok_or_else(|| "blocks を指定してください。".to_string())?;
@@ -421,12 +553,12 @@ fn parse_blocks(args: &Value) -> Result<Vec<Block>, String> {
     let mut used = 0usize;
     let mut blocks = Vec::new();
     for item in raw {
-        blocks.push(parse_block(item, &mut used)?);
+        blocks.push(parse_block(item, &mut used, fallback_hp)?);
     }
     Ok(blocks)
 }
 
-fn parse_block(item: &Value, used: &mut usize) -> Result<Block, String> {
+fn parse_block(item: &Value, used: &mut usize, fallback_hp: u32) -> Result<Block, String> {
     let obj = item
         .as_object()
         .ok_or_else(|| "ブロックはオブジェクトにしてください。".to_string())?;
@@ -441,26 +573,28 @@ fn parse_block(item: &Value, used: &mut usize) -> Result<Block, String> {
     let key = fold_width(ty).trim().to_ascii_lowercase();
     match key.as_str() {
         "heading" | "h" | "h1" | "h2" | "h3" | "heading1" | "heading2" | "heading3" | "見出し" => {
-            let text = single_line(obj.get("text").and_then(|v| v.as_str()).unwrap_or(""));
-            if text.is_empty() {
+            let patch = crate::docx_fmt::parse_paragraph_patch(obj, fallback_hp)?;
+            let text = block_text(obj, &patch)?;
+            if text.is_empty() && patch.runs.is_none() {
                 return Err("heading の text が空です。".into());
             }
-            charge(used, &text)?;
+            charge_block(used, &text, &patch)?;
             let level = heading_level(obj.get("level"), &key);
-            Ok(Block::Heading { level, text })
+            Ok(Block::Heading { level, text, patch })
         }
         "paragraph" | "p" | "text" | "段落" | "本文" => {
+            let patch = crate::docx_fmt::parse_paragraph_patch(obj, fallback_hp)?;
             let text = obj
                 .get("text")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if text.is_empty() {
+            if text.is_empty() && patch.runs.is_none() {
                 return Err("paragraph の text が空です。".into());
             }
-            charge(used, &text)?;
-            Ok(Block::Paragraph { text })
+            charge_block(used, &text, &patch)?;
+            Ok(Block::Paragraph { text, patch })
         }
         "bullets" | "bullet" | "ul" | "箇条書き" | "numbered" | "number" | "ol" | "番号"
         | "番号付き" | "番号リスト" => {
@@ -468,16 +602,63 @@ fn parse_block(item: &Value, used: &mut usize) -> Result<Block, String> {
                 key.as_str(),
                 "numbered" | "number" | "ol" | "番号" | "番号付き" | "番号リスト"
             );
-            let items = list_items(obj, used)?;
+            let items = list_items(obj, used, fallback_hp)?;
             Ok(Block::List { numbered, items })
         }
+        "legal" | "条項" | "訴訟" | "outline" => {
+            let patch = crate::docx_fmt::parse_paragraph_patch(obj, fallback_hp)?;
+            let text = block_text(obj, &patch)?;
+            if text.is_empty() && patch.runs.is_none() {
+                return Err("legal の text が空です。".into());
+            }
+            charge_block(used, &text, &patch)?;
+            let level = match obj.get("level").or_else(|| obj.get("legal_level")) {
+                Some(value) => crate::docx_fmt::parse_legal_level(value)?,
+                None => 1,
+            };
+            let restart = obj.get("restart").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(Block::Legal {
+                level,
+                text,
+                patch,
+                restart,
+            })
+        }
+        "page_break" | "pagebreak" | "page-break" | "break" | "改ページ" => Ok(Block::PageBreak),
         "table" | "表" => {
-            let rows = table_rows(obj.get("rows"), used)?;
-            Ok(Block::Table { rows })
+            let (rows, opts) = table_block(obj, used)?;
+            Ok(Block::Table { rows, opts })
         }
         other => Err(format!(
-            "未知のブロックです: {other}。heading, paragraph, bullets, numbered, table のいずれかを指定してください。"
+            "未知のブロックです: {other}。heading, paragraph, bullets, numbered, legal, table, page_break のいずれかを指定してください。"
         )),
+    }
+}
+
+fn block_text(
+    obj: &serde_json::Map<String, Value>,
+    patch: &crate::docx_fmt::ParagraphPatch,
+) -> Result<String, String> {
+    if patch.runs.is_some() {
+        return Ok(String::new());
+    }
+    Ok(single_line(
+        obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+    ))
+}
+
+fn charge_block(
+    used: &mut usize,
+    text: &str,
+    patch: &crate::docx_fmt::ParagraphPatch,
+) -> Result<(), String> {
+    if let Some(runs) = &patch.runs {
+        for run in runs {
+            charge(used, &run.text)?;
+        }
+        Ok(())
+    } else {
+        charge(used, text)
     }
 }
 
@@ -495,21 +676,44 @@ fn heading_level(level: Option<&Value>, key: &str) -> u8 {
 fn list_items(
     obj: &serde_json::Map<String, Value>,
     used: &mut usize,
-) -> Result<Vec<String>, String> {
+    fallback_hp: u32,
+) -> Result<Vec<ListItem>, String> {
     let mut items = Vec::new();
     if let Some(raw) = obj.get("items") {
         let raw = coerce_array(raw, "items")?;
         for item in raw {
-            let text = match item {
-                Value::String(s) => s.trim().to_string(),
-                Value::Number(n) => display_number(json_f64(n)?),
+            let parsed = match item {
+                Value::String(s) => ListItem {
+                    text: s.trim().to_string(),
+                    patch: crate::docx_fmt::ParagraphPatch::default(),
+                },
+                Value::Number(n) => ListItem {
+                    text: display_number(json_f64(n)?),
+                    patch: crate::docx_fmt::ParagraphPatch::default(),
+                },
+                Value::Object(map) => {
+                    let patch = crate::docx_fmt::parse_paragraph_patch(map, fallback_hp)?;
+                    if patch.legal_level.is_some() {
+                        return Err(
+                            "箇条書きの項目に legal_level は使えません。legal ブロックを使ってください。"
+                                .into(),
+                        );
+                    }
+                    let text = map
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    ListItem { text, patch }
+                }
                 _ => return Err("リストの項目は文字列にしてください。".into()),
             };
-            if text.is_empty() {
+            if parsed.text.is_empty() && parsed.patch.runs.is_none() {
                 continue;
             }
-            charge(used, &text)?;
-            items.push(text);
+            charge_block(used, &parsed.text, &parsed.patch)?;
+            items.push(parsed);
             if items.len() > MAX_LIST_ITEMS {
                 return Err("リストの項目が多すぎます。分けてください。".into());
             }
@@ -523,7 +727,10 @@ fn list_items(
                     continue;
                 }
                 charge(used, line)?;
-                items.push(line.to_string());
+                items.push(ListItem {
+                    text: line.to_string(),
+                    patch: crate::docx_fmt::ParagraphPatch::default(),
+                });
             }
         }
     }
@@ -533,7 +740,73 @@ fn list_items(
     Ok(items)
 }
 
-fn table_rows(raw: Option<&Value>, used: &mut usize) -> Result<Vec<Vec<String>>, String> {
+fn table_block(
+    obj: &serde_json::Map<String, Value>,
+    used: &mut usize,
+) -> Result<(Vec<Vec<TableCell>>, TableOpts), String> {
+    let rows = table_rows(obj.get("rows"), used)?;
+    let cols = rows.first().map(|row| row.len()).unwrap_or(0);
+    let widths_twips = match obj.get("widths_mm").or_else(|| obj.get("widths")) {
+        None => None,
+        Some(value) => {
+            let Some(list) = value.as_array() else {
+                return Err("列幅 widths_mm は数値の配列にしてください。".into());
+            };
+            if list.len() != cols {
+                return Err("列幅の数が列の数と一致しません。".into());
+            }
+            let mut widths = Vec::new();
+            for item in list {
+                let mm = match item {
+                    Value::Number(n) => n.as_f64().ok_or_else(|| "列幅が不正です。".to_string())?,
+                    Value::String(s) => s
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| "列幅が不正です。".to_string())?,
+                    _ => return Err("列幅は数値（mm）にしてください。".into()),
+                };
+                if !(1.0..=500.0).contains(&mm) {
+                    return Err("列幅は 1〜500 mm にしてください。".into());
+                }
+                widths.push(crate::docx_fmt::mm_to_twips(mm));
+            }
+            Some(widths)
+        }
+    };
+    let header = match obj.get("header") {
+        None => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => return Err("header は true か false にしてください。".into()),
+    };
+    let borders = match obj
+        .get("borders")
+        .or_else(|| obj.get("border"))
+        .and_then(|v| v.as_str())
+    {
+        None => TableBorders::Unspecified,
+        Some(text) => match fold_width(text).trim().to_ascii_lowercase().as_str() {
+            "single" | "true" | "yes" | "罫線" => TableBorders::Single,
+            "double" => TableBorders::Double,
+            "none" | "nil" | "false" | "no" | "なし" => TableBorders::None,
+            _ => return Err("罫線は single、double、none のいずれかにしてください。".into()),
+        },
+    };
+    let align = match obj.get("align").and_then(|v| v.as_str()) {
+        None => None,
+        Some(text) => Some(crate::docx_fmt::parse_jc(text)?),
+    };
+    Ok((
+        rows,
+        TableOpts {
+            header,
+            borders,
+            widths_twips,
+            align,
+        },
+    ))
+}
+
+fn table_rows(raw: Option<&Value>, used: &mut usize) -> Result<Vec<Vec<TableCell>>, String> {
     let raw = raw.ok_or_else(|| "表の rows がありません。".to_string())?;
     let raw = coerce_array(raw, "rows")?;
     if raw.is_empty() {
@@ -549,7 +822,11 @@ fn table_rows(raw: Option<&Value>, used: &mut usize) -> Result<Vec<Vec<String>>,
             Value::Array(cols) => cols,
             Value::String(s) => {
                 charge(used, s)?;
-                rows.push(vec![s.clone()]);
+                rows.push(vec![TableCell {
+                    text: s.clone(),
+                    align: None,
+                    bold: None,
+                }]);
                 width = width.max(1);
                 continue;
             }
@@ -560,9 +837,9 @@ fn table_rows(raw: Option<&Value>, used: &mut usize) -> Result<Vec<Vec<String>>,
         }
         let mut out = Vec::new();
         for cell in cells {
-            let text = docx_cell_text(cell)?;
-            charge(used, &text)?;
-            out.push(text);
+            let parsed = table_cell(cell)?;
+            charge(used, &parsed.text)?;
+            out.push(parsed);
         }
         width = width.max(out.len());
         rows.push(out);
@@ -571,9 +848,42 @@ fn table_rows(raw: Option<&Value>, used: &mut usize) -> Result<Vec<Vec<String>>,
         return Err("表の行が空です。".into());
     }
     for row in &mut rows {
-        row.resize(width, String::new());
+        row.resize(
+            width,
+            TableCell {
+                text: String::new(),
+                align: None,
+                bold: None,
+            },
+        );
     }
     Ok(rows)
+}
+
+fn table_cell(cell: &Value) -> Result<TableCell, String> {
+    match cell {
+        Value::Object(map) => {
+            let text = match map.get("text").or_else(|| map.get("value")) {
+                None => String::new(),
+                Some(value) => docx_cell_text(value)?,
+            };
+            let align = match map.get("align").and_then(|v| v.as_str()) {
+                None => None,
+                Some(text) => Some(crate::docx_fmt::parse_jc(text)?),
+            };
+            let bold = match map.get("bold") {
+                None => None,
+                Some(Value::Bool(flag)) => Some(*flag),
+                Some(_) => return Err("セルの bold は true か false にしてください。".into()),
+            };
+            Ok(TableCell { text, align, bold })
+        }
+        other => Ok(TableCell {
+            text: docx_cell_text(other)?,
+            align: None,
+            bold: None,
+        }),
+    }
 }
 
 fn docx_cell_text(cell: &Value) -> Result<String, String> {
@@ -600,12 +910,22 @@ struct DocList {
     numbered: bool,
 }
 
-fn build_docx(blocks: &[Block]) -> Result<Vec<(String, String)>, String> {
+fn build_docx(
+    blocks: &[Block],
+    doc: &crate::docx_fmt::DocumentFormat,
+) -> Result<Vec<(String, String)>, String> {
+    if !doc.requested() && blocks.iter().all(Block::is_plain) {
+        return build_docx_plain(blocks);
+    }
+    build_docx_rich(blocks, doc)
+}
+
+fn build_docx_plain(blocks: &[Block]) -> Result<Vec<(String, String)>, String> {
     let mut lists = Vec::new();
     let mut body = String::new();
     for block in blocks {
         match block {
-            Block::Heading { level, text } => {
+            Block::Heading { level, text, .. } => {
                 let style = format!("Heading{level}");
                 let outline = level.saturating_sub(1);
                 body.push_str(&paragraph(
@@ -614,12 +934,14 @@ fn build_docx(blocks: &[Block]) -> Result<Vec<(String, String)>, String> {
                     false,
                 ));
             }
-            Block::Paragraph { text } => {
+            Block::Paragraph { text, .. } => {
                 for line in text.split('\n') {
                     body.push_str(&paragraph("", line, false));
                 }
             }
-            Block::List { numbered, items } => {
+            Block::List {
+                numbered, items, ..
+            } => {
                 let num_id = lists.len() as u32 + 1;
                 lists.push(DocList {
                     num_id,
@@ -629,28 +951,220 @@ fn build_docx(blocks: &[Block]) -> Result<Vec<(String, String)>, String> {
                     "<w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"{num_id}\"/></w:numPr></w:pPr>"
                 );
                 for item in items {
-                    body.push_str(&paragraph(&ppr, item, false));
+                    body.push_str(&paragraph(&ppr, &item.text, false));
                 }
             }
-            Block::Table { rows } => body.push_str(&docx_table(rows)),
+            Block::Table { rows, .. } => body.push_str(&docx_table(&table_text(rows))),
+            Block::Legal { .. } | Block::PageBreak => {}
         }
     }
-    body.push_str(
-        "<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>",
-    );
-    let document = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+    body.push_str(crate::docx_fmt::LEGACY_SECT);
+    Ok(package_parts(
+        &body,
+        &docx_styles(),
+        &docx_numbering(&lists, "", ""),
+        &docx_document_rels(),
+        None,
+    ))
+}
+
+fn build_docx_rich(
+    blocks: &[Block],
+    doc: &crate::docx_fmt::DocumentFormat,
+) -> Result<Vec<(String, String)>, String> {
+    let page = crate::docx_fmt::resolve_created_page(&doc.page, doc.font_pt())?;
+    let list_total = blocks
+        .iter()
+        .filter(|block| matches!(block, Block::List { .. }))
+        .count() as u32;
+    let mut next_legal = list_total + 1;
+    let mut current_legal: Option<u32> = None;
+    let mut legal_nums = Vec::new();
+    let mut lists = Vec::new();
+    let mut body = String::new();
+    for block in blocks {
+        match block {
+            Block::Heading { level, text, patch } => {
+                let style = format!("Heading{level}");
+                let outline = level.saturating_sub(1);
+                let num = legal_num(patch, &mut current_legal, &mut next_legal, &mut legal_nums);
+                body.push_str(&emit_styled(Some(&style), Some(outline), num, text, patch));
+            }
+            Block::Paragraph { text, patch } => {
+                let num = legal_num(patch, &mut current_legal, &mut next_legal, &mut legal_nums);
+                if patch.requested() || num.is_some() {
+                    body.push_str(&emit_styled(None, None, num, text, patch));
+                } else {
+                    for line in text.split('\n') {
+                        body.push_str(&paragraph("", line, false));
+                    }
+                }
+            }
+            Block::List { numbered, items } => {
+                let num_id = lists.len() as u32 + 1;
+                lists.push(DocList {
+                    num_id,
+                    numbered: *numbered,
+                });
+                for item in items {
+                    body.push_str(&emit_styled(
+                        None,
+                        None,
+                        Some((0, num_id)),
+                        &item.text,
+                        &item.patch,
+                    ));
+                }
+            }
+            Block::Legal {
+                level,
+                text,
+                patch,
+                restart,
+            } => {
+                if *restart || current_legal.is_none() {
+                    current_legal = Some(next_legal);
+                    legal_nums.push(next_legal);
+                    next_legal += 1;
+                }
+                let num_id = current_legal.unwrap_or(next_legal);
+                body.push_str(&emit_styled(
+                    None,
+                    None,
+                    Some((u32::from(level.saturating_sub(1)), num_id)),
+                    text,
+                    patch,
+                ));
+            }
+            Block::Table { rows, opts } => {
+                if opts.is_plain()
+                    && rows.iter().all(|row| {
+                        row.iter()
+                            .all(|cell| cell.align.is_none() && cell.bold.is_none())
+                    })
+                {
+                    body.push_str(&docx_table(&table_text(rows)));
+                } else {
+                    body.push_str(&docx_table_ex(rows, opts));
+                }
+            }
+            Block::PageBreak => body.push_str(crate::docx_fmt::page_break_paragraph()),
+        }
+    }
+    let (rels, footer_rid) = if doc.page_number.is_some() {
+        let (rels, rid) =
+            crate::docx_fmt::footer_relationship(&docx_document_rels(), "footer1.xml");
+        (rels, Some(rid))
+    } else {
+        (docx_document_rels(), None)
+    };
+    body.push_str(&crate::docx_fmt::sect_pr_xml(&page, footer_rid.as_deref()));
+    let styles = crate::docx_fmt::customize_styles(&docx_styles(), doc.font.as_ref(), doc.size_hp)?;
+    let legal_abstract = if legal_nums.is_empty() {
+        String::new()
+    } else {
+        crate::docx_fmt::legal_abstract_xml(
+            2,
+            crate::docx_fmt::em_twips(doc.size_hp),
+            doc.font.as_ref(),
+        )
+    };
+    let legal_nums_xml = legal_nums
+        .iter()
+        .map(|id| crate::docx_fmt::legal_num_xml(*id, 2))
+        .collect::<String>();
+    let footer = doc
+        .page_number
+        .as_ref()
+        .map(|number| crate::docx_fmt::footer_xml(number, doc.font.as_ref(), doc.size_hp));
+    Ok(package_parts(
+        &body,
+        &styles,
+        &docx_numbering(&lists, &legal_abstract, &legal_nums_xml),
+        &rels,
+        footer.as_deref(),
+    ))
+}
+
+fn legal_num(
+    patch: &crate::docx_fmt::ParagraphPatch,
+    current: &mut Option<u32>,
+    next_legal: &mut u32,
+    legal_nums: &mut Vec<u32>,
+) -> Option<(u32, u32)> {
+    let level = patch.legal_level?;
+    if current.is_none() {
+        *current = Some(*next_legal);
+        legal_nums.push(*next_legal);
+        *next_legal += 1;
+    }
+    Some((
+        u32::from(level.saturating_sub(1)),
+        current.unwrap_or(*next_legal),
+    ))
+}
+
+fn emit_styled(
+    style_id: Option<&str>,
+    outline: Option<u8>,
+    num: Option<(u32, u32)>,
+    text: &str,
+    patch: &crate::docx_fmt::ParagraphPatch,
+) -> String {
+    let ppr = crate::docx_fmt::ppr_xml(crate::docx_fmt::PPrParts {
+        style_id,
+        page_break_before: patch.style.page_break_before,
+        num_ilvl: num.map(|item| item.0),
+        num_id: num.map(|item| item.1),
+        spacing: patch.style.line.as_ref(),
+        indent: patch.style.indent.as_ref(),
+        align: patch.style.align,
+        outline,
+    });
+    let runs = patch.runs.as_deref().unwrap_or(&[]);
+    let inner = crate::docx_fmt::render_runs(text, runs, &patch.style.run);
+    format!("<w:p>{ppr}{inner}</w:p>")
+}
+
+fn table_text(rows: &[Vec<TableCell>]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|row| row.iter().map(|cell| cell.text.clone()).collect())
+        .collect()
+}
+
+fn package_parts(
+    body: &str,
+    styles: &str,
+    numbering: &str,
+    rels: &str,
+    footer: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut files = vec![
+        (
+            "[Content_Types].xml".into(),
+            if footer.is_some() {
+                docx_content_types_with_footer()
+            } else {
+                docx_content_types()
+            },
+        ),
+        ("_rels/.rels".into(), package_rels("word/document.xml")),
+        (
+            "word/document.xml".into(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
 <w:body>{body}</w:body></w:document>"
-    );
-    Ok(vec![
-        ("[Content_Types].xml".into(), docx_content_types()),
-        ("_rels/.rels".into(), package_rels("word/document.xml")),
-        ("word/document.xml".into(), document),
-        ("word/styles.xml".into(), docx_styles()),
-        ("word/numbering.xml".into(), docx_numbering(&lists)),
-        ("word/_rels/document.xml.rels".into(), docx_document_rels()),
-    ])
+            ),
+        ),
+        ("word/styles.xml".into(), styles.to_string()),
+        ("word/numbering.xml".into(), numbering.to_string()),
+        ("word/_rels/document.xml.rels".into(), rels.to_string()),
+    ];
+    if let Some(footer) = footer {
+        files.push(("word/footer1.xml".into(), footer.to_string()));
+    }
+    files
 }
 
 fn paragraph(ppr: &str, text: &str, bold: bool) -> String {
@@ -717,6 +1231,92 @@ fn docx_table(rows: &[Vec<String>]) -> String {
     )
 }
 
+fn docx_table_ex(rows: &[Vec<TableCell>], opts: &TableOpts) -> String {
+    let cols = rows.first().map(|row| row.len()).unwrap_or(0).max(1);
+    let widths: Vec<i64> = if let Some(widths) = &opts.widths_twips {
+        widths.iter().map(|w| i64::from(*w)).collect()
+    } else {
+        let col_w = (9026 / cols as i64).max(400);
+        vec![col_w; cols]
+    };
+    let mut grid = String::from("<w:tblGrid>");
+    for width in &widths {
+        grid.push_str(&format!("<w:gridCol w:w=\"{width}\"/>"));
+    }
+    grid.push_str("</w:tblGrid>");
+    let tbl_w = if opts.widths_twips.is_some() {
+        let sum: i64 = widths.iter().sum();
+        format!("<w:tblW w:w=\"{sum}\" w:type=\"dxa\"/>")
+    } else {
+        "<w:tblW w:w=\"5000\" w:type=\"pct\"/>".into()
+    };
+    let borders = match opts.borders {
+        TableBorders::None => {
+            "<w:tblBorders>\
+<w:top w:val=\"nil\"/><w:left w:val=\"nil\"/><w:bottom w:val=\"nil\"/>\
+<w:right w:val=\"nil\"/><w:insideH w:val=\"nil\"/><w:insideV w:val=\"nil\"/>\
+</w:tblBorders>"
+        }
+        TableBorders::Double => {
+            "<w:tblBorders>\
+<w:top w:val=\"double\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:left w:val=\"double\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:bottom w:val=\"double\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:right w:val=\"double\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:insideH w:val=\"double\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:insideV w:val=\"double\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+</w:tblBorders>"
+        }
+        TableBorders::Unspecified | TableBorders::Single => {
+            "<w:tblBorders>\
+<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>\
+</w:tblBorders>"
+        }
+    };
+    let header_row = opts.header.unwrap_or(true);
+    let mut body = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        let header = header_row && i == 0;
+        let trpr = if header {
+            "<w:trPr><w:tblHeader/></w:trPr>"
+        } else {
+            ""
+        };
+        body.push_str(&format!("<w:tr>{trpr}"));
+        for (col, cell) in row.iter().enumerate() {
+            let mut tc_pr = String::new();
+            if opts.widths_twips.is_some() {
+                let width = widths.get(col).copied().unwrap_or(400);
+                tc_pr.push_str(&format!("<w:tcW w:w=\"{width}\" w:type=\"dxa\"/>"));
+            }
+            if header {
+                tc_pr.push_str("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F3F3\"/>");
+            }
+            let tc_pr = if tc_pr.is_empty() {
+                String::new()
+            } else {
+                format!("<w:tcPr>{tc_pr}</w:tcPr>")
+            };
+            let bold = cell.bold.unwrap_or(header);
+            let align = cell.align.or(opts.align);
+            let jc = align
+                .map(|align| format!("<w:jc w:val=\"{}\"/>", align.as_str()))
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "<w:tc>{tc_pr}<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/>{jc}</w:pPr>{}</w:p></w:tc>",
+                text_runs(&cell.text, bold)
+            ));
+        }
+        body.push_str("</w:tr>");
+    }
+    format!("<w:tbl><w:tblPr>{tbl_w}{borders}</w:tblPr>{grid}{body}</w:tbl>")
+}
+
 fn docx_content_types() -> String {
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
@@ -727,6 +1327,14 @@ fn docx_content_types() -> String {
 <Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/>\
 </Types>"
         .into()
+}
+
+fn docx_content_types_with_footer() -> String {
+    crate::docx_fmt::add_override(
+        &docx_content_types(),
+        "/word/footer1.xml",
+        crate::docx_fmt::FOOTER_CONTENT_TYPE,
+    )
 }
 
 fn docx_document_rels() -> String {
@@ -762,7 +1370,7 @@ fn docx_styles() -> String {
         .into()
 }
 
-fn docx_numbering(lists: &[DocList]) -> String {
+fn docx_numbering(lists: &[DocList], legal_abstract: &str, legal_nums: &str) -> String {
     let mut nums = String::new();
     for list in lists {
         let abstract_id = if list.numbered { 1 } else { 0 };
@@ -786,7 +1394,7 @@ fn docx_numbering(lists: &[DocList]) -> String {
 <w:abstractNum w:abstractNumId=\"1\"><w:nsid w:val=\"1A1B1C1D\"/><w:multiLevelType w:val=\"hybridMultilevel\"/>\
 <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/><w:lvlJc w:val=\"left\"/>\
 <w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr></w:lvl></w:abstractNum>\
-{nums}</w:numbering>"
+{legal_abstract}{nums}{legal_nums}</w:numbering>"
     )
 }
 
@@ -2539,6 +3147,128 @@ mod tests {
         ] {
             assert!(text.contains(needle), "{needle} missing from {text}");
         }
+    }
+
+    #[test]
+    fn plain_docx_keeps_the_historical_document_xml() {
+        let tmp = Tmp::new();
+        let saved = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "本文",
+                "blocks": [{"type": "paragraph", "text": "本文"}]
+            }),
+        )
+        .unwrap();
+        let document = zip_text(Path::new(&saved.path), "word/document.xml");
+        assert_eq!(
+            document,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+<w:body><w:p><w:r><w:t xml:space=\"preserve\">本文</w:t></w:r></w:p>\
+<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>\
+</w:body></w:document>"
+        );
+        let styles = zip_text(Path::new(&saved.path), "word/styles.xml");
+        assert!(styles.contains("w:eastAsia=\"游ゴシック\""));
+        assert!(styles.contains("w:sz w:val=\"21\""));
+        assert!(!styles.contains("w:hint"));
+        assert!(!document.contains("docGrid"));
+        assert!(crate::docx_fmt::check_element_order(&document).is_ok());
+        assert!(crate::docx_fmt::check_element_order(&styles).is_ok());
+    }
+
+    #[test]
+    fn formatted_docx_sets_font_page_grid_numbering_table_and_footer() {
+        let tmp = Tmp::new();
+        let saved = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "準備書面",
+                "font": "游明朝",
+                "size": 12,
+                "page": {
+                    "paper": "A4",
+                    "chars_per_line": 37,
+                    "lines_per_page": 26
+                },
+                "page_number": {"position": "center", "format": "dash"},
+                "blocks": [
+                    {"type": "heading", "level": 1, "text": "準備書面", "align": "center"},
+                    {"type": "paragraph", "text": "原告は次のとおり主張する。", "align": "justify", "line_spacing": 1.5, "first_line_chars": 1},
+                    {"type": "paragraph", "font": "游明朝", "runs": [
+                        {"text": "通常の"},
+                        {"text": "強調", "bold": true, "italic": true, "underline": true}
+                    ]},
+                    {"type": "legal", "level": 1, "text": "当事者"},
+                    {"type": "legal", "level": 2, "text": "原告"},
+                    {"type": "legal", "level": 3, "text": "請求"},
+                    {"type": "legal", "level": 4, "text": "内訳"},
+                    {"type": "legal", "level": 5, "text": "元金"},
+                    {"type": "page_break"},
+                    {"type": "paragraph", "text": "次のページ", "page_break_before": false},
+                    {"type": "table", "widths_mm": [40, 80], "align": "center", "borders": "single", "rows": [
+                        ["品目", "金額"],
+                        [{"text": "印紙", "align": "left"}, {"text": "200", "align": "right", "bold": true}]
+                    ]}
+                ]
+            }),
+        )
+        .unwrap();
+        let document = zip_text(Path::new(&saved.path), "word/document.xml");
+        let styles = zip_text(Path::new(&saved.path), "word/styles.xml");
+        let numbering = zip_text(Path::new(&saved.path), "word/numbering.xml");
+        let footer = zip_text(Path::new(&saved.path), "word/footer1.xml");
+        let types = zip_text(Path::new(&saved.path), "[Content_Types].xml");
+        let rels = zip_text(Path::new(&saved.path), "word/_rels/document.xml.rels");
+        assert!(styles.contains("w:eastAsia=\"游明朝\""), "{styles}");
+        assert!(styles.contains("w:hint=\"eastAsia\""));
+        assert!(styles.contains("w:sz w:val=\"24\""));
+        assert!(styles.contains("w:styleId=\"Heading1\""));
+        assert!(styles.contains("w:val=\"heading 1\""));
+        assert!(document.contains("w:eastAsia=\"游明朝\""));
+        assert!(document.contains("w:val=\"center\""));
+        assert!(document.contains("w:val=\"both\""));
+        assert!(document.contains("w:lineRule=\"auto\""));
+        assert!(document.contains("w:firstLine="));
+        assert!(
+            document.contains("<w:b/>")
+                && document.contains("<w:i/>")
+                && document.contains("w:val=\"single\"")
+        );
+        assert!(document.contains("w:type=\"linesAndChars\""));
+        assert!(document.contains("w:docGrid"));
+        assert!(document.find("w:pgSz").unwrap() < document.find("w:pgMar").unwrap());
+        assert!(document.find("w:pgMar").unwrap() < document.find("w:docGrid").unwrap());
+        assert!(document.contains("w:br w:type=\"page\""));
+        assert!(document.contains("第%1") == false);
+        assert!(numbering.contains("第%1\u{3000}"));
+        assert!(numbering.contains("(%3)\u{3000}"));
+        assert!(numbering.contains("(%5)\u{3000}"));
+        assert!(numbering.contains("w:val=\"aiueo\""));
+        assert!(numbering.contains("w:val=\"decimal\""));
+        assert!(document.contains("w:ilvl w:val=\"0\"") && document.contains("w:ilvl w:val=\"4\""));
+        assert!(footer.contains("> PAGE <"));
+        assert!(footer.contains("w:val=\"center\""));
+        assert!(footer.contains("fldCharType=\"begin\""));
+        assert!(types.contains("footer+xml"));
+        assert!(rels.contains("footer1.xml"));
+        assert!(document.contains("footerReference"));
+        assert!(document.find("footerReference").unwrap() < document.find("w:pgSz").unwrap());
+        assert!(document.contains("w:tcW"));
+        assert!(document.contains("w:gridCol"));
+        assert!(document.contains("w:val=\"right\""));
+        for xml in [&document, &styles, &numbering, &footer] {
+            crate::docx_fmt::check_element_order(xml).unwrap();
+        }
+        let content_w = 11906 - 1440 - 1440;
+        let content_h = 16838 - 1440 - 1440;
+        let space = crate::docx_fmt::char_space_for(content_w, 37, 12.0).unwrap();
+        let pitch = crate::docx_fmt::line_pitch_for(content_h, 26).unwrap();
+        assert!(document.contains(&format!("w:charSpace=\"{space}\"")));
+        assert!(document.contains(&format!("w:linePitch=\"{pitch}\"")));
+        assert_eq!(crate::docx_fmt::shown_chars(content_w, space, 12.0), 37);
+        assert_eq!(crate::docx_fmt::shown_lines(content_h, pitch), 26);
     }
 
     #[test]
