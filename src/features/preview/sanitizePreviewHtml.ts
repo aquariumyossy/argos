@@ -36,10 +36,20 @@ const ACTIVE_TAGS = [
   "noembed",
   "noframes",
   "template",
+  "map",
+  "area",
 ];
 
 /** Presentational CSS is not used by Markdown output. `style` can still carry URLs. */
-const FORBID_ATTR = ["style", "formaction", "ping", "srcdoc", "download"];
+const FORBID_ATTR = [
+  "style",
+  "formaction",
+  "ping",
+  "srcdoc",
+  "download",
+  "usemap",
+  "background",
+];
 
 const URL_ATTRS = new Set([
   "src",
@@ -80,18 +90,23 @@ function isSafeUrl(value: string): boolean {
 }
 
 /**
- * Image sources that can be shown without contacting another host.
- * http(s), protocol-relative `//host`, and UNC `\\host` are not loaded.
+ * Image sources that stay on this document.
+ * Browsers treat `\` as `/`, so `/\\host` is `//host` and leaves the origin.
+ * Raster data URLs stay. http(s), protocol-relative, and UNC do not load.
  */
 export function isSafeImageUrl(value: string): boolean {
   const compact = compactUrl(value);
   if (!compact) return false;
   if (RASTER_DATA_IMAGE.test(compact)) return true;
   if (compact.startsWith("//") || compact.startsWith("\\")) return false;
-  const lower = compact.toLowerCase();
-  if (lower.startsWith("http://") || lower.startsWith("https://")) return false;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(compact)) return false;
-  return true;
+  if (typeof location === "undefined" || !location.href) return false;
+  let resolved: URL;
+  try {
+    resolved = new URL(compact, location.href);
+  } catch {
+    return false;
+  }
+  return resolved.origin === location.origin && resolved.origin !== "null";
 }
 
 function srcsetIsSafe(value: string): boolean {

@@ -22,10 +22,12 @@ export function handlePreviewLinkClick(event: {
 }): void {
   const raw = event.target;
   if (!(raw instanceof Element)) return;
-  const anchor = raw.closest("a");
-  if (!(anchor instanceof HTMLAnchorElement)) return;
+  const anchor = raw.closest("a, area");
+  if (!(anchor instanceof HTMLAnchorElement || anchor instanceof HTMLAreaElement)) return;
   const scope = event.currentTarget;
   if (scope instanceof Node && !scope.contains(anchor)) return;
+  // Primary click, Shift/Ctrl/Meta-click, and auxclick (middle button) all
+  // follow the link or open another window unless the default is cancelled.
   event.preventDefault();
   const url = externalPreviewUrl(anchor.getAttribute("href"));
   if (!url) return;

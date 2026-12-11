@@ -316,6 +316,33 @@ describe("markdown html sanitizer", () => {
     expect(html.toLowerCase()).not.toContain("download");
   });
 
+  it("drops image maps, slash-backslash urls, and background images", () => {
+    const html = renderMarkdownHtml(
+      [
+        '<map name="m"><area shape="default" href="https://evil.example/phish"></map>',
+        '<img usemap="#m" src="data:image/png;base64,AA==" alt="図">',
+        '<img src="/\\evil.example/x.png" alt="slash">',
+        '<img src="./ok.png" srcset="/\\evil.example/x.png 1x" alt="set">',
+        '<table><tr><td background="https://evil.example/b.png">セル</td></tr></table>',
+      ].join("\n"),
+    );
+    const root = parsePreviewHtml(html);
+    expect(root.querySelector("map, area")).toBeNull();
+    expect(root.querySelector("[usemap]")).toBeNull();
+    expect(root.querySelector("[background]")).toBeNull();
+    expect(html.toLowerCase()).not.toContain("evil.example");
+    expect(html.toLowerCase()).not.toContain("usemap");
+    expect(html.toLowerCase()).not.toContain("background");
+    expect(root.querySelector("img[alt='図']")?.getAttribute("src")).toBe(
+      "data:image/png;base64,AA==",
+    );
+    expect(root.querySelector("img[alt='set']")?.getAttribute("src")).toBe("./ok.png");
+    expect(root.querySelector("img[alt='set']")?.hasAttribute("srcset")).toBe(false);
+    expect(root.textContent).toContain("slash");
+    expect(root.textContent).toContain("セル");
+    expect(root.querySelector("img[src*='evil']")).toBeNull();
+  });
+
   it("keeps a script sample inside a code fence as text", () => {
     const html = renderMarkdownHtml("```\n<script>alert(1)</script>\n```\n");
     const root = parsePreviewHtml(html);

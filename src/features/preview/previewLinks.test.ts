@@ -6,20 +6,32 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn(async () => {}),
 }));
 
-function click(html: string) {
+function fire(
+  html: string,
+  type: "click" | "auxclick",
+  init?: MouseEventInit,
+  selector = "a, area",
+) {
   const root = document.createElement("div");
   root.innerHTML = html;
   document.body.appendChild(root);
-  const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+  const event = new MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    ...init,
+  });
   let prevented = false;
-  root.addEventListener("click", (native) => {
-    prevented = native.defaultPrevented;
+  root.addEventListener(type, (native) => {
     handlePreviewLinkClick(native);
     prevented = native.defaultPrevented;
   });
-  root.querySelector("a, span")?.dispatchEvent(event);
+  root.querySelector(selector)?.dispatchEvent(event);
   root.remove();
-  return { prevented, event };
+  return { prevented };
+}
+
+function click(html: string, init?: MouseEventInit, selector?: string) {
+  return fire(html, "click", init, selector);
 }
 
 describe("preview links", () => {
@@ -56,5 +68,44 @@ describe("preview links", () => {
       expect(result.prevented).toBe(true);
       expect(openUrl).not.toHaveBeenCalled();
     }
+  });
+
+  it("treats area clicks like links and cancels modified and middle clicks", () => {
+    const area = click(
+      '<map name="m"><area href="https://evil.example/phish"></map>',
+      undefined,
+      "area",
+    );
+    expect(area.prevented).toBe(true);
+    expect(openUrl).toHaveBeenCalledWith("https://evil.example/phish");
+
+    for (const init of [
+      { ctrlKey: true },
+      { shiftKey: true },
+      { metaKey: true },
+    ]) {
+      vi.mocked(openUrl).mockClear();
+      const modified = click('<a href="https://example.com/a">外部</a>', init);
+      expect(modified.prevented).toBe(true);
+      expect(openUrl).toHaveBeenCalledWith("https://example.com/a");
+    }
+
+    vi.mocked(openUrl).mockClear();
+    const middle = fire(
+      '<a href="https://example.com/a">外部</a>',
+      "auxclick",
+      { button: 1 },
+    );
+    expect(middle.prevented).toBe(true);
+    expect(openUrl).toHaveBeenCalledWith("https://example.com/a");
+
+    vi.mocked(openUrl).mockClear();
+    const scriptArea = click(
+      '<area href="javascript:alert(1)">',
+      undefined,
+      "area",
+    );
+    expect(scriptArea.prevented).toBe(true);
+    expect(openUrl).not.toHaveBeenCalled();
   });
 });
