@@ -544,7 +544,7 @@ pub fn tools_schema_with(
                     },
                     "xlsx": {
                         "type": "object",
-                        "description": "Excel だけ。省略した書式は残す。font と size はブック。sheets は name、columns（列幅）、heights（行の高さ pt）、freeze（先頭行数）、merges、print（orientation, fit_width, fit_height, area）、cells（range に bold, fill, border, align, valign, wrap, format, font, size）。format は yen, comma, date, era（元年）。",
+                        "description": "Excel だけ。省略した書式は残す。font と size はブック。sheets は name、columns（列幅）、heights（行の高さ pt）、freeze（先頭行数）、merges、print（paper, orientation, fit_width, fit_height, area）、cells（range に bold, fill, border, align, valign, wrap, format, font, size）。format は yen, comma, date, era（元年）。paper は A4, A3, B4, B5, Letter。",
                         "properties": {
                             "font": { "type": "string", "description": "例: 游明朝" },
                             "size": { "type": "number", "description": "ポイント" },

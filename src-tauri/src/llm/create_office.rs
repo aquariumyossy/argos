@@ -493,7 +493,7 @@ fn xlsx_schema() -> Value {
                                 },
                                 "print": {
                                     "type": "object",
-                                    "description": "orientation（portrait/landscape）、fit_width、fit_height、area（A1:G40）。"
+                                    "description": "orientation（portrait/landscape）、paper（A4, A3, B4, B5, Letter）、fit_width、fit_height、area（A1:G40）。"
                                 },
                                 "cells": {
                                     "type": "array",
@@ -1718,7 +1718,7 @@ fn build_xlsx_formatted(
     let mut sheet_xmls = Vec::new();
     let mut areas = Vec::new();
     for (index, sheet) in sheets.iter().enumerate() {
-        sheet_xmls.push(worksheet_xml_styled(sheet, &mut sst, &mut styles));
+        sheet_xmls.push(worksheet_xml_styled(sheet, &mut sst, &mut styles)?);
         if let Some(area) = &sheet.format.print.area {
             areas.push((
                 index as u32,
@@ -1929,7 +1929,7 @@ fn worksheet_xml_styled(
     sheet: &Sheet,
     sst: &mut SharedStrings,
     styles: &mut crate::xlsx_fmt::BuiltStyles,
-) -> String {
+) -> Result<String, String> {
     let mut used_rows = std::collections::BTreeSet::new();
     let row_len = sheet.rows.len();
     for (r, row) in sheet.rows.iter().enumerate() {
@@ -2004,6 +2004,7 @@ fn worksheet_xml_styled(
             } else {
                 Some(styles.intern(&look)).filter(|id| *id != 0)
             };
+            let cell = date_number(cell, &look)?;
             if matches!(cell, XCell::Empty) && style.is_none() {
                 continue;
             }
@@ -2046,7 +2047,24 @@ fn worksheet_xml_styled(
     } else {
         format!("A1:{}{last_row}", col_name(last_col - 1))
     };
-    crate::xlsx_fmt::assemble_worksheet(&dimension, &rows_xml, &sheet.format)
+    Ok(crate::xlsx_fmt::assemble_worksheet(
+        &dimension,
+        &rows_xml,
+        &sheet.format,
+    ))
+}
+
+fn date_number(cell: XCell, look: &crate::xlsx_fmt::CellLook) -> Result<XCell, String> {
+    let XCell::Text(text) = &cell else {
+        return Ok(cell);
+    };
+    if !look.num_fmt.as_ref().is_some_and(|fmt| fmt.is_date()) {
+        return Ok(cell);
+    }
+    match crate::xlsx_fmt::date_serial(text)? {
+        Some(serial) => Ok(XCell::Number(serial)),
+        None => Ok(cell),
+    }
 }
 
 fn format_points(points: f64) -> String {
@@ -3891,7 +3909,52 @@ mod tests {
         assert!(look.border.as_ref().unwrap().left.is_some());
         assert_eq!(preview.rows[1][0].text, "令和8年4月1日");
         assert_eq!(preview.rows[2][0].text, "令和元年5月1日");
+        let a2 = cell_xml_at(&sheet, "A2");
+        assert!(a2.contains("<v>46113</v>") && !a2.contains("t=\"s\""), "{a2}");
+        let a3 = cell_xml_at(&sheet, "A3");
+        assert!(a3.contains("<v>43586</v>") && !a3.contains("t=\"s\""), "{a3}");
         assert!(preview.rows[1][1].text.contains('¥') || preview.rows[1][1].text.contains(','));
+    }
+
+    #[test]
+    fn a_date_range_is_stored_as_a_serial() {
+        let tmp = Tmp::new();
+        let saved = write_xlsx(
+            &tmp.0,
+            &json!({
+                "filename": "和暦",
+                "sheets": [{
+                    "name": "S",
+                    "rows": [
+                        ["見出し", "金額"],
+                        ["2019-05-01", 1000],
+                        ["2026-04-01 12:00", 1],
+                        ["2019-05-01T00:00:00", 1]
+                    ],
+                    "cells": [
+                        {"range": "A2:A4", "format": "era"},
+                        {"range": "B2:B4", "format": "yen"}
+                    ],
+                    "print": {"paper": "A4", "orientation": "landscape", "fit_width": 1, "fit_height": 1}
+                }]
+            }),
+        )
+        .unwrap();
+        let path = Path::new(&saved.path);
+        let sheet = zip_text(path, "xl/worksheets/sheet1.xml");
+        let gannen = cell_xml_at(&sheet, "A2");
+        assert!(gannen.contains("<v>43586</v>") && !gannen.contains("t=\"s\""), "{gannen}");
+        let timed = cell_xml_at(&sheet, "A3");
+        assert!(timed.contains("<v>46113</v>") && !timed.contains("t=\"s\""), "{timed}");
+        let iso_t = cell_xml_at(&sheet, "A4");
+        assert!(iso_t.contains("<v>43586</v>") && !iso_t.contains("t=\"s\""), "{iso_t}");
+        let header = cell_xml_at(&sheet, "A1");
+        assert!(header.contains("t=\"s\""), "{header}");
+        assert!(sheet.contains("paperSize=\"9\""), "{sheet}");
+        assert!(sheet.contains("orientation=\"landscape\""), "{sheet}");
+        let doc = crate::office_preview::load(path).unwrap();
+        assert_eq!(doc.sheets[0].rows[1][0].text, "令和元年5月1日");
+        assert_eq!(doc.sheets[0].rows[2][0].text, "令和8年4月1日");
     }
 
     /// Child order read from the file. The expected names are not the writer's rank table.

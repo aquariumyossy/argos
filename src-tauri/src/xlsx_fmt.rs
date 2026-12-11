@@ -45,7 +45,6 @@ const WORD_KEYS: &[&str] = &[
     "runs",
     "chars_per_line",
     "lines_per_page",
-    "paper",
     "margin_mm",
     "margin_top_mm",
     "margin_bottom_mm",
@@ -251,6 +250,7 @@ impl Range {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PrintSetup {
+    pub paper: Option<u16>,
     pub landscape: Option<bool>,
     pub fit_width: Option<u32>,
     pub fit_height: Option<u32>,
@@ -259,14 +259,18 @@ pub struct PrintSetup {
 
 impl PrintSetup {
     fn is_empty(&self) -> bool {
-        self.landscape.is_none()
+        self.paper.is_none()
+            && self.landscape.is_none()
             && self.fit_width.is_none()
             && self.fit_height.is_none()
             && self.area.is_none()
     }
 
     fn touches_sheet(&self) -> bool {
-        self.landscape.is_some() || self.fit_width.is_some() || self.fit_height.is_some()
+        self.paper.is_some()
+            || self.landscape.is_some()
+            || self.fit_width.is_some()
+            || self.fit_height.is_some()
     }
 }
 
@@ -411,6 +415,11 @@ pub fn parse_sheet_format(obj: &Map<String, Value>) -> Result<SheetFormat, Strin
         print: parse_print(obj)?,
         areas: Vec::new(),
     };
+    if format.print.paper.is_none() {
+        if let Some(value) = first(obj, &["paper", "paper_size", "paperSize"]) {
+            format.print.paper = Some(parse_excel_paper(value)?);
+        }
+    }
     if let Some(cells) = obj.get("cells") {
         let cells = cells
             .as_array()
@@ -824,6 +833,7 @@ pub fn apply_package(
         decode(&entries[book_i].1).ok_or_else(|| "workbook.xml を読めません。".to_string())?;
     let names = sheet_names(&book_xml);
     let targets = sheet_targets(&book_xml, entries);
+    let shared = shared_string_table(entries);
     let mut styles = StyleDoc::parse(&styles_xml)?;
     if !edit.font.is_empty() {
         styles.patch_book_fonts(&edit.font)?;
@@ -845,7 +855,7 @@ pub fn apply_package(
         let Some(current) = current else {
             return Err("シートを読めません。".into());
         };
-        let (next, sheet_notes) = apply_sheet(&current, format, &mut styles)?;
+        let (next, sheet_notes) = apply_sheet(&current, format, &mut styles, &shared)?;
         notes.extend(sheet_notes);
         if let Some(slot) = sheet_xmls.iter_mut().find(|(i, _)| *i == entry) {
             slot.1 = next;
@@ -1134,6 +1144,7 @@ fn apply_sheet(
     xml: &str,
     format: &SheetFormat,
     styles: &mut StyleDoc,
+    shared: &[String],
 ) -> Result<(String, Vec<String>), String> {
     let mut xml = xml.to_string();
     if !format.columns.is_empty() {
@@ -1149,6 +1160,9 @@ fn apply_sheet(
                 let base = cell_xf(&xml, col, row).unwrap_or(0);
                 let xf = styles.xf_for(base, look)?;
                 xml = set_cell_xf(&xml, col, row, xf)?;
+                if xf_is_date(styles, xf) {
+                    xml = write_date_serial(&xml, col, row, shared)?;
+                }
             }
         }
     }
@@ -1511,6 +1525,9 @@ fn apply_print(xml: &str, print: &PrintSetup) -> String {
     }
     let setup = if let Some(old) = find_child(&xml, "pageSetup") {
         let mut next = old.clone();
+        if let Some(paper) = print.paper {
+            next = set_attr(&next, "paperSize", &paper.to_string());
+        }
         if let Some(land) = print.landscape {
             next = set_attr(
                 &next,
@@ -1671,6 +1688,105 @@ fn find_row(xml: &str, row: u32) -> Option<String> {
             None
         }
     })
+}
+
+fn xf_is_date(styles: &StyleDoc, xf: usize) -> bool {
+    let Some(raw) = styles.xfs.get(xf) else {
+        return false;
+    };
+    let id = attr_u32_el(raw, "numFmtId").unwrap_or(0);
+    if NumFmt::Builtin(id).is_date() {
+        return true;
+    }
+    styles
+        .nums
+        .iter()
+        .find(|item| attr_u32_el(item, "numFmtId") == Some(id))
+        .and_then(|item| attr_value(item, "formatCode"))
+        .is_some_and(|code| NumFmt::Custom(code).is_date())
+}
+
+fn write_date_serial(
+    xml: &str,
+    col: u32,
+    row: u32,
+    shared: &[String],
+) -> Result<String, String> {
+    let refer = format!("{}{}", col_letters(col), row);
+    let Some(cell) = find_cell(xml, &refer) else {
+        return Ok(xml.to_string());
+    };
+    let Some(text) = cell_stored_text(&cell, shared) else {
+        return Ok(xml.to_string());
+    };
+    let Some(serial) = date_serial(&text)? else {
+        return Ok(xml.to_string());
+    };
+    let mark = attr_value(&cell, "s")
+        .map(|id| format!(" s=\"{id}\""))
+        .unwrap_or_default();
+    let next = format!("<c r=\"{refer}\"{mark}><v>{}</v></c>", num(serial));
+    Ok(replace_once(xml, &cell, &next))
+}
+
+fn cell_stored_text(cell: &str, shared: &[String]) -> Option<String> {
+    let inner = element_inner(cell)?;
+    if direct_children(&inner).iter().any(|child| child.local == "f") {
+        return None;
+    }
+    match attr_value(cell, "t").as_deref() {
+        Some("s") => {
+            let index = child_text(cell, "v")?.parse::<usize>().ok()?;
+            shared.get(index).cloned()
+        }
+        Some("inlineStr") => Some(plain_text(cell)),
+        Some("str") => child_text(cell, "v"),
+        _ => None,
+    }
+}
+
+fn child_text(cell: &str, local: &str) -> Option<String> {
+    let inner = element_inner(cell)?;
+    let child = direct_children(&inner)
+        .into_iter()
+        .find(|child| child.local == local)?;
+    element_inner(&child.raw).map(|text| xml_unescape(&text))
+}
+
+fn shared_string_table(entries: &[(String, Vec<u8>)]) -> Vec<String> {
+    let Some(index) = find_entry(entries, |name| name == "xl/sharedstrings.xml") else {
+        return Vec::new();
+    };
+    let Some(xml) = decode(&entries[index].1) else {
+        return Vec::new();
+    };
+    let inner = root_inner(&xml).unwrap_or_default();
+    direct_children(&inner)
+        .into_iter()
+        .filter(|child| child.local == "si")
+        .map(|child| plain_text(&child.raw))
+        .collect()
+}
+
+fn plain_text(xml: &str) -> String {
+    let mut out = String::new();
+    append_t_text(xml, &mut out);
+    out
+}
+
+fn append_t_text(xml: &str, out: &mut String) {
+    let Some(inner) = element_inner(xml) else {
+        return;
+    };
+    for child in direct_children(&inner) {
+        if child.local == "t" {
+            if let Some(text) = element_inner(&child.raw) {
+                out.push_str(&xml_unescape(&text));
+            }
+        } else {
+            append_t_text(&child.raw, out);
+        }
+    }
 }
 
 fn find_cell(xml: &str, refer: &str) -> Option<String> {
@@ -1942,6 +2058,10 @@ fn parse_print(obj: &Map<String, Value>) -> Result<PrintSetup, String> {
         return Err("print はオブジェクトにしてください。".into());
     };
     reject_word_on_excel(raw)?;
+    let paper = match first(print, &["paper", "paper_size", "paperSize"]) {
+        None => None,
+        Some(value) => Some(parse_excel_paper(value)?),
+    };
     let landscape = match first(print, &["orientation"]) {
         None => None,
         Some(value) => Some(parse_orientation(value)?),
@@ -1966,11 +2086,30 @@ fn parse_print(obj: &Map<String, Value>) -> Result<PrintSetup, String> {
         }
     };
     Ok(PrintSetup {
+        paper,
         landscape,
         fit_width,
         fit_height,
         area,
     })
+}
+
+fn parse_excel_paper(value: &Value) -> Result<u16, String> {
+    let Some(raw) = value.as_str() else {
+        return Err("用紙は A4, A3, B4, B5, Letter のいずれかにしてください。".into());
+    };
+    let key = fold_width(raw)
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '_', '-'], "");
+    match key.as_str() {
+        "a4" => Ok(9),
+        "a3" => Ok(8),
+        "b4" | "jisb4" => Ok(12),
+        "b5" | "jisb5" => Ok(13),
+        "letter" | "usletter" => Ok(1),
+        _ => Err("用紙は A4, A3, B4, B5, Letter のいずれかにしてください。".into()),
+    }
 }
 
 fn parse_border(obj: &Map<String, Value>) -> Result<Option<BorderSpec>, String> {
@@ -2631,6 +2770,9 @@ fn sheet_pr_xml(print: &PrintSetup) -> Option<String> {
 
 fn page_setup_xml(print: &PrintSetup) -> Option<String> {
     let mut attrs = Vec::new();
+    if let Some(paper) = print.paper {
+        attrs.push(format!("paperSize=\"{paper}\""));
+    }
     if let Some(land) = print.landscape {
         attrs.push(format!(
             "orientation=\"{}\"",
@@ -3236,6 +3378,7 @@ mod tests {
                 r2: 1,
             }],
             print: PrintSetup {
+                paper: None,
                 landscape: Some(true),
                 fit_width: Some(1),
                 fit_height: Some(1),
@@ -3283,6 +3426,95 @@ mod tests {
         assert!(!month.contains("形にして"), "{month}");
         let tail = date_serial("2025-03-01x").unwrap_err();
         assert!(tail.contains('x'), "{tail}");
+    }
+
+    #[test]
+    fn page_setup_writes_excel_paper_codes() {
+        for (name, code) in [("A4", 9), ("A3", 8), ("B4", 12), ("B5", 13), ("Letter", 1)] {
+            let format = parse_sheet_format(
+                json!({"print": {"paper": name, "orientation": "landscape", "fit_width": 1, "fit_height": 1}})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+            let xml = assemble_worksheet("A1", "", &format);
+            assert!(
+                xml.contains(&format!("paperSize=\"{code}\"")),
+                "{name}: {xml}"
+            );
+            assert!(xml.contains("orientation=\"landscape\""), "{xml}");
+        }
+        let sheet_paper = parse_sheet_format(
+            json!({"paper": "A4"}).as_object().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sheet_paper.print.paper, Some(9));
+        let err = parse_sheet_format(json!({"paper": "タブロイド"}).as_object().unwrap()).unwrap_err();
+        assert!(err.contains("用紙"), "{err}");
+    }
+
+    #[test]
+    fn editing_writes_an_iso_date_as_a_serial_when_the_format_is_a_date() {
+        let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="1"><numFmt numFmtId="164" formatCode="[$-ja-JP-x-gannen]ggge&quot;年&quot;m&quot;月&quot;d&quot;日&quot;"/></numFmts>
+<fonts count="1"><font><sz val="11"/><name val="游ゴシック"/></font></fonts>
+<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>
+</styleSheet>"#;
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<dimension ref="A1:C1"/>
+<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" s="1" t="inlineStr"><is><t>2026-04-01</t></is></c></row></sheetData>
+<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="1"/>
+</worksheet>"#;
+        let shared = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2"><si><t>2019-05-01</t></si><si><t>2026-04-01 12:00</t></si></sst>"#;
+        let workbook = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#;
+        let mut entries = vec![
+            ("xl/styles.xml".into(), styles.as_bytes().to_vec()),
+            ("xl/workbook.xml".into(), workbook.as_bytes().to_vec()),
+            ("xl/_rels/workbook.xml.rels".into(), rels.as_bytes().to_vec()),
+            ("xl/worksheets/sheet1.xml".into(), sheet.as_bytes().to_vec()),
+            ("xl/sharedStrings.xml".into(), shared.as_bytes().to_vec()),
+        ];
+        let edit = parse_excel_edit(&json!({
+            "xlsx": {
+                "sheets": [{
+                    "name": "S",
+                    "print": {"paper": "A4"},
+                    "cells": [
+                        {"range": "A1", "format": "era"},
+                        {"range": "B1", "bold": true},
+                        {"range": "C1", "bold": true}
+                    ]
+                }]
+            }
+        }))
+        .unwrap();
+        apply_package(&mut entries, &edit).unwrap();
+        let sheet = String::from_utf8(entries[3].1.clone()).unwrap();
+        let a1 = find_cell(&sheet, "A1").unwrap();
+        assert!(a1.contains("<v>43586</v>") && !a1.contains("t=\"s\""), "{a1}");
+        let b1 = find_cell(&sheet, "B1").unwrap();
+        assert!(b1.contains("t=\"s\""), "a non-date format keeps the text: {b1}");
+        let c1 = find_cell(&sheet, "C1").unwrap();
+        assert!(
+            c1.contains("<v>46113</v>") && !c1.contains("inlineStr"),
+            "an existing date format becomes a serial: {c1}"
+        );
+        assert!(sheet.contains("paperSize=\"9\""), "{sheet}");
+        assert!(sheet.contains("orientation=\"landscape\""), "{sheet}");
     }
 
     #[test]
