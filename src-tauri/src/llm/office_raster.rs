@@ -1020,10 +1020,14 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            // FILE_FLAG_BACKUP_SEMANTICS lets the call open a directory.
+            // A directory needs FILE_FLAG_BACKUP_SEMANTICS to open, and
+            // FILE_WRITE_ATTRIBUTES so SetFileTime is allowed. GENERIC_READ
+            // is not enough on Windows.
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
             let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(0x0200_0000)
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(path)
                 .unwrap();
             file.set_modified(when).unwrap();
