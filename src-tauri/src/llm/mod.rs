@@ -14,6 +14,8 @@ pub mod http_error;
 pub mod indexed_office;
 pub mod japanese_han;
 pub mod note_summary;
+pub mod office_check;
+pub mod office_raster;
 pub mod output_files;
 pub mod pdf_win;
 pub mod searxng;
@@ -1417,6 +1419,193 @@ pub async fn ask_vision(
     Ok(capped)
 }
 
+/// Image parts use the same `image_url` body as OCR and `look_image`.
+/// A 400 whose body says the model cannot take images becomes
+/// [`http_error::VISION_UNSUPPORTED_ERROR`], via [`http_error::ocr_failure`].
+pub struct VisionImage<'a> {
+    pub mime: &'a str,
+    pub bytes: &'a [u8],
+}
+
+#[derive(Debug, Clone)]
+pub struct VisionReply {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+pub(crate) fn vision_call_failure(status: u16, body: &str) -> String {
+    let vision = http_error::ocr_failure(status, body);
+    if vision == http_error::VISION_UNSUPPORTED_ERROR {
+        return vision;
+    }
+    http_error::chat_failure(status, body)
+}
+
+/// One non-streaming call that may include page images and `edit_office`.
+/// Thinking stays off. Cancellation uses the same flag as OCR.
+pub async fn complete_vision(
+    settings: &Settings,
+    prompt: &str,
+    images: &[VisionImage<'_>],
+    tools: Option<&Value>,
+    max_tokens: u32,
+    cancel: Arc<AtomicBool>,
+) -> Result<VisionReply, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    let base = normalize_base_url(&settings.llm_base_url);
+    if base.is_empty() {
+        return Err("LLM の URL が空です。".into());
+    }
+    let model = settings.llm_model.trim();
+    if model.is_empty() {
+        return Err("モデル名が空です。設定の「ローカルLLM」でモデルを指定してください。".into());
+    }
+    use base64::Engine;
+    let mut parts = vec![serde_json::json!({ "type": "text", "text": prompt })];
+    for image in images {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        let mime = if image.mime.trim().is_empty() {
+            "image/jpeg"
+        } else {
+            image.mime.trim()
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(image.bytes);
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:{mime};base64,{b64}") }
+        }));
+    }
+    let url = join_url(&base, "chat/completions");
+    let timeout_ms = settings.llm_timeout_ms.max(120_000);
+    let client = client_for(timeout_ms)?;
+    let messages = serde_json::json!([{ "role": "user", "content": parts }]);
+    let mut include_thinking = true;
+    let resp = loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        let mut body = serde_json::json!({
+            "model": model,
+            "stream": false,
+            "max_tokens": max_tokens.max(1),
+            "messages": messages.clone()
+        });
+        if let Some(tools) = tools {
+            if tools.as_array().is_some_and(|items| !items.is_empty()) {
+                body["tools"] = tools.clone();
+                body["tool_choice"] = json!("auto");
+            }
+        }
+        if include_thinking {
+            let mut off = settings.clone();
+            off.llm_thinking = "off".into();
+            apply_thinking_params(&mut body, &off);
+        }
+        let req = apply_auth(client.post(&url).json(&body), &settings.llm_api_key);
+        let resp = tokio::select! {
+            _ = wait_cancel_flag(cancel.clone()) => {
+                return Err("cancelled".into());
+            }
+            sent = req.send() => sent.map_err(|e| map_reqwest_error(&e))?,
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST && include_thinking {
+            let text = resp.text().await.map_err(|e| map_reqwest_error(&e))?;
+            let classified = vision_call_failure(400, &text);
+            if classified == http_error::VISION_UNSUPPORTED_ERROR
+                || http_error::is_context_too_long_error(&classified)
+                || http_error::is_tools_unsupported_error(&classified)
+            {
+                return Err(classified);
+            }
+            include_thinking = false;
+            continue;
+        }
+        break resp;
+    };
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| map_reqwest_error(&e))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    if !status.is_success() {
+        return Err(vision_call_failure(status.as_u16(), &text));
+    }
+    let value: Value =
+        serde_json::from_str(&text).map_err(|_| "応答の解釈に失敗しました。".to_string())?;
+    if value.get("error").is_some() {
+        return Err("モデルが確認結果を返しませんでした。".into());
+    }
+    let message = value
+        .pointer("/choices/0/message")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut content = first_text(&[message.get("content")]);
+    let mut tool_calls = tool_calls_from_message(&message);
+    if tool_calls.is_empty() {
+        let (stripped, embedded) = pull_embedded_tool_calls(&content);
+        if !embedded.is_empty() {
+            content = stripped;
+            tool_calls = embedded
+                .into_iter()
+                .enumerate()
+                .filter(|(_, call)| !call.name.is_empty())
+                .map(|(index, call)| ToolCall {
+                    id: format!("embed-{index}"),
+                    name: call.name,
+                    arguments: call.arguments,
+                })
+                .collect();
+        }
+    }
+    Ok(VisionReply { content, tool_calls })
+}
+
+fn tool_calls_from_message(message: &Value) -> Vec<ToolCall> {
+    let Some(items) = message.get("tool_calls").and_then(|value| value.as_array()) else {
+        return Vec::new();
+    };
+    let mut calls = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let name = item
+            .pointer("/function/name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let arguments = match item.pointer("/function/arguments") {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+            None => "{}".into(),
+        };
+        let id = item
+            .get("id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        calls.push(ToolCall {
+            id: if id.is_empty() {
+                format!("call-{index}")
+            } else {
+                id
+            },
+            name,
+            arguments,
+        });
+    }
+    calls
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2382,6 +2571,78 @@ mod tests {
             1,
             "{ocr_body}"
         );
+    }
+
+    #[tokio::test]
+    async fn complete_vision_sends_page_images_and_edit_tool_calls() {
+        let reply = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "不一致: 用紙が横です",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_office",
+                            "arguments": "{\"filename\":\"a.docx\",\"page\":{\"orientation\":\"portrait\"}}"
+                        }
+                    }]
+                }
+            }]
+        })
+        .to_string();
+        let (port, captured) = serve_capture(200, "OK", &reply);
+        let images = [
+            VisionImage { mime: "image/jpeg", bytes: &[0xFF, 0xD8, 1] },
+            VisionImage { mime: "image/jpeg", bytes: &[0xFF, 0xD8, 2] },
+        ];
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": { "name": "edit_office", "parameters": { "type": "object" } }
+        }]);
+        let out = complete_vision(
+            &local_llm_settings(port),
+            "利用者の書式の依頼:\nA4縦",
+            &images,
+            Some(&tools),
+            400,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("vision tools reply");
+        assert!(out.content.starts_with("不一致"), "{out:?}");
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].name, "edit_office");
+        assert!(out.tool_calls[0].arguments.contains("portrait"), "{}", out.tool_calls[0].arguments);
+        let req = captured.lock().expect("capture").clone();
+        assert_eq!(req.matches("data:image/jpeg;base64,").count(), 2, "{req}");
+        assert!(req.contains("edit_office"), "{req}");
+        assert!(req.contains("利用者の書式の依頼"), "{req}");
+        assert!(!req.contains("sk-"), "{req}");
+        assert!(!req.to_lowercase().contains("bearer "), "{req}");
+
+        let err = complete_vision(
+            &local_llm_settings(9),
+            "確認",
+            &images,
+            None,
+            32,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .expect_err("already cancelled");
+        assert!(is_cancelled_error(&err), "{err}");
+    }
+
+    #[test]
+    fn vision_call_failure_reuses_the_ocr_image_phrase() {
+        let err = vision_call_failure(400, "this model does not support image input");
+        assert_eq!(err, http_error::VISION_UNSUPPORTED_ERROR);
+        assert!(!err.contains("image input"), "{err}");
+        let missing = vision_call_failure(404, "llama3.2-vision does not support image input");
+        assert!(!missing.contains("画像を読めません"), "{missing}");
+        let context = vision_call_failure(400, "maximum context length exceeded");
+        assert!(http_error::is_context_too_long_error(&context), "{context}");
     }
 
     #[test]

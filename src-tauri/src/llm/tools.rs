@@ -203,6 +203,15 @@ pub fn tools_schema(
 /// `write_note` alone. One follow-up call may offer only this after a full
 /// `read_note` has already used the tool-result budget.
 pub fn write_note_only_schema() -> Value {
+    schema_named(TOOL_WRITE_NOTE)
+}
+
+/// `edit_office` alone. The output self-check may fix formatting and nothing else.
+pub fn edit_office_only_schema() -> Value {
+    schema_named(TOOL_EDIT_OFFICE)
+}
+
+fn schema_named(name: &str) -> Value {
     let full = tools_schema(false, false, false, false);
     let Some(tools) = full.as_array() else {
         return Value::Array(Vec::new());
@@ -211,9 +220,7 @@ pub fn write_note_only_schema() -> Value {
         tools
             .iter()
             .filter(|tool| {
-                tool.pointer("/function/name")
-                    .and_then(|name| name.as_str())
-                    == Some(TOOL_WRITE_NOTE)
+                tool.pointer("/function/name").and_then(|item| item.as_str()) == Some(name)
             })
             .cloned()
             .collect(),
