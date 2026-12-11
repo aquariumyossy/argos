@@ -409,18 +409,39 @@ fn labeled_orientation(text: &str) -> Option<bool> {
 }
 
 /// A label counts only with `:` / `=` or a JSON `"key":` split.
+/// Markdown emphasis and brackets between the word and the colon are ignored.
 fn labeled_value(after: &str) -> Option<&str> {
-    let after = after.trim_start().trim_start_matches(['"', '\'']);
-    let after = after.trim_start();
+    let after = skip_decor(after);
     let after = after
         .strip_prefix(':')
         .or_else(|| after.strip_prefix('：'))
         .or_else(|| after.strip_prefix('='))?;
-    Some(
-        after
-            .trim_start()
-            .trim_start_matches(['"', '\'', ' ', '　']),
-    )
+    Some(skip_decor(after))
+}
+
+fn skip_decor(text: &str) -> &str {
+    text.trim_start_matches(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '*' | '_'
+                    | '`'
+                    | '"'
+                    | '\''
+                    | '「'
+                    | '」'
+                    | '“'
+                    | '”'
+                    | '【'
+                    | '】'
+                    | '『'
+                    | '』'
+                    | '（'
+                    | '）'
+                    | '('
+                    | ')'
+            )
+    })
 }
 
 fn orientation_word(text: &str) -> Option<bool> {
@@ -484,8 +505,8 @@ fn last_line_verdict(text: &str, reasoning: bool) -> Option<(usize, Verdict)> {
     for line in text.split_inclusive('\n') {
         let end = offset + line.len();
         let decorated = strip_verdict_decor(line.trim());
-        if !(reasoning && line_is_reasoning_noise(decorated)) {
-            if let Some(verdict) = classify_line(decorated) {
+        if !(reasoning && line_is_reasoning_noise(&decorated)) {
+            if let Some(verdict) = classify_line(&decorated) {
                 last = Some((end, verdict));
             }
         }
@@ -495,10 +516,11 @@ fn last_line_verdict(text: &str, reasoning: bool) -> Option<(usize, Verdict)> {
 }
 
 fn line_is_reasoning_noise(line: &str) -> bool {
+    if is_differ_verdict_line(line) {
+        return false;
+    }
     if line.contains("確認")
-        || line.contains('か')
-        || line.contains('？')
-        || line.contains('?')
+        || ends_as_question(line)
         || line.contains("しない")
         || line.contains("しません")
         || line.contains("していない")
@@ -511,16 +533,30 @@ fn line_is_reasoning_noise(line: &str) -> bool {
     without_differ.contains("一致") && line.contains("不一致")
 }
 
+fn is_differ_verdict_line(line: &str) -> bool {
+    let Some(pos) = line.find("不一致") else {
+        return false;
+    };
+    let before = line[..pos].trim();
+    !before.contains("一致") && before.chars().count() <= 8
+}
+
+fn ends_as_question(line: &str) -> bool {
+    let line = line.trim().trim_end_matches(|ch: char| {
+        matches!(
+            ch,
+            '。' | '、' | ' ' | '　' | '…' | '）' | ')' | '"' | '」' | '』'
+        )
+    });
+    line.ends_with('か') || line.ends_with('？') || line.ends_with('?')
+}
+
 fn classify_line(line: &str) -> Option<Verdict> {
     if line.is_empty() || line.starts_with('{') {
         return None;
     }
-    if line.contains("不一致") {
-        let summary = line
-            .trim_start_matches("不一致")
-            .trim_start_matches([':', '：', ' ', '　'])
-            .trim();
-        return Some(Verdict::Differ(summary.to_string()));
+    if let Some(summary) = differ_summary(line) {
+        return Some(Verdict::Differ(summary));
     }
     if line.contains("判定できない") || line.contains("分からない") {
         return Some(Verdict::Unclear);
@@ -627,21 +663,75 @@ fn json_summary(obj: &serde_json::Map<String, Value>) -> String {
     String::new()
 }
 
-fn strip_verdict_decor(line: &str) -> &str {
-    let line = line.trim().trim_matches('`').trim();
-    let line = line.trim_start_matches(['#', '*', '-', '>', '・', ' ']);
-    let line = line.trim();
-    let line = line.trim_matches(|ch| matches!(ch, '「' | '」' | '"' | '“' | '”'));
-    let line = line.trim();
+fn differ_summary(line: &str) -> Option<String> {
+    if !is_differ_verdict_line(line) {
+        return None;
+    }
+    let pos = line.find("不一致")?;
+    let rest = line[pos + "不一致".len()..]
+        .trim_start()
+        .trim_start_matches([':', '：', ' ', '　']);
+    Some(rest.trim().to_string())
+}
+
+fn strip_verdict_decor(line: &str) -> String {
+    let mut line = line.trim().replace(['*', '_', '`'], "");
+    loop {
+        let trimmed = line.trim().to_string();
+        let next = strip_one_prefix(&trimmed);
+        if next == trimmed {
+            line = next;
+            break;
+        }
+        line = next;
+    }
+    line = line
+        .trim()
+        .trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '「' | '」' | '『' | '』' | '【' | '】' | '"' | '“' | '”' | '\''
+            )
+        })
+        .trim()
+        .to_string();
     for label in ["判定", "結果", "結論", "答え", "評価"] {
         if let Some(rest) = line.strip_prefix(label) {
             let rest = rest.trim_start();
             if let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')) {
-                return rest.trim();
+                return rest.trim().to_string();
             }
         }
     }
     line
+}
+
+fn strip_one_prefix(line: &str) -> String {
+    let line = line.trim_start_matches(|ch: char| {
+        matches!(ch, '#' | '*' | '_' | '-' | '>' | '・' | ' ' | '　')
+    });
+    if let Some(rest) = strip_enum_prefix(line) {
+        return rest.to_string();
+    }
+    line.to_string()
+}
+
+fn strip_enum_prefix(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if rest.len() == line.len() {
+        return None;
+    }
+    let rest = rest.trim_start();
+    if let Some(rest) = rest.strip_prefix("行目") {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：'))?;
+        return Some(rest.trim_start());
+    }
+    let rest = rest
+        .strip_prefix('.')
+        .or_else(|| rest.strip_prefix(')'))
+        .or_else(|| rest.strip_prefix('）'))?;
+    Some(rest.trim_start())
 }
 
 impl Verdict {
@@ -1045,7 +1135,7 @@ pub fn review_prompt(
             "違いがあるときだけ edit_office を1回呼び、このファイルの書式を直してください。filename は「{filename}」だけです。別のファイル、パス、作成者名は変えないでください。本文の意味は変えないでください。指定されていない書式は残してください。"
         )
     } else {
-        "edit_office は呼ばないでください。残る違いを1行目に書いてください。".to_string()
+        "edit_office は呼ばないでください。残る違いは不一致の行に書いてください。".to_string()
     };
     format!(
         "利用者の書式の依頼:\n{request}\n\n\
@@ -1054,11 +1144,10 @@ pub fn review_prompt(
 書体の名前や正確なポイント数は、この画像からは断定できません。読めないことは推測せず、判定できないと書いてください。推測で一致にしないでください。\n\
 見えているページ数を「ページ数: N」、1ページ目の向きを「向き: 縦」または「向き: 横」と書いてください。この2つが画像と合わないときは一致と書かないでください。\n\n\
 返答は短く、次の3行だけにしてください。\n\
-1行目: 一致\n\
-または 不一致: 違いを短く\n\
-2行目: ページ数: N\n\
-3行目: 向き: 縦\n\
-または 向き: 横\n\n\
+一致\n\
+ページ数: N\n\
+向き: 縦\n\
+違いがあるときは最初の行を「不一致: 違いを短く」にしてください。向きが横なら最後の行は「向き: 横」です。\n\n\
 {fix_line}"
     )
 }
@@ -1908,6 +1997,36 @@ mod tests {
             "{note}"
         );
         assert!(!note.contains("このモデルが画像を読めない"), "{note}");
+    }
+
+    #[test]
+    fn markdown_and_numbered_lines_and_differ_in_reasoning_parse() {
+        let marked = "**一致**\n**ページ数**: 1\n**向き**: 縦";
+        assert_eq!(
+            confirm_observed(parse_verdict(marked), marked, 1, Some(false)).kind(),
+            VerdictKind::Match
+        );
+        let numbered = "1行目: 一致\n2行目: ページ数: 1\n3行目: 向き: 縦";
+        assert_eq!(
+            confirm_observed(parse_verdict(numbered), numbered, 1, Some(false)).kind(),
+            VerdictKind::Match
+        );
+        assert_eq!(parse_verdict("1. 一致").kind(), VerdictKind::Match);
+        assert_eq!(
+            parse_verdict("1) 不一致: 表がはみ出す").summary(),
+            "表がはみ出す"
+        );
+        let prefixed = parse_verdict("1行目: 不一致: 余白");
+        assert_eq!(prefixed.summary(), "余白");
+        assert!(!prefixed.summary().contains("1行目"));
+        assert_eq!(
+            verdict_from_parts("", "いや、不一致: 表が分かれている").summary(),
+            "表が分かれている"
+        );
+        assert_eq!(
+            verdict_from_parts("", "判定: 不一致: 番号が無い").summary(),
+            "番号が無い"
+        );
     }
 
     #[test]
