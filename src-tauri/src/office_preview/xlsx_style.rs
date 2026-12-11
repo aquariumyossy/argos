@@ -14,6 +14,7 @@ pub(super) struct CellLook {
     pub underline: bool,
     pub font_size_pt: Option<f32>,
     pub font_color: Option<String>,
+    pub font_family: Option<String>,
     pub border: Option<CellBorder>,
 }
 
@@ -52,6 +53,7 @@ struct FontAcc {
     underline: bool,
     size: Option<f32>,
     color: Option<RawColor>,
+    name: Option<String>,
 }
 
 struct FillAcc {
@@ -134,6 +136,7 @@ impl StyleReader {
                     underline: false,
                     size: None,
                     color: None,
+                    name: None,
                 };
                 if empty {
                     self.book.fonts.push(font);
@@ -171,7 +174,7 @@ impl StyleReader {
                     self.open_xf = Some(xf);
                 }
             }
-            "b" | "i" | "u" | "sz" | "color" => self.note_font_or_line(name, attrs),
+            "b" | "i" | "u" | "sz" | "color" | "name" => self.note_font_or_line(name, attrs),
             "patternFill" => {
                 if let Some(fill) = self.open_fill.as_mut() {
                     fill.solid = attr(attrs, "patternType") == Some("solid");
@@ -202,6 +205,7 @@ impl StyleReader {
                 "u" => font.underline = underline_on(attrs),
                 "sz" => font.size = attr(attrs, "val").and_then(parse_points),
                 "color" => font.color = raw_color(attrs),
+                "name" => font.name = attr(attrs, "val").map(|value| value.to_string()),
                 _ => {}
             }
             return;
@@ -355,6 +359,7 @@ fn look_of(xf: &XfIds, book: &StyleBook, palette: &Palette) -> CellLook {
         look.italic = font.italic;
         look.underline = font.underline;
         look.font_size_pt = font.size;
+        look.font_family.clone_from(&font.name);
         look.font_color = font
             .color
             .as_ref()

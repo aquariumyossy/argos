@@ -23,6 +23,7 @@ pub mod selection;
 pub mod state;
 pub mod statute;
 pub mod watcher;
+pub mod xlsx_fmt;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

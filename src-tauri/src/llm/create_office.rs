@@ -22,7 +22,7 @@ pub const OFFICE_MARKER: &str = "[[argos-office]]";
 pub const LLM_OFFICE_SENTINEL: &str = "新しい Word と Excel を作るツールがあります";
 pub const LLM_OFFICE_HINT: &str = "\
 新しい Word と Excel を作るツールがあります。作成を求められたときだけ create_docx と create_xlsx を使います。\
-Word の書体・サイズ・用紙・字数×行数・ページ番号は create_docx の項目です。訴訟文書の第1・1・(1)・ア・(ア) は見出しの legal_level に付け、本文には付けず、階層は飛ばしません。既存の書式を変えるときは edit_office。指定しなかった書式は残します。";
+Word の書体・サイズ・用紙・字数×行数・ページ番号は create_docx の項目です。訴訟文書の第1・1・(1)・ア・(ア) は見出しの legal_level に付け、本文には付けず、階層は飛ばしません。Excel の書体、列幅、行の高さ、太字、罫線、塗り、配置、表示形式、結合、印刷、先頭行の固定は create_xlsx と edit_office の xlsx です。既存の書式を変えるときは edit_office。指定しなかった書式は残します。";
 
 const MAX_DOCX_BLOCKS: usize = 80;
 const MAX_TABLE_ROWS: usize = 40;
@@ -303,6 +303,7 @@ fn bare_output_name(raw: &str) -> Result<&str, String> {
 }
 
 pub fn write_docx(data_dir: &Path, args: &Value) -> Result<SavedOfficeFile, String> {
+    crate::xlsx_fmt::reject_excel_on_word(args)?;
     let stem = file_stem(args, "文書")?;
     let doc = crate::docx_fmt::parse_document_format(args)?;
     let blocks = parse_blocks(args, doc.size_hp.unwrap_or(21))?;
@@ -314,10 +315,16 @@ pub fn write_docx(data_dir: &Path, args: &Value) -> Result<SavedOfficeFile, Stri
 }
 
 pub fn write_xlsx(data_dir: &Path, args: &Value) -> Result<SavedOfficeFile, String> {
+    crate::xlsx_fmt::reject_word_on_excel(args)?;
+    let book = crate::xlsx_fmt::parse_book_font(args)?;
     let stem = file_stem(args, "表")?;
     let mut sheets = parse_sheets(args)?;
     fill_formula_cache(&mut sheets);
-    let package = build_xlsx(&sheets)?;
+    let package = if book.is_empty() && sheets.iter().all(|sheet| !sheet.needs_format()) {
+        build_xlsx(&sheets)?
+    } else {
+        build_xlsx_formatted(&sheets, &book)?
+    };
     let path = save_package(&output_dir(data_dir), &stem, "xlsx", &package)?;
     saved("xlsx", &path)
 }
@@ -449,22 +456,49 @@ fn xlsx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_XLSX,
-            "description": "新しい Excel (.xlsx) を作り、Argos の出力フォルダに保存する。複数シート、値、数式（例: =SUM(A1:A3)）が使える。数式はファイルを開いたときに計算される。既存ファイルの編集はできない。保存したファイル名を回答に書く。",
+            "description": "新しい Excel (.xlsx) を作り、Argos の出力フォルダに保存する。複数シート、値、数式（例: =SUM(A1:A3)）が使える。数式はファイルを開いたときに計算される。font と size はブック（例: 游明朝、11）。シートは columns、heights、freeze、merges、print、cells。セルは {v, format, bold, fill, border, align, valign, wrap, font, size} でもよい。format は yen, comma, date, era（和暦）。省略した書式は従来どおり。Word の page や page_number は失敗する。既存ファイルは edit_office。保存したファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 売上集計" },
+                    "font": { "type": "string", "description": "ブックの書体。例: 游ゴシック、游明朝" },
+                    "size": { "type": "number", "description": "ブックの文字サイズ（ポイント）。例: 11" },
                     "sheets": {
                         "type": "array",
-                        "description": "シート。name と rows。",
+                        "description": "シート。name、rows、それに列幅・行高・固定・結合・印刷・セル書式。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "name": { "type": "string", "description": "シート名。31文字以内。" },
                                 "rows": {
                                     "type": "array",
-                                    "description": "上から順の行。セルは文字列、数値、または = で始まる数式。",
+                                    "description": "上から順の行。セルは文字列、数値、= の数式、または {v, format, bold, fill, border, align, valign, wrap, font, size}。",
                                     "items": { "type": "array", "items": {} }
+                                },
+                                "columns": {
+                                    "type": "array",
+                                    "description": "列幅。{col, width}。col は A、width は Excel の文字幅。",
+                                    "items": { "type": "object" }
+                                },
+                                "heights": {
+                                    "type": "array",
+                                    "description": "行の高さ（ポイント）。{row, height}。",
+                                    "items": { "type": "object" }
+                                },
+                                "freeze": { "type": "integer", "description": "固定する先頭行数。1 なら見出し行。" },
+                                "merges": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "結合。例: A1:C1"
+                                },
+                                "print": {
+                                    "type": "object",
+                                    "description": "orientation（portrait/landscape）、fit_width、fit_height、area（A1:G40）。"
+                                },
+                                "cells": {
+                                    "type": "array",
+                                    "description": "範囲の書式。{range, font, size, bold, fill, border, align, valign, wrap, format}。format は yen, comma, date, era。",
+                                    "items": { "type": "object" }
                                 }
                             },
                             "required": ["name", "rows"]
@@ -1516,6 +1550,18 @@ enum XCell {
 struct Sheet {
     name: String,
     rows: Vec<Vec<XCell>>,
+    format: crate::xlsx_fmt::SheetFormat,
+    looks: Vec<Vec<crate::xlsx_fmt::CellLook>>,
+}
+
+impl Sheet {
+    fn needs_format(&self) -> bool {
+        !self.format.is_empty()
+            || self
+                .looks
+                .iter()
+                .any(|row| row.iter().any(|look| !look.is_empty()))
+    }
 }
 
 fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
@@ -1538,6 +1584,7 @@ fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
             .ok_or_else(|| "シートはオブジェクトにしてください。".to_string())?;
         let raw_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let name = unique_sheet_name(raw_name, i, &mut used_names);
+        let format = crate::xlsx_fmt::parse_sheet_format(obj)?;
         let rows_v = obj
             .get("rows")
             .ok_or_else(|| "シートの rows がありません。".to_string())?;
@@ -1546,11 +1593,13 @@ fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
             return Err("行が多すぎます。分けてください。".into());
         }
         let mut rows = Vec::new();
+        let mut sheet_looks = Vec::new();
         for row_v in rows_v {
             let cols = match row_v {
                 Value::Array(cols) => cols,
                 Value::Null => {
                     rows.push(Vec::new());
+                    sheet_looks.push(Vec::new());
                     continue;
                 }
                 _ => return Err("シートの行はセルの配列にしてください。".into()),
@@ -1559,8 +1608,16 @@ fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
                 return Err("列が多すぎます。分けてください。".into());
             }
             let mut row = Vec::new();
+            let mut looks = Vec::new();
             for cell in cols {
-                let parsed = parse_xlsx_cell(cell)?;
+                let (mut parsed, look) = parse_xlsx_cell(cell)?;
+                if look.num_fmt.as_ref().is_some_and(|fmt| fmt.is_date()) {
+                    if let XCell::Text(text) = &parsed {
+                        if let Some(serial) = crate::xlsx_fmt::date_serial(text) {
+                            parsed = XCell::Number(serial);
+                        }
+                    }
+                }
                 if let XCell::Text(text) = &parsed {
                     charge(&mut used_chars, text)?;
                     if text.chars().count() > MAX_CELL_CHARS {
@@ -1568,25 +1625,45 @@ fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
                     }
                 }
                 row.push(parsed);
+                looks.push(look);
             }
+            while looks.last().is_some_and(|look| look.is_empty()) {
+                looks.pop();
+            }
+            sheet_looks.push(looks);
             rows.push(row);
         }
-        sheets.push(Sheet { name, rows });
+        sheets.push(Sheet {
+            name,
+            rows,
+            format,
+            looks: sheet_looks,
+        });
     }
     Ok(sheets)
 }
 
-fn parse_xlsx_cell(cell: &Value) -> Result<XCell, String> {
+fn parse_xlsx_cell(cell: &Value) -> Result<(XCell, crate::xlsx_fmt::CellLook), String> {
     match cell {
-        Value::Null => Ok(XCell::Empty),
-        Value::Number(n) => Ok(XCell::Number(json_f64(n)?)),
-        Value::String(s) => classify_cell_string(s),
-        Value::Bool(b) => Ok(XCell::Text(if *b { "TRUE" } else { "FALSE" }.into())),
+        Value::Null => Ok((XCell::Empty, crate::xlsx_fmt::CellLook::default())),
+        Value::Number(n) => Ok((
+            XCell::Number(json_f64(n)?),
+            crate::xlsx_fmt::CellLook::default(),
+        )),
+        Value::String(s) => Ok((
+            classify_cell_string(s)?,
+            crate::xlsx_fmt::CellLook::default(),
+        )),
+        Value::Bool(b) => Ok((
+            XCell::Text(if *b { "TRUE" } else { "FALSE" }.into()),
+            crate::xlsx_fmt::CellLook::default(),
+        )),
         Value::Object(map) => {
+            let look = crate::xlsx_fmt::parse_cell_look(map)?;
             if let Some(f) = map.get("formula").or_else(|| map.get("f")) {
                 let raw = f.as_str().unwrap_or("");
                 let expr = normalize_formula(raw)?;
-                return Ok(XCell::Formula { expr, cache: None });
+                return Ok((XCell::Formula { expr, cache: None }, look));
             }
             if let Some(v) = map
                 .get("value")
@@ -1594,7 +1671,11 @@ fn parse_xlsx_cell(cell: &Value) -> Result<XCell, String> {
                 .or_else(|| map.get("text"))
                 .or_else(|| map.get("t"))
             {
-                return parse_xlsx_cell(v);
+                let (parsed, _) = parse_xlsx_cell(v)?;
+                return Ok((parsed, look));
+            }
+            if !look.is_empty() {
+                return Ok((XCell::Empty, look));
             }
             Err("セルの値が不正です。文字列、数値、または = で始まる数式にしてください。".into())
         }
@@ -1621,11 +1702,42 @@ fn classify_cell_string(raw: &str) -> Result<XCell, String> {
 
 fn build_xlsx(sheets: &[Sheet]) -> Result<Vec<(String, String)>, String> {
     let mut sst = SharedStrings::default();
-    let mut files = Vec::new();
     let mut sheet_xmls = Vec::new();
     for sheet in sheets {
         sheet_xmls.push(worksheet_xml(sheet, &mut sst));
     }
+    pack_xlsx(sheets, xlsx_styles(), workbook_xml(sheets), sheet_xmls, sst)
+}
+
+fn build_xlsx_formatted(
+    sheets: &[Sheet],
+    book: &crate::xlsx_fmt::BookFont,
+) -> Result<Vec<(String, String)>, String> {
+    let mut styles = crate::xlsx_fmt::BuiltStyles::new(book);
+    let mut sst = SharedStrings::default();
+    let mut sheet_xmls = Vec::new();
+    let mut areas = Vec::new();
+    for (index, sheet) in sheets.iter().enumerate() {
+        sheet_xmls.push(worksheet_xml_styled(sheet, &mut sst, &mut styles));
+        if let Some(area) = &sheet.format.print.area {
+            areas.push((
+                index as u32,
+                crate::xlsx_fmt::print_formula(&sheet.name, area),
+            ));
+        }
+    }
+    let workbook = crate::xlsx_fmt::with_print_areas(&workbook_xml(sheets), &areas);
+    pack_xlsx(sheets, styles.xml(), workbook, sheet_xmls, sst)
+}
+
+fn pack_xlsx(
+    sheets: &[Sheet],
+    styles: String,
+    workbook: String,
+    sheet_xmls: Vec<String>,
+    sst: SharedStrings,
+) -> Result<Vec<(String, String)>, String> {
+    let mut files = Vec::new();
     let has_sst = !sst.order.is_empty();
     let mut overrides = vec![
         override_part(
@@ -1661,12 +1773,12 @@ fn build_xlsx(sheets: &[Sheet]) -> Result<Vec<(String, String)>, String> {
         ),
     ));
     files.push(("_rels/.rels".into(), package_rels("xl/workbook.xml")));
-    files.push(("xl/workbook.xml".into(), workbook_xml(sheets)));
+    files.push(("xl/workbook.xml".into(), workbook));
     files.push((
         "xl/_rels/workbook.xml.rels".into(),
         workbook_rels(sheets.len(), has_sst),
     ));
-    files.push(("xl/styles.xml".into(), xlsx_styles()));
+    files.push(("xl/styles.xml".into(), styles));
     if has_sst {
         files.push(("xl/sharedStrings.xml".into(), sst.xml()));
     }
@@ -1769,25 +1881,179 @@ fn worksheet_xml(sheet: &Sheet, sst: &mut SharedStrings) -> String {
 }
 
 fn cell_xml(refer: &str, cell: &XCell, sst: &mut SharedStrings) -> String {
+    cell_xml_styled(refer, cell, sst, None)
+}
+
+fn cell_xml_styled(
+    refer: &str,
+    cell: &XCell,
+    sst: &mut SharedStrings,
+    style: Option<u32>,
+) -> String {
+    let mark = match style {
+        Some(id) => format!(" s=\"{id}\""),
+        None => String::new(),
+    };
     match cell {
-        XCell::Empty => String::new(),
+        XCell::Empty => {
+            if style.is_some() {
+                format!("<c r=\"{refer}\"{mark}/>")
+            } else {
+                String::new()
+            }
+        }
         XCell::Number(n) => {
             let Some(text) = excel_number(*n) else {
                 return String::new();
             };
-            format!("<c r=\"{refer}\"><v>{text}</v></c>")
+            format!("<c r=\"{refer}\"{mark}><v>{text}</v></c>")
         }
         XCell::Text(text) => {
             let idx = sst.intern(text);
-            format!("<c r=\"{refer}\" t=\"s\"><v>{idx}</v></c>")
+            format!("<c r=\"{refer}\"{mark} t=\"s\"><v>{idx}</v></c>")
         }
         XCell::Formula { expr, cache } => {
             let cached = cache
                 .and_then(excel_number)
                 .map(|n| format!("<v>{n}</v>"))
                 .unwrap_or_default();
-            format!("<c r=\"{refer}\"><f>{}</f>{cached}</c>", xml_escape(expr))
+            format!(
+                "<c r=\"{refer}\"{mark}><f>{}</f>{cached}</c>",
+                xml_escape(expr)
+            )
         }
+    }
+}
+
+fn worksheet_xml_styled(
+    sheet: &Sheet,
+    sst: &mut SharedStrings,
+    styles: &mut crate::xlsx_fmt::BuiltStyles,
+) -> String {
+    let mut used_rows = std::collections::BTreeSet::new();
+    let row_len = sheet.rows.len();
+    for (r, row) in sheet.rows.iter().enumerate() {
+        let look_row = sheet.looks.get(r);
+        for (c, cell) in row.iter().enumerate() {
+            let mut look = look_row
+                .and_then(|items| items.get(c))
+                .cloned()
+                .unwrap_or_default();
+            for (range, patch) in &sheet.format.areas {
+                if range.contains((c as u32) + 1, (r as u32) + 1) {
+                    look.overlay(patch);
+                }
+            }
+            if !matches!(cell, XCell::Empty) || !look.is_empty() {
+                used_rows.insert(r);
+            }
+        }
+    }
+    for (row, _) in &sheet.format.heights {
+        if *row >= 1 {
+            used_rows.insert((*row as usize) - 1);
+        }
+    }
+    for range in &sheet.format.merges {
+        for row in range.r1..=range.r2 {
+            used_rows.insert((row as usize) - 1);
+        }
+    }
+    for (range, _) in &sheet.format.areas {
+        for row in range.r1..=range.r2 {
+            used_rows.insert((row as usize) - 1);
+        }
+    }
+    let mut last_row = 0usize;
+    let mut last_col = 0usize;
+    let mut rows_xml = String::new();
+    for r in used_rows {
+        let row = sheet.rows.get(r);
+        let width = row.map(|cells| cells.len()).unwrap_or(0);
+        let mut col_count = width;
+        for range in sheet
+            .format
+            .merges
+            .iter()
+            .chain(sheet.format.areas.iter().map(|(range, _)| range))
+        {
+            if (range.r1..=range.r2).contains(&((r as u32) + 1)) {
+                col_count = col_count.max(range.c2 as usize);
+            }
+        }
+        let mut cells = String::new();
+        let mut any = false;
+        for c in 0..col_count {
+            let cell = row
+                .and_then(|cells| cells.get(c))
+                .cloned()
+                .unwrap_or(XCell::Empty);
+            let mut look = sheet
+                .looks
+                .get(r)
+                .and_then(|items| items.get(c))
+                .cloned()
+                .unwrap_or_default();
+            for (range, patch) in &sheet.format.areas {
+                if range.contains((c as u32) + 1, (r as u32) + 1) {
+                    look.overlay(patch);
+                }
+            }
+            let style = if look.is_empty() {
+                None
+            } else {
+                Some(styles.intern(&look)).filter(|id| *id != 0)
+            };
+            if matches!(cell, XCell::Empty) && style.is_none() {
+                continue;
+            }
+            any = true;
+            last_row = r + 1;
+            last_col = last_col.max(c + 1);
+            let refer = format!("{}{}", col_name(c), r + 1);
+            cells.push_str(&cell_xml_styled(&refer, &cell, sst, style));
+        }
+        let height = sheet
+            .format
+            .heights
+            .iter()
+            .find(|(row_no, _)| *row_no == (r as u32) + 1)
+            .map(|(_, height)| *height);
+        if any || height.is_some() {
+            if height.is_some() {
+                last_row = last_row.max(r + 1);
+            }
+            let open = match height {
+                Some(points) => format!(
+                    "<row r=\"{}\" ht=\"{}\" customHeight=\"1\">",
+                    r + 1,
+                    format_points(points)
+                ),
+                None => format!("<row r=\"{}\">", r + 1),
+            };
+            rows_xml.push_str(&open);
+            rows_xml.push_str(&cells);
+            rows_xml.push_str("</row>");
+        }
+    }
+    for range in &sheet.format.merges {
+        last_row = last_row.max(range.r2 as usize);
+        last_col = last_col.max(range.c2 as usize);
+    }
+    let _ = row_len;
+    let dimension = if last_row == 0 || last_col == 0 {
+        "A1".to_string()
+    } else {
+        format!("A1:{}{last_row}", col_name(last_col - 1))
+    };
+    crate::xlsx_fmt::assemble_worksheet(&dimension, &rows_xml, &sheet.format)
+}
+
+fn format_points(points: f64) -> String {
+    if (points - points.round()).abs() < 1e-9 {
+        format!("{}", points.round() as i64)
+    } else {
+        format!("{points}")
     }
 }
 
@@ -1881,6 +2147,8 @@ fn fill_formula_cache(sheets: &mut [Sheet]) {
         .iter()
         .map(|sheet| Sheet {
             name: sheet.name.clone(),
+            format: sheet.format.clone(),
+            looks: sheet.looks.clone(),
             rows: sheet
                 .rows
                 .iter()
@@ -3456,6 +3724,207 @@ mod tests {
         let memo = book.worksheet_range("メモ").unwrap();
         assert_eq!(as_number(memo.get((0, 1)).unwrap()), Some(200.0));
         assert_eq!(memo.get((1, 1)).unwrap().to_string(), "A & B <C>");
+    }
+
+    #[test]
+    fn xlsx_without_new_fields_matches_the_previous_package() {
+        let tmp = Tmp::new();
+        let saved = write_xlsx(
+            &tmp.0,
+            &json!({
+                "filename": "同じ",
+                "sheets": [{"name": "S", "rows": [["品目", 120]]}]
+            }),
+        )
+        .unwrap();
+        let path = Path::new(&saved.path);
+        assert_eq!(
+            zip_text(path, "xl/styles.xml"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"游ゴシック\"/><family val=\"3\"/><charset val=\"128\"/></font></fonts>\
+<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>\
+<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>\
+<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\
+<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/></cellXfs>\
+<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>\
+</styleSheet>"
+        );
+        assert_eq!(
+            zip_text(path, "xl/workbook.xml"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+<sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets>\
+<calcPr calcMode=\"auto\" fullCalcOnLoad=\"1\" calcId=\"191029\"/>\
+</workbook>"
+        );
+        assert_eq!(
+            zip_text(path, "xl/worksheets/sheet1.xml"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+<dimension ref=\"A1:B1\"/><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\"><v>120</v></c></row></sheetData></worksheet>"
+        );
+        assert_eq!(
+            zip_text(path, "xl/sharedStrings.xml"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"1\" uniqueCount=\"1\"><si><t>品目</t></si></sst>"
+        );
+        assert_eq!(
+            zip_text(path, "xl/_rels/workbook.xml.rels"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>\
+</Relationships>"
+        );
+    }
+
+    #[test]
+    fn xlsx_formatting_is_valid_and_the_preview_shows_it() {
+        let tmp = Tmp::new();
+        let err = write_xlsx(
+            &tmp.0,
+            &json!({
+                "filename": "拒否",
+                "page": {"paper": "A4"},
+                "sheets": [{"name": "S", "rows": [["a"]]}]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("Word"), "{err}");
+        let err = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "拒否",
+                "blocks": [{"type": "paragraph", "text": "本文"}],
+                "sheets": [{"name": "S"}]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("Excel"), "{err}");
+
+        let saved = write_xlsx(
+            &tmp.0,
+            &json!({
+                "filename": "体裁",
+                "font": "游明朝",
+                "size": 12,
+                "sheets": [{
+                    "name": "売上",
+                    "rows": [
+                        [{"v": "見出し", "bold": true, "fill": "FFF2CC", "align": "center", "valign": "center", "wrap": true}],
+                        [{"v": "2026-04-01", "format": "era"}, {"v": 1234567, "format": "yen"}]
+                    ],
+                    "columns": [{"col": "A", "width": 22}, {"col": "B", "width": 14}],
+                    "heights": [{"row": 1, "height": 30}],
+                    "freeze": 1,
+                    "merges": ["A1:B1"],
+                    "print": {"orientation": "landscape", "fit_width": 1, "fit_height": 1, "area": "A1:B2"},
+                    "cells": [{"range": "A1:B2", "border": "thin", "font": "游ゴシック", "size": 12}]
+                }]
+            }),
+        )
+        .unwrap();
+        let path = Path::new(&saved.path);
+        let styles = zip_text(path, "xl/styles.xml");
+        let sheet = zip_text(path, "xl/worksheets/sheet1.xml");
+        let workbook = zip_text(path, "xl/workbook.xml");
+        assert!(styles.contains("游明朝"), "{styles}");
+        assert!(
+            styles.contains("<b/>") || styles.contains("<b "),
+            "{styles}"
+        );
+        assert!(styles.contains("FFF2CC"), "{styles}");
+        assert!(
+            styles.contains("[$¥-411]#,##0") || styles.contains("numFmtId=\"164\""),
+            "{styles}"
+        );
+        assert!(styles.contains("[$-411]ggge"), "{styles}");
+        assert_part_order(
+            &styles,
+            "styleSheet",
+            &[
+                "numFmts",
+                "fonts",
+                "fills",
+                "borders",
+                "cellStyleXfs",
+                "cellXfs",
+                "cellStyles",
+            ],
+        );
+        assert_part_order(
+            &sheet,
+            "worksheet",
+            &[
+                "sheetPr",
+                "dimension",
+                "sheetViews",
+                "cols",
+                "sheetData",
+                "mergeCells",
+                "pageMargins",
+                "pageSetup",
+            ],
+        );
+        assert!(sheet.contains("fitToPage=\"1\""), "{sheet}");
+        assert!(sheet.contains("<pageSetUpPr"), "{sheet}");
+        assert!(sheet.contains("orientation=\"landscape\""), "{sheet}");
+        assert!(sheet.contains("ySplit=\"1\""), "{sheet}");
+        assert!(sheet.contains("mergeCell ref=\"A1:B1\""), "{sheet}");
+        assert!(workbook.contains("name=\"_xlnm.Print_Area\""), "{workbook}");
+        assert_part_order(&workbook, "workbook", &["sheets", "definedNames", "calcPr"]);
+        let doc = crate::office_preview::load(path).unwrap();
+        let preview = &doc.sheets[0];
+        assert!(preview.col_widths_px[0] > preview.col_widths_px[1]);
+        assert!(preview.row_heights_px[0] > preview.row_heights_px[1]);
+        let title = &preview.rows[0][0];
+        assert_eq!(title.colspan, 2);
+        assert!(title.wrap);
+        assert_eq!(title.align, Some(crate::office_preview::Align::Center));
+        assert_eq!(title.valign, Some(crate::office_preview::VAlign::Center));
+        let look = &preview.styles[title.style.unwrap() as usize];
+        assert!(look.bold);
+        assert_eq!(look.fill.as_deref(), Some("#FFF2CC"));
+        assert!(look.border.as_ref().unwrap().left.is_some());
+        assert_eq!(preview.rows[1][0].text, "令和8年4月1日");
+        assert!(preview.rows[1][1].text.contains('¥') || preview.rows[1][1].text.contains(','));
+    }
+
+    /// Child order read from the file. The expected names are not the writer's rank table.
+    fn assert_part_order(xml: &str, parent: &str, expected: &[&str]) {
+        let needle = format!("<{parent}");
+        let start = xml
+            .find(&needle)
+            .unwrap_or_else(|| panic!("no {parent} in {xml}"));
+        let slice = &xml[start..];
+        let gt = slice.find('>').unwrap_or(0);
+        let inner = if slice[..gt].trim_end().ends_with('/') {
+            ""
+        } else {
+            let close = format!("</{parent}>");
+            let end = slice
+                .find(&close)
+                .unwrap_or_else(|| panic!("unclosed {parent}"));
+            &slice[gt + 1..end]
+        };
+        let names: Vec<String> = crate::docx_fmt::direct_children(inner)
+            .into_iter()
+            .map(|child| child.local)
+            .collect();
+        let present: Vec<&str> = expected
+            .iter()
+            .copied()
+            .filter(|name| names.iter().any(|item| item == name))
+            .collect();
+        assert!(present.len() >= 2, "saw {names:?} in {xml}");
+        let mut last = 0usize;
+        for name in &present {
+            let pos = names.iter().position(|item| item == name).unwrap();
+            assert!(pos >= last, "{name} out of order in {names:?}");
+            last = pos;
+        }
     }
 
     #[test]

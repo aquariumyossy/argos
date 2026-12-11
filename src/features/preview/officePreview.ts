@@ -70,6 +70,8 @@ export type CellStyle = {
   /** Solid fill, `#RRGGBB`. */
   fill?: string;
   border?: CellBorder;
+  /** Typeface from the cell style. */
+  fontFamily?: string;
 };
 
 export type SheetCell = {
@@ -80,6 +82,8 @@ export type SheetCell = {
   /** True when the cell style asks for wrap. Missing means the text does not wrap. */
   wrap?: boolean;
   align?: OfficeAlign;
+  /** `top`, `center`, or `bottom` when the file sets a vertical alignment. */
+  valign?: "top" | "center" | "bottom";
   /** `red` when the number format paints the text red. */
   color?: string;
   /** Left-aligned text paints across empty cells to the right. */

@@ -17,7 +17,7 @@ use super::xlsx_style::{self, CellLook};
 use super::xmlutil::{attr, Ev, XmlReader};
 use super::{
     file_too_large, finish, read_zip_string, zip_names, Align, BorderEdge, CellBorder, CellStyle,
-    OfficePreview, SheetCell, SheetPreview,
+    OfficePreview, SheetCell, SheetPreview, VAlign,
 };
 
 const MAX_ROWS: usize = 2_000;
@@ -118,6 +118,7 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
                         text: rendered.text,
                         wrap: style.wrap,
                         align: align_of(style.horizontal),
+                        valign: style.vertical,
                         red: rendered.red,
                     });
                 }
@@ -143,6 +144,7 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
                             text,
                             wrap: false,
                             align: None,
+                            valign: None,
                             red: false,
                         });
                     }
@@ -197,6 +199,7 @@ struct GridCell {
     text: String,
     wrap: bool,
     align: Option<Align>,
+    valign: Option<VAlign>,
     red: bool,
 }
 
@@ -252,6 +255,7 @@ fn build_sheet(
         slot.text = cell.text;
         slot.wrap = cell.wrap;
         slot.align = cell.align;
+        slot.valign = cell.valign;
         slot.color = cell.red.then(|| "red".to_string());
     }
     let mut styles = Vec::new();
@@ -312,6 +316,7 @@ fn blank_cell() -> SheetCell {
         covered: false,
         wrap: false,
         align: None,
+        valign: None,
         color: None,
         spill: false,
         style: None,
@@ -353,6 +358,7 @@ fn style_from_look(look: &CellLook, skip_font_color: bool) -> Option<CellStyle> 
         },
         fill: look.fill.clone(),
         border: look.border.clone(),
+        font_family: look.font_family.clone(),
     };
     let empty = !style.bold
         && !style.italic
@@ -360,7 +366,8 @@ fn style_from_look(look: &CellLook, skip_font_color: bool) -> Option<CellStyle> 
         && style.font_size_pt.is_none()
         && style.font_color.is_none()
         && style.fill.is_none()
-        && style.border.is_none();
+        && style.border.is_none()
+        && style.font_family.is_none();
     if empty {
         None
     } else {
@@ -455,6 +462,7 @@ fn style_is_empty(style: &CellStyle) -> bool {
         && style.font_color.is_none()
         && style.fill.is_none()
         && style.border.is_none()
+        && style.font_family.is_none()
 }
 
 fn side_edge(styles: &[CellStyle], cell: &SheetCell, side: &str) -> Option<BorderEdge> {
@@ -917,6 +925,7 @@ struct CellXf {
     kind: FmtKind,
     wrap: bool,
     horizontal: Horiz,
+    vertical: Option<VAlign>,
 }
 
 impl Default for CellXf {
@@ -925,6 +934,7 @@ impl Default for CellXf {
             kind: FmtKind::General,
             wrap: false,
             horizontal: Horiz::General,
+            vertical: None,
         }
     }
 }
@@ -1228,6 +1238,7 @@ fn xf_from_attrs(attrs: &[(String, String)], custom: &HashMap<u32, String>) -> C
         kind: kind_for_id(id, custom),
         wrap: false,
         horizontal: Horiz::General,
+        vertical: None,
     }
 }
 
@@ -1244,6 +1255,14 @@ fn apply_alignment(xf: &mut CellXf, attrs: &[(String, String)]) {
             "justify" | "distributed" => Horiz::Justify,
             "fill" => Horiz::Left,
             _ => Horiz::General,
+        };
+    }
+    if let Some(vertical) = attr(attrs, "vertical") {
+        xf.vertical = match vertical {
+            "top" => Some(VAlign::Top),
+            "center" => Some(VAlign::Center),
+            "bottom" => Some(VAlign::Bottom),
+            _ => None,
         };
     }
 }

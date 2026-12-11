@@ -179,6 +179,13 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
         entries[sheet.entry].1 = xml.into_bytes();
     }
     super::edit_doc_props(entries, req, &mut stats);
+    if req.excel.requested() {
+        let changed = crate::xlsx_fmt::apply_package(entries, &req.excel)?;
+        if changed {
+            stats.formatting = true;
+            stats.notes.push("書式を反映しました。".into());
+        }
+    }
     // A string or numeric write can leave a cached formula result stale.
     // fullCalcOnLoad asks Excel to recalculate on open. The calc chain is left
     // as-is: dropping xl/calcChain.xml would also require its relationship and

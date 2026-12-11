@@ -87,6 +87,8 @@ pub struct EditRequest {
     pub(crate) core_authors: authors::CoreAuthorEdit,
     /// Document-wide Word formatting. Ignored for Excel.
     pub word_format: crate::docx_fmt::DocumentFormat,
+    /// Excel formatting. Ignored for Word.
+    pub excel: crate::xlsx_fmt::ExcelEdit,
 }
 
 /// Blank settings use this author on revisions and comments.
@@ -340,6 +342,7 @@ pub(crate) fn edit_path_mode_as(
         && request.paragraphs.is_empty()
         && !request.core_authors.requested()
         && !request.word_format.requested()
+        && !request.excel.requested()
     {
         return Err("replacements、paragraphs、書式のいずれかを指定してください。".into());
     }
@@ -366,6 +369,9 @@ pub(crate) fn edit_path_mode_as(
     }
     if request.has_word_formatting() && ext != "docx" {
         return Err("フォント、ページ、段落の書式を変えられるのは Word だけです。".into());
+    }
+    if request.excel.requested() && ext != "xlsx" {
+        return Err("列幅、セルの書式、印刷設定を変えられるのは Excel だけです。".into());
     }
     let meta = fs::metadata(src).map_err(|_| "ファイルが見つかりません。".to_string())?;
     if !meta.is_file() {
@@ -632,7 +638,7 @@ impl EditRequest {
 
     /// Formatting only: no text replacement and no author change.
     pub(crate) fn format_only(&self) -> bool {
-        self.has_word_formatting()
+        (self.has_word_formatting() || self.excel.requested())
             && self.replacements.is_empty()
             && self.paragraphs.iter().all(|item| item.keep_text)
             && !self.core_authors.requested()
@@ -683,10 +689,12 @@ impl EditRequest {
             push_paragraph(&mut paragraphs, match_text, text, keep_text, patch)?;
         }
         let core_authors = authors::core_authors_from_args(args)?;
+        let excel = crate::xlsx_fmt::parse_excel_edit(args)?;
         if replacements.is_empty()
             && paragraphs.is_empty()
             && !core_authors.requested()
             && !word_format.requested()
+            && !excel.requested()
         {
             return Err("replacements、paragraphs、書式のいずれかを指定してください。".into());
         }
@@ -708,6 +716,7 @@ impl EditRequest {
             revision_date: String::new(),
             core_authors,
             word_format,
+            excel,
         })
     }
 }

@@ -4129,6 +4129,75 @@ fn word_format_edit_keeps_other_markup_and_does_not_touch_the_source() {
 }
 
 #[test]
+fn excel_edit_keeps_unspecified_formatting_and_the_original() {
+    let dir = temp_dir("xlsx-keep-format");
+    let saved = crate::llm::create_office::write_xlsx(
+        &dir,
+        &json!({
+            "filename": "元",
+            "sheets": [{
+                "name": "売上",
+                "rows": [[{"v": "見出し", "bold": true, "fill": "FFF2CC"}]],
+                "columns": [{"col": "A", "width": 20}]
+            }]
+        }),
+    )
+    .unwrap();
+    let src = PathBuf::from(&saved.path);
+    let before = fs::read(&src).unwrap();
+    let req = EditRequest::from_args(&json!({
+        "xlsx": {
+            "sheets": [{
+                "name": "売上",
+                "freeze": 1,
+                "print": {"orientation": "landscape", "fit_width": 1, "area": "A1:A1"},
+                "cells": [{"range": "A1", "border": "thin"}]
+            }]
+        }
+    }))
+    .unwrap();
+    let outcome = edit_path(&src, &dir, "2026-12-11 00-00-00", &req).unwrap();
+    assert_ne!(outcome.path, src);
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        before,
+        "the original attachment stays"
+    );
+    let styles = read_entry(&outcome.path, "xl/styles.xml");
+    let sheet = read_entry(&outcome.path, "xl/worksheets/sheet1.xml");
+    assert!(
+        styles.contains("<b/>") || styles.contains("<b "),
+        "{styles}"
+    );
+    assert!(styles.contains("FFF2CC"), "{styles}");
+    assert!(styles.contains("style=\"thin\""), "{styles}");
+    assert!(sheet.contains("width=\"20\""), "{sheet}");
+    assert!(sheet.contains("s="), "{sheet}");
+    assert!(sheet.contains("ySplit=\"1\""), "{sheet}");
+    assert!(sheet.contains("fitToPage=\"1\""), "{sheet}");
+    assert!(sheet.contains("orientation=\"landscape\""), "{sheet}");
+    let book = read_entry(&outcome.path, "xl/workbook.xml");
+    assert!(book.contains("_xlnm.Print_Area"), "{book}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_rejects_excel_formatting_without_writing() {
+    let dir = temp_dir("docx-excel-format");
+    let src = dir.join("メモ.docx");
+    fs::write(&src, b"not a document").unwrap();
+    let req = EditRequest::from_args(&json!({
+        "xlsx": {"font": "游明朝", "sheets": [{"columns": [{"col": "A", "width": 12}]}]}
+    }))
+    .unwrap();
+    let err = edit_path(&src, &dir.join("out"), "2026-12-11 00-00-00", &req).unwrap_err();
+    assert!(err.contains("Excel"), "{err}");
+    assert_eq!(fs::read(&src).unwrap(), b"not a document");
+    assert!(!dir.join("out").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn excel_rejects_word_formatting_without_writing() {
     let dir = temp_dir("xlsx-format");
     let src = dir.join("表.xlsx");

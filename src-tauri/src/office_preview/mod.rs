@@ -65,6 +65,14 @@ pub enum Align {
     Justify,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VAlign {
+    Top,
+    Center,
+    Bottom,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TextRun {
@@ -144,6 +152,9 @@ pub struct CellStyle {
     pub fill: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<CellBorder>,
+    /// Typeface from the cell style. Omitted when the file does not name one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
 }
 
 /// One side of a cell border. Unknown styles are left out so the grid line stays.
@@ -184,6 +195,9 @@ pub struct SheetCell {
     /// Explicit horizontal alignment. Omitted for General.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub align: Option<Align>,
+    /// Explicit vertical alignment. Omitted when the file leaves it unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valign: Option<VAlign>,
     /// `red` when the number format's section asks for red text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
