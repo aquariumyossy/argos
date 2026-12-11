@@ -280,6 +280,9 @@ pub struct PPrParts<'a> {
     pub indent: Option<&'a Indents>,
     pub align: Option<Jc>,
     pub outline: Option<u8>,
+    /// Paragraph-mark run properties. Word draws the numbering label from this,
+    /// not from the text runs. Schema position is after `outlineLvl`.
+    pub mark_rpr: Option<&'a str>,
 }
 
 pub fn ppr_xml(p: PPrParts<'_>) -> String {
@@ -308,6 +311,11 @@ pub fn ppr_xml(p: PPrParts<'_>) -> String {
     }
     if let Some(level) = p.outline {
         inner.push_str(&format!("<w:outlineLvl w:val=\"{level}\"/>"));
+    }
+    if let Some(rpr) = p.mark_rpr {
+        if !rpr.is_empty() {
+            inner.push_str(rpr);
+        }
     }
     if inner.is_empty() {
         String::new()
@@ -2372,6 +2380,7 @@ mod tests {
             indent: Some(&indent),
             align: Some(Jc::Both),
             outline: Some(0),
+            mark_rpr: Some("<w:rPr><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>"),
         });
         for (earlier, later) in [
             ("w:pStyle", "w:pageBreakBefore"),
@@ -2380,6 +2389,7 @@ mod tests {
             ("w:spacing", "w:ind"),
             ("w:ind", "w:jc"),
             ("w:jc", "w:outlineLvl"),
+            ("w:outlineLvl", "<w:rPr>"),
         ] {
             assert!(
                 xml.find(earlier).unwrap() < xml.find(later).unwrap(),
