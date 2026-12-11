@@ -22,7 +22,7 @@ pub const OFFICE_MARKER: &str = "[[argos-office]]";
 pub const LLM_OFFICE_SENTINEL: &str = "新しい Word と Excel を作るツールがあります";
 pub const LLM_OFFICE_HINT: &str = "\
 新しい Word と Excel を作るツールがあります。作成を求められたときだけ create_docx と create_xlsx を使います。\
-Word の書体・サイズ・用紙・字数×行数・ページ番号は create_docx の項目です。既存の書式を変えるときは edit_office。指定しなかった書式は残します。";
+Word の書体・サイズ・用紙・字数×行数・ページ番号は create_docx の項目です。訴訟文書の第1・1・(1)・ア・(ア) は見出しの legal_level に付け、本文には付けず、階層は飛ばしません。既存の書式を変えるときは edit_office。指定しなかった書式は残します。";
 
 const MAX_DOCX_BLOCKS: usize = 80;
 const MAX_TABLE_ROWS: usize = 40;
@@ -344,7 +344,7 @@ fn docx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_DOCX,
-            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。見出し1〜3、本文、箇条書き、番号、表、改ページ、第1・1・(1)・ア・(ア) が使える。書体・サイズ・配置・用紙・字数×行数・ページ番号は各項目で指定する。例: font「游明朝」、size 12、page の chars_per_line 37 と lines_per_page 26。省略した項目は従来どおり。既存ファイルは edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。見出し1〜3、本文、箇条書き、番号、表、改ページが使える。訴訟文書の第1・1・(1)・ア・(ア) は heading の legal_level（1〜5。飛ばさない）。本文の paragraph には番号を付けない。例: {\"type\":\"heading\",\"level\":1,\"legal_level\":1,\"text\":\"趣旨\"}。書体・サイズ・用紙・37字×26行・ページ番号は各項目。省略は従来どおり。既存は edit_office。保存したファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -372,12 +372,13 @@ fn docx_schema() -> Value {
                     },
                     "blocks": {
                         "type": "array",
-                        "description": "上から順。type は heading, paragraph, bullets, numbered, legal, table, page_break。",
+                        "description": "上から順。訴訟文書は番号付き heading と番号なし paragraph。type は heading, paragraph, bullets, numbered, legal, table, page_break。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "type": { "type": "string", "description": "heading, paragraph, bullets, numbered, legal, table, page_break" },
-                                "level": { "type": "integer", "description": "heading は 1〜3（見出し1〜3）。legal は 1=第1, 2=1, 3=(1), 4=ア, 5=(ア)。" },
+                                "level": { "type": "integer", "description": "見出しの見た目 1〜3。訴訟番号は legal_level。" },
+                                "legal_level": { "type": "integer", "description": "同じ heading の番号。1=第1, 2=1, 3=(1), 4=ア, 5=(ア)。本文には付けない。1→2→3→4→5 の順。飛ばさない。" },
                                 "text": { "type": "string", "description": "heading、paragraph、legal の本文。" },
                                 "restart": { "type": "boolean", "description": "legal だけ。true ならこの段落から番号を 1 に戻す。" },
                                 "items": {
@@ -3722,6 +3723,69 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join("link.docx")).unwrap();
         let err = output_file_path(&tmp.0, "link.docx").unwrap_err();
         assert!(err.contains("外は開けません"), "{err}");
+    }
+
+    #[test]
+    fn legal_number_sits_on_the_heading_and_the_body_stays_plain() {
+        let tmp = Tmp::new();
+        let saved = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "信頼関係",
+                "font": "游明朝",
+                "size": 12,
+                "blocks": [
+                    {"type": "heading", "level": 1, "legal_level": 1, "text": "趣旨"},
+                    {"type": "paragraph", "text": "本文です。"},
+                    {"type": "heading", "level": 2, "legal_level": 2, "text": "要件"},
+                    {"type": "heading", "level": 3, "legal_level": 3, "text": "詳細"},
+                    {"type": "heading", "level": 3, "legal_level": 4, "text": "判例"},
+                    {"type": "heading", "text": "番号なし"}
+                ]
+            }),
+        )
+        .unwrap();
+        let document = zip_text(Path::new(&saved.path), "word/document.xml");
+        let numbering = zip_text(Path::new(&saved.path), "word/numbering.xml");
+        let shushi = paragraph_xml(&document, "趣旨");
+        let body = paragraph_xml(&document, "本文です。");
+        let youken = paragraph_xml(&document, "要件");
+        let detail = paragraph_xml(&document, "詳細");
+        let case_law = paragraph_xml(&document, "判例");
+        let plain = paragraph_xml(&document, "番号なし");
+        assert!(shushi.contains("w:val=\"Heading1\""), "{shushi}");
+        assert!(shushi.contains("w:ilvl w:val=\"0\""), "{shushi}");
+        assert!(youken.contains("w:val=\"Heading2\"") && youken.contains("w:ilvl w:val=\"1\""));
+        assert!(detail.contains("w:val=\"Heading3\"") && detail.contains("w:ilvl w:val=\"2\""));
+        assert!(case_law.contains("w:val=\"Heading3\"") && case_law.contains("w:ilvl w:val=\"3\""));
+        assert!(!body.contains("numPr"), "{body}");
+        assert!(
+            plain.contains("w:val=\"Heading1\"") && !plain.contains("numPr"),
+            "{plain}"
+        );
+        let num_id = num_id_of(&shushi);
+        assert_eq!(num_id, num_id_of(&youken));
+        assert_eq!(num_id, num_id_of(&case_law));
+        assert!(numbering.contains("第%1\u{3000}"));
+        assert!(numbering.contains("w:val=\"aiueoFullWidth\""));
+        crate::docx_fmt::check_element_order(&document).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp.0);
+    }
+
+    fn paragraph_xml<'a>(document: &'a str, text: &str) -> &'a str {
+        let at = document
+            .find(text)
+            .unwrap_or_else(|| panic!("missing {text}"));
+        let start = document[..at].rfind("<w:p").unwrap();
+        let end = document[at..].find("</w:p>").unwrap() + at + "</w:p>".len();
+        &document[start..end]
+    }
+
+    fn num_id_of(paragraph: &str) -> String {
+        let key = "w:numId w:val=\"";
+        let at = paragraph.find(key).expect(paragraph);
+        let tail = &paragraph[at + key.len()..];
+        tail[..tail.find('"').unwrap()].to_string()
     }
 
     #[test]
