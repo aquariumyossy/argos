@@ -13,12 +13,15 @@
 //! - at most 2 fix rounds, 3 `edit_office` calls in a round, 8 model calls per file
 //! - a fix call asks for at most 1,200 tokens, or 4,096 when thinking is on
 //! - a report-only call asks for 400, or 2,048 when thinking is on
+//! - those caps are clamped so the prompt plus `max_tokens` fits the context
+//! - model calls for one file stop after 90 seconds; a timeout skips the rest of the session
 //!
 //! If the image set still does not fit, one retry sends the first page only.
 //! A further context error skips the check.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -43,6 +46,8 @@ pub const FIX_MAX_TOKENS: u32 = 1_200;
 pub const REPORT_MAX_TOKENS: u32 = 400;
 pub const THINKING_FIX_MAX_TOKENS: u32 = 4_096;
 pub const THINKING_REPORT_MAX_TOKENS: u32 = 2_048;
+/// All checker model calls for one file share this wall clock.
+pub const CHECK_MODEL_WALL: Duration = Duration::from_secs(90);
 
 pub const STATUS_REVIEW: &str = "出力の書式を確認しています…";
 pub const STATUS_FIX: &str = "出力の書式を直しています…";
@@ -188,23 +193,46 @@ pub fn review_max_tokens(allow_fix: bool, thinking: bool) -> u32 {
     }
 }
 
-/// Verdict from the visible reply and, when the server split them, the reasoning field.
+/// The answer in `content` wins. Reasoning is used only when content is empty
+/// or has no verdict, and then question lines and JSON drafts in a prose answer
+/// are ignored.
 pub fn verdict_from_parts(content: &str, reasoning: &str) -> Verdict {
-    parse_verdict(&join_reply(reasoning, content))
+    let from_content = parse_verdict(content);
+    if !matches!(from_content, Verdict::Unparsed) {
+        return from_content;
+    }
+    parse_reasoning(reasoning, content.trim().is_empty())
 }
 
-pub fn join_reply(reasoning: &str, content: &str) -> String {
-    match (reasoning.trim().is_empty(), content.trim().is_empty()) {
-        (true, _) => content.to_string(),
-        (_, true) => reasoning.to_string(),
-        _ => format!("{reasoning}\n{content}"),
+/// Text `confirm_observed` should read: the same source that supplied the verdict.
+pub fn observed_text<'a>(content: &'a str, reasoning: &'a str) -> &'a str {
+    if !matches!(parse_verdict(content), Verdict::Unparsed) {
+        content
+    } else {
+        reasoning
     }
+}
+
+fn parse_reasoning(text: &str, allow_json: bool) -> Verdict {
+    let prepared = prepare_verdict_text(text);
+    let json = if allow_json {
+        last_verdict_json(&prepared)
+    } else {
+        None
+    };
+    let line = last_line_verdict(&prepared, true);
+    pick_verdict(json, line)
 }
 
 pub fn parse_verdict(text: &str) -> Verdict {
     let prepared = prepare_verdict_text(text);
-    let json = last_verdict_json(&prepared);
-    let line = last_line_verdict(&prepared);
+    pick_verdict(
+        last_verdict_json(&prepared),
+        last_line_verdict(&prepared, false),
+    )
+}
+
+fn pick_verdict(json: Option<(usize, Verdict)>, line: Option<(usize, Verdict)>) -> Verdict {
     match (json, line) {
         (Some((json_end, from_json)), Some((line_end, from_line))) => {
             if line_end >= json_end {
@@ -219,15 +247,30 @@ pub fn parse_verdict(text: &str) -> Verdict {
     }
 }
 
-fn looks_like_match(line: &str) -> bool {
-    if line.contains("不一致") {
-        return false;
-    }
-    line.starts_with("一致")
-        || line.contains("一致します")
-        || line.contains("一致している")
-        || line.contains("一致しました")
-        || (line.contains("はい") && line.contains("一致"))
+/// Match only an exact verdict token. Negations and questions are not a match.
+fn is_exact_match_token(line: &str) -> bool {
+    let token = line.trim().trim_matches(|ch: char| {
+        ch.is_ascii_punctuation() || matches!(ch, '。' | '、' | '！' | '？' | '…' | '・' | ' ')
+    });
+    matches!(
+        token,
+        "一致" | "一致です" | "一致しています" | "一致しました"
+    )
+}
+
+pub fn clamp_review_tokens(requested: u32, context_tokens: u32, prompt: &str) -> u32 {
+    let prompt_tokens = crate::llm::context::estimate_tokens(prompt) as u32;
+    let room = context_tokens.saturating_sub(prompt_tokens);
+    requested.min(room)
+}
+
+pub fn checker_budget_expired(elapsed: Duration) -> bool {
+    elapsed >= CHECK_MODEL_WALL
+}
+
+pub fn is_checker_timeout(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    err.contains("時間切れ") || lower.contains("timed out") || lower.contains("timeout")
 }
 
 /// A bare 一致 is kept only when the reply also states the page count we sent
@@ -305,15 +348,82 @@ pub fn page_is_landscape(width: u32, height: u32) -> Option<bool> {
 
 fn stated_page_count(text: &str) -> Option<u32> {
     let flat = text.replace(['\n', '\r'], " ");
+    if let Some(n) = labeled_page_count(&flat) {
+        return Some(n);
+    }
+    fallback_page_count(&flat)
+}
+
+fn labeled_page_count(text: &str) -> Option<u32> {
+    let mut last = None;
     for label in ["ページ数", "見えているページ", "page_count", "pages"] {
-        if let Some(rest) = after_label(&flat, label) {
-            if let Some(n) = leading_u32(rest) {
-                return Some(n);
+        let mut rest = text;
+        while let Some(pos) = rest.find(label) {
+            let after = &rest[pos + label.len()..];
+            if let Some(value) = labeled_value(after) {
+                if let Some(n) = leading_u32(value) {
+                    last = Some(n);
+                }
             }
+            rest = &rest[pos + label.len()..];
         }
     }
+    last
+}
+
+fn stated_landscape(text: &str) -> Option<bool> {
+    let flat = text.replace(['\n', '\r'], " ");
+    if let Some(value) = labeled_orientation(&flat) {
+        return Some(value);
+    }
+    fallback_orientation(&flat)
+}
+
+fn labeled_orientation(text: &str) -> Option<bool> {
     let mut last = None;
-    let mut rest = flat.as_str();
+    for label in ["向き", "orientation"] {
+        let mut rest = text;
+        while let Some(pos) = rest.find(label) {
+            let after = &rest[pos + label.len()..];
+            if let Some(value) = labeled_value(after) {
+                if let Some(flag) = orientation_word(value) {
+                    last = Some(flag);
+                }
+            }
+            rest = &rest[pos + label.len()..];
+        }
+    }
+    last
+}
+
+/// A label counts only with `:` / `=` or a JSON `"key":` split.
+fn labeled_value(after: &str) -> Option<&str> {
+    let after = after.trim_start().trim_start_matches(['"', '\'']);
+    let after = after.trim_start();
+    let after = after
+        .strip_prefix(':')
+        .or_else(|| after.strip_prefix('：'))
+        .or_else(|| after.strip_prefix('='))?;
+    Some(
+        after
+            .trim_start()
+            .trim_start_matches(['"', '\'', ' ', '　']),
+    )
+}
+
+fn orientation_word(text: &str) -> Option<bool> {
+    if text.starts_with('横') || text.starts_with("landscape") {
+        Some(true)
+    } else if text.starts_with('縦') || text.starts_with("portrait") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn fallback_page_count(text: &str) -> Option<u32> {
+    let mut last = None;
+    let mut rest = text;
     while let Some(pos) = rest.find("ページ") {
         let before = &rest[..pos];
         let digits: String = before
@@ -324,9 +434,11 @@ fn stated_page_count(text: &str) -> Option<u32> {
             .chars()
             .rev()
             .collect();
-        if let Ok(n) = digits.parse::<u32>() {
-            if !digits.is_empty() {
-                last = Some(n);
+        if !digits.is_empty() {
+            if let Ok(n) = digits.parse::<u32>() {
+                if !nearby_is_negation_or_question(rest, pos) {
+                    last = Some(n);
+                }
             }
         }
         rest = &rest[pos + "ページ".len()..];
@@ -334,20 +446,27 @@ fn stated_page_count(text: &str) -> Option<u32> {
     last
 }
 
-fn stated_landscape(text: &str) -> Option<bool> {
-    let flat = text.replace(['\n', '\r'], " ");
-    for label in ["向き", "orientation"] {
-        if let Some(rest) = after_label(&flat, label) {
-            if rest.starts_with('横') || rest.starts_with("landscape") {
-                return Some(true);
+fn fallback_orientation(text: &str) -> Option<bool> {
+    let mut land = false;
+    let mut port = false;
+    for (needle, is_land) in [
+        ("横向き", true),
+        ("横長", true),
+        ("縦向き", false),
+        ("縦長", false),
+    ] {
+        let mut rest = text;
+        while let Some(pos) = rest.find(needle) {
+            if !nearby_is_negation_or_question(rest, pos) {
+                if is_land {
+                    land = true;
+                } else {
+                    port = true;
+                }
             }
-            if rest.starts_with('縦') || rest.starts_with("portrait") {
-                return Some(false);
-            }
+            rest = &rest[pos + needle.len()..];
         }
     }
-    let land = flat.contains("横向き") || flat.contains("横長");
-    let port = flat.contains("縦向き") || flat.contains("縦長");
     match (land, port) {
         (true, false) => Some(true),
         (false, true) => Some(false),
@@ -355,12 +474,27 @@ fn stated_landscape(text: &str) -> Option<bool> {
     }
 }
 
-fn after_label<'a>(text: &'a str, label: &str) -> Option<&'a str> {
-    let rest = text.split(label).nth(1)?;
-    Some(
-        rest.trim_start()
-            .trim_start_matches([':', '：', '=', '"', '\'', ' ', '　']),
-    )
+fn nearby_is_negation_or_question(text: &str, at: usize) -> bool {
+    let after: String = text[at..].chars().take(12).collect();
+    if after.contains("ではなく")
+        || after.contains("ではない")
+        || after.contains("ません")
+        || after.contains('か')
+        || after.contains('？')
+        || after.contains('?')
+        || after.contains("確認")
+    {
+        return true;
+    }
+    let before: String = text[..at]
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    before.contains('非') || before.contains("ない")
 }
 
 fn leading_u32(text: &str) -> Option<u32> {
@@ -415,17 +549,36 @@ fn unwrap_fences(text: &str) -> String {
     out
 }
 
-fn last_line_verdict(text: &str) -> Option<(usize, Verdict)> {
+fn last_line_verdict(text: &str, reasoning: bool) -> Option<(usize, Verdict)> {
     let mut last = None;
     let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
         let end = offset + line.len();
-        if let Some(verdict) = classify_line(strip_verdict_decor(line.trim())) {
-            last = Some((end, verdict));
+        let decorated = strip_verdict_decor(line.trim());
+        if !(reasoning && line_is_reasoning_noise(decorated)) {
+            if let Some(verdict) = classify_line(decorated) {
+                last = Some((end, verdict));
+            }
         }
         offset = end;
     }
     last
+}
+
+fn line_is_reasoning_noise(line: &str) -> bool {
+    if line.contains("確認")
+        || line.contains('か')
+        || line.contains('？')
+        || line.contains('?')
+        || line.contains("しない")
+        || line.contains("しません")
+        || line.contains("していない")
+        || line.contains("していません")
+        || line.contains("できない")
+    {
+        return true;
+    }
+    line.contains("一致") && line.contains("不一致")
 }
 
 fn classify_line(line: &str) -> Option<Verdict> {
@@ -442,7 +595,7 @@ fn classify_line(line: &str) -> Option<Verdict> {
     if line.contains("判定できない") || line.contains("分からない") {
         return Some(Verdict::Unclear);
     }
-    if looks_like_match(line) {
+    if is_exact_match_token(line) {
         return Some(Verdict::Match);
     }
     None
@@ -526,7 +679,7 @@ fn verdict_from_json(value: &Value) -> Option<Verdict> {
     {
         return Some(Verdict::Unclear);
     }
-    if looks_like_match(&text) || lower == "match" || lower == "matched" || lower == "ok" {
+    if is_exact_match_token(&text) || lower == "match" || lower == "matched" || lower == "ok" {
         return Some(Verdict::Match);
     }
     None
@@ -1069,8 +1222,15 @@ pub fn user_note_unparsed(filename: &str) -> String {
     )
 }
 
-fn log_unparsed_reply(text: &str) {
-    let clipped = cap_chars(&one_line(text), 400);
+fn remember_checker_timeout(run: &mut Run) {
+    with_session(|session| {
+        remember_fault(session, SessionFault::Timeout, "");
+    });
+    run.user_notice = Some(user_note_timeout().to_string());
+}
+
+fn log_unparsed_reply(content: &str) {
+    let clipped = cap_chars(&one_line(content), 120);
     eprintln!("argos: office self-check reply unparsed: {clipped}");
 }
 
@@ -1142,6 +1302,7 @@ where
     let schema = tools::edit_office_only_schema();
     let mut fixes_done = 0u32;
     let mut model_calls = 0u32;
+    let mut model_started: Option<Instant> = None;
     loop {
         if cancel.load(Ordering::SeqCst) {
             run.cancelled = true;
@@ -1212,18 +1373,29 @@ where
                 })
                 .collect();
             let tools = if allow_fix { Some(&schema) } else { None };
-            let settings = state.settings.read().clone();
+            let mut settings = state.settings.read().clone();
             let thinking_on = settings.llm_thinking.trim() != "off";
-            match llm::complete_vision(
-                &settings,
-                &prompt,
-                &images,
-                tools,
-                review_max_tokens(allow_fix, thinking_on),
-                cancel.clone(),
-            )
-            .await
+            let started = model_started.get_or_insert_with(Instant::now);
+            if checker_budget_expired(started.elapsed()) {
+                remember_checker_timeout(&mut run);
+                return run.finish();
+            }
+            let left = CHECK_MODEL_WALL.saturating_sub(started.elapsed());
+            let left_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+            settings.llm_timeout_ms = settings.llm_timeout_ms.min(left_ms).max(1_000);
+            let asked = review_max_tokens(allow_fix, thinking_on);
+            let budget = clamp_review_tokens(asked, settings.llm_max_context_tokens, &prompt);
+            if budget < 32 {
+                run.user_notice = Some(user_note_context(&run.name));
+                return run.finish();
+            }
+            match llm::complete_vision(&settings, &prompt, &images, tools, budget, cancel.clone())
+                .await
             {
+                Err(err) if is_checker_timeout(&err) => {
+                    remember_checker_timeout(&mut run);
+                    return run.finish();
+                }
                 Err(err) if llm::is_cancelled_error(&err) || cancel.load(Ordering::SeqCst) => {
                     run.cancelled = true;
                     return run.finish();
@@ -1270,10 +1442,11 @@ where
             .first()
             .and_then(|jpeg| jpeg_size(jpeg))
             .and_then(|(width, height)| page_is_landscape(width, height));
-        let raw = join_reply(&reply.reasoning, &reply.content);
-        let verdict = confirm_observed(parse_verdict(&raw), &raw, send_count as u32, landscape);
+        let verdict = verdict_from_parts(&reply.content, &reply.reasoning);
+        let observed = observed_text(&reply.content, &reply.reasoning);
+        let verdict = confirm_observed(verdict, observed, send_count as u32, landscape);
         if matches!(verdict, Verdict::Unparsed) {
-            log_unparsed_reply(&raw);
+            log_unparsed_reply(&reply.content);
         }
         let calls: Vec<ModelCall> = reply
             .tool_calls
@@ -1718,7 +1891,7 @@ mod tests {
         );
         assert_eq!(
             parse_verdict("「はい、一致します」").kind(),
-            VerdictKind::Match
+            VerdictKind::Unparsed
         );
         assert_eq!(parse_verdict("判定できない").kind(), VerdictKind::Unclear);
         let observed = "一致\nページ数: 2\n向き: 横";
@@ -1785,6 +1958,73 @@ mod tests {
             "{note}"
         );
         assert!(!note.contains("このモデルが画像を読めない"), "{note}");
+    }
+
+    #[test]
+    fn match_rejects_negation_and_questions() {
+        for line in [
+            "一致しません",
+            "一致していません",
+            "一致しない",
+            "一致は確認できない",
+            "一致するか",
+        ] {
+            let text = format!("{line}\nページ数: 1\n向き: 縦");
+            assert_ne!(
+                confirm_observed(parse_verdict(&text), &text, 1, Some(false)).kind(),
+                VerdictKind::Match,
+                "{line}"
+            );
+        }
+        for line in ["一致", "一致です。", "一致しています", "一致しました"] {
+            assert_eq!(parse_verdict(line).kind(), VerdictKind::Match, "{line}");
+        }
+    }
+
+    #[test]
+    fn content_verdict_beats_reasoning_and_confirm_prefers_labels() {
+        assert_eq!(
+            verdict_from_parts(
+                "不一致: 表がはみ出している",
+                "{\"判定\":\"一致\",\"ページ数\":1,\"向き\":\"横\"}\n一致するか確認する",
+            )
+            .summary(),
+            "表がはみ出している"
+        );
+        assert_eq!(
+            observed_text("不一致: 表", "ページ数: 1\n向き: 横"),
+            "不一致: 表"
+        );
+        let reasoning = "一致するか確認する\n一致または不一致\n一致\nページ数: 1\n向き: 縦";
+        assert_eq!(
+            verdict_from_parts("余白を見ました", reasoning).kind(),
+            VerdictKind::Match
+        );
+        let loose = "一致\nページ数: 1\n横向きではなく縦";
+        assert_ne!(
+            confirm_observed(parse_verdict(loose), loose, 1, Some(true)).kind(),
+            VerdictKind::Match
+        );
+        let labeled = "一致\nページ数: 1\n向き: 縦";
+        assert_eq!(
+            confirm_observed(parse_verdict(labeled), labeled, 1, Some(false)).kind(),
+            VerdictKind::Match
+        );
+        let asked = "一致\n1ページかどうか\n向き: 縦";
+        assert_ne!(
+            confirm_observed(parse_verdict(asked), asked, 1, Some(false)).kind(),
+            VerdictKind::Match
+        );
+        assert!(is_checker_timeout(
+            "LLM サーバへの接続が時間切れになりました。"
+        ));
+        assert!(!is_checker_timeout("接続できません"));
+        assert!(!checker_budget_expired(Duration::from_secs(89)));
+        assert!(checker_budget_expired(CHECK_MODEL_WALL));
+        let prompt = "あ".repeat(1600);
+        let clamped = clamp_review_tokens(4_096, 2_000, &prompt);
+        assert!(clamped < 4_096, "{clamped}");
+        assert!(clamped + crate::llm::context::estimate_tokens(&prompt) as u32 <= 2_000);
     }
 
     #[test]

@@ -577,6 +577,26 @@ fn tool_call_from_value(v: &Value, index: i64) -> Option<ToolCallAcc> {
     })
 }
 
+fn strip_closed_think_blocks(text: &str) -> String {
+    let open = "<think>";
+    let close = "</think>";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(open) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + open.len()..];
+        if let Some(end) = after.find(close) {
+            rest = &after[end + close.len()..];
+        } else {
+            out.push_str(open);
+            out.push_str(after);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Qwen / Hermes sometimes write `<tool_call>{...}</tool_call>` in content instead of `tool_calls`.
 fn pull_embedded_tool_calls(text: &str) -> (String, Vec<ToolCallAcc>) {
     let mut calls = Vec::new();
@@ -1484,7 +1504,7 @@ pub async fn complete_vision(
         }));
     }
     let url = join_url(&base, "chat/completions");
-    let timeout_ms = settings.llm_timeout_ms.max(120_000);
+    let timeout_ms = settings.llm_timeout_ms.max(1_000);
     let client = client_for(timeout_ms)?;
     let messages = serde_json::json!([{ "role": "user", "content": parts }]);
     let mut send_thinking_flag = true;
@@ -1552,7 +1572,8 @@ pub async fn complete_vision(
     let reasoning = first_text(&[message.get("reasoning_content"), message.get("reasoning")]);
     let mut tool_calls = tool_calls_from_message(&message);
     if tool_calls.is_empty() {
-        let (stripped, embedded) = pull_embedded_tool_calls(&content);
+        let visible = strip_closed_think_blocks(&content);
+        let (stripped, embedded) = pull_embedded_tool_calls(&visible);
         if !embedded.is_empty() {
             content = stripped;
             tool_calls = embedded
@@ -2685,6 +2706,17 @@ mod tests {
         assert!(req.contains("\"enable_thinking\":true"), "{req}");
         assert!(req.contains("\"max_tokens\":4096"), "{req}");
         assert_eq!(req.matches("data:image/jpeg;base64,").count(), 1, "{req}");
+    }
+
+    #[test]
+    fn draft_tool_calls_inside_think_are_not_executed() {
+        let raw = "<think><tool_call>{\"name\":\"edit_office\",\"arguments\":\"{\\\"filename\\\":\\\"a.docx\\\"}\"}</tool_call></think>\n一致";
+        let visible = strip_closed_think_blocks(raw);
+        let (_text, calls) = pull_embedded_tool_calls(&visible);
+        assert!(calls.is_empty(), "{calls:?}");
+        let (_text, raw_calls) = pull_embedded_tool_calls(raw);
+        assert_eq!(raw_calls.len(), 1);
+        assert_eq!(raw_calls[0].name, "edit_office");
     }
 
     #[test]
