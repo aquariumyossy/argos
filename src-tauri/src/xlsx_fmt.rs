@@ -483,34 +483,64 @@ pub fn parse_cell_look(obj: &Map<String, Value>) -> Result<CellLook, String> {
     })
 }
 
-pub fn date_serial(text: &str) -> Option<f64> {
+pub fn date_serial(text: &str) -> Result<Option<f64>, String> {
     let folded = fold_width(text).trim().to_string();
-    let bytes = folded.as_bytes();
-    if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
-        return ymd_serial(&folded[..10], '-', '-', 0, 5, 8);
-    }
-    if bytes.len() >= 10 && bytes[4] == b'/' && bytes[7] == b'/' {
-        return ymd_serial(&folded[..10], '/', '/', 0, 5, 8);
-    }
     let chars: Vec<char> = folded.chars().collect();
-    let year = chars.iter().position(|c| *c == '年')?;
-    let month = chars.iter().position(|c| *c == '月')?;
-    let day = chars.iter().position(|c| *c == '日')?;
-    if year == 0 || month <= year || day <= month {
+    if iso_date_prefix(&chars, '-') || iso_date_prefix(&chars, '/') {
+        let y = digits_at(&chars, 0, 4);
+        let m = digits_at(&chars, 5, 7);
+        let d = digits_at(&chars, 8, chars.len());
+        return match (y, m, d) {
+            (Some(y), Some(m), Some(d)) => excel_serial(y as i32, m, d)
+                .map(Some)
+                .ok_or_else(|| date_error(text)),
+            _ => Err(date_error(text)),
+        };
+    }
+    let year = chars.iter().position(|c| *c == '年');
+    let month = chars.iter().position(|c| *c == '月');
+    let day = chars.iter().position(|c| *c == '日');
+    if let (Some(year), Some(month), Some(day)) = (year, month, day) {
+        if year == 0 || month <= year || day <= month {
+            return Ok(None);
+        }
+        let y = digits_at(&chars, 0, year);
+        let m = digits_at(&chars, year + 1, month);
+        let d = digits_at(&chars, month + 1, day);
+        return match (y, m, d) {
+            (Some(y), Some(m), Some(d)) => excel_serial(y as i32, m, d)
+                .map(Some)
+                .ok_or_else(|| date_error(text)),
+            _ => Err(date_error(text)),
+        };
+    }
+    Ok(None)
+}
+
+fn date_error(text: &str) -> String {
+    format!(
+        "日付「{}」を読めません。年-月-日 の形にしてください。",
+        text.trim()
+    )
+}
+
+fn iso_date_prefix(chars: &[char], sep: char) -> bool {
+    chars.len() >= 8
+        && chars.get(4) == Some(&sep)
+        && chars.get(7) == Some(&sep)
+        && chars[..4].iter().all(|c| c.is_ascii_digit())
+        && chars[5..7].iter().all(|c| c.is_ascii_digit())
+}
+
+fn digits_at(chars: &[char], start: usize, end: usize) -> Option<u32> {
+    if start >= end || end > chars.len() {
         return None;
     }
-    let y: i32 = chars[..year].iter().collect::<String>().parse().ok()?;
-    let m: u32 = chars[year + 1..month]
-        .iter()
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    let d: u32 = chars[month + 1..day]
-        .iter()
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    excel_serial(y, m, d)
+    let slice = &chars[start..end];
+    if slice.is_empty() || !slice.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    slice.iter().collect::<String>().parse().ok()
 }
 
 pub fn probe_markup(xml: &str) -> usize {
@@ -727,9 +757,20 @@ impl BuiltStyles {
     }
 }
 
-pub fn apply_package(entries: &mut [(String, Vec<u8>)], edit: &ExcelEdit) -> Result<bool, String> {
+pub struct ApplyReport {
+    pub changed: bool,
+    pub notes: Vec<String>,
+}
+
+pub fn apply_package(
+    entries: &mut [(String, Vec<u8>)],
+    edit: &ExcelEdit,
+) -> Result<ApplyReport, String> {
     if !edit.requested() {
-        return Ok(false);
+        return Ok(ApplyReport {
+            changed: false,
+            notes: Vec::new(),
+        });
     }
     let styles_i = find_entry(entries, |name| name == "xl/styles.xml")
         .ok_or_else(|| "styles.xml がありません。".to_string())?;
@@ -743,9 +784,10 @@ pub fn apply_package(entries: &mut [(String, Vec<u8>)], edit: &ExcelEdit) -> Res
     let targets = sheet_targets(&book_xml, entries);
     let mut styles = StyleDoc::parse(&styles_xml)?;
     if !edit.font.is_empty() {
-        styles.patch_font0(&edit.font)?;
+        styles.patch_book_fonts(&edit.font)?;
     }
     let mut sheet_xmls: Vec<(usize, String)> = Vec::new();
+    let mut notes = Vec::new();
     for (index, format) in resolve_sheets(edit, &names)? {
         let Some(entry) = targets.get(index).copied() else {
             return Err(format!(
@@ -761,7 +803,8 @@ pub fn apply_package(entries: &mut [(String, Vec<u8>)], edit: &ExcelEdit) -> Res
         let Some(current) = current else {
             return Err("シートを読めません。".into());
         };
-        let next = apply_sheet(&current, format, &mut styles)?;
+        let (next, sheet_notes) = apply_sheet(&current, format, &mut styles)?;
+        notes.extend(sheet_notes);
         if let Some(slot) = sheet_xmls.iter_mut().find(|(i, _)| *i == entry) {
             slot.1 = next;
         } else {
@@ -792,7 +835,7 @@ pub fn apply_package(entries: &mut [(String, Vec<u8>)], edit: &ExcelEdit) -> Res
             changed = true;
         }
     }
-    Ok(changed)
+    Ok(ApplyReport { changed, notes })
 }
 
 struct StyleDoc {
@@ -860,14 +903,26 @@ impl StyleDoc {
         Ok(doc)
     }
 
-    fn patch_font0(&mut self, font: &BookFont) -> Result<(), String> {
+    fn patch_book_fonts(&mut self, font: &BookFont) -> Result<(), String> {
+        if self.fonts.is_empty() {
+            return Ok(());
+        }
+        let old_name = font_child_val(&self.fonts[0], "name");
+        let old_scheme = font_child_val(&self.fonts[0], "scheme");
         let look = CellLook {
             font: font.name.clone(),
             size_pt: font.size_pt,
             ..CellLook::default()
         };
-        let next = patch_font(&self.fonts[0], &look)?;
-        self.fonts[0] = next;
+        for slot in &mut self.fonts {
+            let name = font_child_val(slot, "name");
+            let scheme = font_child_val(slot, "scheme");
+            let same_name = old_name.is_some() && name == old_name;
+            let same_scheme = old_scheme.is_some() && scheme == old_scheme;
+            if same_name || same_scheme {
+                *slot = patch_font(slot, &look)?;
+            }
+        }
         Ok(())
     }
 
@@ -983,19 +1038,17 @@ impl StyleDoc {
         xml = replace_collection(&xml, &self.fills_el, "fills", &self.fills);
         xml = replace_collection(&xml, &self.borders_el, "borders", &self.borders);
         xml = replace_collection(&xml, &self.xfs_el, "cellXfs", &self.xfs);
-        let nums = collection("numFmts", &self.nums);
         if self.nums.is_empty() {
+            return xml;
+        }
+        if self.nums_el.is_empty() {
+            return insert_before_tag(&xml, "fonts", &collection("numFmts", &self.nums));
+        }
+        let rebuilt = rebuild_collection(&self.nums_el, "numFmts", &self.nums);
+        if rebuilt == self.nums_el {
             xml
-        } else if self.nums_el.is_empty() {
-            insert_before_tag(&xml, "fonts", &nums)
-        } else if nums != rebuild_collection(&self.nums_el, "numFmts", &self.nums) {
-            replace_once(
-                &xml,
-                &self.nums_el,
-                &rebuild_collection(&self.nums_el, "numFmts", &self.nums),
-            )
         } else {
-            xml
+            replace_once(&xml, &self.nums_el, &rebuilt)
         }
     }
 }
@@ -1024,7 +1077,11 @@ fn resolve_sheets<'a>(
     Ok(out)
 }
 
-fn apply_sheet(xml: &str, format: &SheetFormat, styles: &mut StyleDoc) -> Result<String, String> {
+fn apply_sheet(
+    xml: &str,
+    format: &SheetFormat,
+    styles: &mut StyleDoc,
+) -> Result<(String, Vec<String>), String> {
     let mut xml = xml.to_string();
     if !format.columns.is_empty() {
         xml = apply_columns(&xml, &format.columns);
@@ -1042,8 +1099,16 @@ fn apply_sheet(xml: &str, format: &SheetFormat, styles: &mut StyleDoc) -> Result
             }
         }
     }
+    let mut notes = Vec::new();
     if !format.merges.is_empty() {
-        xml = apply_merges(&xml, &format.merges);
+        let (next, removed) = apply_merges(&xml, &format.merges);
+        xml = next;
+        if !removed.is_empty() {
+            notes.push(format!(
+                "重なっていた結合 {} を外しました。",
+                removed.join("、")
+            ));
+        }
     }
     if let Some(rows) = format.freeze_rows {
         xml = apply_freeze(&xml, rows);
@@ -1054,7 +1119,7 @@ fn apply_sheet(xml: &str, format: &SheetFormat, styles: &mut StyleDoc) -> Result
     if format.chrome() || !format.heights.is_empty() || !format.areas.is_empty() {
         xml = order_worksheet(&xml);
     }
-    Ok(xml)
+    Ok((xml, notes))
 }
 
 fn apply_print_areas(workbook: &str, areas: &[(u32, String)]) -> String {
@@ -1291,8 +1356,9 @@ fn insert_row(xml: &str, row: u32, element: &str) -> String {
     replace_once(xml, &sheet_data, &format!("{open}{body}</sheetData>"))
 }
 
-fn apply_merges(xml: &str, merges: &[Range]) -> String {
+fn apply_merges(xml: &str, merges: &[Range]) -> (String, Vec<String>) {
     let mut kept = Vec::new();
+    let mut removed = Vec::new();
     if let Some(existing) = find_child(xml, "mergeCells") {
         if let Some(inner) = element_inner(&existing) {
             for child in direct_children(&inner) {
@@ -1304,7 +1370,11 @@ fn apply_merges(xml: &str, merges: &[Range]) -> String {
                     kept.push(child.raw);
                     continue;
                 };
+                if merges.iter().any(|item| item == &range) {
+                    continue;
+                }
                 if merges.iter().any(|item| item.overlaps(&range)) {
+                    removed.push(range.display());
                     continue;
                 }
                 kept.push(child.raw);
@@ -1321,18 +1391,19 @@ fn apply_merges(xml: &str, merges: &[Range]) -> String {
         }
     }
     if kept.is_empty() {
-        return xml.to_string();
+        return (xml.to_string(), removed);
     }
     let element = format!(
         "<mergeCells count=\"{}\">{}</mergeCells>",
         kept.len(),
         kept.concat()
     );
-    if let Some(old) = find_child(xml, "mergeCells") {
+    let xml = if let Some(old) = find_child(xml, "mergeCells") {
         replace_once(xml, &old, &element)
     } else {
         upsert_worksheet_child(xml, "mergeCells", element)
-    }
+    };
+    (xml, removed)
 }
 
 fn apply_freeze(xml: &str, rows: u32) -> String {
@@ -1435,9 +1506,9 @@ fn ensure_fit_to_page(xml: &str) -> String {
 fn cell_xf(xml: &str, col: u32, row: u32) -> Option<usize> {
     let refer = format!("{}{}", col_letters(col), row);
     if let Some(cell) = find_cell(xml, &refer) {
-        if let Some(id) = attr_usize_el(&cell, "s") {
-            return Some(id);
-        }
+        // An existing cell without `s` uses the normal style (xf 0).
+        // Row and column styles apply only when the cell element is created.
+        return Some(attr_usize_el(&cell, "s").unwrap_or(0));
     }
     if let Some(row_el) = find_row(xml, row) {
         if let Some(id) = attr_usize_el(&row_el, "s") {
@@ -1662,13 +1733,13 @@ pub fn print_formula(sheet: &str, area: &Range) -> String {
 }
 
 fn sheet_prefix(name: &str) -> String {
-    let bare = !name.is_empty()
+    let ascii_ident = !name.is_empty()
         && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
         && name
             .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || (!ch.is_ascii() && ch != '　'))
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
         && !looks_like_cell(name);
-    if bare {
+    if ascii_ident {
         format!("{name}!")
     } else {
         format!("'{}'!", name.replace('\'', "''"))
@@ -1786,7 +1857,7 @@ fn parse_merges(obj: &Map<String, Value>) -> Result<Vec<Range>, String> {
     if raw.len() > MAX_MERGES {
         return Err("結合が多すぎます。".into());
     }
-    let mut out = Vec::new();
+    let mut out: Vec<Range> = Vec::new();
     for item in raw {
         let Some(text) = item.as_str() else {
             return Err("結合は A1:C1 の形にしてください。".into());
@@ -1794,6 +1865,16 @@ fn parse_merges(obj: &Map<String, Value>) -> Result<Vec<Range>, String> {
         let range = parse_range(text)?;
         if range.c1 == range.c2 && range.r1 == range.r2 {
             return Err("結合は2つ以上のセルにしてください。".into());
+        }
+        if let Some(prev) = out.iter().find(|existing| existing.overlaps(&range)) {
+            if prev == &range {
+                continue;
+            }
+            return Err(format!(
+                "結合 {} と {} が重なっています。",
+                prev.display(),
+                range.display()
+            ));
         }
         out.push(range);
     }
@@ -1904,9 +1985,9 @@ fn parse_num_fmt(value: &Value) -> Result<NumFmt, String> {
         "yen2" | "¥#,##0.00" => Some(NumFmt::Custom("[$¥-411]#,##0.00".into())),
         "date" | "日付" => Some(NumFmt::Custom("yyyy/mm/dd".into())),
         "date_jp" | "年月日" => Some(NumFmt::Custom("yyyy\"年\"m\"月\"d\"日\"".into())),
-        "era" | "wareki" | "和暦" => {
-            Some(NumFmt::Custom("[$-411]ggge\"年\"m\"月\"d\"日\"".into()))
-        }
+        "era" | "wareki" | "和暦" => Some(NumFmt::Custom(
+            "[$-ja-JP-x-gannen]ggge\"年\"m\"月\"d\"日\"".into(),
+        )),
         _ => None,
     };
     if let Some(fmt) = named {
@@ -2220,34 +2301,12 @@ fn fold_width(text: &str) -> String {
         .collect()
 }
 
-fn ymd_serial(
-    text: &str,
-    sep1: char,
-    sep2: char,
-    y_at: usize,
-    m_at: usize,
-    d_at: usize,
-) -> Option<f64> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.get(4) != Some(&sep1) || chars.get(7) != Some(&sep2) {
-        return None;
-    }
-    let y: i32 = chars[y_at..y_at + 4]
-        .iter()
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    let m: u32 = chars[m_at..m_at + 2]
-        .iter()
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    let d: u32 = chars[d_at..d_at + 2]
-        .iter()
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    excel_serial(y, m, d)
+fn font_child_val(font: &str, local: &str) -> Option<String> {
+    let inner = element_inner(font)?;
+    direct_children(&inner)
+        .into_iter()
+        .find(|child| child.local == local)
+        .and_then(|child| attr_value(&child.raw, "val"))
 }
 
 fn excel_serial(year: i32, month: u32, day: u32) -> Option<f64> {
@@ -2396,7 +2455,7 @@ fn patch_font(raw: &str, look: &CellLook) -> Result<String, String> {
         } else {
             children.push(piece("family", format!("<family val=\"{family}\"/>")));
         }
-        children.retain(|child| child.local != "charset");
+        children.retain(|child| child.local != "charset" && child.local != "scheme");
         if name.chars().any(|c| !c.is_ascii()) {
             children.push(piece("charset", "<charset val=\"128\"/>".into()));
         }
@@ -3007,6 +3066,7 @@ fn attr_is_false(element: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn order_problem(xml: &str, parent: &str, expected: &[&str]) -> Option<String> {
         let scopes = if parent.is_empty() {
@@ -3142,7 +3202,228 @@ mod tests {
 
     #[test]
     fn era_date_serial_matches_the_preview_sample() {
-        assert_eq!(date_serial("2026-04-01"), Some(46113.0));
-        assert_eq!(date_serial("2026年4月1日"), Some(46113.0));
+        assert_eq!(date_serial("2026-04-01").unwrap(), Some(46113.0));
+        assert_eq!(date_serial("2026年4月1日").unwrap(), Some(46113.0));
+        let err = date_serial("2025-03-末日").unwrap_err();
+        assert!(err.contains("日付"), "{err}");
+        assert!(date_serial("見出し").unwrap().is_none());
+    }
+
+    #[test]
+    fn overlapping_merges_are_rejected_and_duplicates_are_kept_once() {
+        let dup = parse_sheet_format(
+            json!({"name": "S", "merges": ["A1:B2", "A1:B2"]})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dup.merges.len(), 1);
+        let err = parse_sheet_format(
+            json!({"name": "S", "merges": ["A1:B2", "B2:C3", "A1:B2"]})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("重な"), "{err}");
+    }
+
+    #[test]
+    fn print_area_quotes_a_non_ascii_sheet_name() {
+        let area = parse_range("A1:D4").unwrap();
+        let formula = print_formula("見積書（第1版）", &area);
+        assert_eq!(formula, "'見積書（第1版）'!$A$1:$D$4");
+        assert_eq!(
+            print_formula("O'Brien", &parse_range("A1").unwrap()),
+            "'O''Brien'!$A$1"
+        );
+        assert_eq!(print_formula("Sales", &area), "Sales!$A$1:$D$4");
+    }
+
+    #[test]
+    fn editing_keeps_an_existing_num_fmt_and_writes_yen_and_era() {
+        let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="1"><numFmt numFmtId="176" formatCode="0.0%"/></numFmts>
+<fonts count="3"><font><sz val="11"/><name val="Calibri"/><scheme val="minor"/></font><font><b/><sz val="11"/><color rgb="FF0000FF"/><name val="Calibri"/><scheme val="minor"/></font><font><sz val="11"/><name val="游ゴシック"/></font></fonts>
+<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/></patternFill></fill></fills>
+<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+<cellXfs count="6"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="176" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="2" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>"#;
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<cols><col min="1" max="1" width="10" style="3"/></cols>
+<sheetData><row r="1" s="5"><c r="A1"><v>1</v></c></row></sheetData>
+<mergeCells count="1"><mergeCell ref="A1:C1"/></mergeCells>
+</worksheet>"#;
+        let workbook = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="見積書（第1版）" sheetId="1" r:id="rId1"/></sheets>
+<calcPr calcMode="auto"/>
+</workbook>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+        let mut entries = vec![
+            ("xl/styles.xml".into(), styles.as_bytes().to_vec()),
+            ("xl/workbook.xml".into(), workbook.as_bytes().to_vec()),
+            (
+                "xl/_rels/workbook.xml.rels".into(),
+                rels.as_bytes().to_vec(),
+            ),
+            (
+                "xl/worksheets/sheet1.xml".into(),
+                sheet.as_bytes().to_vec(),
+            ),
+        ];
+        let edit = parse_excel_edit(&json!({
+            "xlsx": {
+                "font": "游明朝",
+                "size": 12,
+                "sheets": [{
+                    "name": "見積書（第1版）",
+                    "merges": ["A1:B1"],
+                    "print": {"area": "A1:D4"},
+                    "cells": [
+                        {"range": "A1", "format": "yen"},
+                        {"range": "B1", "bold": true},
+                        {"range": "C2", "format": "era"}
+                    ]
+                }]
+            }
+        }))
+        .unwrap();
+        let report = apply_package(&mut entries, &edit).unwrap();
+        assert!(report.changed);
+        assert!(
+            report.notes.iter().any(|note| note.contains("A1:C1")),
+            "{:?}",
+            report.notes
+        );
+        let styles = String::from_utf8(entries[0].1.clone()).unwrap();
+        let sheet = String::from_utf8(entries[3].1.clone()).unwrap();
+        let book = String::from_utf8(entries[1].1.clone()).unwrap();
+        assert!(styles.contains("numFmtId=\"176\""), "{styles}");
+        assert!(styles.contains("formatCode=\"0.0%\""), "{styles}");
+        assert!(styles.contains("[$¥-411]#,##0"), "{styles}");
+        assert!(styles.contains("x-gannen"), "{styles}");
+        assert!(
+            defined_num_fmts(&styles).is_superset(&used_custom_fmts(&styles)),
+            "styles missing a numFmt used by cellXfs:\n{styles}"
+        );
+        assert!(!styles.contains("<scheme"), "{styles}");
+        assert!(styles.contains("<b/>") || styles.contains("<b "), "{styles}");
+        assert!(styles.contains("FF0000FF"), "{styles}");
+        assert!(styles.contains("游ゴシック"), "{styles}");
+        assert!(styles.contains("游明朝"), "{styles}");
+        assert!(
+            book.contains("'見積書（第1版）'!$A$1:$D$4"),
+            "{book}"
+        );
+        let a1 = xf_of_cell(&styles, &sheet, "A1");
+        assert!(a1.contains("[$¥-411]#,##0") || a1.contains("numFmtId=\""), "{a1}");
+        assert!(
+            !a1.contains("fillId=\"2\""),
+            "an existing cell without s stays on xf 0, not the row style: {a1}"
+        );
+        let b1 = xf_of_cell(&styles, &sheet, "B1");
+        assert!(
+            b1.contains("fillId=\"2\""),
+            "a new cell inherits the row style: {b1}"
+        );
+        let a1_fmt = num_fmt_code(&styles, &a1);
+        assert!(a1_fmt.contains('¥'), "A1 should be yen, got {a1_fmt} in {a1}");
+        assert!(!a1_fmt.contains("0.0%"), "{a1}");
+    }
+
+    fn defined_num_fmts(styles: &str) -> std::collections::HashSet<String> {
+        let mut ids = std::collections::HashSet::new();
+        let mut rest = styles;
+        while let Some(at) = rest.find("<numFmt ") {
+            let tag = &rest[at..];
+            let end = tag.find('>').unwrap_or(tag.len());
+            let tag = &tag[..end];
+            if let Some(id_at) = tag.find("numFmtId=\"") {
+                let tail = &tag[id_at + "numFmtId=\"".len()..];
+                let q = tail.find('"').unwrap_or(tail.len());
+                ids.insert(tail[..q].to_string());
+            }
+            rest = &rest[at + "<numFmt ".len()..];
+        }
+        ids
+    }
+
+fn used_custom_fmts(styles: &str) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let Some(start) = styles.find("<cellXfs") else {
+        return ids;
+    };
+    let Some(end) = styles[start..].find("</cellXfs>") else {
+        return ids;
+    };
+    let body = &styles[start..start + end];
+    let mut rest = body;
+    while let Some(at) = rest.find("numFmtId=\"") {
+        let tail = &rest[at + "numFmtId=\"".len()..];
+        let end = tail.find('"').unwrap_or(0);
+        let id: u32 = tail[..end].parse().unwrap_or(0);
+        if id >= 164 {
+            ids.insert(id.to_string());
+        }
+        rest = &tail[end..];
+    }
+    ids
+}
+
+fn xf_of_cell(styles: &str, sheet: &str, refer: &str) -> String {
+    let needle = format!("r=\"{refer}\"");
+    let at = sheet.find(&needle).unwrap_or_else(|| panic!("no {refer}"));
+    let tag = &sheet[at.saturating_sub(8)..];
+    let s_at = tag.find("s=\"").unwrap_or_else(|| panic!("no style on {refer}: {tag}"));
+    let id: usize = tag[s_at + 3..].split('"').next().unwrap().parse().unwrap();
+    let xfs_at = styles.find("<cellXfs").unwrap();
+    let xfs_end = styles[xfs_at..].find("</cellXfs>").unwrap() + xfs_at;
+    let body = &styles[xfs_at..xfs_end];
+    let mut count = 0usize;
+    let mut rest = body;
+    while let Some(at) = rest.find("<xf ") {
+        if count == id {
+            let xf = &rest[at..];
+            let end = xf.find("</xf>").map(|i| i + 5).unwrap_or_else(|| {
+                xf.find("/>").map(|i| i + 2).unwrap_or(xf.len())
+            });
+            return xf[..end].to_string();
+        }
+        let xf = &rest[at..];
+        let step = if let Some(close) = xf.find("</xf>") {
+            close + 5
+        } else {
+            xf.find("/>").unwrap() + 2
+        };
+        rest = &xf[step..];
+        count += 1;
+    }
+    panic!("xf {id} missing");
+    }
+
+    fn num_fmt_code(styles: &str, xf: &str) -> String {
+        let Some(at) = xf.find("numFmtId=\"") else {
+            return String::new();
+        };
+        let tail = &xf[at + "numFmtId=\"".len()..];
+        let id = tail.split('"').next().unwrap_or("");
+        let needle = format!("<numFmt numFmtId=\"{id}\"");
+        let Some(fmt_at) = styles.find(&needle) else {
+            return id.to_string();
+        };
+        let tag = &styles[fmt_at..];
+        let end = tag.find('>').unwrap_or(tag.len());
+        let tag = &tag[..end];
+        tag.split("formatCode=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or("")
+            .to_string()
     }
 }

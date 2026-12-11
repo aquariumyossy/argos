@@ -456,7 +456,7 @@ fn xlsx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_XLSX,
-            "description": "新しい Excel (.xlsx) を作り、Argos の出力フォルダに保存する。複数シート、値、数式（例: =SUM(A1:A3)）が使える。数式はファイルを開いたときに計算される。font と size はブック（例: 游明朝、11）。シートは columns、heights、freeze、merges、print、cells。セルは {v, format, bold, fill, border, align, valign, wrap, font, size} でもよい。format は yen, comma, date, era（和暦）。省略した書式は従来どおり。Word の page や page_number は失敗する。既存ファイルは edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Excel (.xlsx) を作り、Argos の出力フォルダに保存する。複数シート、値、数式（例: =SUM(A1:A3)）が使える。数式はファイルを開いたときに計算される。font と size はブック（例: 游明朝、11）。シートは columns、heights、freeze、merges、print、cells。セルは {v, format, bold, fill, border, align, valign, wrap, font, size} でもよい。format は yen, comma, date, era（和暦。元年）。省略した書式は従来どおり。Word の page や page_number は失敗する。既存ファイルは edit_office。保存したファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -497,7 +497,7 @@ fn xlsx_schema() -> Value {
                                 },
                                 "cells": {
                                     "type": "array",
-                                    "description": "範囲の書式。{range, font, size, bold, fill, border, align, valign, wrap, format}。format は yen, comma, date, era。",
+                                    "description": "範囲の書式。{range, font, size, bold, fill, border, align, valign, wrap, format}。format は yen, comma, date, era（元年）。",
                                     "items": { "type": "object" }
                                 }
                             },
@@ -1613,7 +1613,7 @@ fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
                 let (mut parsed, look) = parse_xlsx_cell(cell)?;
                 if look.num_fmt.as_ref().is_some_and(|fmt| fmt.is_date()) {
                     if let XCell::Text(text) = &parsed {
-                        if let Some(serial) = crate::xlsx_fmt::date_serial(text) {
+                        if let Some(serial) = crate::xlsx_fmt::date_serial(text)? {
                             parsed = XCell::Number(serial);
                         }
                     }
@@ -3814,7 +3814,8 @@ mod tests {
                     "name": "売上",
                     "rows": [
                         [{"v": "見出し", "bold": true, "fill": "FFF2CC", "align": "center", "valign": "center", "wrap": true}],
-                        [{"v": "2026-04-01", "format": "era"}, {"v": 1234567, "format": "yen"}]
+                        [{"v": "2026-04-01", "format": "era"}, {"v": 1234567, "format": "yen"}],
+                        [{"v": "2019-05-01", "format": "era"}]
                     ],
                     "columns": [{"col": "A", "width": 22}, {"col": "B", "width": 14}],
                     "heights": [{"row": 1, "height": 30}],
@@ -3840,7 +3841,7 @@ mod tests {
             styles.contains("[$¥-411]#,##0") || styles.contains("numFmtId=\"164\""),
             "{styles}"
         );
-        assert!(styles.contains("[$-411]ggge"), "{styles}");
+        assert!(styles.contains("[$-ja-JP-x-gannen]ggge"), "{styles}");
         assert_part_order(
             &styles,
             "styleSheet",
@@ -3889,6 +3890,7 @@ mod tests {
         assert_eq!(look.fill.as_deref(), Some("#FFF2CC"));
         assert!(look.border.as_ref().unwrap().left.is_some());
         assert_eq!(preview.rows[1][0].text, "令和8年4月1日");
+        assert_eq!(preview.rows[2][0].text, "令和元年5月1日");
         assert!(preview.rows[1][1].text.contains('¥') || preview.rows[1][1].text.contains(','));
     }
 
@@ -3925,6 +3927,29 @@ mod tests {
             assert!(pos >= last, "{name} out of order in {names:?}");
             last = pos;
         }
+    }
+
+    #[test]
+    fn a_broken_date_is_rejected_without_panicking() {
+        let tmp = Tmp::new();
+        let err = write_xlsx(
+            &tmp.0,
+            &json!({
+                "filename": "日付",
+                "sheets": [{"name": "S", "rows": [[{"v": "2025-03-末日", "format": "era"}]]}]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("日付"), "{err}");
+        let err = write_xlsx(
+            &tmp.0,
+            &json!({
+                "filename": "結合",
+                "sheets": [{"name": "S", "rows": [["a"]], "merges": ["A1:B2", "B2:C3"]}]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("重な"), "{err}");
     }
 
     #[test]

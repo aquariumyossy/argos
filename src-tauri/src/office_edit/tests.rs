@@ -4182,6 +4182,32 @@ fn excel_edit_keeps_unspecified_formatting_and_the_original() {
 }
 
 #[test]
+fn excel_edit_reports_a_merge_it_replaced() {
+    let dir = temp_dir("xlsx-unmerge");
+    let saved = crate::llm::create_office::write_xlsx(
+        &dir,
+        &json!({
+            "filename": "結合",
+            "sheets": [{
+                "name": "表",
+                "rows": [["あ", "い", "う"]],
+                "merges": ["A1:C1"]
+            }]
+        }),
+    )
+    .unwrap();
+    let src = PathBuf::from(&saved.path);
+    let req = EditRequest::from_args(&json!({
+        "xlsx": {"sheets": [{"name": "表", "merges": ["A1:B1"]}]}
+    }))
+    .unwrap();
+    let outcome = edit_path(&src, &dir, "2026-12-11 00-00-00", &req).unwrap();
+    assert!(outcome.report.contains("A1:C1"), "{}", outcome.report);
+    assert!(outcome.report.contains("外しました"), "{}", outcome.report);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn word_rejects_excel_formatting_without_writing() {
     let dir = temp_dir("docx-excel-format");
     let src = dir.join("メモ.docx");

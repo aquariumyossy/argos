@@ -180,11 +180,12 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
     }
     super::edit_doc_props(entries, req, &mut stats);
     if req.excel.requested() {
-        let changed = crate::xlsx_fmt::apply_package(entries, &req.excel)?;
-        if changed {
+        let report = crate::xlsx_fmt::apply_package(entries, &req.excel)?;
+        if report.changed {
             stats.formatting = true;
             stats.notes.push("書式を反映しました。".into());
         }
+        stats.notes.extend(report.notes);
     }
     // A string or numeric write can leave a cached formula result stale.
     // fullCalcOnLoad asks Excel to recalculate on open. The calc chain is left

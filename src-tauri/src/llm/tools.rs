@@ -506,7 +506,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_EDIT_OFFICE,
-            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。指定しなかった書式は残す。訴訟番号は見出しに付け、本文には付けない。Word の書式は font、size、page、page_number。見出しの書体は変える。記号・コード用フォント、箇条書きの記号、見出しとタイトルの文字サイズは残す。行数を指定すると本文は1行送りで段落後は0。Excel の書式は xlsx。取り違えると失敗する。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
+            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。指定しなかった書式は残す。訴訟番号は見出しに付け、本文には付けない。Word の書式は font、size、page、page_number。見出しの書体は変える。記号・コード用フォント、箇条書きの記号、見出しとタイトルの文字サイズは残す。行数を指定すると本文は1行送りで段落後は0。Excel の書式は xlsx（era は元年）。取り違えると失敗する。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -544,7 +544,7 @@ pub fn tools_schema_with(
                     },
                     "xlsx": {
                         "type": "object",
-                        "description": "Excel だけ。省略した書式は残す。font と size はブック。sheets は name、columns（列幅）、heights（行の高さ pt）、freeze（先頭行数）、merges、print（orientation, fit_width, fit_height, area）、cells（range に bold, fill, border, align, valign, wrap, format, font, size）。format は yen, comma, date, era。",
+                        "description": "Excel だけ。省略した書式は残す。font と size はブック。sheets は name、columns（列幅）、heights（行の高さ pt）、freeze（先頭行数）、merges、print（orientation, fit_width, fit_height, area）、cells（range に bold, fill, border, align, valign, wrap, format, font, size）。format は yen, comma, date, era（元年）。",
                         "properties": {
                             "font": { "type": "string", "description": "例: 游明朝" },
                             "size": { "type": "number", "description": "ポイント" },
