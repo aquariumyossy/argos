@@ -3,8 +3,8 @@ import DOMPurify from "dompurify";
 /**
  * Indexed Markdown is untrusted, and `marked` keeps raw HTML. The preview
  * inserts that HTML into the app webview, which can call Tauri. This pass
- * runs after Markdown is rendered so ordinary headings, lists, tables, code,
- * links, and safe images stay, and active content does not.
+ * runs before any further DOM walks so a clobbered `getElementById` cannot
+ * throw while the article layout is applied.
  *
  * The instance is separate from the default DOMPurify export. Mermaid
  * sanitizes on that export, and these hooks must not apply there.
@@ -39,7 +39,7 @@ const ACTIVE_TAGS = [
 ];
 
 /** Presentational CSS is not used by Markdown output. `style` can still carry URLs. */
-const FORBID_ATTR = ["style", "formaction", "ping", "srcdoc"];
+const FORBID_ATTR = ["style", "formaction", "ping", "srcdoc", "download"];
 
 const URL_ATTRS = new Set([
   "src",
@@ -59,17 +59,39 @@ const SAFE_SCHEMES = new Set(["http", "https", "mailto", "tel"]);
 const RASTER_DATA_IMAGE =
   /^data:image\/(?:png|jpeg|gif|webp|bmp|avif)[;,]/i;
 
+const PURIFY_CONFIG = {
+  USE_PROFILES: { html: true as const },
+  FORBID_TAGS: ACTIVE_TAGS,
+  FORBID_ATTR,
+  ALLOW_DATA_ATTR: false,
+};
+
 function compactUrl(value: string): string {
   return value.replace(/[\u0000-\u0020\u00a0]+/g, "");
 }
 
-function isSafeUrl(value: string, allowRasterData: boolean): boolean {
+/** Links. Relative URLs and http(s)/mailto/tel stay. Script schemes do not. */
+function isSafeUrl(value: string): boolean {
   const compact = compactUrl(value);
   if (!compact) return false;
-  if (allowRasterData && RASTER_DATA_IMAGE.test(compact)) return true;
   const match = /^([a-z][a-z0-9+.-]*):/i.exec(compact);
   if (!match) return true;
   return SAFE_SCHEMES.has((match[1] ?? "").toLowerCase());
+}
+
+/**
+ * Image sources that can be shown without contacting another host.
+ * http(s), protocol-relative `//host`, and UNC `\\host` are not loaded.
+ */
+export function isSafeImageUrl(value: string): boolean {
+  const compact = compactUrl(value);
+  if (!compact) return false;
+  if (RASTER_DATA_IMAGE.test(compact)) return true;
+  if (compact.startsWith("//") || compact.startsWith("\\")) return false;
+  const lower = compact.toLowerCase();
+  if (lower.startsWith("http://") || lower.startsWith("https://")) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(compact)) return false;
+  return true;
 }
 
 function srcsetIsSafe(value: string): boolean {
@@ -79,13 +101,23 @@ function srcsetIsSafe(value: string): boolean {
     const url = part.trim().split(/\s+/)[0] ?? "";
     if (!url) continue;
     any = true;
-    if (!isSafeUrl(url, true)) return false;
+    if (!isSafeImageUrl(url)) return false;
   }
   return any;
 }
 
 function dropNode(node: Node) {
   node.parentNode?.removeChild(node);
+}
+
+function replaceExternalImages(root: HTMLElement) {
+  const images = Array.from(root.querySelectorAll("img"));
+  for (const img of images) {
+    const src = img.getAttribute("src");
+    if (src && isSafeImageUrl(src)) continue;
+    const alt = img.getAttribute("alt") ?? "";
+    img.replaceWith(root.ownerDocument.createTextNode(alt));
+  }
 }
 
 if (previewPurify.isSupported) {
@@ -102,8 +134,12 @@ if (previewPurify.isSupported) {
       return;
     }
     if (!URL_ATTRS.has(name)) return;
-    const allowRaster = name === "src" && node.tagName.toLowerCase() === "img";
-    if (!isSafeUrl(data.attrValue, allowRaster)) data.keepAttr = false;
+    const imageSrc = name === "src" && node.tagName.toLowerCase() === "img";
+    if (imageSrc) {
+      if (!isSafeImageUrl(data.attrValue)) data.keepAttr = false;
+      return;
+    }
+    if (!isSafeUrl(data.attrValue)) data.keepAttr = false;
   });
 }
 
@@ -116,13 +152,21 @@ function escapeAll(html: string): string {
     .replace(/'/g, "&#39;");
 }
 
-/** Last step before `dangerouslySetInnerHTML`. Do not parse the result again. */
-export function sanitizePreviewHtml(html: string): string {
-  if (!previewPurify.isSupported) return escapeAll(html);
-  return previewPurify.sanitize(html, {
-    USE_PROFILES: { html: true },
-    FORBID_TAGS: ACTIVE_TAGS,
-    FORBID_ATTR,
-    ALLOW_DATA_ATTR: false,
+/** Sanitized body element. Null when this environment cannot run DOMPurify. */
+export function sanitizePreviewElement(html: string): HTMLElement | null {
+  if (!previewPurify.isSupported) return null;
+  const clean = previewPurify.sanitize(html, {
+    ...PURIFY_CONFIG,
+    RETURN_DOM: true,
   });
+  if (!(clean instanceof HTMLElement)) return null;
+  replaceExternalImages(clean);
+  return clean;
+}
+
+/** Last step before `dangerouslySetInnerHTML` when no further DOM edits are needed. */
+export function sanitizePreviewHtml(html: string): string {
+  const root = sanitizePreviewElement(html);
+  if (!root) return escapeAll(html);
+  return root.innerHTML;
 }

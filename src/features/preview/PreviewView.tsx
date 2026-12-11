@@ -44,6 +44,8 @@ import {
 } from "./markdownPreview";
 import { PdfPages } from "./PdfPages";
 import { formatLegalMdHtml } from "../notes/legalMdFormat";
+import { PreviewBodyBoundary } from "./PreviewBodyBoundary";
+import { handlePreviewLinkClick } from "./previewLinks";
 import {
   IconChat,
   IconClose,
@@ -57,6 +59,23 @@ import type { PreviewFileResult, PreviewTarget, SearchHit } from "./types";
 import "./preview.css";
 
 const KEEP_TOAST_MS = 2200;
+
+function MarkdownPage({ text }: { text: string }) {
+  const html = useMemo(() => formatLegalMdHtml(text), [text]);
+  return (
+    <div className="office-doc">
+      <article className="office-page preview-md-page">
+        <div
+          className="preview-body preview-body--markdown md-body md-body--hierarchy"
+          data-markdown-page=""
+          dangerouslySetInnerHTML={{ __html: html }}
+          onClick={handlePreviewLinkClick}
+          onAuxClick={handlePreviewLinkClick}
+        />
+      </article>
+    </div>
+  );
+}
 
 type LlmImageGroupPage = {
   id: string;
@@ -509,11 +528,6 @@ export default function PreviewView({
     ];
     return collectPreviewHighlightTerms(query, extra);
   }, [preview, previewFile, query, target?.highlightTerms]);
-
-  const mdHtml = useMemo(() => {
-    if (mdKind !== "page" || mdText == null) return "";
-    return formatLegalMdHtml(mdText);
-  }, [mdKind, mdText]);
 
   useLayoutEffect(() => {
     if (!preview) {
@@ -1159,6 +1173,7 @@ export default function PreviewView({
           </div>
         ) : null}
         <div className="preview-scroll" ref={previewScrollRef}>
+          <PreviewBodyBoundary key={target.path}>
           {richOffice && office ? (
             <OfficeLayout
               doc={office}
@@ -1202,17 +1217,7 @@ export default function PreviewView({
               ) : null}
             </>
           ) : showMdPage && mdText != null ? (
-            <div className="office-doc">
-              <article className="office-page preview-md-page">
-                <div
-                  className="preview-body preview-body--markdown md-body md-body--hierarchy"
-                  data-markdown-page=""
-                  dangerouslySetInnerHTML={{
-                    __html: mdHtml,
-                  }}
-                />
-              </article>
-            </div>
+            <MarkdownPage text={mdText} />
           ) : isImage ? (
             <div className="preview-image-wrap">
               {loading && imagePages.length === 0 && !imageUrl ? (
@@ -1276,6 +1281,7 @@ export default function PreviewView({
           ) : (
             <div className="preview-empty">本文を表示できませんでした</div>
           )}
+          </PreviewBodyBoundary>
         </div>
         <div className="preview-hint">
           {(previewFile?.matchIds.length ?? 0) > 1 && !richPending

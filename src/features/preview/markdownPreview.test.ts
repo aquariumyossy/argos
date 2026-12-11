@@ -178,9 +178,8 @@ describe("markdown html sanitizer", () => {
     expect(root.querySelector(".md-table-wrap table")).toBeTruthy();
     expect(root.querySelector("code.language-js")?.textContent).toContain("const x = 1");
     expect(root.querySelector("a[href='https://example.com/a']")?.textContent).toBe("リンク");
-    expect(root.querySelector("img[alt='図']")?.getAttribute("src")).toBe(
-      "https://example.com/a.png",
-    );
+    expect(root.querySelector("img[src='https://example.com/a.png']")).toBeNull();
+    expect(root.textContent).toContain("図");
     expect(root.querySelector("img[alt='近']")?.getAttribute("src")).toBe("./pic.png");
     expect(root.querySelector("img[alt='埋込']")?.getAttribute("src")).toBe(
       "data:image/png;base64,AA==",
@@ -243,9 +242,12 @@ describe("markdown html sanitizer", () => {
     expect(activeMarkup(root)).toEqual([]);
     expect(root.querySelector("iframe, object, embed, svg, script, form, button")).toBeNull();
     expect(root.querySelector("input:not([type='checkbox'])")).toBeNull();
-    expect(root.querySelector("img[alt='srcset']")?.getAttribute("srcset")).toBeNull();
-    expect(root.querySelector("img[alt='図']")?.getAttribute("src")).toBeNull();
-    expect(root.querySelector("img[alt='svg']")?.getAttribute("src")).toBeNull();
+    expect(root.querySelector("img[alt='srcset']")).toBeNull();
+    expect(root.querySelector("[srcset]")).toBeNull();
+    expect(root.querySelector("img[src^='http']")).toBeNull();
+    expect(root.textContent).toContain("srcset");
+    expect(root.textContent).toContain("図");
+    expect(root.textContent).toContain("svg");
     expect(root.querySelector("a[href='https://example.com/ok']")?.textContent).toBe("安全");
     const hrefs = [...root.querySelectorAll("a")].map((a) => a.getAttribute("href") ?? "");
     expect(hrefs.some((href) => href.toLowerCase().includes("javascript:"))).toBe(false);
@@ -259,6 +261,59 @@ describe("markdown html sanitizer", () => {
     expect(html.toLowerCase()).not.toContain("onerror");
     expect(html.toLowerCase()).not.toContain("ontoggle");
     expect(html.toLowerCase()).not.toContain("javascript:");
+  });
+
+  it("does not throw when markdown clobbers getElementById", () => {
+    const markdown = [
+      "前文です。",
+      "",
+      '<img name="getElementById">',
+      '<embed name="getElementById">',
+      '<object name="getElementById"></object>',
+      '<iframe name="getElementById"></iframe>',
+      "",
+      "# 見出し",
+    ].join("\n");
+    expect(() => renderMarkdownHtml(markdown)).not.toThrow();
+    const root = parsePreviewHtml(renderMarkdownHtml(markdown));
+    expect(root.textContent).toContain("前文です。");
+    expect(root.querySelector("h1")?.textContent).toBe("見出し");
+    expect(root.querySelector("embed, object, iframe")).toBeNull();
+    expect(root.querySelector("[name='getElementById']")).toBeNull();
+  });
+
+  it("does not load remote or unc images and strips download", () => {
+    const html = renderMarkdownHtml(
+      [
+        '![遠](https://example.com/a.png)',
+        "",
+        '![遠http](http://example.com/a.png)',
+        "",
+        '<img src="//evil.example/a.png" alt="proto">',
+        "",
+        '<img src="\\\\evil\\a.png" alt="unc">',
+        "",
+        "![近](./pic.png)",
+        "",
+        "![埋込](data:image/png;base64,AA==)",
+        "",
+        '<a href="https://example.com/file" download="x">保存</a>',
+      ].join("\n"),
+    );
+    const root = parsePreviewHtml(html);
+    expect(root.querySelector("img[src^='http'], img[src^='//'], img[src^='\\\\']")).toBeNull();
+    expect(root.textContent).toContain("遠");
+    expect(root.textContent).toContain("遠http");
+    expect(root.textContent).toContain("proto");
+    expect(root.textContent).toContain("unc");
+    expect(root.querySelector("img[alt='近']")?.getAttribute("src")).toBe("./pic.png");
+    expect(root.querySelector("img[alt='埋込']")?.getAttribute("src")).toBe(
+      "data:image/png;base64,AA==",
+    );
+    const link = root.querySelector("a");
+    expect(link?.getAttribute("href")).toBe("https://example.com/file");
+    expect(link?.hasAttribute("download")).toBe(false);
+    expect(html.toLowerCase()).not.toContain("download");
   });
 
   it("keeps a script sample inside a code fence as text", () => {
