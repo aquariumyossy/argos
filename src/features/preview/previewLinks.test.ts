@@ -51,15 +51,41 @@ describe("preview links", () => {
     expect(openUrl).toHaveBeenCalledWith("http://example.com/b");
   });
 
-  it("blocks javascript, mailto, and relative links without navigating", () => {
+  it("opens mailto in the mail app on click, auxclick, and area", () => {
+    expect(externalPreviewUrl("mailto:a@b.c")).toBe("mailto:a@b.c");
+    expect(externalPreviewUrl("  MAILTO:a@b.c?subject=hi  ")).toBe(
+      "mailto:a@b.c?subject=hi",
+    );
+    const clicked = click('<a href="mailto:a@b.c">メール</a>');
+    expect(clicked.prevented).toBe(true);
+    expect(openUrl).toHaveBeenCalledWith("mailto:a@b.c");
+
+    vi.mocked(openUrl).mockClear();
+    const middle = fire('<a href="mailto:a@b.c">メール</a>', "auxclick", { button: 1 });
+    expect(middle.prevented).toBe(true);
+    expect(openUrl).toHaveBeenCalledWith("mailto:a@b.c");
+
+    vi.mocked(openUrl).mockClear();
+    const area = click('<area href="mailto:a@b.c">', undefined, "area");
+    expect(area.prevented).toBe(true);
+    expect(openUrl).toHaveBeenCalledWith("mailto:a@b.c");
+  });
+
+  it("blocks javascript, file, data, and other schemes without navigating", () => {
     expect(externalPreviewUrl("javascript:alert(1)")).toBeNull();
-    expect(externalPreviewUrl("mailto:a@b.c")).toBeNull();
+    expect(externalPreviewUrl("file:///C:/secret.txt")).toBeNull();
+    expect(externalPreviewUrl("data:text/html,hi")).toBeNull();
+    expect(externalPreviewUrl("custom:thing")).toBeNull();
+    expect(externalPreviewUrl("tel:0312345678")).toBeNull();
     expect(externalPreviewUrl("./local.md")).toBeNull();
     expect(externalPreviewUrl("//evil.example/a")).toBeNull();
     for (const href of [
       "javascript:alert(1)",
       "JaVaScRiPt:alert(1)",
-      "mailto:a@b.c",
+      "file:///C:/secret.txt",
+      "data:text/html,hi",
+      "custom:thing",
+      "tel:0312345678",
       "./local.md",
       "//evil.example/a",
     ]) {

@@ -1,20 +1,22 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 const HTTP_URL = /^https?:\/\//i;
+const MAILTO_URL = /^mailto:/i;
 
 /**
  * URL the preview may hand to `opener:allow-open-url`.
- * That permission is http(s) only, so mailto stays in the HTML but is not opened.
+ * That permission is http(s) and mailto only.
  */
 export function externalPreviewUrl(href: string | null): string | null {
   if (!href) return null;
   const url = href.trim();
   if (!url || /\s/.test(url)) return null;
-  if (!HTTP_URL.test(url)) return null;
-  return url;
+  if (HTTP_URL.test(url)) return url;
+  if (MAILTO_URL.test(url)) return `mailto:${url.slice("mailto:".length)}`;
+  return null;
 }
 
-/** Stop the webview from following the link. Open http(s) in the system browser. */
+/** Stop the webview from following the link. Open http(s) or mailto outside the app. */
 export function handlePreviewLinkClick(event: {
   target: EventTarget | null;
   currentTarget?: EventTarget | null;

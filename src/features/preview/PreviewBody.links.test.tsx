@@ -67,4 +67,20 @@ describe("preview body link clicks", () => {
     expect(middle.defaultPrevented).toBe(true);
     expect(openUrl).toHaveBeenCalledWith("https://example.com/law");
   });
+
+  it("opens a mailto link from the markdown body", () => {
+    const { container } = render(
+      <PreviewBody
+        hit={hit("C:/docs/メモ.md", "[メール](mailto:a@b.c)")}
+        query=""
+      />,
+    );
+    const event = clickLink(container, "click");
+    expect(event.defaultPrevented).toBe(true);
+    expect(openUrl).toHaveBeenCalledWith("mailto:a@b.c");
+    vi.mocked(openUrl).mockClear();
+    const middle = clickLink(container, "auxclick");
+    expect(middle.defaultPrevented).toBe(true);
+    expect(openUrl).toHaveBeenCalledWith("mailto:a@b.c");
+  });
 });

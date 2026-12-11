@@ -1173,9 +1173,7 @@ export default function PreviewView({
           </div>
         ) : null}
         <div className="preview-scroll" ref={previewScrollRef}>
-          <PreviewBodyBoundary
-            key={`${target.path}\0${previewUnitId ?? target.paragraphId ?? ""}`}
-          >
+          <PreviewBodyBoundary key={target.path} resetKey={previewUnitId}>
           {richOffice && office ? (
             <OfficeLayout
               doc={office}
