@@ -1,5 +1,8 @@
+#![recursion_limit = "256"]
+
 pub mod commands;
 pub mod db;
+pub mod docx_fmt;
 pub mod extract_host;
 pub mod extractor;
 pub mod html_preview;

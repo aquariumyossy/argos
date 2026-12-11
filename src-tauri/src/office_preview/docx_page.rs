@@ -203,7 +203,7 @@ fn block_height(block: &DocBlock, content_width: f32) -> f32 {
         DocBlock::Paragraph { heading, runs, .. } => {
             paragraph_height(*heading, runs, content_width)
         }
-        DocBlock::Table { rows } => table_height(rows, content_width),
+        DocBlock::Table { rows, .. } => table_height(rows, content_width),
     }
 }
 
@@ -320,6 +320,8 @@ fn plain_paragraph(text: &str) -> DocBlock {
             bold: false,
             italic: false,
             font_size_pt: None,
+            font_family: None,
+            underline: false,
         }],
         page_break_before: false,
     }

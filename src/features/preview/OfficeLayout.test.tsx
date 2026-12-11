@@ -106,6 +106,76 @@ describe("office layout preview", () => {
     expect(screen.getByText("縦").closest("td")?.getAttribute("rowspan")).toBe("2");
   });
 
+  it("renders typeface, underline, column widths, and page size", () => {
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "justify",
+          runs: [
+            {
+              text: "第1　当事者",
+              bold: false,
+              italic: false,
+              fontSizePt: 12,
+              fontFamily: "游明朝",
+              underline: true,
+            },
+          ],
+        },
+        {
+          type: "table",
+          borders: false,
+          colWidthsPx: [120, 240],
+          rows: [
+            {
+              cells: [
+                {
+                  blocks: [
+                    {
+                      type: "paragraph",
+                      heading: 0,
+                      align: "left",
+                      runs: [{ text: "品目", bold: true, italic: false }],
+                    },
+                  ],
+                  colspan: 1,
+                  rowspan: 1,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      sheets: [],
+      pages: [
+        {
+          widthPx: 794,
+          heightPx: 1123,
+          marginTopPx: 96,
+          marginRightPx: 96,
+          marginBottomPx: 96,
+          marginLeftPx: 96,
+          blockIndices: [0, 1],
+        },
+      ],
+    };
+    render(<OfficeLayout doc={doc} query="" />);
+    const body = screen.getByText(/当事者/);
+    expect(body.className).toContain("office-underline");
+    expect(body.getAttribute("style")).toContain("12pt");
+    expect(body.getAttribute("style")).toContain("游明朝");
+    expect(body.closest("p")?.className).toContain("office-align-justify");
+    const table = screen.getByText("品目").closest("table");
+    expect(table?.className).toContain("office-table-plain");
+    expect(table?.querySelector("col")?.getAttribute("style")).toContain("120px");
+    expect(document.querySelector(".office-page")?.getAttribute("style")).toContain("794px");
+  });
+
   it("switches Excel sheets and keeps a merged cell", () => {
     render(<OfficeLayout doc={book} query="" />);
     expect(screen.getByRole("tab", { name: "一覧" }).getAttribute("aria-selected")).toBe(

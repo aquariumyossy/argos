@@ -46,6 +46,12 @@ pub enum DocBlock {
     },
     Table {
         rows: Vec<TableRow>,
+        /// Column widths in CSS pixels. Empty when the file does not set them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        col_widths_px: Vec<u32>,
+        /// `Some(false)` when every border is explicitly off. Absent keeps the grid lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        borders: Option<bool>,
     },
     PageBreak,
 }
@@ -67,6 +73,11 @@ pub struct TextRun {
     pub italic: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_size_pt: Option<f32>,
+    /// East Asian face when the run or the document default sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]

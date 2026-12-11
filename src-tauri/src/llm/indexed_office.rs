@@ -370,6 +370,7 @@ fn write_working_copy(
         kind: ext.to_string(),
         name: name.to_string(),
         path: dest.to_string_lossy().to_string(),
+        notes: String::new(),
     })
 }
 

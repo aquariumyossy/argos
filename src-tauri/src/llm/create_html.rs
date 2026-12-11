@@ -175,6 +175,7 @@ fn saved_file(path: &Path) -> Result<SavedOfficeFile, String> {
         kind: "html".into(),
         name: name.to_string(),
         path: path.to_string_lossy().into_owned(),
+        notes: String::new(),
     })
 }
 
@@ -497,6 +498,7 @@ mod tests {
             kind: "html".into(),
             name: "手数料.html".into(),
             path: r"C:\Windows\system32\cmd.exe".into(),
+            notes: String::new(),
         };
         assert!(crate::llm::create_office::notice_for_tool("read_note", Some(&file)).is_none());
         assert!(crate::llm::create_office::notice_for_tool(

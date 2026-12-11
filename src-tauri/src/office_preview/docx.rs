@@ -23,24 +23,31 @@ const MAX_DEPTH: u32 = 48;
 struct RunLook {
     bold: bool,
     italic: bool,
+    underline: bool,
     size: Option<f32>,
+    font: Option<String>,
 }
 
 #[derive(Default)]
 struct RunPatch {
     bold: Option<bool>,
     italic: Option<bool>,
+    underline: Option<bool>,
     size: Option<f32>,
     size_from_sz: bool,
+    font: Option<String>,
 }
 
+#[derive(Clone)]
 struct RawStyle {
     based_on: Option<String>,
     heading: Option<u8>,
     align: Option<Align>,
     bold: Option<bool>,
     italic: Option<bool>,
+    underline: Option<bool>,
     size: Option<f32>,
+    font: Option<String>,
     numbered: bool,
 }
 
@@ -64,8 +71,35 @@ struct PProps {
     align: Option<Align>,
     look: RunLook,
     numbered: bool,
+    num_id: u32,
+    num_ilvl: u32,
     page_break_before: bool,
     closes_section: Option<SectionProps>,
+}
+
+#[derive(Default)]
+struct TableMeta {
+    widths: Vec<u32>,
+    borders: Option<bool>,
+}
+
+struct NumLevel {
+    start: i64,
+    format: String,
+    text: String,
+    suff: String,
+}
+
+struct NumDef {
+    levels: Vec<NumLevel>,
+}
+
+struct NumState {
+    abstracts: HashMap<u32, NumDef>,
+    nums: HashMap<u32, u32>,
+    starts: HashMap<(u32, u32), i64>,
+    counters: HashMap<u32, Vec<i64>>,
+    unresolved: bool,
 }
 
 struct ParsedParagraph {
@@ -130,10 +164,21 @@ pub(crate) fn load(path: &Path) -> Result<OfficePreview, String> {
     let document = read_zip_string(&mut archive, "word/document.xml")?
         .ok_or_else(|| "Word の本文がありません。".to_string())?;
     let styles_xml = read_zip_string(&mut archive, "word/styles.xml")?.unwrap_or_default();
+    let numbering_xml = read_zip_string(&mut archive, "word/numbering.xml")?.unwrap_or_default();
+    let mut numbering = parse_numbering(&numbering_xml);
     let styles = parse_styles(&styles_xml);
     let mut partial = package_partial(&mut archive, &names)?;
     let mut truncated = false;
-    let (mut blocks, pages) = parse_document(&document, &styles, &mut partial, &mut truncated)?;
+    let (mut blocks, pages) = parse_document(
+        &document,
+        &styles,
+        &mut numbering,
+        &mut partial,
+        &mut truncated,
+    )?;
+    if numbering.unresolved {
+        partial = true;
+    }
     if blocks.len() > MAX_BLOCKS {
         blocks.truncate(MAX_BLOCKS);
         truncated = true;
@@ -162,7 +207,7 @@ fn package_partial(archive: &mut ZipArchive<File>, names: &[String]) -> Result<b
             continue;
         }
         if let Some(xml) = read_zip_string(archive, name)? {
-            if xml_has_visible_text(&xml) {
+            if xml_has_visible_text(&xml) && !page_number_only(&xml) {
                 partial = true;
             }
         }
@@ -190,6 +235,7 @@ fn xml_has_visible_text(xml: &str) -> bool {
 fn parse_document(
     xml: &str,
     styles: &HashMap<String, RawStyle>,
+    numbering: &mut NumState,
     partial: &mut bool,
     truncated: &mut bool,
 ) -> Result<(Vec<DocBlock>, Vec<super::DocPage>), String> {
@@ -201,7 +247,15 @@ fn parse_document(
                     sections: Vec::new(),
                     current: Vec::new(),
                 };
-                parse_body(&mut reader, styles, partial, truncated, 0, &mut flow)?;
+                parse_body(
+                    &mut reader,
+                    styles,
+                    numbering,
+                    partial,
+                    truncated,
+                    0,
+                    &mut flow,
+                )?;
                 return Ok(docx_page::layout_sections(flow.finish()));
             }
             // `w:document` wraps `w:body`. Skip other parts (background, footnotes).
@@ -215,6 +269,7 @@ fn parse_document(
 fn parse_blocks(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
+    numbering: &mut NumState,
     partial: &mut bool,
     truncated: &mut bool,
     depth: u32,
@@ -234,16 +289,37 @@ fn parse_blocks(
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
                 "p" => {
-                    let parsed = parse_paragraph(reader, styles, partial, depth + 1)?;
+                    let parsed = parse_paragraph(reader, styles, numbering, partial, depth + 1)?;
                     blocks.extend(parsed.blocks);
                 }
-                "tbl" => blocks.push(parse_table(reader, styles, partial, truncated, depth + 1)?),
+                "tbl" => blocks.push(parse_table(
+                    reader,
+                    styles,
+                    numbering,
+                    partial,
+                    truncated,
+                    depth + 1,
+                )?),
                 "ins" | "moveTo" => {
                     *partial = true;
-                    blocks.extend(parse_blocks(reader, styles, partial, truncated, depth + 1)?);
+                    blocks.extend(parse_blocks(
+                        reader,
+                        styles,
+                        numbering,
+                        partial,
+                        truncated,
+                        depth + 1,
+                    )?);
                 }
                 "sdt" | "sdtContent" | "customXml" | "smartTag" | "hyperlink" => {
-                    blocks.extend(parse_blocks(reader, styles, partial, truncated, depth + 1)?);
+                    blocks.extend(parse_blocks(
+                        reader,
+                        styles,
+                        numbering,
+                        partial,
+                        truncated,
+                        depth + 1,
+                    )?);
                 }
                 "del" | "moveFrom" => {
                     *partial = true;
@@ -271,6 +347,7 @@ fn parse_blocks(
 fn parse_body(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
+    numbering: &mut NumState,
     partial: &mut bool,
     truncated: &mut bool,
     depth: u32,
@@ -290,23 +367,44 @@ fn parse_body(
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
                 "p" => {
-                    let parsed = parse_paragraph(reader, styles, partial, depth + 1)?;
+                    let parsed = parse_paragraph(reader, styles, numbering, partial, depth + 1)?;
                     // sectPr lives on the last paragraph of the section it describes.
                     flow.push_blocks(parsed.blocks);
                     if let Some(props) = parsed.closes_section {
                         flow.close(props);
                     }
                 }
-                "tbl" => {
-                    flow.push_block(parse_table(reader, styles, partial, truncated, depth + 1)?)
-                }
+                "tbl" => flow.push_block(parse_table(
+                    reader,
+                    styles,
+                    numbering,
+                    partial,
+                    truncated,
+                    depth + 1,
+                )?),
                 "sectPr" => flow.close(read_sect_pr(reader)?),
                 "ins" | "moveTo" => {
                     *partial = true;
-                    parse_body(reader, styles, partial, truncated, depth + 1, flow)?;
+                    parse_body(
+                        reader,
+                        styles,
+                        numbering,
+                        partial,
+                        truncated,
+                        depth + 1,
+                        flow,
+                    )?;
                 }
                 "sdt" | "sdtContent" | "customXml" | "smartTag" | "hyperlink" => {
-                    parse_body(reader, styles, partial, truncated, depth + 1, flow)?;
+                    parse_body(
+                        reader,
+                        styles,
+                        numbering,
+                        partial,
+                        truncated,
+                        depth + 1,
+                        flow,
+                    )?;
                 }
                 "del" | "moveFrom" => {
                     *partial = true;
@@ -336,12 +434,13 @@ fn parse_body(
 fn parse_paragraph(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
+    numbering: &mut NumState,
     partial: &mut bool,
     depth: u32,
 ) -> Result<ParsedParagraph, String> {
     let mut heading = 0u8;
     let mut align = Align::Left;
-    let mut look = RunLook::default();
+    let mut look = resolve_style(styles, "", 0).look;
     let mut page_break_before = false;
     let mut closes_section = None;
     let mut pieces = Vec::new();
@@ -349,14 +448,21 @@ fn parse_paragraph(
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
                 "pPr" => {
-                    let props = parse_ppr(reader, styles)?;
+                    let props = parse_ppr(reader, styles, look.clone())?;
                     heading = props.heading;
                     if let Some(value) = props.align {
                         align = value;
                     }
                     look = props.look;
                     if props.numbered {
-                        *partial = true;
+                        if let Some(label) = numbering.label(props.num_id, props.num_ilvl) {
+                            pieces.insert(
+                                0,
+                                Piece::Text(make_run(&look, &RunPatch::default(), label)),
+                            );
+                        } else {
+                            numbering.unresolved = true;
+                        }
                     }
                     page_break_before = props.page_break_before;
                     closes_section = props.closes_section;
@@ -447,20 +553,20 @@ fn parse_inline(
 fn parse_ppr(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
+    base: RunLook,
 ) -> Result<PProps, String> {
     let mut heading = 0u8;
     let mut align = None;
-    let mut look = RunLook::default();
+    let mut look = base;
     let mut from_style = false;
     let mut numbered = false;
+    let mut num_id = 0u32;
+    let mut num_ilvl = 0u32;
     let mut page_break_before = false;
     let mut closes_section = None;
     loop {
         match reader.next()? {
             Ev::Start(name, attrs) => {
-                if name == "numPr" {
-                    numbered = true;
-                }
                 if name == "pageBreakBefore" {
                     page_break_before = flag(&attrs);
                 }
@@ -479,6 +585,13 @@ fn parse_ppr(
                     apply_patch(&mut look, &patch);
                 } else if name == "sectPr" {
                     closes_section = Some(read_sect_pr(reader)?);
+                } else if name == "numPr" {
+                    let (id, level) = read_num_pr(reader)?;
+                    if id > 0 {
+                        numbered = true;
+                        num_id = id;
+                        num_ilvl = level;
+                    }
                 } else {
                     reader.skip_rest()?;
                 }
@@ -510,6 +623,8 @@ fn parse_ppr(
                     align,
                     look,
                     numbered,
+                    num_id,
+                    num_ilvl,
                     page_break_before,
                     closes_section,
                 });
@@ -665,8 +780,34 @@ fn note_rpr(name: &str, attrs: &[(String, String)], patch: &mut RunPatch) {
                 }
             }
         }
+        "u" => patch.underline = Some(underline_on(attrs)),
+        "rFonts" => {
+            if let Some(name) = east_asian_font(attrs) {
+                patch.font = Some(name);
+            }
+        }
         _ => {}
     }
+}
+
+fn underline_on(attrs: &[(String, String)]) -> bool {
+    match attr(attrs, "val") {
+        None => true,
+        Some("none") | Some("0") | Some("false") => false,
+        _ => true,
+    }
+}
+
+fn east_asian_font(attrs: &[(String, String)]) -> Option<String> {
+    for key in ["eastAsia", "hAnsi", "ascii"] {
+        if let Some(name) = attr(attrs, key) {
+            let name = name.trim();
+            if !name.is_empty() && name != "minorHAnsi" && name != "minorEastAsia" {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn note_bool(slot: &mut Option<bool>, value: bool) {
@@ -679,6 +820,8 @@ fn make_run(look: &RunLook, patch: &RunPatch, text: String) -> TextRun {
         bold: patch.bold.unwrap_or(look.bold),
         italic: patch.italic.unwrap_or(look.italic),
         font_size_pt: patch.size.or(look.size),
+        font_family: patch.font.clone().or_else(|| look.font.clone()),
+        underline: patch.underline.unwrap_or(look.underline),
     }
 }
 
@@ -753,6 +896,7 @@ fn push_break(blocks: &mut Vec<DocBlock>) {
 fn parse_table(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
+    numbering: &mut NumState,
     partial: &mut bool,
     truncated: &mut bool,
     depth: u32,
@@ -760,20 +904,31 @@ fn parse_table(
     if depth > MAX_DEPTH {
         *partial = true;
         reader.skip_rest()?;
-        return Ok(DocBlock::Table { rows: Vec::new() });
+        return Ok(DocBlock::Table {
+            rows: Vec::new(),
+            col_widths_px: Vec::new(),
+            borders: None,
+        });
     }
-    let rows = parse_row_list(reader, styles, partial, truncated, depth)?;
+    let mut meta = TableMeta::default();
+    let rows = parse_row_list(
+        reader, styles, numbering, partial, truncated, depth, &mut meta,
+    )?;
     Ok(DocBlock::Table {
         rows: resolve_merges(rows),
+        col_widths_px: meta.widths,
+        borders: meta.borders,
     })
 }
 
 fn parse_row_list(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
+    numbering: &mut NumState,
     partial: &mut bool,
     truncated: &mut bool,
     depth: u32,
+    meta: &mut TableMeta,
 ) -> Result<Vec<Vec<RawCell>>, String> {
     if depth > MAX_DEPTH {
         *partial = true;
@@ -784,7 +939,21 @@ fn parse_row_list(
     loop {
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
-                "tr" => rows.push(parse_row(reader, styles, partial, truncated, depth + 1)?),
+                "tblGrid" => meta.widths = read_grid_widths(reader)?,
+                "tblPr" => {
+                    if let Some(borders) = read_table_borders(reader)? {
+                        meta.borders = Some(borders);
+                    }
+                }
+                "tr" => rows.push(parse_row(
+                    reader,
+                    styles,
+                    numbering,
+                    partial,
+                    truncated,
+                    depth + 1,
+                    meta,
+                )?),
                 "ins" | "moveTo" | "sdt" | "sdtContent" | "customXml" => {
                     if name == "ins" || name == "moveTo" {
                         *partial = true;
@@ -792,9 +961,11 @@ fn parse_row_list(
                     rows.extend(parse_row_list(
                         reader,
                         styles,
+                        numbering,
                         partial,
                         truncated,
                         depth + 1,
+                        meta,
                     )?);
                 }
                 "del" | "moveFrom" => {
@@ -817,9 +988,11 @@ fn parse_row_list(
 fn parse_row(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
+    numbering: &mut NumState,
     partial: &mut bool,
     truncated: &mut bool,
     depth: u32,
+    meta: &mut TableMeta,
 ) -> Result<Vec<RawCell>, String> {
     if depth > MAX_DEPTH {
         *partial = true;
@@ -830,12 +1003,28 @@ fn parse_row(
     loop {
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
-                "tc" => cells.push(parse_cell(reader, styles, partial, truncated, depth + 1)?),
+                "tc" => cells.push(parse_cell(
+                    reader,
+                    styles,
+                    numbering,
+                    partial,
+                    truncated,
+                    depth + 1,
+                    meta,
+                )?),
                 "sdt" | "sdtContent" | "ins" | "customXml" => {
                     if name == "ins" {
                         *partial = true;
                     }
-                    cells.extend(parse_row(reader, styles, partial, truncated, depth + 1)?);
+                    cells.extend(parse_row(
+                        reader,
+                        styles,
+                        numbering,
+                        partial,
+                        truncated,
+                        depth + 1,
+                        meta,
+                    )?);
                 }
                 _ if skipped_shape(&name) || is_comment(&name) => {
                     *partial = true;
@@ -852,9 +1041,11 @@ fn parse_row(
 fn parse_cell(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
+    numbering: &mut NumState,
     partial: &mut bool,
     truncated: &mut bool,
     depth: u32,
+    _meta: &mut TableMeta,
 ) -> Result<RawCell, String> {
     let mut cell = RawCell {
         blocks: Vec::new(),
@@ -880,13 +1071,17 @@ fn parse_cell(
                     cell.cont = cont;
                 }
                 "p" => {
-                    let parsed = parse_paragraph(reader, styles, partial, depth + 1)?;
+                    let parsed = parse_paragraph(reader, styles, numbering, partial, depth + 1)?;
                     cell.blocks.extend(parsed.blocks);
                 }
-                "tbl" => {
-                    cell.blocks
-                        .push(parse_table(reader, styles, partial, truncated, depth + 1)?)
-                }
+                "tbl" => cell.blocks.push(parse_table(
+                    reader,
+                    styles,
+                    numbering,
+                    partial,
+                    truncated,
+                    depth + 1,
+                )?),
                 "ins" | "moveTo" | "sdt" | "sdtContent" | "customXml" | "smartTag" => {
                     if name == "ins" || name == "moveTo" {
                         *partial = true;
@@ -894,6 +1089,7 @@ fn parse_cell(
                     cell.blocks.extend(parse_blocks(
                         reader,
                         styles,
+                        numbering,
                         partial,
                         truncated,
                         depth + 1,
@@ -1008,6 +1204,9 @@ fn parse_styles(xml: &str) -> HashMap<String, RawStyle> {
     let mut map = HashMap::new();
     loop {
         match reader.next() {
+            Ok(Ev::Start(name, _)) if name == "docDefaults" => {
+                map.insert(String::new(), read_doc_defaults(&mut reader));
+            }
             Ok(Ev::Start(name, attrs)) if name == "style" => {
                 let id = attr(&attrs, "styleId").unwrap_or("").to_string();
                 match parse_one_style(&mut reader) {
@@ -1024,6 +1223,39 @@ fn parse_styles(xml: &str) -> HashMap<String, RawStyle> {
     map
 }
 
+fn read_doc_defaults(reader: &mut XmlReader<'_>) -> RawStyle {
+    let mut style = RawStyle {
+        based_on: None,
+        heading: None,
+        align: None,
+        bold: None,
+        italic: None,
+        underline: None,
+        size: None,
+        font: None,
+        numbered: false,
+    };
+    let mut depth = 1i32;
+    loop {
+        match reader.next() {
+            Ok(Ev::Start(name, attrs)) => {
+                note_style_tag(&name, &attrs, &mut style);
+                depth += 1;
+            }
+            Ok(Ev::Empty(name, attrs)) => note_style_tag(&name, &attrs, &mut style),
+            Ok(Ev::End(_)) => {
+                depth -= 1;
+                if depth <= 0 {
+                    break;
+                }
+            }
+            Ok(Ev::Eof) | Err(_) => break,
+            Ok(Ev::Text(_)) => {}
+        }
+    }
+    style
+}
+
 fn parse_one_style(reader: &mut XmlReader<'_>) -> Result<RawStyle, String> {
     let mut style = RawStyle {
         based_on: None,
@@ -1031,7 +1263,9 @@ fn parse_one_style(reader: &mut XmlReader<'_>) -> Result<RawStyle, String> {
         align: None,
         bold: None,
         italic: None,
+        underline: None,
         size: None,
+        font: None,
         numbered: false,
     };
     loop {
@@ -1069,6 +1303,12 @@ fn note_style_tag(name: &str, attrs: &[(String, String)], style: &mut RawStyle) 
         "jc" => style.align = attr(attrs, "val").and_then(parse_align),
         "b" | "bCs" => note_bool(&mut style.bold, flag(attrs)),
         "i" | "iCs" => note_bool(&mut style.italic, flag(attrs)),
+        "u" => style.underline = Some(underline_on(attrs)),
+        "rFonts" => {
+            if style.font.is_none() {
+                style.font = east_asian_font(attrs);
+            }
+        }
         "numPr" => style.numbered = true,
         "sz" | "szCs" => {
             if style.size.is_none() || name == "sz" {
@@ -1097,7 +1337,12 @@ fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Res
             numbered: false,
         };
     }
-    let Some(style) = styles.get(id) else {
+    let Some(style) = styles.get(id).cloned() else {
+        if !id.is_empty() {
+            if let Some(defaults) = styles.get("").cloned() {
+                return resolve_style_from(styles, &defaults, "", depth + 1);
+            }
+        }
         return Resolved {
             heading: heading_level(id).unwrap_or(0),
             align: None,
@@ -1105,16 +1350,27 @@ fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Res
             numbered: false,
         };
     };
-    let mut resolved = style
-        .based_on
-        .as_deref()
-        .map(|base| resolve_style(styles, base, depth + 1))
-        .unwrap_or(Resolved {
+    resolve_style_from(styles, &style, id, depth)
+}
+
+fn resolve_style_from(
+    styles: &HashMap<String, RawStyle>,
+    style: &RawStyle,
+    id: &str,
+    depth: u8,
+) -> Resolved {
+    let mut resolved = if let Some(base) = style.based_on.as_deref() {
+        resolve_style(styles, base, depth + 1)
+    } else if !id.is_empty() {
+        resolve_style(styles, "", depth + 1)
+    } else {
+        Resolved {
             heading: 0,
             align: None,
             look: RunLook::default(),
             numbered: false,
-        });
+        }
+    };
     if let Some(level) = style.heading {
         resolved.heading = level;
     }
@@ -1130,8 +1386,14 @@ fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Res
     if let Some(italic) = style.italic {
         resolved.look.italic = italic;
     }
+    if let Some(underline) = style.underline {
+        resolved.look.underline = underline;
+    }
     if let Some(size) = style.size {
         resolved.look.size = Some(size);
+    }
+    if let Some(font) = &style.font {
+        resolved.look.font = Some(font.clone());
     }
     resolved
 }
@@ -1143,8 +1405,14 @@ fn apply_patch(look: &mut RunLook, patch: &RunPatch) {
     if let Some(italic) = patch.italic {
         look.italic = italic;
     }
+    if let Some(underline) = patch.underline {
+        look.underline = underline;
+    }
     if let Some(size) = patch.size {
         look.size = Some(size);
+    }
+    if let Some(font) = &patch.font {
+        look.font = Some(font.clone());
     }
 }
 
@@ -1304,6 +1572,396 @@ fn is_note_ref(name: &str) -> bool {
     matches!(name, "footnoteReference" | "endnoteReference")
 }
 
+fn page_number_only(xml: &str) -> bool {
+    let mut text = String::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find("<w:t") {
+        let after = &rest[at..];
+        let Some(gt) = after.find('>') else { break };
+        let content = &after[gt + 1..];
+        let Some(end) = content.find("</w:t") else {
+            break;
+        };
+        text.push_str(&content[..end]);
+        rest = &content[end..];
+    }
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            c.is_ascii_digit()
+                || c.is_whitespace()
+                || matches!(c, '-' | '/' | '－' | '‐' | '\u{3000}')
+        })
+}
+
+fn read_num_pr(reader: &mut XmlReader<'_>) -> Result<(u32, u32), String> {
+    let mut num_id = 0u32;
+    let mut ilvl = 0u32;
+    loop {
+        match reader.next()? {
+            Ev::Start(name, attrs) => {
+                note_num_attr(&name, &attrs, &mut num_id, &mut ilvl);
+                reader.skip_rest()?;
+            }
+            Ev::Empty(name, attrs) => note_num_attr(&name, &attrs, &mut num_id, &mut ilvl),
+            Ev::End(_) | Ev::Eof => return Ok((num_id, ilvl)),
+            Ev::Text(_) => {}
+        }
+    }
+}
+
+fn note_num_attr(name: &str, attrs: &[(String, String)], num_id: &mut u32, ilvl: &mut u32) {
+    let Some(value) = attr(attrs, "val").and_then(|text| text.parse().ok()) else {
+        return;
+    };
+    match name {
+        "numId" => *num_id = value,
+        "ilvl" => *ilvl = value,
+        _ => {}
+    }
+}
+
+fn read_grid_widths(reader: &mut XmlReader<'_>) -> Result<Vec<u32>, String> {
+    let mut widths = Vec::new();
+    loop {
+        match reader.next()? {
+            Ev::Start(name, attrs) => {
+                if name == "gridCol" {
+                    if let Some(px) = grid_col_px(&attrs) {
+                        widths.push(px);
+                    }
+                }
+                reader.skip_rest()?;
+            }
+            Ev::Empty(name, attrs) if name == "gridCol" => {
+                if let Some(px) = grid_col_px(&attrs) {
+                    widths.push(px);
+                }
+            }
+            Ev::End(_) | Ev::Eof => return Ok(widths),
+            _ => {}
+        }
+    }
+}
+
+fn grid_col_px(attrs: &[(String, String)]) -> Option<u32> {
+    let twips: f64 = attr(attrs, "w")?.parse().ok()?;
+    if twips <= 0.0 {
+        return None;
+    }
+    Some((twips * 96.0 / 1440.0).round().clamp(1.0, 4_000.0) as u32)
+}
+
+fn read_table_borders(reader: &mut XmlReader<'_>) -> Result<Option<bool>, String> {
+    let mut saw = false;
+    let mut ink = false;
+    // The `tblPr` start tag is already consumed. Nested `tblBorders` has its own end.
+    let mut depth = 1i32;
+    loop {
+        match reader.next()? {
+            Ev::Start(name, attrs) => {
+                note_border(&name, &attrs, &mut saw, &mut ink);
+                depth += 1;
+            }
+            Ev::Empty(name, attrs) => note_border(&name, &attrs, &mut saw, &mut ink),
+            Ev::End(_) => {
+                depth -= 1;
+                if depth <= 0 {
+                    return Ok(saw.then_some(ink));
+                }
+            }
+            Ev::Eof => return Ok(saw.then_some(ink)),
+            Ev::Text(_) => {}
+        }
+    }
+}
+
+fn note_border(name: &str, attrs: &[(String, String)], saw: &mut bool, ink: &mut bool) {
+    if !matches!(
+        name,
+        "top" | "left" | "bottom" | "right" | "insideH" | "insideV"
+    ) {
+        return;
+    }
+    *saw = true;
+    let val = attr(attrs, "val").unwrap_or("single");
+    if val != "nil" && val != "none" {
+        *ink = true;
+    }
+}
+
+impl NumState {
+    fn label(&mut self, num_id: u32, ilvl: u32) -> Option<String> {
+        if num_id == 0 {
+            return None;
+        }
+        let abstract_id = *self.nums.get(&num_id)?;
+        let index = ilvl as usize;
+        let (start_default, text, suff) = {
+            let def = self.abstracts.get(&abstract_id)?;
+            let level = def.levels.get(index)?;
+            (level.start, level.text.clone(), level.suff.clone())
+        };
+        let start = self
+            .starts
+            .get(&(num_id, ilvl))
+            .copied()
+            .unwrap_or(start_default)
+            .max(1);
+        let counters = self.counters.entry(num_id).or_default();
+        while counters.len() <= index {
+            counters.push(0);
+        }
+        if counters[index] == 0 {
+            counters[index] = start;
+        } else {
+            counters[index] += 1;
+        }
+        for deeper in index + 1..counters.len() {
+            counters[deeper] = 0;
+        }
+        let values = counters.clone();
+        let def = self.abstracts.get(&abstract_id)?;
+        let mut label = render_lvl_text(&text, def, &values);
+        match suff.as_str() {
+            "space" => label.push(' '),
+            "tab" => label.push('\t'),
+            _ => {}
+        }
+        Some(label)
+    }
+}
+
+fn render_lvl_text(text: &str, def: &NumDef, values: &[i64]) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+            let n = chars[i + 1].to_digit(10).unwrap_or(0) as usize;
+            if (1..=9).contains(&n) && n <= values.len() && n <= def.levels.len() {
+                out.push_str(&format_num(&def.levels[n - 1].format, values[n - 1]));
+            }
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn format_num(format: &str, value: i64) -> String {
+    let n = value.max(1);
+    match format {
+        "bullet" | "none" => String::new(),
+        "aiueo" => aiueo_half(n),
+        "aiueoFullWidth" => aiueo(n),
+        "japaneseCounting" | "japaneseLegal" | "ideographTraditional" => kanji_count(n),
+        _ => n.to_string(),
+    }
+}
+
+fn aiueo_half(n: i64) -> String {
+    const MARKS: &[&str] = &[
+        "ｱ", "ｲ", "ｳ", "ｴ", "ｵ", "ｶ", "ｷ", "ｸ", "ｹ", "ｺ", "ｻ", "ｼ", "ｽ", "ｾ", "ｿ", "ﾀ", "ﾁ", "ﾂ",
+        "ﾃ", "ﾄ", "ﾅ", "ﾆ", "ﾇ", "ﾈ", "ﾉ", "ﾊ", "ﾋ", "ﾌ", "ﾍ", "ﾎ", "ﾏ", "ﾐ", "ﾑ", "ﾒ", "ﾓ", "ﾔ",
+        "ﾕ", "ﾖ", "ﾗ", "ﾘ", "ﾙ", "ﾚ", "ﾛ", "ﾜ", "ｦ", "ﾝ",
+    ];
+    let index = (n as usize).saturating_sub(1);
+    MARKS.get(index).copied().unwrap_or("ﾝ").to_string()
+}
+
+fn aiueo(n: i64) -> String {
+    const MARKS: &[&str] = &[
+        "ア", "イ", "ウ", "エ", "オ", "カ", "キ", "ク", "ケ", "コ", "サ", "シ", "ス", "セ", "ソ",
+        "タ", "チ", "ツ", "テ", "ト", "ナ", "ニ", "ヌ", "ネ", "ノ", "ハ", "ヒ", "フ", "ヘ", "ホ",
+        "マ", "ミ", "ム", "メ", "モ", "ヤ", "ユ", "ヨ", "ラ", "リ", "ル", "レ", "ロ", "ワ", "ヲ",
+        "ン",
+    ];
+    let index = (n as usize).saturating_sub(1);
+    MARKS.get(index).copied().unwrap_or("ン").to_string()
+}
+
+fn kanji_count(n: i64) -> String {
+    const MARKS: &[&str] = &["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
+    let index = (n as usize).saturating_sub(1);
+    MARKS.get(index).copied().unwrap_or("十").to_string()
+}
+
+fn parse_numbering(xml: &str) -> NumState {
+    let mut state = NumState {
+        abstracts: HashMap::new(),
+        nums: HashMap::new(),
+        starts: HashMap::new(),
+        counters: HashMap::new(),
+        unresolved: false,
+    };
+    if xml.is_empty() {
+        return state;
+    }
+    let mut reader = XmlReader::new(xml);
+    while let Ok(ev) = reader.next() {
+        match ev {
+            Ev::Start(name, attrs) if name == "abstractNum" => {
+                let id = attr(&attrs, "abstractNumId")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if let Ok(def) = read_abstract(&mut reader) {
+                    state.abstracts.insert(id, def);
+                }
+            }
+            Ev::Start(name, attrs) if name == "num" => {
+                let id = attr(&attrs, "numId")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if let Ok((abstract_id, starts)) = read_num_instance(&mut reader) {
+                    state.nums.insert(id, abstract_id);
+                    for (level, start) in starts {
+                        state.starts.insert((id, level), start);
+                    }
+                }
+            }
+            Ev::Eof => break,
+            _ => {}
+        }
+    }
+    state
+}
+
+fn read_abstract(reader: &mut XmlReader<'_>) -> Result<NumDef, String> {
+    let mut levels = Vec::new();
+    loop {
+        match reader.next()? {
+            Ev::Start(name, attrs) if name == "lvl" => {
+                let index = attr(&attrs, "ilvl")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(levels.len());
+                let level = read_level(reader)?;
+                while levels.len() <= index {
+                    levels.push(NumLevel {
+                        start: 1,
+                        format: "decimal".into(),
+                        text: String::new(),
+                        suff: "tab".into(),
+                    });
+                }
+                levels[index] = level;
+            }
+            Ev::Start(_, _) => reader.skip_rest()?,
+            Ev::End(_) | Ev::Eof => return Ok(NumDef { levels }),
+            _ => {}
+        }
+    }
+}
+
+fn read_level(reader: &mut XmlReader<'_>) -> Result<NumLevel, String> {
+    let mut level = NumLevel {
+        start: 1,
+        format: "decimal".into(),
+        text: String::new(),
+        suff: "tab".into(),
+    };
+    loop {
+        match reader.next()? {
+            Ev::Start(name, attrs) => {
+                note_level(&name, &attrs, &mut level);
+                reader.skip_rest()?;
+            }
+            Ev::Empty(name, attrs) => note_level(&name, &attrs, &mut level),
+            Ev::End(_) | Ev::Eof => return Ok(level),
+            _ => {}
+        }
+    }
+}
+
+fn note_level(name: &str, attrs: &[(String, String)], level: &mut NumLevel) {
+    match name {
+        "start" => {
+            if let Some(n) = attr(attrs, "val").and_then(|v| v.parse().ok()) {
+                level.start = n;
+            }
+        }
+        "numFmt" => {
+            if let Some(fmt) = attr(attrs, "val") {
+                level.format = fmt.to_string();
+            }
+        }
+        "lvlText" => {
+            if let Some(text) = attr(attrs, "val") {
+                level.text = text.to_string();
+            }
+        }
+        "suff" => {
+            if let Some(suff) = attr(attrs, "val") {
+                level.suff = suff.to_string();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_num_instance(reader: &mut XmlReader<'_>) -> Result<(u32, Vec<(u32, i64)>), String> {
+    let mut abstract_id = 0u32;
+    let mut starts = Vec::new();
+    let mut override_level = 0u32;
+    // The `num` start tag is already consumed. `lvlOverride` has its own end.
+    let mut depth = 1i32;
+    loop {
+        match reader.next()? {
+            Ev::Start(name, attrs) => {
+                depth += 1;
+                note_num_child(
+                    &name,
+                    &attrs,
+                    &mut abstract_id,
+                    &mut override_level,
+                    &mut starts,
+                );
+            }
+            Ev::Empty(name, attrs) => {
+                note_num_child(
+                    &name,
+                    &attrs,
+                    &mut abstract_id,
+                    &mut override_level,
+                    &mut starts,
+                );
+            }
+            Ev::End(_) => {
+                depth -= 1;
+                if depth <= 0 {
+                    return Ok((abstract_id, starts));
+                }
+            }
+            Ev::Eof => return Ok((abstract_id, starts)),
+            _ => {}
+        }
+    }
+}
+
+fn note_num_child(
+    name: &str,
+    attrs: &[(String, String)],
+    abstract_id: &mut u32,
+    override_level: &mut u32,
+    starts: &mut Vec<(u32, i64)>,
+) {
+    if name == "lvlOverride" {
+        *override_level = attr(attrs, "ilvl")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+    }
+    if name == "abstractNumId" {
+        *abstract_id = attr(attrs, "val").and_then(|v| v.parse().ok()).unwrap_or(0);
+    }
+    if name == "startOverride" {
+        if let Some(start) = attr(attrs, "val").and_then(|v| v.parse().ok()) {
+            starts.push((*override_level, start));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1425,7 +2083,7 @@ mod tests {
         assert_eq!(paragraph_text(&doc.blocks[3]), "前");
         assert!(matches!(doc.blocks[4], DocBlock::PageBreak));
         assert_eq!(paragraph_text(&doc.blocks[5]), "後");
-        let DocBlock::Table { rows } = &doc.blocks[6] else {
+        let DocBlock::Table { rows, .. } = &doc.blocks[6] else {
             panic!("table");
         };
         assert_eq!(rows[0].cells[0].rowspan, 2);
@@ -1508,6 +2166,116 @@ mod tests {
         assert!(text.contains("項目"), "{text}");
         assert!(text.contains("本文"), "{text}");
         assert!(!text.contains("図"), "{text}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_shows_font_numbering_table_width_and_page_size() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:jc w:val="both"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:rPr><w:rFonts w:ascii="游明朝" w:eastAsia="游明朝"/><w:sz w:val="24"/><w:u w:val="single"/></w:rPr><w:t>当事者</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="3"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>内訳</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tblPr><w:tblBorders>
+        <w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/>
+        <w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/>
+        <w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/>
+      </w:tblBorders></w:tblPr>
+      <w:tblGrid><w:gridCol w:w="2268"/><w:gridCol w:w="4536"/></w:tblGrid>
+      <w:tr><w:tc><w:p><w:r><w:t>品目</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>金額</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="2">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="第%1　"/></w:lvl>
+    <w:lvl w:ilvl="3"><w:start w:val="1"/><w:numFmt w:val="aiueoFullWidth"/><w:suff w:val="nothing"/><w:lvlText w:val="%4　"/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="2"/></w:num>
+</w:numbering>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr>
+    <w:rFonts w:ascii="游明朝" w:eastAsia="游明朝"/><w:sz w:val="24"/>
+  </w:rPr></w:rPrDefault></w:docDefaults>
+</w:styles>"#;
+        let path = write_zip(&[
+            ("word/document.xml", document),
+            ("word/numbering.xml", numbering),
+            ("word/styles.xml", styles),
+        ]);
+        let doc = load(&path).unwrap();
+        assert!(
+            !doc.partial,
+            "numbering we understand is not a missing part"
+        );
+        let DocBlock::Paragraph { align, runs, .. } = &doc.blocks[0] else {
+            panic!("numbered paragraph");
+        };
+        assert_eq!(*align, Align::Justify);
+        assert!(runs[0].text.starts_with("第1"), "{}", runs[0].text);
+        assert!(runs.iter().any(|run| run.text.contains("当事者")));
+        assert_eq!(runs.last().unwrap().font_family.as_deref(), Some("游明朝"));
+        assert_eq!(runs.last().unwrap().font_size_pt, Some(12.0));
+        assert!(runs.last().unwrap().underline);
+        let DocBlock::Paragraph { runs, .. } = &doc.blocks[1] else {
+            panic!("kana level");
+        };
+        assert!(runs[0].text.starts_with("ア"), "{}", runs[0].text);
+        let DocBlock::Table {
+            rows,
+            col_widths_px,
+            borders,
+        } = &doc.blocks[2]
+        else {
+            panic!("table");
+        };
+        assert_eq!(borders, &Some(true));
+        assert_eq!(col_widths_px.len(), 2);
+        assert!(col_widths_px[1] > col_widths_px[0]);
+        assert_eq!(paragraph_text(&rows[0].cells[0].blocks[0]), "品目");
+        assert_eq!(doc.pages[0].width_px, 794);
+        assert_eq!(doc.pages[0].height_px, 1123);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_uses_halfwidth_kana_for_aiueo() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>項目</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="aiueo"/><w:lvlText w:val="%1"/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", document),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        let DocBlock::Paragraph { runs, .. } = &doc.blocks[0] else {
+            panic!("paragraph");
+        };
+        assert!(runs[0].text.starts_with("ｱ"), "{}", runs[0].text);
+        assert!(!runs[0].text.starts_with("ア"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

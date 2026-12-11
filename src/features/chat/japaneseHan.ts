@@ -144,11 +144,28 @@ function pushString(out: string[], value: Json | undefined) {
   if (typeof value === "string" && value) out.push(value);
 }
 
+function pushRuns(out: string[], runs: Json | undefined) {
+  if (!Array.isArray(runs)) return;
+  for (const run of runs) {
+    if (run && typeof run === "object" && !Array.isArray(run)) {
+      pushString(out, (run as Record<string, Json>).text);
+    } else {
+      pushString(out, run);
+    }
+  }
+}
+
 function pushRows(out: string[], rows: Json | undefined) {
   if (!Array.isArray(rows)) return;
   for (const row of rows) {
     if (Array.isArray(row)) {
-      for (const cell of row) pushString(out, cell);
+      for (const cell of row) {
+        if (cell && typeof cell === "object" && !Array.isArray(cell)) {
+          pushString(out, (cell as Record<string, Json>).text);
+        } else {
+          pushString(out, cell);
+        }
+      }
     } else {
       pushString(out, row);
     }
@@ -168,14 +185,24 @@ export function authoredToolTexts(name: string, args: Json): string[] {
     }
     for (const item of objectsOf(obj.paragraphs)) {
       pushString(out, item.text);
+      pushRuns(out, item.runs);
     }
     return out;
   }
   if (name === "create_docx") {
     for (const block of objectsOf(obj.blocks)) {
       pushString(out, block.text);
+      pushRuns(out, block.runs);
       if (Array.isArray(block.items)) {
-        for (const item of block.items) pushString(out, item);
+        for (const item of block.items) {
+          if (item && typeof item === "object" && !Array.isArray(item)) {
+            const row = item as Record<string, Json>;
+            pushString(out, row.text);
+            pushRuns(out, row.runs);
+          } else {
+            pushString(out, item);
+          }
+        }
       }
       pushRows(out, block.rows);
     }
