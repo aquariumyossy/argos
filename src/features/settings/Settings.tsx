@@ -71,6 +71,7 @@ type SettingsData = {
   searxngTimeoutMs: number;
   llmWebSearchTopK: number;
   officeRevisionAuthor: string;
+  officeSelfCheck: boolean;
 };
 
 type FolderRow = {
@@ -425,6 +426,7 @@ function normalizeSettings(s: SettingsData): SettingsData {
     s.llmWebSearchTopK = Math.min(8, Math.max(1, Math.round(s.llmWebSearchTopK)));
   }
   if (typeof s.officeRevisionAuthor !== "string") s.officeRevisionAuthor = "";
+  if (typeof s.officeSelfCheck !== "boolean") s.officeSelfCheck = true;
   return clampSettingsData(s);
 }
 
@@ -3130,6 +3132,25 @@ export default function Settings() {
               </label>
               <p className="field-hint">
                 Word を変更履歴として直すときと、そのコメントに付く名前です。空なら Argos。
+              </p>
+              <label>
+                <span className="field-label">仕上がりの画像セルフチェック（Word/Excel）</span>
+                <span className="field-leader" aria-hidden="true" />
+                <select
+                  value={settings.officeSelfCheck ? "on" : "off"}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      officeSelfCheck: e.target.value === "off" ? false : true,
+                    })
+                  }
+                >
+                  <option value="on">オン</option>
+                  <option value="off">オフ</option>
+                </select>
+              </label>
+              <p className="field-hint">
+                オンのとき、作成または編集のあとページ画像を見て書式を確かめます。オフでは Office も画像も使いません。
               </p>
               <label>
                 <span className="field-label">コンテキスト上限（トークン）</span>

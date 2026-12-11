@@ -201,8 +201,38 @@ pub(crate) fn replace_value(text: &str, req: &EditRequest, stats: &mut ChangeSta
 
 /// Run the chat tool. Errors are sentences the model can show or correct.
 pub fn edit_from_tool(state: &crate::state::AppState, thread_id: &str, args: &Value) -> String {
+    edit_from_tool_mode(state, thread_id, args, false)
+}
+
+/// Self-check edit. A file already in the output folder is written in place,
+/// so a file Argos just created is not copied to a second `_編集済み` name.
+/// An attachment that is not in that folder keeps the normal new-file path.
+pub fn edit_checked_output(
+    state: &crate::state::AppState,
+    thread_id: &str,
+    args: &Value,
+) -> String {
+    if let Some(message) = crate::llm::japanese_han::foreign_char_tool_error("edit_office", args) {
+        return format!("エラー: {message}");
+    }
+    edit_from_tool_mode(state, thread_id, args, true)
+}
+
+fn edit_from_tool_mode(
+    state: &crate::state::AppState,
+    thread_id: &str,
+    args: &Value,
+    inplace_output: bool,
+) -> String {
     let author = state.settings.read().office_revision_author.clone();
-    match edit_in_thread(&state.db, &state.data_dir, &author, thread_id, args) {
+    match edit_in_thread_mode(
+        &state.db,
+        &state.data_dir,
+        &author,
+        thread_id,
+        args,
+        inplace_output,
+    ) {
         Ok(outcome) => outcome.report,
         Err(message) => message,
     }
@@ -215,6 +245,17 @@ pub(crate) fn edit_in_thread(
     revision_author: &str,
     thread_id: &str,
     args: &Value,
+) -> Result<EditOutcome, String> {
+    edit_in_thread_mode(db, data_dir, revision_author, thread_id, args, false)
+}
+
+fn edit_in_thread_mode(
+    db: &crate::db::Db,
+    data_dir: &Path,
+    revision_author: &str,
+    thread_id: &str,
+    args: &Value,
+    inplace_output: bool,
 ) -> Result<EditOutcome, String> {
     let sources = db
         .list_llm_sources(thread_id)
@@ -238,11 +279,14 @@ pub(crate) fn edit_in_thread(
         .list_llm_office_edits(thread_id)
         .map_err(|err| format!("編集の記録を読めません（{err}）。"))?;
     let fresh = arg_bool(args.get("fresh"));
-    let (read_path, overwrite) = if fresh {
+    let (read_path, mut overwrite) = if fresh {
         (requested.clone(), false)
     } else {
         edit_target(&requested, &output_dir, &prior, &edits)
     };
+    if inplace_output && is_direct_output_file(&read_path, &output_dir) {
+        overwrite = true;
+    }
     let explicit = explicit_save(args, &read_path, &output_dir, overwrite)?;
     let redirected = !fresh && !same_file(&requested, &read_path);
     let edited_name = read_path

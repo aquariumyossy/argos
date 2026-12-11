@@ -72,6 +72,8 @@ pub struct Settings {
     pub llm_web_search_top_k: u32,
     /// Name written on edit_office tracked changes and comments. Blank means Argos.
     pub office_revision_author: String,
+    /// After Word/Excel output, look at page images when the model can read them.
+    pub office_self_check: bool,
 }
 
 fn default_true() -> bool {
@@ -228,6 +230,7 @@ impl Default for Settings {
             searxng_timeout_ms: DEFAULT_SEARXNG_TIMEOUT_MS,
             llm_web_search_top_k: DEFAULT_LLM_WEB_SEARCH_TOP_K,
             office_revision_author: String::new(),
+            office_self_check: true,
         }
     }
 }
@@ -1645,6 +1648,9 @@ impl Db {
                             .clamp(1, 8)
                     }
                     "office_revision_author" => s.office_revision_author = row.1,
+                    "office_self_check" => {
+                        s.office_self_check = !(row.1 == "0" || row.1 == "false")
+                    }
                     _ => {}
                 }
             }
@@ -1736,6 +1742,10 @@ impl Db {
             ("searxng_timeout_ms", s.searxng_timeout_ms.to_string()),
             ("llm_web_search_top_k", s.llm_web_search_top_k.to_string()),
             ("office_revision_author", s.office_revision_author.clone()),
+            (
+                "office_self_check",
+                if s.office_self_check { "1" } else { "0" }.to_string(),
+            ),
         ];
         for (k, v) in pairs {
             conn.execute(
@@ -7587,11 +7597,15 @@ mod folder_index_status_tests {
         assert_eq!(s.llm_max_context_tokens, MIN_LLM_CONTEXT_TOKENS);
         assert_eq!(s.llm_max_context_tokens, 16_384);
         assert_eq!(s.office_revision_author, "");
+        assert!(s.office_self_check);
 
         let mut saved = db.load_settings();
         saved.office_revision_author = "審査太郎".into();
+        saved.office_self_check = false;
         db.save_settings(&saved).unwrap();
-        assert_eq!(db.load_settings().office_revision_author, "審査太郎");
+        let loaded = db.load_settings();
+        assert_eq!(loaded.office_revision_author, "審査太郎");
+        assert!(!loaded.office_self_check);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

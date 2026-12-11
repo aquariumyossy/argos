@@ -1780,7 +1780,7 @@ async fn llm_send_inner<R: Runtime>(
                                 .await,
                             )
                         };
-                        let exec = match run {
+                        let mut exec = match run {
                             ToolRun::Cancelled => {
                                 let content =
                                     fit_tool_text("中断しました。".into(), tool_budget, tool_used);
@@ -1802,6 +1802,54 @@ async fn llm_send_inner<R: Runtime>(
                             }
                             ToolRun::Done(exec) => exec,
                         };
+                        let mut halt_after_this = false;
+                        let mut check_user_notice: Option<String> = None;
+                        let mut check_file_notice: Option<String> = None;
+                        if !cancel_tools {
+                            if let Some(target) = crate::llm::office_check::output_target(
+                                &tc.name,
+                                exec.saved_file.as_ref(),
+                                &exec.content,
+                            ) {
+                                let app_emit = app.clone();
+                                let req_id = request_id.clone();
+                                let tid = thread.id.clone();
+                                let outcome = crate::llm::office_check::review_saved_office(
+                                    &state_arc,
+                                    &thread.id,
+                                    &request_id,
+                                    &content,
+                                    &target,
+                                    cancel.clone(),
+                                    !vision_blocked,
+                                    move |text| {
+                                        let _ = app_emit.emit(
+                                            "llm-chat-delta",
+                                            LlmChatDelta {
+                                                request_id: req_id.clone(),
+                                                thread_id: tid.clone(),
+                                                text: text.to_string(),
+                                                kind: "tool".into(),
+                                            },
+                                        );
+                                    },
+                                )
+                                .await;
+                                if outcome.vision_unsupported {
+                                    vision_blocked = true;
+                                }
+                                if !outcome.cancelled {
+                                    if let Some(note) = outcome.tool_note.as_deref() {
+                                        exec.content = format!("{note}\n{}", exec.content);
+                                    }
+                                    check_user_notice = outcome.user_notice;
+                                }
+                                check_file_notice = outcome.file_notice;
+                                if outcome.cancelled {
+                                    halt_after_this = true;
+                                }
+                            }
+                        }
                         consumed.extend(exec.consumed);
                         emit_sources_updated(&app, &thread.id);
                         if let Some(nid) = exec.wrote_note_id.clone() {
@@ -1879,6 +1927,15 @@ async fn llm_send_inner<R: Runtime>(
                         };
                         store_turn(&state.db, &thread.id, &tool_turn)?;
                         current_turns.push(tool_turn);
+                        if halt_after_this {
+                            cancel_tools = true;
+                        }
+                        if let Some(note) = check_user_notice.as_deref() {
+                            let _ = state.db.insert_llm_notice(&thread.id, note);
+                        }
+                        if let Some(note) = check_file_notice.as_deref() {
+                            let _ = state.db.insert_llm_notice(&thread.id, note);
+                        }
                         if let Some(notice) = tools::office_saved_notice(
                             &tc.name,
                             saved_file.as_ref(),

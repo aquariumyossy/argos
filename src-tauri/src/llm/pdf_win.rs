@@ -39,11 +39,21 @@ pub fn truncation_warning(kept: u32, total: u32) -> String {
 }
 
 pub fn dest_size(width: f32, height: f32, scale: f32) -> (u32, u32) {
+    dest_size_capped(width, height, scale, PDF_MAX_EDGE_PX)
+}
+
+/// Like [`dest_size`], with an explicit long-edge cap in pixels.
+pub fn dest_size_capped(width: f32, height: f32, scale: f32, max_edge: f32) -> (u32, u32) {
+    let max_edge = if max_edge.is_finite() && max_edge >= 1.0 {
+        max_edge
+    } else {
+        PDF_MAX_EDGE_PX
+    };
     let w = (width * PDF_RENDER_DPI / PDF_DIP_DPI).max(1.0) * scale;
     let h = (height * PDF_RENDER_DPI / PDF_DIP_DPI).max(1.0) * scale;
     let long = w.max(h);
-    let fit = if long > PDF_MAX_EDGE_PX {
-        PDF_MAX_EDGE_PX / long
+    let fit = if long > max_edge {
+        max_edge / long
     } else {
         1.0
     };
@@ -97,6 +107,17 @@ pub fn rasterize_pdf(_path: &Path) -> Result<RasterizePdf, String> {
 }
 
 #[cfg(not(windows))]
+pub fn rasterize_pdf_limited(
+    _path: &Path,
+    _max_pages: u32,
+    _later_edge_px: f32,
+    _first_edge_px: f32,
+    _max_jpeg_bytes: u64,
+) -> Result<RasterizePdf, String> {
+    Err("スキャンPDFの画像化は Windows のみです。".into())
+}
+
+#[cfg(not(windows))]
 pub fn pdf_preview_info(_path: &Path) -> Result<PdfPreviewInfo, String> {
     Err(pdf_preview_unsupported())
 }
@@ -114,6 +135,23 @@ pub fn pdf_preview_close(_path: &Path) -> Result<(), String> {
 #[cfg(windows)]
 pub fn rasterize_pdf(path: &Path) -> Result<RasterizePdf, String> {
     win::rasterize_pdf(path)
+}
+
+#[cfg(windows)]
+pub fn rasterize_pdf_limited(
+    path: &Path,
+    max_pages: u32,
+    later_edge_px: f32,
+    first_edge_px: f32,
+    max_jpeg_bytes: u64,
+) -> Result<RasterizePdf, String> {
+    win::rasterize_pdf_limited(
+        path,
+        max_pages,
+        later_edge_px,
+        first_edge_px,
+        max_jpeg_bytes,
+    )
 }
 
 #[cfg(windows)]
@@ -206,32 +244,95 @@ mod win {
         stream_to_bytes(&out)
     }
 
-    fn render_page_fitting(page: &PdfPage) -> Result<Vec<u8>, String> {
+    fn render_page_limited(
+        page: &PdfPage,
+        max_edge: f32,
+        max_bytes: u64,
+        min_edge: u32,
+        too_big: &str,
+    ) -> Result<Vec<u8>, String> {
         let size = page.Size().map_err(win_err)?;
         if size.Width <= 0.0 || size.Height <= 0.0 {
             return Err("ページサイズが不正です。".into());
         }
         let mut scale = 1.0f32;
         loop {
-            let (dw, dh) = dest_size(size.Width, size.Height, scale);
+            let (dw, dh) = super::dest_size_capped(size.Width, size.Height, scale, max_edge);
             let jpeg = render_page_jpeg(page, dw, dh)?;
             if jpeg.is_empty() {
                 return Err("ページ画像を作れませんでした。".into());
             }
-            if (jpeg.len() as u64) <= IMAGE_MAX_BYTES {
+            if (jpeg.len() as u64) <= max_bytes.max(1) {
                 return Ok(jpeg);
             }
-            if dw <= PDF_MIN_EDGE_PX && dh <= PDF_MIN_EDGE_PX {
-                return Err(format!(
-                    "ページ画像が大きすぎます（{} MBまで）。",
-                    IMAGE_MAX_BYTES / (1024 * 1024)
-                ));
+            if dw <= min_edge && dh <= min_edge {
+                return Err(too_big.to_string());
             }
             scale *= 0.7;
         }
     }
 
     pub fn rasterize_pdf(path: &Path) -> Result<RasterizePdf, String> {
+        let too_big = format!(
+            "ページ画像が大きすぎます（{} MBまで）。",
+            IMAGE_MAX_BYTES / (1024 * 1024)
+        );
+        rasterize_with(
+            path,
+            MAX_PDF_OCR_PAGES,
+            PDF_MAX_EDGE_PX,
+            PDF_MAX_EDGE_PX,
+            IMAGE_MAX_BYTES,
+            PDF_MIN_EDGE_PX,
+            &too_big,
+        )
+    }
+
+    pub fn rasterize_pdf_limited(
+        path: &Path,
+        max_pages: u32,
+        later_edge_px: f32,
+        first_edge_px: f32,
+        max_jpeg_bytes: u64,
+    ) -> Result<RasterizePdf, String> {
+        let max_pages = max_pages.max(1);
+        let later_edge = finite_edge(later_edge_px);
+        let first_edge = finite_edge(first_edge_px);
+        let min_edge = (later_edge.min(first_edge) * 0.5)
+            .round()
+            .clamp(64.0, later_edge.min(first_edge)) as u32;
+        let too_big = format!(
+            "ページ画像が大きすぎます（{} KBまで）。",
+            max_jpeg_bytes.max(1) / 1024
+        );
+        rasterize_with(
+            path,
+            max_pages,
+            later_edge,
+            first_edge,
+            max_jpeg_bytes.max(1),
+            min_edge,
+            &too_big,
+        )
+    }
+
+    fn finite_edge(edge: f32) -> f32 {
+        if edge.is_finite() && edge >= 64.0 {
+            edge
+        } else {
+            PDF_MAX_EDGE_PX
+        }
+    }
+
+    fn rasterize_with(
+        path: &Path,
+        max_pages: u32,
+        later_edge: f32,
+        first_edge: f32,
+        max_bytes: u64,
+        min_edge: u32,
+        too_big: &str,
+    ) -> Result<RasterizePdf, String> {
         ensure_mta();
         let meta = fs::metadata(path).map_err(|e| format!("PDF を読めません（{e}）。"))?;
         if meta.len() == 0 {
@@ -259,11 +360,12 @@ mod win {
         if total == 0 {
             return Err("ページがありません。".into());
         }
-        let take = total.min(MAX_PDF_OCR_PAGES);
+        let take = total.min(max_pages.max(1));
         let mut pages = Vec::with_capacity(take as usize);
         for i in 0..take {
             let page = doc.GetPage(i).map_err(win_err)?;
-            let jpeg = match render_page_fitting(&page) {
+            let edge = if i == 0 { first_edge } else { later_edge };
+            let jpeg = match render_page_limited(&page, edge, max_bytes, min_edge, too_big) {
                 Ok(j) => j,
                 Err(e) => {
                     close_page(&page);
@@ -282,7 +384,7 @@ mod win {
         Ok(RasterizePdf {
             pages,
             total_pages: total,
-            truncated: total > MAX_PDF_OCR_PAGES,
+            truncated: total > max_pages,
         })
     }
 
@@ -330,9 +432,8 @@ mod win {
         std::thread::Builder::new()
             .name("pdf-preview".into())
             .spawn(move || {
-                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    preview_loop(rx)
-                }));
+                let crashed =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| preview_loop(rx)));
                 if crashed.is_err() {
                     eprintln!("argos: pdf preview worker stopped");
                 }
@@ -406,10 +507,7 @@ mod win {
         kept
     }
 
-    fn run_preview_jobs(
-        cache: &mut std::collections::VecDeque<CachedPdf>,
-        jobs: Vec<PreviewJob>,
-    ) {
+    fn run_preview_jobs(cache: &mut std::collections::VecDeque<CachedPdf>, jobs: Vec<PreviewJob>) {
         let mut closed = std::collections::HashSet::new();
         for job in &jobs {
             if let PreviewJob::Close(path) = job {
@@ -650,7 +748,11 @@ mod win {
         Ok(pair)
     }
 
-    fn render_page_jpeg_bounded(page: &PdfPage, dest_w: u32, dest_h: u32) -> Result<Vec<u8>, String> {
+    fn render_page_jpeg_bounded(
+        page: &PdfPage,
+        dest_w: u32,
+        dest_h: u32,
+    ) -> Result<Vec<u8>, String> {
         let out = InMemoryRandomAccessStream::new().map_err(win_err)?;
         let opts = PdfPageRenderOptions::new().map_err(win_err)?;
         opts.SetDestinationWidth(dest_w).map_err(win_err)?;
@@ -701,6 +803,9 @@ mod tests {
         assert!(w > 0 && h > 0);
         let (w2, h2) = dest_size(200.0, 100.0, 1.0);
         assert_eq!(w2 / h2, 2);
+        let (w3, h3) = dest_size_capped(800.0, 1100.0, 1.0, 512.0);
+        assert!(w3.max(h3) <= 512, "{w3}x{h3}");
+        assert!(h3 > w3 && w3 >= 1);
     }
 
     #[test]
