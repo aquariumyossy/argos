@@ -1479,7 +1479,6 @@ async fn llm_send_inner<R: Runtime>(
             {
                 if e == crate::llm::http_error::VISION_UNSUPPORTED_ERROR {
                     vision_blocked = true;
-                    let settings = state.settings.read();
                     crate::llm::office_check::remember_vision_unsupported(
                         &settings.llm_base_url,
                         &settings.llm_model,
@@ -6377,12 +6376,13 @@ mod tests {
         fn drop(&mut self) {
             let _hold = &self.0;
             crate::llm::office_check::set_test_render(None);
+            crate::llm::office_check::clear_vision_blocks();
         }
     }
 
     fn lock_page_render() -> PageRenderLock {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        let guard = LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap();
+        let guard = crate::llm::office_check::office_page_test_lock();
+        crate::llm::office_check::clear_vision_blocks();
         crate::llm::office_check::set_test_render(Some(Ok(
             crate::llm::office_raster::RenderedPages {
                 jpegs: vec![vec![0xFF, 0xD8, 0x01]],
@@ -6557,7 +6557,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_text_model_does_not_render_pages_on_the_next_send() {
-        crate::llm::office_check::clear_vision_blocks();
         let _pages = lock_page_render();
         let dir = std::env::temp_dir().join(format!(
             "argos-send-vision-skip-{}",
@@ -6610,6 +6609,38 @@ mod tests {
             "the next send does not render: {}",
             requests[5]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_settings_clears_the_vision_memory() {
+        let _pages = lock_page_render();
+        let dir = std::env::temp_dir().join(format!(
+            "argos-settings-vision-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 9, 8);
+        let base = state.settings.read().llm_base_url.clone();
+        let model = state.settings.read().llm_model.clone();
+        crate::llm::office_check::remember_vision_unsupported(&base, &model);
+        crate::llm::office_check::remember_vision_unsupported("http://127.0.0.1:1/v1", "other");
+        assert!(crate::llm::office_check::vision_blocked_for(&base, &model));
+        let mut next = state.settings.read().clone();
+        next.llm_model = "vision-model".into();
+        crate::commands::commit_settings(&state, &next).expect("save settings");
+        assert!(
+            !crate::llm::office_check::vision_blocked_for(&base, &model),
+            "the server used for the failed request is forgotten"
+        );
+        assert!(!crate::llm::office_check::vision_blocked_for(
+            "http://127.0.0.1:1/v1",
+            "other"
+        ));
+        assert_eq!(state.db.load_settings().llm_model, "vision-model");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -522,16 +522,31 @@ pub fn remember_vision_unsupported(base_url: &str, model: &str) {
         .insert(vision_block_key(base_url, model));
 }
 
-fn vision_blocked_for(base_url: &str, model: &str) -> bool {
+pub(crate) fn vision_blocked_for(base_url: &str, model: &str) -> bool {
     vision_blocks()
         .lock()
         .unwrap()
         .contains(&vision_block_key(base_url, model))
 }
 
-#[cfg(test)]
+/// Drop every remembered text-only server. Called when settings are saved, so a
+/// fixed model is tried again without restarting.
 pub fn clear_vision_blocks() {
     vision_blocks().lock().unwrap().clear();
+}
+
+#[cfg(test)]
+pub(crate) fn office_page_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap()
+}
+
+#[cfg(test)]
+fn forget_vision_unsupported(base_url: &str, model: &str) {
+    vision_blocks()
+        .lock()
+        .unwrap()
+        .remove(&vision_block_key(base_url, model));
 }
 
 fn remember_render_fault(fail: office_raster::RenderFail) {
@@ -850,15 +865,16 @@ mod tests {
 
     #[test]
     fn a_known_text_model_skips_page_rendering() {
-        clear_vision_blocks();
+        let _hold = office_page_test_lock();
         let base = "http://127.0.0.1:9/v1";
         let model = "text-only";
+        forget_vision_unsupported(base, model);
         assert!(!vision_blocked_for(base, model));
         remember_vision_unsupported(base, model);
         assert!(vision_blocked_for(base, model));
         assert!(!vision_blocked_for(base, "other"));
         assert!(!vision_blocked_for("http://127.0.0.1:10/v1", model));
-        clear_vision_blocks();
+        forget_vision_unsupported(base, model);
     }
 
     #[test]
