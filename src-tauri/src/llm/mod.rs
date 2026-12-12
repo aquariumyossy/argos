@@ -691,8 +691,13 @@ impl StreamStop {
         }
     }
 
-    fn from_http(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
-        let message = http_error::chat_failure(status, body);
+    fn from_http(
+        status: u16,
+        body: &str,
+        retry_after: Option<Duration>,
+        had_images: bool,
+    ) -> Self {
+        let message = http_error::chat_failure_for(status, body, had_images);
         let class = if status == 503 {
             Some(http_error::FailureClass::Loading)
         } else if http_error::is_busy_failure(status, body) {
@@ -841,6 +846,19 @@ pub async fn stream_chat(
     }
 }
 
+fn messages_include_images(messages: &[Value]) -> bool {
+    messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(|content| content.as_array())
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("type").and_then(|kind| kind.as_str()) == Some("image_url")
+                })
+            })
+    })
+}
+
 async fn stream_chat_once(
     client: &reqwest::Client,
     settings: &Settings,
@@ -854,6 +872,7 @@ async fn stream_chat_once(
     on_delta: &mut impl FnMut(&str, &str),
 ) -> Result<StreamOutcome, StreamStop> {
     let url = join_url(&settings.llm_base_url, "chat/completions");
+    let had_images = messages_include_images(messages);
     let thinking_on = requested_thinking(settings, thinking);
     let mut include_thinking = true;
     let resp = loop {
@@ -900,7 +919,12 @@ async fn stream_chat_once(
                 .and_then(|value| value.to_str().ok()),
         );
         let text = resp.text().await.unwrap_or_default();
-        return Err(StreamStop::from_http(status.as_u16(), &text, retry_after));
+        return Err(StreamStop::from_http(
+            status.as_u16(),
+            &text,
+            retry_after,
+            had_images,
+        ));
     }
 
     let content_type = resp
@@ -1689,16 +1713,32 @@ mod tests {
         let list = http_error::models_failure(404);
         assert!(list.contains("HTTP 404"), "{list}");
         assert!(!list.contains("見つかりません"), "{list}");
-        let image_on_chat =
+        let image_without_pixels =
             http_error::chat_failure(400, "this model does not support image input");
+        assert!(image_without_pixels.contains("HTTP 400"), "{image_without_pixels}");
+        assert!(
+            !image_without_pixels.contains("画像を読めません"),
+            "{image_without_pixels}"
+        );
+        let image_on_chat = http_error::chat_failure_for(
+            400,
+            "this model does not support image input",
+            true,
+        );
         assert_eq!(image_on_chat, http_error::VISION_UNSUPPORTED_ERROR);
         assert!(!image_on_chat.contains("image input"), "{image_on_chat}");
-        let llama = http_error::chat_failure(500, "image input is not supported");
+        let llama = http_error::chat_failure_for(500, "image input is not supported", true);
         assert_eq!(llama, http_error::VISION_UNSUPPORTED_ERROR);
         assert!(!llama.contains("image input"), "{llama}");
-        let projector = http_error::chat_failure(500, "failed to load mmproj");
+        let projector_only = http_error::chat_failure_for(500, "failed to load mmproj", true);
+        assert!(projector_only.contains("HTTP 500"), "{projector_only}");
+        assert!(!projector_only.contains("画像を読めません"), "{projector_only}");
+        let projector = http_error::chat_failure_for(500, "failed to load image mmproj", true);
         assert_eq!(projector, http_error::VISION_UNSUPPORTED_ERROR);
         assert!(!projector.contains("mmproj"), "{projector}");
+        let projector_plain =
+            http_error::chat_failure_for(500, "failed to load image mmproj", false);
+        assert!(projector_plain.contains("HTTP 500"), "{projector_plain}");
         let generic_words = http_error::chat_failure(400, "tool image vision unsupported");
         assert!(
             !is_tools_unsupported_error(&generic_words),

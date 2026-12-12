@@ -63,12 +63,6 @@ pub(crate) const RETRY_AFTER_CAP: Duration = Duration::from_secs(120);
 const IN_STREAM_MESSAGE_CHARS: usize = 200;
 
 const TOOLS_PHRASES: &[&str] = &["does not support tools", "\"auto\" tool choice requires"];
-/// 400 and 500 bodies. llama.cpp says "image input is not supported" and names `mmproj`.
-const VISION_PHRASES: &[&str] = &[
-    "does not support image",
-    "image input is not supported",
-    "mmproj",
-];
 /// Fixed phrases. A 400 is a context-length failure only when the body contains one of these.
 const CONTEXT_PHRASES: &[&str] = &[
     "context length",
@@ -131,18 +125,27 @@ pub fn is_context_too_long_error(error: &str) -> bool {
     error == CONTEXT_TOO_LONG_ERROR
 }
 
-/// Chat and OCR. 400 plus a tools phrase becomes [`TOOLS_UNSUPPORTED_ERROR`].
+/// Chat. 400 plus a tools phrase becomes [`TOOLS_UNSUPPORTED_ERROR`].
 /// 400 plus a context-length phrase becomes [`CONTEXT_TOO_LONG_ERROR`].
 /// 429, 503, and overload phrases become [`BUSY_MESSAGE`].
 /// Every other status is a fixed message. The response body is never copied into it.
+/// Image phrases are not mapped here: only [`chat_failure_for`] does that, and only
+/// when the request actually contained images.
 pub fn chat_failure(status: u16, body: &str) -> String {
+    chat_failure_for(status, body, false)
+}
+
+/// Same as [`chat_failure`], and a 400 or 500 whose body rejects images becomes
+/// [`VISION_UNSUPPORTED_ERROR`] when `had_images` is true. `mmproj` counts only
+/// together with the word `image`.
+pub fn chat_failure_for(status: u16, body: &str, had_images: bool) -> String {
     if status == 400 && body_has(body, TOOLS_PHRASES) {
         return TOOLS_UNSUPPORTED_ERROR.to_string();
     }
     if status == 400 && body_has(body, CONTEXT_PHRASES) {
         return CONTEXT_TOO_LONG_ERROR.to_string();
     }
-    if matches!(status, 400 | 500) && body_has(body, VISION_PHRASES) {
+    if had_images && matches!(status, 400 | 500) && body_rejects_images(body) {
         return VISION_UNSUPPORTED_ERROR.to_string();
     }
     if is_busy_failure(status, body) {
@@ -151,9 +154,16 @@ pub fn chat_failure(status: u16, body: &str) -> String {
     status_message(status)
 }
 
-/// OCR. Vision-unsupported is only a 400 whose body contains an image phrase.
+fn body_rejects_images(body: &str) -> bool {
+    let lower = body.to_lowercase().replace("\\\"", "\"");
+    lower.contains("does not support image")
+        || lower.contains("image input is not supported")
+        || (lower.contains("mmproj") && lower.contains("image"))
+}
+
+/// OCR. Vision-unsupported is only a 400 whose body rejects images.
 pub fn ocr_failure(status: u16, body: &str) -> String {
-    if status == 400 && body_has(body, VISION_PHRASES) {
+    if status == 400 && body_rejects_images(body) {
         return VISION_UNSUPPORTED_ERROR.to_string();
     }
     status_message(status)

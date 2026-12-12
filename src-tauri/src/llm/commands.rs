@@ -1479,6 +1479,11 @@ async fn llm_send_inner<R: Runtime>(
             {
                 if e == crate::llm::http_error::VISION_UNSUPPORTED_ERROR {
                     vision_blocked = true;
+                    let settings = state.settings.read();
+                    crate::llm::office_check::remember_vision_unsupported(
+                        &settings.llm_base_url,
+                        &settings.llm_model,
+                    );
                 }
                 skip_page_images = true;
                 // The flag was consumed at the start of this iteration. Put it
@@ -1687,6 +1692,7 @@ async fn llm_send_inner<R: Runtime>(
                     // Page images follow every tool result of this round, so the
                     // tool replies stay contiguous for local servers.
                     let mut page_turns: Vec<ChatTurn> = Vec::new();
+                    let mut office_saved = false;
                     for tc in out.tool_calls {
                         if cancel_tools {
                             let content =
@@ -1837,6 +1843,7 @@ async fn llm_send_inner<R: Runtime>(
                                 exec.saved_file.as_ref(),
                                 &exec.content,
                             ) {
+                                office_saved = true;
                                 let enabled = state.settings.read().office_self_check
                                     && !vision_blocked
                                     && !skip_page_images;
@@ -1979,10 +1986,13 @@ async fn llm_send_inner<R: Runtime>(
                             && !cut_hold.tools_off
                             && tool_used < tool_budget
                             && (unlimited_rounds || rounds < max_rounds);
+                        let drop_stale =
+                            office_saved && page_turns.iter().all(|turn| turn.images.is_empty());
                         crate::llm::office_check::flush_page_turns(
                             &mut current_turns,
                             page_turns,
                             ask_edit,
+                            drop_stale,
                         );
                     }
                     if cancel_tools {
@@ -6517,31 +6527,19 @@ mod tests {
             result.error,
             requests.len()
         );
+        assert!(
+            requests[5].contains("image_url"),
+            "the 5th attachment is still sent"
+        );
+        assert!(
+            !requests[6].contains("image_url"),
+            "the request after the 6th save has no page image: {}",
+            requests[6]
+        );
         let follow = requests.last().expect("final request");
         let value: serde_json::Value = serde_json::from_str(follow).expect("final body");
-        let page = value["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|message| {
-                message["content"]
-                    .as_array()
-                    .is_some_and(|parts| {
-                        parts.iter().any(|part| {
-                            part["text"]
-                                .as_str()
-                                .is_some_and(|text| text.contains("ページ画像です"))
-                        })
-                    })
-                    || message["content"]
-                        .as_str()
-                        .is_some_and(|text| text.contains("ページ画像です"))
-            })
-            .expect("page image turn");
-        let page_text = page["content"].to_string();
-        assert!(!page_text.contains("edit_office で直して"), "{page_text}");
-        assert!(page_text.contains("回答の本文"), "{page_text}");
+        assert!(!follow.contains("image_url"), "{follow}");
+        assert!(!follow.contains("ページ画像です"), "{follow}");
         assert!(value.get("tools").is_none(), "the final call has no tools");
         let messages = db.list_llm_messages(&thread.id).unwrap();
         assert!(messages.iter().any(|message| {
@@ -6554,6 +6552,64 @@ mod tests {
         assert!(messages
             .iter()
             .all(|message| !message.content.contains("直します")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_text_model_does_not_render_pages_on_the_next_send() {
+        crate::llm::office_check::clear_vision_blocks();
+        let _pages = lock_page_render();
+        let dir = std::env::temp_dir().join(format!(
+            "argos-send-vision-skip-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rejected = http_status(
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"image input is not supported"}}"#,
+        );
+        let script = vec![
+            create_docx_call(),
+            rejected.clone(),
+            rejected,
+            content_stop("できました。"),
+            create_docx_call(),
+            content_stop("二通目です。"),
+        ];
+        let (port, seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        let app = tauri::test::mock_app();
+        let first = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "Wordでメモを作って".into(),
+            Some(false),
+        )
+        .await
+        .expect("first send");
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let second = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(first.thread.id.clone()),
+            "もう一つ作って".into(),
+            Some(false),
+        )
+        .await
+        .expect("second send");
+        assert!(second.error.is_none(), "{:?}", second.error);
+        let requests = seen.lock().unwrap().clone();
+        assert!(requests[1].contains("image_url"), "the first send still tries images");
+        assert!(
+            !requests[5].contains("image_url"),
+            "the next send does not render: {}",
+            requests[5]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
