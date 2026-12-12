@@ -199,8 +199,12 @@ pub fn turn_tokens(turn: &ChatTurn) -> usize {
     if let Some(reasoning) = turn.reasoning.as_deref() {
         total += estimate_tokens(reasoning);
     }
+    total += turn.images.len().saturating_mul(PAGE_IMAGE_TOKENS);
     total + 4
 }
+
+/// A rendered page is not in the text, so it is counted as a fixed estimate.
+pub const PAGE_IMAGE_TOKENS: usize = 1_000;
 
 pub fn silent_end_notice(finish_reason: &str) -> String {
     let reason = finish_reason.trim();
@@ -1548,7 +1552,9 @@ pub fn fit_injected_turn(turns: &mut [ChatTurn], budget: usize) {
         return;
     }
     let last = turns.len() - 1;
-    if !is_synthetic_user_turn(&turns[last].content) {
+    if !is_synthetic_user_turn(&turns[last].content)
+        || turns[last].content.trim().starts_with(PAGE_IMAGE_PREFIX)
+    {
         return;
     }
     let mut guard = 0;
@@ -5712,5 +5718,13 @@ mod tests {
         let fit = must_fit_tokens(&[system, question, huge]);
         assert!(fit < 100, "{fit}");
         assert!(estimate_tokens(&"要".repeat(20_000)) > fit);
+    }
+
+    #[test]
+    fn fit_injected_turn_does_not_cut_a_page_image_turn() {
+        let body = format!("{PAGE_IMAGE_PREFIX}{}", "あ".repeat(500));
+        let mut turns = vec![ChatTurn::text("user", body.clone())];
+        fit_injected_turn(&mut turns, 10);
+        assert_eq!(turns[0].content, body);
     }
 }

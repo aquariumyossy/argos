@@ -63,7 +63,12 @@ pub(crate) const RETRY_AFTER_CAP: Duration = Duration::from_secs(120);
 const IN_STREAM_MESSAGE_CHARS: usize = 200;
 
 const TOOLS_PHRASES: &[&str] = &["does not support tools", "\"auto\" tool choice requires"];
-const VISION_PHRASE: &str = "does not support image input";
+/// 400 and 500 bodies. llama.cpp says "image input is not supported" and names `mmproj`.
+const VISION_PHRASES: &[&str] = &[
+    "does not support image",
+    "image input is not supported",
+    "mmproj",
+];
 /// Fixed phrases. A 400 is a context-length failure only when the body contains one of these.
 const CONTEXT_PHRASES: &[&str] = &[
     "context length",
@@ -137,18 +142,25 @@ pub fn chat_failure(status: u16, body: &str) -> String {
     if status == 400 && body_has(body, CONTEXT_PHRASES) {
         return CONTEXT_TOO_LONG_ERROR.to_string();
     }
+    if matches!(status, 400 | 500) && body_has(body, VISION_PHRASES) {
+        return VISION_UNSUPPORTED_ERROR.to_string();
+    }
     if is_busy_failure(status, body) {
         return BUSY_MESSAGE.to_string();
     }
     status_message(status)
 }
 
-/// OCR. Vision-unsupported is only a 400 whose body contains the image phrase.
+/// OCR. Vision-unsupported is only a 400 whose body contains an image phrase.
 pub fn ocr_failure(status: u16, body: &str) -> String {
-    if status == 400 && body_has(body, &[VISION_PHRASE]) {
+    if status == 400 && body_has(body, VISION_PHRASES) {
         return VISION_UNSUPPORTED_ERROR.to_string();
     }
     status_message(status)
+}
+
+pub fn is_busy_message(error: &str) -> bool {
+    error == BUSY_MESSAGE
 }
 
 /// `GET /models`. A 404 is a missing list, not a missing chat model.

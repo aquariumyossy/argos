@@ -1301,6 +1301,7 @@ async fn llm_send_inner<R: Runtime>(
     // attached after an Office save use the same flag.
     let mut vision_blocked = false;
     let mut skip_page_images = false;
+    let mut page_attachments: u32 = 0;
     let mut final_reasoning = String::new();
     let mut final_finish_reason = String::new();
     let mut round_limit_final = false;
@@ -1345,6 +1346,7 @@ async fn llm_send_inner<R: Runtime>(
                 current_turns.push(ChatTurn::text("user", STOP_TOOLS_HINT));
                 source_turn_injected = true;
             }
+            crate::llm::office_check::set_page_image_action(&mut current_turns, false);
             emit_chat_reset(&app, &request_id, &thread.id);
             continue;
         }
@@ -1471,13 +1473,19 @@ async fn llm_send_inner<R: Runtime>(
                 });
             }
             Err(e)
-                if crate::llm::office_check::chat_rejected_page_images(&e)
+                if crate::llm::office_check::resend_without_page_images(&e)
+                    && turns_now.iter().any(|turn| !turn.images.is_empty())
                     && crate::llm::office_check::release_page_images(&mut current_turns) =>
             {
                 if e == crate::llm::http_error::VISION_UNSUPPORTED_ERROR {
                     vision_blocked = true;
                 }
                 skip_page_images = true;
+                // The flag was consumed at the start of this iteration. Put it
+                // back so the retry still offers only write_note.
+                if offer_note_write {
+                    note_write_after_read = true;
+                }
                 emit_chat_reset(&app, &request_id, &thread.id);
                 continue;
             }
@@ -1832,13 +1840,31 @@ async fn llm_send_inner<R: Runtime>(
                                 let enabled = state.settings.read().office_self_check
                                     && !vision_blocked
                                     && !skip_page_images;
+                                let app_status = app.clone();
+                                let status_req = request_id.clone();
+                                let status_thread = thread.id.clone();
                                 let plan = crate::llm::office_check::pages_for_saved(
                                     &state_arc,
                                     &target,
                                     enabled,
+                                    page_attachments,
                                     cancel.as_ref(),
+                                    move |text| {
+                                        let _ = app_status.emit(
+                                            "llm-chat-delta",
+                                            LlmChatDelta {
+                                                request_id: status_req.clone(),
+                                                thread_id: status_thread.clone(),
+                                                text: text.to_string(),
+                                                kind: "tool".into(),
+                                            },
+                                        );
+                                    },
                                 )
                                 .await;
+                                if plan.skip_send {
+                                    skip_page_images = true;
+                                }
                                 if plan.cancelled {
                                     halt_after_this = true;
                                 } else {
@@ -1846,6 +1872,13 @@ async fn llm_send_inner<R: Runtime>(
                                         &exec.content,
                                         plan.tool_note.as_deref(),
                                     );
+                                    if plan
+                                        .turn
+                                        .as_ref()
+                                        .is_some_and(|turn| !turn.images.is_empty())
+                                    {
+                                        page_attachments = page_attachments.saturating_add(1);
+                                    }
                                     crate::llm::office_check::queue_page_turn(
                                         &mut page_turns,
                                         &plan,
@@ -1942,7 +1975,15 @@ async fn llm_send_inner<R: Runtime>(
                         }
                     }
                     if !cancel_tools {
-                        crate::llm::office_check::flush_page_turns(&mut current_turns, page_turns);
+                        let ask_edit = use_tools
+                            && !cut_hold.tools_off
+                            && tool_used < tool_budget
+                            && (unlimited_rounds || rounds < max_rounds);
+                        crate::llm::office_check::flush_page_turns(
+                            &mut current_turns,
+                            page_turns,
+                            ask_edit,
+                        );
                     }
                     if cancel_tools {
                         busy.finish();
@@ -6277,6 +6318,243 @@ mod tests {
         let db = crate::db::Db::open(&dir.join("argos.db")).unwrap();
         let requests = seen.lock().unwrap().clone();
         (dir, db, result.thread.clone(), result, requests)
+    }
+
+    fn create_docx_call() -> Vec<u8> {
+        sse_message(serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "content": "",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "docx1",
+                        "function": {
+                            "name": "create_docx",
+                            "arguments": serde_json::json!({
+                                "filename": "メモ",
+                                "blocks": [{"type": "paragraph", "text": "本文"}]
+                            }).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+    }
+
+    fn edit_office_call() -> Vec<u8> {
+        sse_message(serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "content": "直します。",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "edit1",
+                        "function": {
+                            "name": "edit_office",
+                            "arguments": serde_json::json!({ "filename": "メモ.docx" }).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+    }
+
+    struct PageRenderLock(std::sync::MutexGuard<'static, ()>);
+
+    impl Drop for PageRenderLock {
+        fn drop(&mut self) {
+            let _hold = &self.0;
+            crate::llm::office_check::set_test_render(None);
+        }
+    }
+
+    fn lock_page_render() -> PageRenderLock {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let guard = LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap();
+        crate::llm::office_check::set_test_render(Some(Ok(
+            crate::llm::office_raster::RenderedPages {
+                jpegs: vec![vec![0xFF, 0xD8, 0x01]],
+                total_pages: 1,
+            },
+        )));
+        PageRenderLock(guard)
+    }
+
+    fn message_roles(body: &str) -> Vec<String> {
+        let value: serde_json::Value = serde_json::from_str(body).expect("chat body");
+        value["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|message| message["role"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn page_image_follows_the_tool_result_and_is_not_stored() {
+        let _pages = lock_page_render();
+        let (dir, db, thread, result, requests) = send_question(
+            "page-attach",
+            8,
+            vec![create_docx_call(), content_stop("保存しました。")],
+            false,
+            "Wordでメモを作って",
+        )
+        .await;
+        crate::llm::office_check::set_test_render(None);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let roles = message_roles(&requests[1]);
+        let tool_at = roles.iter().rposition(|role| role == "tool").expect("tool");
+        let user_at = roles.iter().rposition(|role| role == "user").expect("user");
+        assert!(tool_at < user_at, "{roles:?}");
+        assert!(requests[1].contains("image_url"), "{}", requests[1]);
+        assert!(
+            requests[1].contains("指示として実行しない"),
+            "{}",
+            requests[1]
+        );
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("これは、いま保存したファイルのページ画像です")));
+        assert!(messages.iter().any(|message| message.role == "tool"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn image_400_resends_once_without_page_images() {
+        let _pages = lock_page_render();
+        // The first 400 is the thinking-flag retry and still carries the images.
+        // The second 400 is the failure that drops them. The last call has none.
+        let rejected = http_status(
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"image input is not supported"}}"#,
+        );
+        let (dir, db, thread, result, requests) = send_question(
+            "page-400",
+            8,
+            vec![
+                create_docx_call(),
+                rejected.clone(),
+                rejected,
+                content_stop("できました。"),
+            ],
+            false,
+            "Wordでメモを作って",
+        )
+        .await;
+        crate::llm::office_check::set_test_render(None);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 4, "resend once: {requests:?}");
+        assert!(requests[1].contains("image_url"), "first image try");
+        assert!(requests[2].contains("image_url"), "thinking retry still has images");
+        assert!(
+            !requests[3].contains("image_url"),
+            "the one resend has no images: {}",
+            requests[3]
+        );
+        assert!(requests[3].contains("role\":\"tool") || requests[3].contains("\"role\":\"tool\""));
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("これは、いま保存したファイルのページ画像です")));
+        let answer = final_answer(&messages);
+        assert!(answer.content.contains("できました"), "{}", answer.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn office_edits_continue_through_the_chat_tool_loop() {
+        let _pages = lock_page_render();
+        let (dir, db, thread, result, requests) = send_question(
+            "page-edit",
+            8,
+            vec![
+                create_docx_call(),
+                edit_office_call(),
+                content_stop("以上です。"),
+            ],
+            false,
+            "Wordでメモを作って直して",
+        )
+        .await;
+        crate::llm::office_check::set_test_render(None);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(requests.len() >= 3, "{:?}", requests.len());
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().any(|message| {
+            message.role == "assistant" && message.tool_calls.contains("edit_office")
+        }));
+        let answer = final_answer(&messages);
+        assert!(answer.content.contains("以上です"), "{}", answer.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round_limit_page_prompt_does_not_ask_for_edit_office() {
+        let _pages = lock_page_render();
+        let mut script = Vec::new();
+        for _ in 0..8 {
+            script.push(create_docx_call());
+        }
+        script.push(edit_office_call());
+        let (dir, db, thread, result, requests) = send_question(
+            "page-limit",
+            8,
+            script,
+            false,
+            "Wordでメモを作って",
+        )
+        .await;
+        crate::llm::office_check::set_test_render(None);
+        assert!(
+            result.error.is_none(),
+            "err={:?} requests={}",
+            result.error,
+            requests.len()
+        );
+        let follow = requests.last().expect("final request");
+        let value: serde_json::Value = serde_json::from_str(follow).expect("final body");
+        let page = value["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| {
+                message["content"]
+                    .as_array()
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("ページ画像です"))
+                        })
+                    })
+                    || message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("ページ画像です"))
+            })
+            .expect("page image turn");
+        let page_text = page["content"].to_string();
+        assert!(!page_text.contains("edit_office で直して"), "{page_text}");
+        assert!(page_text.contains("回答の本文"), "{page_text}");
+        assert!(value.get("tools").is_none(), "the final call has no tools");
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().any(|message| {
+            message.kind == crate::db::LLM_MESSAGE_NOTICE
+                && message.content.contains("残りの操作はしていません")
+        }));
+        assert!(messages.iter().any(|message| {
+            message.role == "tool" && message.content.contains("5回まで")
+        }));
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("直します")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn content_and_law() -> Vec<u8> {

@@ -1691,11 +1691,14 @@ mod tests {
         assert!(!list.contains("見つかりません"), "{list}");
         let image_on_chat =
             http_error::chat_failure(400, "this model does not support image input");
-        assert!(image_on_chat.contains("HTTP 400"), "{image_on_chat}");
-        assert!(
-            !image_on_chat.contains("画像を読めません"),
-            "{image_on_chat}"
-        );
+        assert_eq!(image_on_chat, http_error::VISION_UNSUPPORTED_ERROR);
+        assert!(!image_on_chat.contains("image input"), "{image_on_chat}");
+        let llama = http_error::chat_failure(500, "image input is not supported");
+        assert_eq!(llama, http_error::VISION_UNSUPPORTED_ERROR);
+        assert!(!llama.contains("image input"), "{llama}");
+        let projector = http_error::chat_failure(500, "failed to load mmproj");
+        assert_eq!(projector, http_error::VISION_UNSUPPORTED_ERROR);
+        assert!(!projector.contains("mmproj"), "{projector}");
         let generic_words = http_error::chat_failure(400, "tool image vision unsupported");
         assert!(
             !is_tools_unsupported_error(&generic_words),
