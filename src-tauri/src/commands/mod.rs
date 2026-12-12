@@ -171,6 +171,15 @@ pub fn is_app_ready() -> bool {
     crate::is_app_ready()
 }
 
+pub(crate) fn commit_settings(state: &AppState, settings: &Settings) -> Result<(), String> {
+    state
+        .db
+        .save_settings(settings)
+        .map_err(|e| e.to_string())?;
+    crate::llm::office_check::clear_vision_blocks();
+    Ok(())
+}
+
 #[tauri::command]
 pub fn update_settings(
     app: AppHandle,
@@ -230,10 +239,7 @@ pub fn update_settings(
             .map(|f| crate::mail::ical::ical_folder_id(&f.id))
             .collect();
 
-    state
-        .db
-        .save_settings(&settings)
-        .map_err(|e| e.to_string())?;
+    commit_settings(state.inner(), &settings)?;
     state
         .db
         .delete_ical_events_except(&ical_keep)

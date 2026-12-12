@@ -1,9 +1,9 @@
-//! Page images of a Word or Excel file for the output self-check.
+//! Page images of a Word or Excel file, attached back to the chat model.
 //!
 //! Windows renders through Word or Excel COM (`ExportAsFixedFormat` to a
 //! temporary PDF) and then the same `Windows.Data.Pdf` JPEG path scanned PDFs
 //! already use. Anywhere that path is missing — not Windows, or Office/COM
-//! cannot export — rendering is unavailable and the check is skipped.
+//! cannot export — rendering is unavailable and no page images are attached.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};

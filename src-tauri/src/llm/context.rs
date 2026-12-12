@@ -199,8 +199,12 @@ pub fn turn_tokens(turn: &ChatTurn) -> usize {
     if let Some(reasoning) = turn.reasoning.as_deref() {
         total += estimate_tokens(reasoning);
     }
+    total += turn.images.len().saturating_mul(PAGE_IMAGE_TOKENS);
     total + 4
 }
+
+/// A rendered page is not in the text, so it is counted as a fixed estimate.
+pub const PAGE_IMAGE_TOKENS: usize = 1_000;
 
 pub fn silent_end_notice(finish_reason: &str) -> String {
     let reason = finish_reason.trim();
@@ -470,6 +474,14 @@ pub fn cap_tool_results(turns: &mut [ChatTurn], limit_tokens: usize) {
     }
 }
 
+/// One image part on a user turn. Tool turns stay text; local servers reject
+/// image parts there. These bytes are not stored in the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatImage {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatTurn {
     pub role: String,
@@ -478,6 +490,7 @@ pub struct ChatTurn {
     pub tool_call_id: Option<String>,
     pub tool_calls: Option<serde_json::Value>,
     pub reasoning: Option<String>,
+    pub images: Vec<ChatImage>,
 }
 
 impl ChatTurn {
@@ -489,6 +502,7 @@ impl ChatTurn {
             tool_call_id: None,
             tool_calls: None,
             reasoning: None,
+            images: Vec::new(),
         }
     }
 }
@@ -778,6 +792,9 @@ pub fn citation_retry_warranted(
 
 pub const FINAL_CITE_HINT: &str =
     "使った出典にだけ [n] を付けて答えてください。使っていない番号は本文に並べないでください。";
+/// First sentence of the page-image user turn. It is not a question the user typed.
+pub const PAGE_IMAGE_PREFIX: &str = "これは、いま保存したファイルのページ画像です。";
+
 pub const STOP_TOOLS_HINT: &str =
     "ツールはこれ以上使わず、これまでに得た出典だけで答えてください。";
 pub const PHANTOM_CITE_HINT: &str =
@@ -1535,7 +1552,9 @@ pub fn fit_injected_turn(turns: &mut [ChatTurn], budget: usize) {
         return;
     }
     let last = turns.len() - 1;
-    if !is_synthetic_user_turn(&turns[last].content) {
+    if !is_synthetic_user_turn(&turns[last].content)
+        || turns[last].content.trim().starts_with(PAGE_IMAGE_PREFIX)
+    {
         return;
     }
     let mut guard = 0;
@@ -2441,6 +2460,7 @@ pub fn is_synthetic_user_turn(content: &str) -> bool {
         || text == PHANTOM_CITE_HINT
         || text == PHANTOM_CITE_HINT_NO_TOOLS
         || crate::llm::completeness::is_conclusion_prompt(text)
+        || text.starts_with(PAGE_IMAGE_PREFIX)
         || (text.contains("【出典】") && !text.contains("【質問】"))
 }
 
@@ -2480,6 +2500,7 @@ fn history_turn(message: &LlmMessageRow) -> ChatTurn {
         },
         tool_calls,
         reasoning: None,
+        images: Vec::new(),
     }
 }
 
@@ -3058,6 +3079,7 @@ mod tests {
             tool_call_id: Some("c".into()),
             tool_calls: None,
             reasoning: None,
+            images: Vec::new(),
         }];
         cap_tool_results(&mut turns, 1_000);
         assert!(turns[0].content.chars().count() < body.chars().count());
@@ -5696,5 +5718,13 @@ mod tests {
         let fit = must_fit_tokens(&[system, question, huge]);
         assert!(fit < 100, "{fit}");
         assert!(estimate_tokens(&"要".repeat(20_000)) > fit);
+    }
+
+    #[test]
+    fn fit_injected_turn_does_not_cut_a_page_image_turn() {
+        let body = format!("{PAGE_IMAGE_PREFIX}{}", "あ".repeat(500));
+        let mut turns = vec![ChatTurn::text("user", body.clone())];
+        fit_injected_turn(&mut turns, 10);
+        assert_eq!(turns[0].content, body);
     }
 }
