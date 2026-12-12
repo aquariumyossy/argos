@@ -470,6 +470,14 @@ pub fn cap_tool_results(turns: &mut [ChatTurn], limit_tokens: usize) {
     }
 }
 
+/// One image part on a user turn. Tool turns stay text; local servers reject
+/// image parts there. These bytes are not stored in the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatImage {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatTurn {
     pub role: String,
@@ -478,6 +486,7 @@ pub struct ChatTurn {
     pub tool_call_id: Option<String>,
     pub tool_calls: Option<serde_json::Value>,
     pub reasoning: Option<String>,
+    pub images: Vec<ChatImage>,
 }
 
 impl ChatTurn {
@@ -489,6 +498,7 @@ impl ChatTurn {
             tool_call_id: None,
             tool_calls: None,
             reasoning: None,
+            images: Vec::new(),
         }
     }
 }
@@ -778,6 +788,9 @@ pub fn citation_retry_warranted(
 
 pub const FINAL_CITE_HINT: &str =
     "使った出典にだけ [n] を付けて答えてください。使っていない番号は本文に並べないでください。";
+/// First sentence of the page-image user turn. It is not a question the user typed.
+pub const PAGE_IMAGE_PREFIX: &str = "これは、いま保存したファイルのページ画像です。";
+
 pub const STOP_TOOLS_HINT: &str =
     "ツールはこれ以上使わず、これまでに得た出典だけで答えてください。";
 pub const PHANTOM_CITE_HINT: &str =
@@ -2441,6 +2454,7 @@ pub fn is_synthetic_user_turn(content: &str) -> bool {
         || text == PHANTOM_CITE_HINT
         || text == PHANTOM_CITE_HINT_NO_TOOLS
         || crate::llm::completeness::is_conclusion_prompt(text)
+        || text.starts_with(PAGE_IMAGE_PREFIX)
         || (text.contains("【出典】") && !text.contains("【質問】"))
 }
 
@@ -2480,6 +2494,7 @@ fn history_turn(message: &LlmMessageRow) -> ChatTurn {
         },
         tool_calls,
         reasoning: None,
+        images: Vec::new(),
     }
 }
 
@@ -3058,6 +3073,7 @@ mod tests {
             tool_call_id: Some("c".into()),
             tool_calls: None,
             reasoning: None,
+            images: Vec::new(),
         }];
         cap_tool_results(&mut turns, 1_000);
         assert!(turns[0].content.chars().count() < body.chars().count());

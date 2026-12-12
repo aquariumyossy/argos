@@ -206,11 +206,6 @@ pub fn write_note_only_schema() -> Value {
     schema_named(TOOL_WRITE_NOTE)
 }
 
-/// `edit_office` alone. The output self-check may fix formatting and nothing else.
-pub fn edit_office_only_schema() -> Value {
-    schema_named(TOOL_EDIT_OFFICE)
-}
-
 fn schema_named(name: &str) -> Value {
     let full = tools_schema(false, false, false, false);
     let Some(tools) = full.as_array() else {

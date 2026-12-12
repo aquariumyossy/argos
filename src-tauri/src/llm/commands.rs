@@ -185,6 +185,7 @@ fn push_tool_turn(
         tool_call_id: Some(tool_call_id.to_string()),
         tool_calls: None,
         reasoning: None,
+        images: Vec::new(),
     };
     store_turn(db, thread_id, &tool_turn)?;
     turns.push(tool_turn);
@@ -1296,8 +1297,10 @@ async fn llm_send_inner<R: Runtime>(
     // has already received the full result.
     let mut this_send_reads: Vec<ThisSendRead> = Vec::new();
     // Set after a vision model rejects the image. Further look_image calls
-    // return the same text and do not send the pixels again.
+    // return the same text and do not send the pixels again. Page images
+    // attached after an Office save use the same flag.
     let mut vision_blocked = false;
+    let mut skip_page_images = false;
     let mut final_reasoning = String::new();
     let mut final_finish_reason = String::new();
     let mut round_limit_final = false;
@@ -1466,6 +1469,17 @@ async fn llm_send_inner<R: Runtime>(
                     warning,
                     note_writes: note_write_notices(state.as_ref(), &wrote_note_ids),
                 });
+            }
+            Err(e)
+                if crate::llm::office_check::chat_rejected_page_images(&e)
+                    && crate::llm::office_check::release_page_images(&mut current_turns) =>
+            {
+                if e == crate::llm::http_error::VISION_UNSUPPORTED_ERROR {
+                    vision_blocked = true;
+                }
+                skip_page_images = true;
+                emit_chat_reset(&app, &request_id, &thread.id);
+                continue;
             }
             Err(e) if round_limit_final => {
                 if let Some(kept) = take_kept_answer(&mut phantom_fallback, &mut recovered_cut) {
@@ -1655,12 +1669,16 @@ async fn llm_send_inner<R: Runtime>(
                         tool_call_id: None,
                         tool_calls: Some(tool_calls_json),
                         reasoning,
+                        images: Vec::new(),
                     };
                     store_turn(&state.db, &thread.id, &assistant_turn)?;
                     current_turns.push(assistant_turn);
                     let mut read_url_in_round = 0usize;
                     let mut cancel_tools = false;
                     let mut read_full_note = false;
+                    // Page images follow every tool result of this round, so the
+                    // tool replies stay contiguous for local servers.
+                    let mut page_turns: Vec<ChatTurn> = Vec::new();
                     for tc in out.tool_calls {
                         if cancel_tools {
                             let content =
@@ -1709,6 +1727,7 @@ async fn llm_send_inner<R: Runtime>(
                                 tool_call_id: Some(tc.id),
                                 tool_calls: None,
                                 reasoning: None,
+                                images: Vec::new(),
                             };
                             store_turn(&state.db, &thread.id, &tool_turn)?;
                             current_turns.push(tool_turn);
@@ -1748,6 +1767,7 @@ async fn llm_send_inner<R: Runtime>(
                                 tool_call_id: Some(tc.id),
                                 tool_calls: None,
                                 reasoning: None,
+                                images: Vec::new(),
                             };
                             store_turn(&state.db, &thread.id, &tool_turn)?;
                             current_turns.push(tool_turn);
@@ -1803,50 +1823,33 @@ async fn llm_send_inner<R: Runtime>(
                             ToolRun::Done(exec) => exec,
                         };
                         let mut halt_after_this = false;
-                        let mut check_user_notice: Option<String> = None;
-                        let mut check_file_notice: Option<String> = None;
                         if !cancel_tools {
                             if let Some(target) = crate::llm::office_check::output_target(
                                 &tc.name,
                                 exec.saved_file.as_ref(),
                                 &exec.content,
                             ) {
-                                let app_emit = app.clone();
-                                let req_id = request_id.clone();
-                                let tid = thread.id.clone();
-                                let outcome = crate::llm::office_check::review_saved_office(
+                                let enabled = state.settings.read().office_self_check
+                                    && !vision_blocked
+                                    && !skip_page_images;
+                                let plan = crate::llm::office_check::pages_for_saved(
                                     &state_arc,
-                                    &thread.id,
-                                    &request_id,
-                                    &content,
                                     &target,
-                                    cancel.clone(),
-                                    !vision_blocked,
-                                    move |text| {
-                                        let _ = app_emit.emit(
-                                            "llm-chat-delta",
-                                            LlmChatDelta {
-                                                request_id: req_id.clone(),
-                                                thread_id: tid.clone(),
-                                                text: text.to_string(),
-                                                kind: "tool".into(),
-                                            },
-                                        );
-                                    },
+                                    enabled,
+                                    cancel.as_ref(),
                                 )
                                 .await;
-                                if outcome.vision_unsupported {
-                                    vision_blocked = true;
-                                }
-                                if !outcome.cancelled {
-                                    if let Some(note) = outcome.tool_note.as_deref() {
-                                        exec.content = format!("{note}\n{}", exec.content);
-                                    }
-                                    check_user_notice = outcome.user_notice;
-                                }
-                                check_file_notice = outcome.file_notice;
-                                if outcome.cancelled {
+                                if plan.cancelled {
                                     halt_after_this = true;
+                                } else {
+                                    exec.content = crate::llm::office_check::with_page_note(
+                                        &exec.content,
+                                        plan.tool_note.as_deref(),
+                                    );
+                                    crate::llm::office_check::queue_page_turn(
+                                        &mut page_turns,
+                                        &plan,
+                                    );
                                 }
                             }
                         }
@@ -1924,17 +1927,12 @@ async fn llm_send_inner<R: Runtime>(
                             tool_call_id: Some(tc.id),
                             tool_calls: None,
                             reasoning: None,
+                            images: Vec::new(),
                         };
                         store_turn(&state.db, &thread.id, &tool_turn)?;
                         current_turns.push(tool_turn);
                         if halt_after_this {
                             cancel_tools = true;
-                        }
-                        if let Some(note) = check_user_notice.as_deref() {
-                            let _ = state.db.insert_llm_notice(&thread.id, note);
-                        }
-                        if let Some(note) = check_file_notice.as_deref() {
-                            let _ = state.db.insert_llm_notice(&thread.id, note);
                         }
                         if let Some(notice) = tools::office_saved_notice(
                             &tc.name,
@@ -1942,6 +1940,9 @@ async fn llm_send_inner<R: Runtime>(
                         ) {
                             let _ = state.db.insert_llm_notice(&thread.id, &notice);
                         }
+                    }
+                    if !cancel_tools {
+                        crate::llm::office_check::flush_page_turns(&mut current_turns, page_turns);
                     }
                     if cancel_tools {
                         busy.finish();
@@ -4248,6 +4249,7 @@ mod tests {
             tool_call_id: Some("c1".into()),
             tool_calls: None,
             reasoning: None,
+            images: Vec::new(),
         }];
         assert!(inject_final_source_turn(
             &mut turns,
@@ -4357,6 +4359,7 @@ mod tests {
             tool_call_id: Some("c".into()),
             tool_calls: None,
             reasoning: None,
+            images: Vec::new(),
         };
         let mut wide = vec![ChatTurn::text("user", "質問"), tool];
         assert!(
@@ -4427,6 +4430,7 @@ mod tests {
             tool_call_id: Some("c".into()),
             tool_calls: None,
             reasoning: None,
+            images: Vec::new(),
         }];
         assert!(inject_final_source_turn(
             &mut turns, &rows, &consumed, true, 16_384,
