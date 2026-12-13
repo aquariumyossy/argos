@@ -307,8 +307,7 @@ pub(crate) struct CreatedFileRecord {
     pub mtime_secs: i64,
     /// Moved to the Recycle Bin (`recycled` column 1).
     pub recycled: bool,
-    /// Old rows used 2 for a permanent delete. New code never writes 2.
-    /// A later delete uses the same neutral wording as an unconfirmed removal.
+    /// Confirmed full delete: the file is gone and psiNewlyCreated was null (`recycled` column 2).
     pub permanent: bool,
     /// The file is gone, and a recycle was not confirmed (`recycled` column 3).
     pub unconfirmed: bool,
