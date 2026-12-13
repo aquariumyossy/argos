@@ -23,6 +23,7 @@ pub use api::{
 };
 pub use correct::{citation_suffix, AI_MARK};
 pub use publish::save_page_correction;
+pub(crate) use publish::units_from_pages;
 pub use runtime::{
     assess_runtime, check_runtime, check_runtime_cached, RuntimeReport, EXPECTED_ORT_PREFIX,
     EXPECTED_ORT_VERSION,

@@ -190,12 +190,16 @@ fn prepare_indexed_scan(state: &AppState, thread_id: &str, arguments: &str) -> R
     let scan = tools::resolve_indexed_scan_look(&sources, &args)?.ok_or_else(|| {
         "見返せるスキャン文書がありません。".to_string()
     })?;
+    let fs_path = crate::indexed_read::resolve_indexed_file(
+        &state.db,
+        &scan.path,
+        &["pdf", "png", "jpg", "jpeg"],
+    )?;
     let indexed = state
         .db
         .find_indexed_file(&scan.path)
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "索引にそのファイルはありません。".to_string())?;
-    let fs_path = std::path::PathBuf::from(&indexed.path);
     let file_bytes = std::fs::read(&fs_path)
         .map_err(|err| format!("元ファイルを読めません（{err}）。"))?;
     let ext = files::file_ext(&fs_path);

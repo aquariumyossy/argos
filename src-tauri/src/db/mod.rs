@@ -1579,7 +1579,8 @@ impl Db {
                 skip_reason TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (path, page)
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_ocr_jobs_status ON ocr_jobs(status, updated_at);",
         )?;
         // Databases created before claim_token existed.
         let _ = conn.execute(
@@ -2791,10 +2792,44 @@ impl Db {
 
     pub fn clear_all_files(&self) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM ocr_pages", [])?;
-        conn.execute("DELETE FROM ocr_jobs", [])?;
+        // OCR rows stay. A full rebuild puts back the file row when the bytes
+        // still match, so AI補正 is not thrown away with the search index.
         conn.execute("DELETE FROM files", [])?;
         Ok(())
+    }
+
+    pub fn set_folder_enabled(&self, id: i64, enabled: bool) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE folders SET enabled=?1 WHERE id=?2",
+            rusqlite::params![if enabled { 1 } else { 0 }, id],
+        )?;
+        Ok(())
+    }
+
+    /// Drop OCR for paths in this folder that the crawl did not see.
+    pub fn delete_unseen_ocr(
+        &self,
+        folder_id: i64,
+        seen: &std::collections::HashSet<String>,
+    ) -> Result<u32, rusqlite::Error> {
+        let paths: Vec<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare("SELECT path FROM ocr_jobs WHERE folder_id=?1")?;
+            let rows = stmt.query_map([folder_id], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut removed = 0u32;
+        let conn = self.conn.lock();
+        for path in paths {
+            if seen.contains(&path) {
+                continue;
+            }
+            conn.execute("DELETE FROM ocr_pages WHERE path=?1", [&path])?;
+            conn.execute("DELETE FROM ocr_jobs WHERE path=?1", [&path])?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     pub fn clear_files_by_folder(&self, folder_id: i64) -> Result<(), rusqlite::Error> {
@@ -2898,7 +2933,10 @@ impl Db {
     pub fn claim_next_ocr_job(&self) -> Result<Option<OcrClaim>, rusqlite::Error> {
         let conn = self.conn.lock();
         let path: Result<String, _> = conn.query_row(
-            "SELECT path FROM ocr_jobs WHERE status='pending' ORDER BY updated_at LIMIT 1",
+            "SELECT j.path FROM ocr_jobs j
+             INNER JOIN folders d ON d.id = j.folder_id AND d.enabled != 0
+             WHERE j.status='pending'
+             ORDER BY j.updated_at LIMIT 1",
             [],
             |row| row.get(0),
         );

@@ -42,6 +42,63 @@ impl CorrectionReject {
     }
 }
 
+/// Drop runaway repetition and cap a page transcription before it is stored.
+pub fn cap_transcription(text: &str) -> String {
+    const MAX_CHARS: usize = 12_000;
+    let mut out = String::new();
+    let mut previous = String::new();
+    let mut repeats = 0u32;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == previous {
+            repeats += 1;
+            if repeats >= 2 {
+                continue;
+            }
+        } else {
+            previous = line.to_string();
+            repeats = 0;
+        }
+        let used = out.chars().count();
+        let add = line.chars().count();
+        if used + add > MAX_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    collapse_repeated_block(&out)
+}
+
+fn collapse_repeated_block(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 40 {
+        return text.to_string();
+    }
+    let longest = chars.len().min(80);
+    for period in 1..=longest {
+        if chars.len() / period < 8 {
+            continue;
+        }
+        let pattern = &chars[..period];
+        let mut repeats = 0usize;
+        let mut index = 0usize;
+        while index + period <= chars.len() && chars[index..index + period] == *pattern {
+            repeats += 1;
+            index += period;
+        }
+        if repeats >= 8 && index * 2 >= chars.len() {
+            return chars[..period * 3].iter().collect();
+        }
+    }
+    text.to_string()
+}
+
 pub fn apply_correction(
     page: &mut PageText,
     file_hash: &str,
@@ -168,5 +225,17 @@ mod tests {
         assert!(!err.discards_stored_pages());
         assert_eq!(empty.ocr_text, page.ocr_text);
         assert!(empty.corrected_text.is_none());
+    }
+
+    #[test]
+    fn a_repeated_transcription_is_cut_before_it_is_stored() {
+        let line = "同じ行です。\n".repeat(30);
+        let capped = cap_transcription(&line);
+        assert!(capped.lines().count() <= 2, "{capped}");
+        let runaway = "あいう".repeat(200);
+        let capped = cap_transcription(&runaway);
+        assert!(capped.chars().count() < 40, "{capped}");
+        let long = "文".repeat(20_000);
+        assert!(cap_transcription(&long).chars().count() <= 12_000);
     }
 }

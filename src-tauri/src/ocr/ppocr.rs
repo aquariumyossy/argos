@@ -29,6 +29,36 @@ struct Loaded {
     dll: std::path::PathBuf,
 }
 
+/// `ort` 2.0.0-rc.15 allows one environment per process. A tier change rebuilds
+/// the sessions and keeps that environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TierLoad {
+    Ready,
+    NewSessions,
+    NewEnvironment,
+    /// A different DLL is already bound. A second `init_from` would fail.
+    WrongDll,
+}
+
+pub(crate) fn plan_tier_load(
+    loaded_tier: Option<Tier>,
+    same_dll: Option<bool>,
+    next: Tier,
+) -> TierLoad {
+    match (loaded_tier, same_dll) {
+        (Some(have), Some(true)) if have == next => TierLoad::Ready,
+        (Some(_), Some(true)) => TierLoad::NewSessions,
+        (Some(_), Some(false)) => TierLoad::WrongDll,
+        _ => TierLoad::NewEnvironment,
+    }
+}
+
+fn env_slot() -> &'static Mutex<Option<(std::path::PathBuf, ort::environment::Environment)>> {
+    static ENV: OnceLock<Mutex<Option<(std::path::PathBuf, ort::environment::Environment)>>> =
+        OnceLock::new();
+    ENV.get_or_init(|| Mutex::new(None))
+}
+
 fn slot() -> &'static Mutex<Option<Loaded>> {
     static SLOT: OnceLock<Mutex<Option<Loaded>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
@@ -52,33 +82,30 @@ fn ensure(ocr_dir: &Path, tier: Tier) -> Result<(), String> {
                 .into(),
         );
     }
-    {
+    let (loaded_tier, same_dll) = {
         let guard = slot().lock();
-        if let Some(loaded) = guard.as_ref() {
-            if loaded.tier == tier && loaded.dll == dll {
-                return Ok(());
-            }
+        match guard.as_ref() {
+            Some(loaded) => (Some(loaded.tier), Some(loaded.dll == dll)),
+            None => (None, None),
         }
+    };
+    match plan_tier_load(loaded_tier, same_dll, tier) {
+        TierLoad::Ready => return Ok(()),
+        TierLoad::WrongDll => {
+            return Err(
+                "ONNX Runtime はプロセスにつき一度だけ初期化できます。別の DLL には切り替えられないため、高精度OCRは使いません。"
+                    .into(),
+            );
+        }
+        TierLoad::NewSessions | TierLoad::NewEnvironment => {}
     }
-    let report = super::runtime::check_runtime_cached(&dll)?;
+    let env = shared_environment(&dll)?;
     let mut guard = slot().lock();
-    if let Some(loaded) = guard.as_ref() {
-        if loaded.tier == tier && loaded.dll == dll {
-            return Ok(());
-        }
-    }
-    let env = ort::init_from(&dll)
-        .map_err(|err| runtime_load_error(&err.to_string()))?
-        .build()
-        .map_err(|err| {
-            format!("ONNX Runtime を初期化できませんでした（{err}）。高精度OCRは使いません。")
-        })?;
-    let again = check_runtime(&dll)?;
-    if again.version != report.version {
-        return Err(format!(
-            "ONNX Runtime のバージョン確認が一致しません（{} と {}）。高精度OCRは使いません。",
-            report.version, again.version
-        ));
+    if guard
+        .as_ref()
+        .is_some_and(|loaded| loaded.tier == tier && loaded.dll == dll)
+    {
+        return Ok(());
     }
     let (det_path, rec_path, dict_path) = model_paths(ocr_dir, tier);
     let dict = download::load_dict(&dict_path)?;
@@ -99,6 +126,35 @@ fn ensure(ocr_dir: &Path, tier: Tier) -> Result<(), String> {
         dll,
     });
     Ok(())
+}
+
+fn shared_environment(dll: &Path) -> Result<ort::environment::Environment, String> {
+    let mut slot = env_slot().lock();
+    if let Some((have, env)) = slot.as_ref() {
+        if have == dll {
+            return Ok(env.clone());
+        }
+        return Err(
+            "ONNX Runtime はプロセスにつき一度だけ初期化できます。別の DLL には切り替えられないため、高精度OCRは使いません。"
+                .into(),
+        );
+    }
+    let report = super::runtime::check_runtime_cached(dll)?;
+    let env = ort::init_from(dll)
+        .map_err(|err| runtime_load_error(&err.to_string()))?
+        .build()
+        .map_err(|err| {
+            format!("ONNX Runtime を初期化できませんでした（{err}）。高精度OCRは使いません。")
+        })?;
+    let again = check_runtime(dll)?;
+    if again.version != report.version {
+        return Err(format!(
+            "ONNX Runtime のバージョン確認が一致しません（{} と {}）。高精度OCRは使いません。",
+            report.version, again.version
+        ));
+    }
+    *slot = Some((dll.to_path_buf(), env.clone()));
+    Ok(env)
 }
 
 fn runtime_load_error(detail: &str) -> String {
@@ -224,4 +280,56 @@ fn decode_rec(tensor: &TensorOut, dict: &[String]) -> String {
         ids.push(best);
     }
     ctc_decode(&ids, dict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plan_tier_load, Tier, TierLoad};
+
+    fn switch(state: &mut Option<Tier>, builds: &mut u32, sessions: &mut u32, next: Tier) {
+        match plan_tier_load(*state, state.map(|_| true), next) {
+            TierLoad::Ready => {}
+            TierLoad::NewSessions => {
+                *sessions += 1;
+                *state = Some(next);
+            }
+            TierLoad::NewEnvironment => {
+                *builds += 1;
+                *sessions += 1;
+                *state = Some(next);
+            }
+            TierLoad::WrongDll => panic!("same dll"),
+        }
+    }
+
+    #[test]
+    fn switching_small_and_medium_builds_the_environment_once() {
+        assert_eq!(plan_tier_load(None, None, Tier::Small), TierLoad::NewEnvironment);
+        assert_eq!(
+            plan_tier_load(Some(Tier::Small), Some(true), Tier::Small),
+            TierLoad::Ready
+        );
+        assert_eq!(
+            plan_tier_load(Some(Tier::Small), Some(true), Tier::Medium),
+            TierLoad::NewSessions
+        );
+        assert_eq!(
+            plan_tier_load(Some(Tier::Medium), Some(true), Tier::Small),
+            TierLoad::NewSessions
+        );
+        assert_eq!(
+            plan_tier_load(Some(Tier::Small), Some(false), Tier::Medium),
+            TierLoad::WrongDll
+        );
+
+        let mut state = None;
+        let mut builds = 0;
+        let mut sessions = 0;
+        switch(&mut state, &mut builds, &mut sessions, Tier::Small);
+        switch(&mut state, &mut builds, &mut sessions, Tier::Medium);
+        switch(&mut state, &mut builds, &mut sessions, Tier::Small);
+        assert_eq!(builds, 1, "a second environment is not allowed");
+        assert_eq!(sessions, 3);
+        assert_eq!(state, Some(Tier::Small));
+    }
 }

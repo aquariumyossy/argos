@@ -30,21 +30,39 @@ struct ActiveClaim {
     token: i64,
 }
 
-fn hold_slot() -> &'static parking_lot::Mutex<Option<String>> {
-    static HOLD: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+struct EngineFault {
+    engine: String,
+    message: String,
+    until: std::time::Instant,
+}
+
+const ENGINE_FAULT_BACKOFF: Duration = Duration::from_secs(45);
+
+fn hold_slot() -> &'static parking_lot::Mutex<Option<EngineFault>> {
+    static HOLD: parking_lot::Mutex<Option<EngineFault>> = parking_lot::Mutex::new(None);
     &HOLD
 }
 
 pub fn engine_hold_message() -> Option<String> {
-    hold_slot().lock().clone()
+    hold_slot().lock().as_ref().map(|fault| fault.message.clone())
 }
 
-pub fn set_engine_hold(message: impl Into<String>) {
-    *hold_slot().lock() = Some(message.into());
+pub fn set_engine_hold(engine: &str, message: impl Into<String>) {
+    *hold_slot().lock() = Some(EngineFault {
+        engine: engine.to_string(),
+        message: message.into(),
+        until: std::time::Instant::now() + ENGINE_FAULT_BACKOFF,
+    });
 }
 
 pub fn clear_engine_hold() {
     *hold_slot().lock() = None;
+}
+
+/// Same engine and the backoff has not elapsed. A settings change does not wait.
+#[cfg(test)]
+pub(crate) fn fault_still_blocking(engine: &str, now_ms: u64, until_ms: u64, fault_engine: &str) -> bool {
+    fault_engine == engine && now_ms < until_ms
 }
 
 fn active_claim() -> &'static parking_lot::Mutex<Option<ActiveClaim>> {
@@ -58,6 +76,7 @@ fn shown_progress() -> &'static parking_lot::Mutex<Option<OcrProgress>> {
 }
 
 pub fn spawn(app: AppHandle) {
+    cleanup_stale_snapshots();
     {
         let state = app.state::<std::sync::Arc<AppState>>();
         if let Err(err) = state.db.reset_running_ocr_jobs() {
@@ -114,12 +133,15 @@ fn tick(app: &AppHandle) -> u64 {
         emit_if_changed(app, current, total, false, false, "");
         return 2_000;
     }
-    if let Some(message) = engine_blocked(&settings) {
-        set_engine_hold(message);
+    if blocking_fault(&settings.ocr_engine) {
         emit_if_changed(app, current, total, false, false, "");
         return 2_000;
     }
-    clear_engine_hold();
+    if let Some(message) = engine_blocked(&settings) {
+        set_engine_hold(&settings.ocr_engine, message);
+        emit_if_changed(app, current, total, false, false, "");
+        return 2_000;
+    }
     let Some(claim) = state
         .db
         .claim_next_ocr_job()
@@ -149,7 +171,7 @@ fn tick(app: &AppHandle) -> u64 {
         }
         Ok(JobEnd::Released) => {}
         Err(err) if is_engine_fault(&err) => {
-            set_engine_hold(err);
+            set_engine_hold(&settings.ocr_engine, err);
             let _ = state.db.release_ocr_claim(&claim.path, claim.token);
         }
         Err(err) => {
@@ -220,12 +242,19 @@ fn process_job(
     if !fs_path.is_file() {
         return Err("ファイルが見つからないため OCR できません。".into());
     }
-    if db
+    let Some(file) = db
         .find_indexed_file(store_path)
         .map_err(|err| err.to_string())?
-        .is_none()
-    {
+    else {
         return Ok(JobEnd::Skipped("索引から外れたため読み飛ばしました。".into()));
+    };
+    let enabled = db
+        .get_folder(file.folder_id)
+        .map_err(|err| err.to_string())?
+        .is_some_and(|folder| folder.enabled);
+    if !enabled {
+        let _ = db.release_ocr_claim(store_path, claim.token);
+        return Ok(JobEnd::Released);
     }
     let bytes = std::fs::read(fs_path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
     let hash = crate::extractor::content_hash(&bytes);
@@ -274,6 +303,18 @@ fn process_job(
     Ok(JobEnd::Done)
 }
 
+fn blocking_fault(engine: &str) -> bool {
+    let mut guard = hold_slot().lock();
+    let Some(fault) = guard.as_ref() else {
+        return false;
+    };
+    if fault.engine != engine || std::time::Instant::now() >= fault.until {
+        *guard = None;
+        return false;
+    }
+    true
+}
+
 fn still_ours(db: &Db, claim: &OcrClaim) -> Result<bool, String> {
     db.claim_still_running(&claim.path, claim.token)
         .map_err(|err| err.to_string())
@@ -320,6 +361,55 @@ impl Drop for Snapshot {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+pub(crate) fn cleanup_stale_snapshots() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let mine = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(pid) = snapshot_pid(name) else {
+            continue;
+        };
+        if pid == mine || process_alive(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
+pub(crate) fn snapshot_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("argos-ocr-")?;
+    if !rest.ends_with(".pdf") {
+        return None;
+    }
+    let rest = rest.strip_prefix("look-").unwrap_or(rest);
+    rest.split('-').next()?.parse().ok()
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn process_alive(pid: u32) -> bool {
+    pid == std::process::id()
 }
 
 fn write_snapshot(bytes: &[u8], ext: &str) -> Result<Snapshot, String> {
@@ -392,4 +482,42 @@ fn emit_if_changed(
     *shown = Some(next.clone());
     drop(shown);
     let _ = app.emit("ocr-progress", next);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cleanup_stale_snapshots, fault_still_blocking, snapshot_pid};
+
+    #[test]
+    fn an_engine_fault_waits_instead_of_rereading_the_file() {
+        assert!(fault_still_blocking("ppocr-small", 0, 45_000, "ppocr-small"));
+        assert!(fault_still_blocking("ppocr-small", 44_999, 45_000, "ppocr-small"));
+        assert!(!fault_still_blocking("ppocr-small", 45_000, 45_000, "ppocr-small"));
+        assert!(!fault_still_blocking(
+            "ppocr-medium",
+            1_000,
+            45_000,
+            "ppocr-small"
+        ));
+    }
+
+    #[test]
+    fn stale_ocr_snapshots_from_a_dead_process_are_removed() {
+        let dead = std::env::temp_dir().join("argos-ocr-999999999-1.pdf");
+        let mine = std::env::temp_dir().join(format!(
+            "argos-ocr-look-{}-1.pdf",
+            std::process::id()
+        ));
+        std::fs::write(&dead, b"stale").unwrap();
+        std::fs::write(&mine, b"live").unwrap();
+        assert_eq!(snapshot_pid("argos-ocr-999999999-1.pdf"), Some(999_999_999));
+        assert_eq!(
+            snapshot_pid(&format!("argos-ocr-look-{}-1.pdf", std::process::id())),
+            Some(std::process::id())
+        );
+        cleanup_stale_snapshots();
+        assert!(!dead.exists());
+        assert!(mine.exists());
+        let _ = std::fs::remove_file(&mine);
+    }
 }

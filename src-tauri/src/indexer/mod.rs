@@ -210,6 +210,8 @@ pub struct Indexer {
     extract_host: Mutex<crate::extract_host::ExtractHost>,
     /// DB rows waiting for the current Tantivy batch to commit.
     staged_rows: Mutex<Vec<StagedRow>>,
+    /// OCR publishes that arrived while a crawl held the index.
+    pending_ocr: Mutex<Vec<String>>,
     #[cfg(test)]
     test_panic_path: Mutex<Option<String>>,
     #[cfg(test)]
@@ -375,6 +377,7 @@ impl Indexer {
             watcher_trailing: Arc::new(Mutex::new(HashMap::new())),
             extract_host: Mutex::new(crate::extract_host::ExtractHost::new()),
             staged_rows: Mutex::new(Vec::new()),
+            pending_ocr: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_panic_path: Mutex::new(None),
             #[cfg(test)]
@@ -480,9 +483,19 @@ impl Indexer {
                 std::mem::take(&mut *pending)
             };
             if batch.is_empty() {
+                let queued = std::mem::take(&mut *self.pending_ocr.lock());
+                if !queued.is_empty() {
+                    for path in queued {
+                        if let Err(err) = self.write_queued_ocr(&path) {
+                            eprintln!("argos: ocr publish {path}: {err}");
+                        }
+                    }
+                    continue;
+                }
                 let _gate = self.reindex_gate.lock();
                 let pending = self.pending_fs.lock();
-                if pending.is_empty() {
+                let still_ocr = self.pending_ocr.lock();
+                if pending.is_empty() && still_ocr.is_empty() {
                     self.reindex_busy.store(false, Ordering::SeqCst);
                     self.reindex_kind.store(0, Ordering::SeqCst);
                     drop(pending);
@@ -1420,6 +1433,9 @@ impl Indexer {
                 "argos: crawl incomplete, skip orphan purge for folder {}",
                 folder.id
             );
+        } else if let Err(err) = self.drop_unseen_ocr(folder.id, &seen, &blocked) {
+            eprintln!("argos: ocr cleanup for folder {}: {err}", folder.id);
+            stats.errors += 1;
         } else if purge_orphans {
             match self.purge_folder_orphans(folder.id, &seen, &blocked) {
                 Ok(n) => stats.removed += n,
@@ -1935,7 +1951,7 @@ impl Indexer {
         }
 
         if crate::ocr::is_scan_image(path) {
-            if self.keep_scan_if_bytes_match(store_path, path, size, mtime)? {
+            if self.keep_scan_if_bytes_match(folder, store_path, path, size, mtime)? {
                 return Self::mark(io, false, Ok(IndexAction::Skipped));
             }
             self.queue_scan_ocr(folder, path, store_path, size, mtime)?;
@@ -2046,7 +2062,14 @@ impl Indexer {
             }
             ExtractOutcome::NoText => {
                 if crate::ocr::is_pdf(path) {
-                    if self.keep_scan_if_hash_matches(store_path, &loaded.hash, size, mtime)? {
+                    if self.keep_scan_if_hash_matches(
+                        folder,
+                        path,
+                        store_path,
+                        &loaded.hash,
+                        size,
+                        mtime,
+                    )? {
                         return Self::mark(io, false, Ok(IndexAction::Skipped));
                     }
                     self.remember_filename_only(folder, path, store_path, size, mtime, "ok", "")?;
@@ -2100,6 +2123,7 @@ impl Indexer {
     /// Same bytes with a new mtime keep OCR and AI補正.
     fn keep_scan_if_bytes_match(
         &self,
+        folder: &str,
         store_path: &str,
         path: &Path,
         size: u64,
@@ -2115,6 +2139,8 @@ impl Indexer {
         }
         let bytes = std::fs::read(path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
         self.keep_scan_if_hash_matches(
+            folder,
+            path,
             store_path,
             &crate::extractor::content_hash(&bytes),
             size,
@@ -2124,6 +2150,8 @@ impl Indexer {
 
     fn keep_scan_if_hash_matches(
         &self,
+        folder: &str,
+        path: &Path,
         store_path: &str,
         hash: &str,
         size: u64,
@@ -2139,10 +2167,52 @@ impl Indexer {
         if prev != hash {
             return Ok(false);
         }
-        self.db
-            .touch_file_seen(store_path, size as i64, mtime as i64)
-            .map_err(|err| err.to_string())?;
+        if self
+            .db
+            .get_file_meta(store_path)
+            .map_err(|err| err.to_string())?
+            .is_some()
+        {
+            self.db
+                .touch_file_seen(store_path, size as i64, mtime as i64)
+                .map_err(|err| err.to_string())?;
+            return Ok(true);
+        }
+        self.restore_kept_scan(folder, path, store_path, size, mtime)?;
         Ok(true)
+    }
+
+    fn restore_kept_scan(
+        &self,
+        folder: &str,
+        path: &Path,
+        store_path: &str,
+        size: u64,
+        mtime: u64,
+    ) -> Result<(), String> {
+        let pages = self
+            .db
+            .list_ocr_pages(store_path)
+            .map_err(|err| err.to_string())?;
+        let units = crate::ocr::units_from_pages(&pages);
+        let title = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("untitled");
+        self.backend
+            .stage_search_units(path, store_path, folder, mtime, size, title, &units)?;
+        let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        let folder_id = self.folder_id(folder)?;
+        self.stage_row(StagedRow {
+            folder_id,
+            path: store_path.to_string(),
+            ext: ext.to_string(),
+            size: size as i64,
+            mtime: mtime as i64,
+            hash: String::new(),
+            status: "ok".into(),
+            reason: String::new(),
+        })
     }
 
     fn queue_scan_ocr(
@@ -2164,9 +2234,39 @@ impl Indexer {
         Ok(())
     }
 
-    /// Publish OCR text while holding the index, so a crawl's staged documents
-    /// are not committed in the middle of a folder.
+    /// Publish OCR text without waiting out a crawl. If the index is busy, the
+    /// page is already in SQLite and the search update runs when the crawl ends.
     pub fn publish_ocr_units(
+        &self,
+        fs_path: &Path,
+        store_path: &str,
+        units: &[crate::extractor::SearchUnit],
+    ) -> Result<bool, String> {
+        let Some(_guard) = self.try_begin_reindex(KIND_OCR) else {
+            self.queue_ocr_publish(store_path);
+            return Ok(true);
+        };
+        self.write_ocr_units(fs_path, store_path, units)
+    }
+
+    fn queue_ocr_publish(&self, store_path: &str) {
+        let mut queued = self.pending_ocr.lock();
+        if queued.iter().any(|path| path == store_path) {
+            return;
+        }
+        queued.push(store_path.to_string());
+    }
+
+    fn write_queued_ocr(&self, store_path: &str) -> Result<bool, String> {
+        let pages = self
+            .db
+            .list_ocr_pages(store_path)
+            .map_err(|err| err.to_string())?;
+        let units = crate::ocr::units_from_pages(&pages);
+        self.write_ocr_units(Path::new(store_path), store_path, &units)
+    }
+
+    fn write_ocr_units(
         &self,
         fs_path: &Path,
         store_path: &str,
@@ -2201,25 +2301,6 @@ impl Indexer {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("untitled");
-        let _guard = self.begin_reindex(KIND_OCR);
-        let Some(folder) = self
-            .db
-            .get_folder(file.folder_id)
-            .map_err(|err| err.to_string())?
-        else {
-            return Ok(false);
-        };
-        if !folder.enabled {
-            return Ok(false);
-        }
-        if self
-            .db
-            .find_indexed_file(store_path)
-            .map_err(|err| err.to_string())?
-            .is_none()
-        {
-            return Ok(false);
-        }
         self.backend.stage_search_units(
             fs_path,
             store_path,
@@ -2231,6 +2312,22 @@ impl Indexer {
         )?;
         self.backend.publish_staged()?;
         Ok(true)
+    }
+
+    fn drop_unseen_ocr(
+        &self,
+        folder_id: i64,
+        seen: &std::collections::HashSet<String>,
+        blocked: &[String],
+    ) -> Result<(), String> {
+        let mut keep = seen.clone();
+        for path in blocked {
+            keep.insert(path.clone());
+        }
+        self.db
+            .delete_unseen_ocr(folder_id, &keep)
+            .map_err(|err| err.to_string())?;
+        Ok(())
     }
 
     fn remember_filename_only(
@@ -4981,6 +5078,120 @@ mod tests {
         assert_eq!(
             env.db().ocr_job_status(&stored).unwrap().as_deref(),
             Some("done")
+        );
+    }
+
+    #[test]
+    fn scanned_pdf_byte_cap_matches_the_indexer() {
+        assert_eq!(crate::llm::pdf_win::MAX_PDF_BYTES, MAX_INDEX_BYTES);
+    }
+
+    #[test]
+    fn full_rebuild_keeps_ocr_and_ai_correction_for_the_same_bytes() {
+        let env = Env::new("ocrrebuild");
+        let path = env.files.join("画像のみ契約書.pdf");
+        let bytes = blank_pdf_bytes();
+        fs::write(&path, &bytes).unwrap();
+        env.index_all();
+        let stored = env.stored("画像のみ契約書.pdf");
+        let hash = crate::extractor::content_hash(&bytes);
+        let claim = env.db().claim_next_ocr_job().unwrap().unwrap();
+        env.db()
+            .replace_ocr_pages(
+                &stored,
+                &hash,
+                "windows",
+                &[crate::db::OcrPageRecord {
+                    page: 1,
+                    content_hash: hash.clone(),
+                    engine: "windows".into(),
+                    ocr_text: "誤った本文を検索できるように十分な長さを持たせる。".into(),
+                    corrected_text: None,
+                    boxes_json: String::new(),
+                    reading_order: "horizontal".into(),
+                    status: "ok".into(),
+                    skip_reason: String::new(),
+                }],
+            )
+            .unwrap();
+        env.db()
+            .set_ocr_correction(
+                &stored,
+                1,
+                Some("補正した契約の本文を検索できるように十分な長さを持たせる。"),
+            )
+            .unwrap();
+        assert!(env
+            .db()
+            .finish_ocr_job(&claim.path, claim.token, "done", "")
+            .unwrap());
+        env.indexer().reindex_all(|_| {}).unwrap();
+        let page = env.db().ocr_page(&stored, 1).unwrap().unwrap();
+        assert!(page.ocr_text.contains("誤った本文"), "{page:?}");
+        assert_eq!(
+            page.corrected_text.as_deref(),
+            Some("補正した契約の本文を検索できるように十分な長さを持たせる。")
+        );
+        assert_eq!(
+            env.db().ocr_job_status(&stored).unwrap().as_deref(),
+            Some("done")
+        );
+        assert!(env.db().file_state(&stored).unwrap().is_some());
+        assert!(
+            env.paths_for("補正した契約")
+                .iter()
+                .any(|hit| hit == &stored),
+            "{:?}",
+            env.paths_for("補正した契約")
+        );
+    }
+
+    #[test]
+    fn saving_a_correction_does_not_wait_out_a_crawl() {
+        let env = Env::new("ocrwait");
+        let path = env.files.join("scan.png");
+        fs::write(&path, b"png-bytes-for-ocr").unwrap();
+        env.index_all();
+        let stored = env.stored("scan.png");
+        let hash = crate::extractor::content_hash(b"png-bytes-for-ocr");
+        env.db()
+            .replace_ocr_pages(
+                &stored,
+                &hash,
+                "windows",
+                &[crate::db::OcrPageRecord {
+                    page: 1,
+                    content_hash: hash.clone(),
+                    engine: "windows".into(),
+                    ocr_text: "誤った本文を検索できるように十分な長さを持たせる。".into(),
+                    corrected_text: None,
+                    boxes_json: String::new(),
+                    reading_order: "horizontal".into(),
+                    status: "ok".into(),
+                    skip_reason: String::new(),
+                }],
+            )
+            .unwrap();
+        let _guard = env.indexer().begin_reindex(KIND_USER);
+        let started = Instant::now();
+        let saved = crate::ocr::save_page_correction(
+            env.db(),
+            env.indexer(),
+            &path,
+            &stored,
+            1,
+            "補正した契約の本文を検索できるように十分な長さを持たせる。",
+        )
+        .unwrap();
+        assert!(saved);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(_guard);
+        assert!(
+            env.paths_for("補正した契約")
+                .iter()
+                .any(|hit| hit == &stored),
+            "{:?}",
+            env.paths_for("補正した契約")
         );
     }
 

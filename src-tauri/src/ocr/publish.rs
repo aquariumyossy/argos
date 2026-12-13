@@ -6,7 +6,7 @@ use crate::db::{Db, OcrPageRecord};
 use crate::extractor::{segment_pages, SearchUnit};
 
 use super::correct::{
-    apply_correction, label_with_mark, searchable_pieces, CorrectionReject, PageText,
+    apply_correction, cap_transcription, label_with_mark, searchable_pieces, PageText,
 };
 
 pub fn units_from_pages(pages: &[OcrPageRecord]) -> Vec<SearchUnit> {
@@ -79,6 +79,7 @@ pub fn save_page_correction(
     page_no: u32,
     text: &str,
 ) -> Result<bool, String> {
+    let text = cap_transcription(text);
     let bytes =
         std::fs::read(fs_path).map_err(|err| format!("元ファイルを読めません（{err}）。"))?;
     let hash = crate::extractor::content_hash(&bytes);
@@ -95,8 +96,8 @@ pub fn save_page_correction(
         corrected_text: row.corrected_text.clone(),
         needs_reread: false,
     };
-    if let Err(err) = apply_correction(&mut page, &hash, text) {
-        if err == CorrectionReject::FileChanged {
+    if let Err(err) = apply_correction(&mut page, &hash, &text) {
+        if err.discards_stored_pages() {
             let _ = db.discard_ocr_for_rescan(store_path);
             if let Ok(Some(file)) = db.find_indexed_file(store_path) {
                 let _ = db.enqueue_ocr_job(store_path, file.folder_id);
@@ -316,6 +317,21 @@ mod tests {
             db.ocr_job_status(&claim.path).unwrap().as_deref(),
             Some("done")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_disabled_folder_is_not_claimed() {
+        let (dir, db) = temp_db("disabled");
+        let folder = db.add_folder(r"C:\off", "").unwrap();
+        db.upsert_file(folder.id, r"C:\off\a.png", "png", 1, 1, "")
+            .unwrap();
+        db.enqueue_ocr_job(r"C:\off\a.png", folder.id).unwrap();
+        db.set_folder_enabled(folder.id, false).unwrap();
+        assert!(db.claim_next_ocr_job().unwrap().is_none());
+        db.set_folder_enabled(folder.id, true).unwrap();
+        let claim = db.claim_next_ocr_job().unwrap();
+        assert_eq!(claim.as_ref().map(|claim| claim.path.as_str()), Some(r"C:\off\a.png"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

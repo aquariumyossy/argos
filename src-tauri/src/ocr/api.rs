@@ -80,11 +80,19 @@ pub fn ocr_resume(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Ocr
 }
 
 #[tauri::command]
-pub fn ocr_set_engine(
+pub async fn ocr_set_engine(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     engine: String,
 ) -> Result<OcrStatus, String> {
+    let state = Arc::clone(state.inner());
+    match tauri::async_runtime::spawn_blocking(move || set_engine_now(app, &state, engine)).await {
+        Ok(result) => result,
+        Err(err) => Err(format!("OCRのエンジンを切り替えられません（{err}）。")),
+    }
+}
+
+fn set_engine_now(app: AppHandle, state: &AppState, engine: String) -> Result<OcrStatus, String> {
     let engine = normalize_ocr_engine(&engine);
     if let Some(tier) = Tier::parse(&engine) {
         let dir = default_ocr_dir()?;
@@ -93,17 +101,25 @@ pub fn ocr_set_engine(
         }
     }
     worker::clear_engine_hold();
-    apply_engine(state.inner(), &engine)?;
+    apply_engine(state, &engine)?;
     let _ = app.emit("settings-updated", ());
-    status(state.inner())
+    status(state)
 }
 
 #[tauri::command]
-pub fn ocr_download(
+pub async fn ocr_download(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     tier: String,
 ) -> Result<(), String> {
+    let state = Arc::clone(state.inner());
+    match tauri::async_runtime::spawn_blocking(move || download_now(app, &state, tier)).await {
+        Ok(result) => result,
+        Err(err) => Err(format!("ダウンロードを開始できません（{err}）。")),
+    }
+}
+
+fn download_now(app: AppHandle, state: &AppState, tier: String) -> Result<(), String> {
     let Some(tier) = Tier::parse(&tier) else {
         return Err(
             "small または medium を指定してください。tiny は日本語を読めないため選べません。"
