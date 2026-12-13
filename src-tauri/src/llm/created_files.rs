@@ -30,9 +30,12 @@ pub const LLM_CREATED_FILE_HINT: &str = "\
 pub const FOF_ALLOWUNDO: u32 = 0x0040;
 /// `FOFX_RECYCLEONDELETE`. Ask the shell to recycle instead of erasing.
 pub const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
-/// `FOF_WANTNUKEWARNING`. Not used: it asks the user to allow a permanent delete.
+/// `FOF_WANTNUKEWARNING`. Extra warning if Windows would erase the file.
+/// The copy-and-restore guard still puts the file back if it disappears.
 pub const FOF_WANTNUKEWARNING: u32 = 0x0000_4000;
-/// `TSF_DELETE_RECYCLE_IF_POSSIBLE`. Present on PreDeleteItem only when the shell will recycle.
+/// `TSF_DELETE_RECYCLE_IF_POSSIBLE`. A request to recycle if the shell can.
+/// The shell decides after PreDeleteItem, so a missing flag cancels that delete
+/// and a private copy is restored if the file still disappears.
 pub const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
 pub const FOF_NOCONFIRMATION: u32 = 0x0010;
 pub const FOF_SILENT: u32 = 0x0004;
@@ -43,16 +46,24 @@ pub const RECYCLE_LEFT_AS_IS: &str =
 pub const DELETE_KEPT: &str = "削除していません。ファイルはそのまま残しています。";
 pub const NOT_RECYCLABLE: &str =
     "ごみ箱に入れられないため削除していません。ファイルはそのまま残しています。";
+
+pub fn hold_kept_message(path: &Path) -> String {
+    format!(
+        "ごみ箱に入れられず、元の場所へ戻せませんでした。控えは {} に残しています。",
+        path.display()
+    )
+}
 pub const UNCONFIRMED_DELETE: &str = "削除しました（ごみ箱に入ったかは確認できませんでした）";
 pub const ALREADY_RECYCLED: &str = "すでにごみ箱に移しています。";
 pub const ALREADY_UNCONFIRMED: &str =
     "すでに削除しています（ごみ箱に入ったかは確認できませんでした）。";
 pub const LINK_LEFT_AS_IS: &str = "リンク先は削除しません。ファイルはそのまま残しています。";
 
-/// Flags for IFileOperation. Recycle with undo. No nuke warning, so Windows is
-/// not asked to confirm a permanent delete.
+/// Flags for IFileOperation. Recycle with undo, and warn if Windows would erase
+/// the file. The progress sink still cancels a delete that is not a recycle,
+/// and a private copy is restored if the file disappears without one.
 pub const fn safe_recycle_flags() -> u32 {
-    FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE
+    FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
 }
 
 /// PreDeleteItem should cancel when the shell is not going to recycle.
@@ -71,6 +82,17 @@ pub enum DeleteReport {
     RemovedUnconfirmed,
     /// Skip, Cancel, or the file is still in place.
     Kept,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostDeleteNote {
+    pub flags: u32,
+    pub hr_succeeded: bool,
+    pub newly_created: bool,
+}
+
+pub fn recycle_was_confirmed(note: PostDeleteNote) -> bool {
+    note.hr_succeeded && note.newly_created
 }
 
 /// The sink is the source of truth. "Moved to the Recycle Bin" is reported only
@@ -120,6 +142,8 @@ pub fn facts_after_thread_panic(file_gone: bool) -> Result<DeleteFacts, &'static
             hr_succeeded: false,
             newly_created: false,
             not_recyclable: false,
+            post_flags: 0,
+            fail_restore: false,
         })
     } else {
         Err(RECYCLE_LEFT_AS_IS)
@@ -457,8 +481,8 @@ fn delete_one(
     let path = match output_file_for_delete(data_dir, &name) {
         Ok(path) => path,
         Err(message) if message == "ファイルが見つかりません。" => {
-            let _ = db.mark_created_file_removed(thread_id, &name, 1);
-            return Err(ALREADY_RECYCLED.into());
+            // A missing file is not a confirmed recycle unless this row already says so.
+            return Err(message);
         }
         Err(message) => return Err(message),
     };
@@ -469,7 +493,7 @@ fn delete_one(
                 .into(),
         );
     }
-    let report = recycle_path(&path)?;
+    let report = recycle_path(data_dir, &path)?;
     let flag = match report {
         DeleteReport::Recycled => 1,
         DeleteReport::RemovedUnconfirmed => 3,
@@ -633,11 +657,192 @@ fn is_reparse(meta: &std::fs::Metadata) -> bool {
     false
 }
 
-fn recycle_path(path: &Path) -> Result<DeleteReport, String> {
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct HoldMeta {
+    status: String,
+    original: String,
+    size: u64,
+    mtime_secs: i64,
+    /// `PostDeleteItem` dwFlags. Written when a recycle is confirmed, before the copy is removed.
+    #[serde(default)]
+    post_flags: u32,
+}
+
+struct HoldCopy {
+    bin: PathBuf,
+    meta: PathBuf,
+}
+
+fn hold_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("delete-hold")
+}
+
+fn park_for_delete(data_dir: &Path, source: &Path) -> Result<HoldCopy, String> {
+    let root = hold_root(data_dir);
+    std::fs::create_dir_all(&root).map_err(|err| format!("控えのフォルダを作れませんでした（{err}）。"))?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let bin = root.join(format!("{id}.bin"));
+    let meta_path = root.join(format!("{id}.meta"));
+    let part = root.join(format!("{id}.bin.part"));
+    let bytes = std::fs::read(source).map_err(|err| format!("控えを読めませんでした（{err}）。"))?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&part)
+            .map_err(|err| format!("控えを書けませんでした（{err}）。"))?;
+        file.write_all(&bytes)
+            .map_err(|err| format!("控えを書けませんでした（{err}）。"))?;
+        if let Ok(src) = std::fs::symlink_metadata(source) {
+            if let Ok(modified) = src.modified() {
+                let _ = file.set_modified(modified);
+            }
+        }
+        let _ = file.sync_all();
+    }
+    std::fs::rename(&part, &bin).map_err(|err| format!("控えを確定できませんでした（{err}）。"))?;
+    let mtime_secs = file_stamp(source).map(|stamp| stamp.mtime_secs).unwrap_or(0);
+        write_meta_atomic(
+        &meta_path,
+        &HoldMeta {
+            status: "pending".into(),
+            original: source.to_string_lossy().into_owned(),
+            size: bytes.len() as u64,
+            mtime_secs,
+            post_flags: 0,
+        },
+    )?;
+    Ok(HoldCopy { bin, meta: meta_path })
+}
+
+fn write_meta_atomic(path: &Path, meta: &HoldMeta) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("hold.meta");
+    let tmp = path.with_file_name(format!("{name}.part"));
+    let text = serde_json::to_string(meta).map_err(|err| format!("控えの記録を書けませんでした（{err}）。"))?;
+    std::fs::write(&tmp, text).map_err(|err| format!("控えの記録を書けませんでした（{err}）。"))?;
+    std::fs::rename(&tmp, path).map_err(|err| format!("控えの記録を確定できませんでした（{err}）。"))?;
+    Ok(())
+}
+
+fn read_meta(path: &Path) -> Option<HoldMeta> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn mark_hold_status(meta_path: &Path, status: &str, post_flags: u32) -> Result<(), String> {
+    let mut meta = read_meta(meta_path).ok_or_else(|| "控えの記録がありません。".to_string())?;
+    meta.status = status.to_string();
+    meta.post_flags = post_flags;
+    write_meta_atomic(meta_path, &meta)
+}
+
+fn discard_hold(hold: &HoldCopy) {
+    let _ = std::fs::remove_file(&hold.bin);
+    let _ = std::fs::remove_file(&hold.meta);
+}
+
+fn restore_from_hold(original: &Path, hold: &HoldCopy) -> Result<(), String> {
+    if std::fs::symlink_metadata(original).is_ok() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(&hold.bin).map_err(|err| format!("控えを読めませんでした（{err}）。"))?;
+    let parent = original
+        .parent()
+        .ok_or_else(|| "元の場所が分かりません。".to_string())?;
+    let file_name = original
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(".{file_name}.argos-restore"));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|err| format!("元の場所へ書けませんでした（{err}）。"))?;
+        file.write_all(&bytes)
+            .map_err(|err| format!("元の場所へ書けませんでした（{err}）。"))?;
+        if let Some(meta) = read_meta(&hold.meta) {
+            if let Some(modified) = system_time_from_secs(meta.mtime_secs) {
+                let _ = file.set_modified(modified);
+            }
+        }
+        let _ = file.sync_all();
+    }
+    if let Err(err) = std::fs::rename(&tmp, original) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("元の場所へ戻せませんでした（{err}）。"));
+    }
+    let restored = std::fs::read(original).map_err(|err| format!("戻したファイルを読めませんでした（{err}）。"))?;
+    if restored != bytes {
+        let _ = std::fs::remove_file(original);
+        return Err("戻したファイルの内容が控えと違います。".into());
+    }
+    Ok(())
+}
+
+fn system_time_from_secs(secs: i64) -> Option<std::time::SystemTime> {
+    if secs < 0 {
+        return None;
+    }
+    std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs as u64))
+}
+
+/// Finish interrupted deletes. A holding copy is removed only after the original
+/// is back, or when a confirmed recycle was already recorded. A lone copy is kept.
+pub fn recover_delete_holds(data_dir: &Path) {
+    let root = hold_root(data_dir);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let names: Vec<_> = entries.filter_map(|entry| entry.ok().map(|item| item.file_name())).collect();
+    for name in &names {
+        let text = name.to_string_lossy();
+        if text.ends_with(".bin.part") || text.ends_with(".meta.part") {
+            let _ = std::fs::remove_file(root.join(name));
+        }
+    }
+    for name in &names {
+        let text = name.to_string_lossy();
+        if !text.ends_with(".meta") || text.ends_with(".meta.part") {
+            continue;
+        }
+        let meta_path = root.join(name);
+        let Some(meta) = read_meta(&meta_path) else {
+            continue;
+        };
+        let bin = meta_path.with_extension("bin");
+        let original = PathBuf::from(&meta.original);
+        let hold = HoldCopy {
+            bin: bin.clone(),
+            meta: meta_path.clone(),
+        };
+        if meta.status == "recycled" {
+            discard_hold(&hold);
+            continue;
+        }
+        if std::fs::symlink_metadata(&original).is_ok() {
+            discard_hold(&hold);
+            continue;
+        }
+        if !bin.is_file() {
+            continue;
+        }
+        if restore_from_hold(&original, &hold).is_ok() {
+            discard_hold(&hold);
+        }
+    }
+}
+
+fn recycle_path(data_dir: &Path, path: &Path) -> Result<DeleteReport, String> {
+    let hold = park_for_delete(data_dir, path)?;
     let facts = {
         let mut slot = recycle_slot().lock().unwrap_or_else(|err| err.into_inner());
         if let Some(test) = slot.as_mut() {
             if !test.bin_available {
+                drop(slot);
+                if std::fs::symlink_metadata(path).is_ok() {
+                    discard_hold(&hold);
+                }
                 return Err(RECYCLE_LEFT_AS_IS.into());
             }
             test.calls.push(path.to_path_buf());
@@ -650,6 +855,8 @@ fn recycle_path(path: &Path) -> Result<DeleteReport, String> {
                 hr_succeeded: test.hr_succeeded,
                 newly_created: test.newly_created,
                 not_recyclable: test.not_recyclable,
+                post_flags: test.post_flags,
+                fail_restore: test.fail_restore,
             })
         } else {
             None
@@ -659,30 +866,62 @@ fn recycle_path(path: &Path) -> Result<DeleteReport, String> {
         Some(facts) => facts,
         None => match native_recycle(path) {
             Ok(facts) => facts,
-            Err(NativeFail::Panic) => {
-                let gone = std::fs::symlink_metadata(path).is_err();
-                match facts_after_thread_panic(gone) {
-                    Ok(facts) => facts,
-                    Err(message) => return Err(message.into()),
+            Err(NativeFail::Panic) | Err(NativeFail::Error) => {
+                if std::fs::symlink_metadata(path).is_err() {
+                    return restore_unconfirmed(path, &hold, false);
                 }
+                discard_hold(&hold);
+                return Err(RECYCLE_LEFT_AS_IS.into());
             }
-            Err(NativeFail::Error) => return Err(RECYCLE_LEFT_AS_IS.into()),
         },
     };
+    settle_hold(path, &hold, &facts)
+}
+
+fn settle_hold(path: &Path, hold: &HoldCopy, facts: &DeleteFacts) -> Result<DeleteReport, String> {
     let file_gone = std::fs::symlink_metadata(path).is_err();
-    if facts.not_recyclable && !file_gone {
-        return Err(NOT_RECYCLABLE.into());
+    let confirmed = file_gone
+        && deletion_report(
+            facts.saw_post,
+            facts.hr_succeeded,
+            facts.newly_created,
+            false,
+            true,
+        ) == DeleteReport::Recycled;
+    if confirmed {
+        let _ = mark_hold_status(&hold.meta, "recycled", facts.post_flags);
+        discard_hold(hold);
+        return Ok(DeleteReport::Recycled);
     }
-    let report = deletion_report(
-        facts.saw_post,
-        facts.hr_succeeded,
-        facts.newly_created,
-        facts.aborted && !facts.not_recyclable,
-        file_gone,
-    );
-    match report {
-        DeleteReport::Kept => Err(kept_message(facts.aborted).into()),
-        other => Ok(other),
+    if !file_gone {
+        discard_hold(hold);
+        if facts.not_recyclable {
+            return Err(NOT_RECYCLABLE.into());
+        }
+        return match deletion_report(
+            facts.saw_post,
+            facts.hr_succeeded,
+            facts.newly_created,
+            facts.aborted,
+            false,
+        ) {
+            DeleteReport::Kept => Err(kept_message(facts.aborted).into()),
+            DeleteReport::Recycled | DeleteReport::RemovedUnconfirmed => Err(NOT_RECYCLABLE.into()),
+        };
+    }
+    restore_unconfirmed(path, hold, facts.fail_restore)
+}
+
+fn restore_unconfirmed(path: &Path, hold: &HoldCopy, fail_restore: bool) -> Result<DeleteReport, String> {
+    if fail_restore {
+        return Err(hold_kept_message(&hold.bin));
+    }
+    match restore_from_hold(path, hold) {
+        Ok(()) => {
+            discard_hold(hold);
+            Err(NOT_RECYCLABLE.into())
+        }
+        Err(_) => Err(hold_kept_message(&hold.bin)),
     }
 }
 
@@ -697,6 +936,8 @@ struct DeleteFacts {
     hr_succeeded: bool,
     newly_created: bool,
     not_recyclable: bool,
+    post_flags: u32,
+    fail_restore: bool,
 }
 
 struct RecycleSlot {
@@ -707,6 +948,8 @@ struct RecycleSlot {
     hr_succeeded: bool,
     newly_created: bool,
     not_recyclable: bool,
+    post_flags: u32,
+    fail_restore: bool,
     calls: Vec<PathBuf>,
 }
 
@@ -754,8 +997,21 @@ fn set_test_delete(
         hr_succeeded,
         newly_created,
         not_recyclable,
+        post_flags: 0,
+        fail_restore: false,
         calls: Vec::new(),
     });
+}
+
+#[cfg(test)]
+fn enable_fail_restore() {
+    if let Some(slot) = recycle_slot()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_mut()
+    {
+        slot.fail_restore = true;
+    }
 }
 
 #[cfg(test)]
@@ -842,7 +1098,7 @@ fn delete_on_sta(path: &Path, owner: Option<isize>) -> Result<DeleteFacts, Strin
     const _: () = assert!(WIN_NUKE.0 == FOF_WANTNUKEWARNING);
     const _: () = assert!(WIN_RECYCLE_FLAG.0 == TSF_DELETE_RECYCLE_IF_POSSIBLE as i32);
     const _: () = assert!(safe_recycle_flags() & FOF_ALLOWUNDO == FOF_ALLOWUNDO);
-    const _: () = assert!(safe_recycle_flags() & FOF_WANTNUKEWARNING == 0);
+    const _: () = assert!(safe_recycle_flags() & FOF_WANTNUKEWARNING == FOF_WANTNUKEWARNING);
     const _: () = assert!(safe_recycle_flags() & FOF_NOCONFIRMATION == 0);
     const _: () = assert!(safe_recycle_flags() & FOF_SILENT == 0);
     const _: () = assert!(safe_recycle_flags() & FOF_NOERRORUI == 0);
@@ -881,6 +1137,8 @@ fn delete_on_sta(path: &Path, owner: Option<isize>) -> Result<DeleteFacts, Strin
         hr_succeeded: watch.hr_ok.load(Ordering::Relaxed),
         newly_created: watch.newly.load(Ordering::Relaxed),
         not_recyclable: watch.refused_permanent.load(Ordering::Relaxed),
+        post_flags: watch.post_flags.load(Ordering::Relaxed),
+        fail_restore: false,
     })
 }
 
@@ -900,6 +1158,7 @@ struct WatchState {
     hr_ok: std::sync::atomic::AtomicBool,
     newly: std::sync::atomic::AtomicBool,
     refused_permanent: std::sync::atomic::AtomicBool,
+    post_flags: std::sync::atomic::AtomicU32,
 }
 
 /// A progress sink kept on its own vtable so the delete thread does not depend
@@ -1115,17 +1374,21 @@ unsafe extern "system" fn sink_pre_delete(
 #[cfg_attr(test, allow(dead_code))]
 unsafe extern "system" fn sink_post_delete(
     this: *mut core::ffi::c_void,
-    _flags: u32,
+    flags: u32,
     _item: *mut core::ffi::c_void,
     hr: windows::core::HRESULT,
     created: *mut core::ffi::c_void,
 ) -> windows::core::HRESULT {
     let sink = unsafe { &*(this as *const DeleteSink) };
+    let note = PostDeleteNote {
+        flags,
+        hr_succeeded: hr.is_ok(),
+        newly_created: !created.is_null(),
+    };
     sink.state.saw.store(true, Ordering::Relaxed);
-    sink.state.hr_ok.store(hr.is_ok(), Ordering::Relaxed);
-    sink.state
-        .newly
-        .store(!created.is_null(), Ordering::Relaxed);
+    sink.state.hr_ok.store(note.hr_succeeded, Ordering::Relaxed);
+    sink.state.newly.store(note.newly_created, Ordering::Relaxed);
+    sink.state.post_flags.store(note.flags, Ordering::Relaxed);
     windows::core::HRESULT(0)
 }
 
@@ -1238,6 +1501,29 @@ mod tests {
         fn drop(&mut self) {
             clear_test_recycle();
         }
+    }
+
+    fn hold_names(data_dir: &Path) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(data_dir.join("delete-hold")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<_> = entries
+            .filter_map(|entry| entry.ok().and_then(|entry| entry.file_name().into_string().ok()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn write_hold(dir: &Path, id: &str, status: &str, original: &Path, bytes: &[u8]) {
+        fs::write(dir.join(format!("{id}.bin")), bytes).unwrap();
+        let meta = HoldMeta {
+            status: status.into(),
+            original: original.to_string_lossy().into_owned(),
+            size: bytes.len() as u64,
+            mtime_secs: 0,
+            post_flags: 0,
+        };
+        write_meta_atomic(&dir.join(format!("{id}.meta")), &meta).unwrap();
     }
 
     fn setup() -> (Tmp, crate::db::Db, String, String, PathBuf) {
@@ -1445,7 +1731,7 @@ mod tests {
         let flags = safe_recycle_flags();
         assert_eq!(flags & FOF_ALLOWUNDO, FOF_ALLOWUNDO);
         assert_eq!(flags & FOFX_RECYCLEONDELETE, FOFX_RECYCLEONDELETE);
-        assert_eq!(flags & FOF_WANTNUKEWARNING, 0);
+        assert_eq!(flags & FOF_WANTNUKEWARNING, FOF_WANTNUKEWARNING);
         assert!(refuse_permanent_delete(0));
         assert!(refuse_permanent_delete(FOFX_RECYCLEONDELETE));
         assert!(!refuse_permanent_delete(TSF_DELETE_RECYCLE_IF_POSSIBLE));
@@ -1479,6 +1765,18 @@ mod tests {
         assert_eq!(report(true, true, true, false, false), DeleteReport::Kept);
         assert!(!UNCONFIRMED_DELETE.contains("完全に削除"));
         assert!(UNCONFIRMED_DELETE.contains("ごみ箱に入ったかは確認できませんでした"));
+        let recycled = PostDeleteNote {
+            flags: TSF_DELETE_RECYCLE_IF_POSSIBLE,
+            hr_succeeded: true,
+            newly_created: true,
+        };
+        assert!(recycle_was_confirmed(recycled));
+        assert_eq!(recycled.flags, TSF_DELETE_RECYCLE_IF_POSSIBLE);
+        assert!(!recycle_was_confirmed(PostDeleteNote {
+            flags: 0,
+            hr_succeeded: true,
+            newly_created: false,
+        }));
         assert!(hresult_code_is_cancel(0x8027_0000));
         assert!(hresult_code_is_cancel(0x8007_04C7));
         assert!(hresult_code_is_cancel(0x8000_4004));
@@ -1532,26 +1830,23 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_without_a_recycled_item_stays_neutral() {
+    fn an_unconfirmed_removal_is_restored_and_kept() {
         let _hold = Hold::new();
         set_test_delete(true, true, false, true, true, false, false);
         let (tmp, db, thread, _other, dir) = setup();
-        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        fs::write(dir.join("下書き.docx"), b"draft-body").unwrap();
         track_written(&db, &thread, &dir, "下書き.docx");
         let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
-        assert!(text.contains(UNCONFIRMED_DELETE), "{text}");
-        assert!(text.contains("[[argos-deleted]]\t下書き.docx"), "{text}");
+        assert!(text.contains(NOT_RECYCLABLE), "{text}");
+        assert!(!text.contains("[[argos-deleted]]"), "{text}");
         assert!(!text.contains("ごみ箱に移しました"), "{text}");
         assert!(!text.contains("完全に削除"), "{text}");
-        assert!(!dir.join("下書き.docx").exists());
+        assert_eq!(fs::read(dir.join("下書き.docx")).unwrap(), b"draft-body");
         let record = db.created_file_record(&thread, "下書き.docx").unwrap().unwrap();
-        assert!(record.unconfirmed);
+        assert!(!record.unconfirmed);
         assert!(!record.permanent);
         assert!(!record.recycled);
-        let again = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
-        assert!(again.contains(ALREADY_UNCONFIRMED), "{again}");
-        assert!(!again.contains("すでに完全に削除しています"), "{again}");
-        assert!(!again.contains(ALREADY_RECYCLED), "{again}");
+        assert!(hold_names(&tmp.0).is_empty(), "{:?}", hold_names(&tmp.0));
     }
 
     #[test]
@@ -1574,20 +1869,105 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_permanent_delete_that_still_removes_the_file_stays_neutral() {
+    fn a_failed_restore_keeps_the_holding_copy() {
         let _hold = Hold::new();
         set_test_delete(true, true, false, false, false, false, true);
+        enable_fail_restore();
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft-body").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains("元の場所へ戻せませんでした"), "{text}");
+        assert!(text.contains("控えは"), "{text}");
+        assert!(!text.contains("ごみ箱に移しました"), "{text}");
+        assert!(!text.contains("[[argos-deleted]]"), "{text}");
+        assert!(!dir.join("下書き.docx").exists());
+        let copies: Vec<_> = hold_names(&tmp.0)
+            .into_iter()
+            .filter(|name| name.ends_with(".bin"))
+            .collect();
+        assert_eq!(copies.len(), 1, "{:?}", hold_names(&tmp.0));
+        let saved = fs::read(tmp.0.join("delete-hold").join(&copies[0])).unwrap();
+        assert_eq!(saved, b"draft-body");
+        let record = db.created_file_record(&thread, "下書き.docx").unwrap().unwrap();
+        assert!(!record.recycled);
+        assert!(!record.unconfirmed);
+    }
+
+    #[test]
+    fn a_confirmed_recycle_discards_the_holding_copy() {
+        let _hold = Hold::new();
+        set_test_recycle(true, true);
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("契約.docx"), b"made-here").unwrap();
+        track_written(&db, &thread, &dir, "契約.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "契約.docx"}));
+        assert!(text.contains("ごみ箱に移しました"), "{text}");
+        assert!(!dir.join("契約.docx").exists());
+        assert!(hold_names(&tmp.0).is_empty(), "{:?}", hold_names(&tmp.0));
+        assert!(db
+            .created_file_record(&thread, "契約.docx")
+            .unwrap()
+            .unwrap()
+            .recycled);
+    }
+
+    #[test]
+    fn a_confirmed_recycle_records_post_delete_flags_before_cleanup() {
+        let (tmp, _db, _thread, _other, dir) = setup();
+        let hold = tmp.0.join("delete-hold");
+        fs::create_dir_all(&hold).unwrap();
+        write_hold(&hold, "flags", "pending", &dir.join("契約.docx"), b"body");
+        mark_hold_status(
+            &hold.join("flags.meta"),
+            "recycled",
+            TSF_DELETE_RECYCLE_IF_POSSIBLE,
+        )
+        .unwrap();
+        let meta = read_meta(&hold.join("flags.meta")).unwrap();
+        assert_eq!(meta.status, "recycled");
+        assert_eq!(meta.post_flags, TSF_DELETE_RECYCLE_IF_POSSIBLE);
+        recover_delete_holds(&tmp.0);
+        assert!(!hold.join("flags.bin").exists());
+    }
+
+    #[test]
+    fn a_missing_file_is_not_called_already_recycled() {
+        let _hold = Hold::new();
+        set_test_recycle(true, true);
         let (tmp, db, thread, _other, dir) = setup();
         fs::write(dir.join("下書き.docx"), b"draft").unwrap();
         track_written(&db, &thread, &dir, "下書き.docx");
+        fs::remove_file(dir.join("下書き.docx")).unwrap();
         let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
-        assert!(text.contains(UNCONFIRMED_DELETE), "{text}");
-        assert!(!text.contains(NOT_RECYCLABLE), "{text}");
-        assert!(!text.contains("完全に削除"), "{text}");
-        assert!(!dir.join("下書き.docx").exists());
+        assert!(text.contains("ファイルが見つかりません"), "{text}");
+        assert!(!text.contains(ALREADY_RECYCLED), "{text}");
+        assert!(test_recycle_calls().is_empty());
         let record = db.created_file_record(&thread, "下書き.docx").unwrap().unwrap();
-        assert!(record.unconfirmed);
-        assert!(!record.permanent);
+        assert!(!record.recycled);
+    }
+
+    #[test]
+    fn startup_cleanup_restores_or_drops_only_safe_copies() {
+        let (tmp, _db, _thread, _other, dir) = setup();
+        let hold = tmp.0.join("delete-hold");
+        fs::create_dir_all(&hold).unwrap();
+        fs::write(dir.join("残っている.docx"), b"still").unwrap();
+        write_hold(&hold, "keep-original", "pending", &dir.join("残っている.docx"), b"old");
+        write_hold(&hold, "needs-restore", "pending", &dir.join("消えた.docx"), b"saved");
+        write_hold(&hold, "was-recycled", "recycled", &dir.join("ごみ箱.docx"), b"gone");
+        fs::write(hold.join("orphan.bin"), b"only-copy").unwrap();
+        recover_delete_holds(&tmp.0);
+        assert_eq!(fs::read(dir.join("残っている.docx")).unwrap(), b"still");
+        assert_eq!(fs::read(dir.join("消えた.docx")).unwrap(), b"saved");
+        assert!(!dir.join("ごみ箱.docx").exists());
+        assert!(!hold.join("keep-original.bin").exists());
+        assert!(!hold.join("needs-restore.bin").exists());
+        assert!(!hold.join("was-recycled.bin").exists());
+        assert_eq!(fs::read(hold.join("orphan.bin")).unwrap(), b"only-copy");
+        recover_delete_holds(&tmp.0);
+        assert_eq!(fs::read(dir.join("消えた.docx")).unwrap(), b"saved");
+        assert_eq!(fs::read(hold.join("orphan.bin")).unwrap(), b"only-copy");
     }
 
     #[test]

@@ -234,6 +234,7 @@ pub fn run() {
                 eprintln!("failed to open app state: {e}");
                 Box::<dyn std::error::Error>::from(e)
             })?;
+            crate::llm::created_files::recover_delete_holds(&state.data_dir);
             let shortcut = state.settings.read().shortcut.clone();
             let notes_shortcut = state.settings.read().notes_shortcut.clone();
             let folders = state
