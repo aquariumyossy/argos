@@ -91,6 +91,7 @@ pub fn spawn(app: AppHandle) {
                 if let Err(err) = state.db.backfill_scan_ocr_jobs() {
                     eprintln!("argos: ocr backfill: {err}");
                 }
+                state.indexer.publish_deferred_ocr();
             })) {
                 eprintln!("argos: ocr backfill panicked: {err:?}");
             }
@@ -355,7 +356,7 @@ fn recognize_pdf(
         .db
         .list_ocr_pages(&claim.path)
         .map_err(|err| err.to_string())?;
-    let mut pages = reusable_pages(&existing, file_hash);
+    let mut pages = reusable_pages(&existing, file_hash, &settings.ocr_engine);
     let done = pages.iter().map(|page| page.page).collect::<Vec<_>>();
     let info = crate::llm::pdf_win::pdf_preview_info(snapshot)?;
     let mut rendered = false;
@@ -394,14 +395,33 @@ fn recognize_pdf(
     Ok(PdfRead::Pages(pages))
 }
 
-fn reusable_pages(existing: &[OcrPageRecord], file_hash: &str) -> Vec<OcrPageRecord> {
+fn reusable_pages(existing: &[OcrPageRecord], file_hash: &str, engine: &str) -> Vec<OcrPageRecord> {
     let mut pages: Vec<OcrPageRecord> = existing
         .iter()
         .filter(|page| {
-            page.content_hash == file_hash && matches!(page.status.as_str(), "ok" | "skipped")
+            page.content_hash == file_hash
+                && page.engine == engine
+                && matches!(page.status.as_str(), "ok" | "skipped")
         })
         .cloned()
         .collect();
+    pages.sort_by_key(|page| page.page);
+    pages
+}
+
+/// Pages not in this partial stay in the file, including another engine's text
+/// and its AI補正, until they are read again.
+pub(crate) fn merge_unreplaced_pages(
+    existing: &[OcrPageRecord],
+    rendered: &[OcrPageRecord],
+) -> Vec<OcrPageRecord> {
+    let replaced = rendered.iter().map(|page| page.page).collect::<Vec<_>>();
+    let mut pages: Vec<OcrPageRecord> = existing
+        .iter()
+        .filter(|page| !replaced.contains(&page.page))
+        .cloned()
+        .collect();
+    pages.extend(rendered.iter().cloned());
     pages.sort_by_key(|page| page.page);
     pages
 }
@@ -417,7 +437,9 @@ fn save_partial(
     if !rendered || pages.is_empty() {
         return;
     }
-    let _ = db.replace_ocr_pages_if_claimed(&claim.path, claim.token, file_hash, engine, pages);
+    let existing = db.list_ocr_pages(&claim.path).unwrap_or_default();
+    let merged = merge_unreplaced_pages(&existing, pages);
+    let _ = db.replace_ocr_pages_if_claimed(&claim.path, claim.token, file_hash, engine, &merged);
 }
 
 struct Snapshot {
@@ -599,10 +621,47 @@ mod tests {
                 skip_reason: String::new(),
             },
         ];
-        let kept = super::reusable_pages(&saved, "h");
+        let kept = super::reusable_pages(&saved, "h", "windows");
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].page, 1);
         assert_eq!(kept[0].corrected_text.as_deref(), Some("補正"));
+    }
+
+    #[test]
+    fn a_different_engine_is_read_again_and_a_pause_keeps_the_unread_correction() {
+        let windows = super::OcrPageRecord {
+            page: 1,
+            content_hash: "h".into(),
+            engine: "windows".into(),
+            ocr_text: "標準の本文です。".into(),
+            corrected_text: Some("1ページの補正です。".into()),
+            boxes_json: String::new(),
+            reading_order: "horizontal".into(),
+            status: "ok".into(),
+            skip_reason: String::new(),
+        };
+        let mut second = windows.clone();
+        second.page = 2;
+        second.corrected_text = Some("2ページの補正です。".into());
+        let saved = [windows, second];
+        let again = super::reusable_pages(&saved, "h", "ppocr-medium");
+        assert!(again.is_empty(), "{again:?}");
+        let rendered = [super::OcrPageRecord {
+            page: 1,
+            content_hash: String::new(),
+            engine: String::new(),
+            ocr_text: "高精度の本文です。".into(),
+            corrected_text: None,
+            boxes_json: String::new(),
+            reading_order: "horizontal".into(),
+            status: "ok".into(),
+            skip_reason: String::new(),
+        }];
+        let merged = super::merge_unreplaced_pages(&saved, &rendered);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].ocr_text, "高精度の本文です。");
+        assert_eq!(merged[1].engine, "windows");
+        assert_eq!(merged[1].corrected_text.as_deref(), Some("2ページの補正です。"));
     }
 
     #[test]

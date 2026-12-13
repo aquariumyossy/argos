@@ -499,6 +499,7 @@ impl Indexer {
                     self.reindex_busy.store(false, Ordering::SeqCst);
                     self.reindex_kind.store(0, Ordering::SeqCst);
                     drop(pending);
+                    drop(still_ocr);
                     drop(_gate);
                     self.reindex_cv.notify_all();
                     // The follow-up sync must start after this operation has released
@@ -2296,11 +2297,32 @@ impl Indexer {
     }
 
     fn queue_ocr_publish(&self, store_path: &str) {
+        let _ = self.db.mark_ocr_needs_publish(store_path);
         let mut queued = self.pending_ocr.lock();
         if queued.iter().any(|path| path == store_path) {
             return;
         }
         queued.push(store_path.to_string());
+    }
+
+    /// Search updates that were waiting on a crawl, including ones left by a quit.
+    pub fn publish_deferred_ocr(&self) {
+        let Ok(paths) = self.db.list_ocr_needs_publish() else {
+            return;
+        };
+        for path in paths {
+            let pages = match self.db.list_ocr_pages(&path) {
+                Ok(pages) => pages,
+                Err(err) => {
+                    eprintln!("argos: ocr publish {path}: {err}");
+                    continue;
+                }
+            };
+            let units = crate::ocr::units_from_pages(&pages);
+            if let Err(err) = self.publish_ocr_units(Path::new(&path), &path, &units) {
+                eprintln!("argos: ocr publish {path}: {err}");
+            }
+        }
     }
 
     fn write_queued_ocr(&self, store_path: &str) -> Result<bool, String> {
@@ -2357,6 +2379,7 @@ impl Indexer {
             units,
         )?;
         self.backend.publish_staged()?;
+        let _ = self.db.clear_ocr_needs_publish(store_path);
         Ok(true)
     }
 
@@ -2366,12 +2389,8 @@ impl Indexer {
         seen: &std::collections::HashSet<String>,
         blocked: &[String],
     ) -> Result<(), String> {
-        let mut keep = seen.clone();
-        for path in blocked {
-            keep.insert(path.clone());
-        }
         self.db
-            .delete_unseen_ocr(folder_id, &keep)
+            .delete_unseen_ocr(folder_id, seen, blocked)
             .map_err(|err| err.to_string())?;
         Ok(())
     }

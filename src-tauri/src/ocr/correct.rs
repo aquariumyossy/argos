@@ -55,7 +55,8 @@ pub fn cap_transcription(text: &str) -> String {
         }
         if line == previous {
             repeats += 1;
-            if repeats >= 2 {
+            // Short repeats are real table rows (「同上」). Only a long run is noise.
+            if repeats >= 12 {
                 continue;
             }
         } else {
@@ -77,12 +78,13 @@ pub fn cap_transcription(text: &str) -> String {
 
 fn collapse_repeated_block(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
-    if chars.len() < 40 {
+    // A short pattern, even repeated, can be a table. Only a long sentence
+    // copied many times over most of the page is collapsed.
+    if chars.len() < 800 {
         return text.to_string();
     }
-    let longest = chars.len().min(80);
-    for period in 1..=longest {
-        if chars.len() / period < 8 {
+    for period in 24..=80 {
+        if chars.len() / period < 20 {
             continue;
         }
         let pattern = &chars[..period];
@@ -92,8 +94,8 @@ fn collapse_repeated_block(text: &str) -> String {
             repeats += 1;
             index += period;
         }
-        if repeats >= 8 && index * 2 >= chars.len() {
-            return chars[..period * 3].iter().collect();
+        if repeats >= 20 && index * 4 >= chars.len() * 3 {
+            return chars[..period * 2].iter().collect();
         }
     }
     text.to_string()
@@ -229,12 +231,17 @@ mod tests {
 
     #[test]
     fn a_repeated_transcription_is_cut_before_it_is_stored() {
+        let table = "同上\n".repeat(5);
+        assert_eq!(cap_transcription(&table).lines().count(), 5);
         let line = "同じ行です。\n".repeat(30);
         let capped = cap_transcription(&line);
-        assert!(capped.lines().count() <= 2, "{capped}");
-        let runaway = "あいう".repeat(200);
+        assert_eq!(capped.lines().count(), 12, "{capped}");
+        let cell = "あいう".repeat(200);
+        assert_eq!(cap_transcription(&cell).chars().count(), cell.chars().count());
+        let sentence = "この文は読み取りが同じ箇所を繰り返していますよ。";
+        let runaway = sentence.repeat(40);
         let capped = cap_transcription(&runaway);
-        assert!(capped.chars().count() < 40, "{capped}");
+        assert!(capped.chars().count() < runaway.chars().count() / 4, "{capped}");
         let long = "文".repeat(20_000);
         assert!(cap_transcription(&long).chars().count() <= 12_000);
     }

@@ -179,10 +179,15 @@ mod tests {
         (dir, db)
     }
 
+    fn scans_folder(db: &crate::db::Db) -> i64 {
+        db.add_folder(r"C:\scans", "").unwrap().id
+    }
+
     #[test]
     fn a_stale_finish_does_not_overwrite_a_newer_pending_job() {
         let (dir, db) = temp_db("claim");
-        db.enqueue_ocr_job("C:/scans/a.pdf", 1).unwrap();
+        let folder = scans_folder(&db);
+        db.enqueue_ocr_job("C:/scans/a.pdf", folder).unwrap();
         let claim = db.claim_next_ocr_job().unwrap().unwrap();
         db.enqueue_ocr_job("C:/scans/a.pdf", 1).unwrap();
         assert!(!db
@@ -195,7 +200,8 @@ mod tests {
     #[test]
     fn running_jobs_return_to_pending_and_reject_the_old_token() {
         let (dir, db) = temp_db("reset");
-        db.enqueue_ocr_job("C:/scans/a.pdf", 1).unwrap();
+        let folder = scans_folder(&db);
+        db.enqueue_ocr_job("C:/scans/a.pdf", folder).unwrap();
         let claim = db.claim_next_ocr_job().unwrap().unwrap();
         assert_eq!(db.reset_running_ocr_jobs().unwrap(), 1);
         assert_eq!(db.ocr_job_status(&claim.path).unwrap().as_deref(), Some("pending"));
@@ -209,7 +215,8 @@ mod tests {
     fn requeue_keeps_ai_correction_for_the_same_file() {
         let (dir, db) = temp_db("requeue");
         let path = "C:/scans/a.pdf";
-        db.enqueue_ocr_job(path, 1).unwrap();
+        let folder = scans_folder(&db);
+        db.enqueue_ocr_job(path, folder).unwrap();
         db.replace_ocr_pages(path, "h1", "windows", &[page("誤った本文です。", None)])
             .unwrap();
         db.set_ocr_correction(path, 2, Some("正しい本文です。")).unwrap();
@@ -376,6 +383,52 @@ mod tests {
         db.mark_file_deleted(r"E:\Moved\a.png").unwrap();
         assert!(db.ocr_page(r"E:\Moved\a.png", 2).unwrap().is_none());
         assert!(db.ocr_job_status(r"E:\Moved\a.png").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blocked_directory_prefix_keeps_ocr_under_it() {
+        let (dir, db) = temp_db("blocked");
+        let folder = db.add_folder(r"C:\share", "").unwrap();
+        db.enqueue_ocr_job(r"C:\share\sub\a.pdf", folder.id).unwrap();
+        db.replace_ocr_pages(
+            r"C:\share\sub\a.pdf",
+            "h",
+            "windows",
+            &[page("本文です。", None)],
+        )
+        .unwrap();
+        db.set_ocr_correction(r"C:\share\sub\a.pdf", 2, Some("補正です。"))
+            .unwrap();
+        db.enqueue_ocr_job(r"C:\share\other.pdf", folder.id).unwrap();
+        let seen = std::collections::HashSet::new();
+        let blocked = vec![r"C:\share\sub".to_string()];
+        assert_eq!(db.delete_unseen_ocr(folder.id, &seen, &blocked).unwrap(), 1);
+        assert_eq!(
+            db.ocr_page(r"C:\share\sub\a.pdf", 2)
+                .unwrap()
+                .unwrap()
+                .corrected_text
+                .as_deref(),
+            Some("補正です。")
+        );
+        assert!(db.ocr_job_status(r"C:\share\other.pdf").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deferred_publish_is_remembered_until_it_is_cleared() {
+        let (dir, db) = temp_db("publish");
+        let folder = scans_folder(&db);
+        db.enqueue_ocr_job(r"C:\scans\a.pdf", folder).unwrap();
+        assert!(db.list_ocr_needs_publish().unwrap().is_empty());
+        db.mark_ocr_needs_publish(r"C:\scans\a.pdf").unwrap();
+        assert_eq!(
+            db.list_ocr_needs_publish().unwrap(),
+            vec![r"C:\scans\a.pdf".to_string()]
+        );
+        db.clear_ocr_needs_publish(r"C:\scans\a.pdf").unwrap();
+        assert!(db.list_ocr_needs_publish().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -169,6 +169,7 @@ fn download_now(app: AppHandle, state: &AppState, tier: String) -> Result<(), St
                                 report.loaded_path.display()
                             );
                             drop(download);
+                            worker::clear_engine_hold();
                             {
                                 let mut settings = settings.write();
                                 let engine = tier.engine_name().to_string();
@@ -178,7 +179,6 @@ fn download_now(app: AppHandle, state: &AppState, tier: String) -> Result<(), St
                                     drop(settings);
                                     let _ = db.save_settings(&saved);
                                     let _ = db.requeue_ocr_jobs();
-                                    worker::clear_engine_hold();
                                 }
                             }
                         }
@@ -220,6 +220,7 @@ fn check_runtime_now() -> Result<String, String> {
         );
     }
     let report = check_runtime_fresh(&dll)?;
+    worker::clear_engine_hold();
     Ok(format!(
         "ONNX Runtime {} を読み込みました（{}）。",
         report.version,

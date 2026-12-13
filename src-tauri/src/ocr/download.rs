@@ -137,7 +137,15 @@ pub fn download_tier(
         dict_text.push_str(&ch);
         dict_text.push('\n');
     }
-    write_atomic(&dir.join("dict.txt"), dict_text.as_bytes())?;
+    let dict_path = dir.join("dict.txt");
+    write_atomic(&dict_path, dict_text.as_bytes())?;
+    if file_sha256(&dict_path).ok().as_deref() != Some(DICT_SHA256) {
+        let _ = fs::remove_file(&dict_path);
+        return Err(
+            "認識辞書の照合に失敗しました。配布された辞書が想定と違うため、高精度OCRは使いません。"
+                .into(),
+        );
+    }
     let _ = fs::remove_file(&yml_path);
     on_progress(1.0, "ダウンロードが完了しました");
     Ok(())
@@ -356,6 +364,8 @@ mod tests {
         assert!(Tier::parse("tiny").is_none());
         assert!(Tier::parse("ppocr-small").is_some());
         assert_eq!(DICT_SHA256.len(), 64);
+        // small と medium の inference.yml は同じ文字リストになり、照合値も同じ。
+        assert!(SMALL_YML_SHA256 != MEDIUM_YML_SHA256);
     }
 
     #[test]

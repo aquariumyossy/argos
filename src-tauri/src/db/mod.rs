@@ -1564,6 +1564,7 @@ impl Db {
                 status TEXT NOT NULL,
                 reason TEXT NOT NULL DEFAULT '',
                 claim_token INTEGER NOT NULL DEFAULT 0,
+                needs_publish INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS ocr_pages (
@@ -1585,6 +1586,10 @@ impl Db {
         // Databases created before claim_token existed.
         let _ = conn.execute(
             "ALTER TABLE ocr_jobs ADD COLUMN claim_token INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE ocr_jobs ADD COLUMN needs_publish INTEGER NOT NULL DEFAULT 0",
             [],
         );
         Ok(Self {
@@ -2812,6 +2817,7 @@ impl Db {
         &self,
         folder_id: i64,
         seen: &std::collections::HashSet<String>,
+        blocked: &[String],
     ) -> Result<u32, rusqlite::Error> {
         let paths: Vec<String> = {
             let conn = self.conn.lock();
@@ -2822,7 +2828,7 @@ impl Db {
         let mut removed = 0u32;
         let conn = self.conn.lock();
         for path in paths {
-            if seen.contains(&path) {
+            if seen.contains(&path) || ocr_path_is_blocked(&path, blocked) {
                 continue;
             }
             conn.execute("DELETE FROM ocr_pages WHERE path=?1", [&path])?;
@@ -2830,6 +2836,32 @@ impl Db {
             removed += 1;
         }
         Ok(removed)
+    }
+
+    pub fn mark_ocr_needs_publish(&self, path: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE ocr_jobs SET needs_publish=1 WHERE path=?1",
+            [path],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_ocr_needs_publish(&self, path: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE ocr_jobs SET needs_publish=0 WHERE path=?1",
+            [path],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_ocr_needs_publish(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT path FROM ocr_jobs WHERE needs_publish!=0 ORDER BY updated_at")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
     }
 
     pub fn clear_files_by_folder(&self, folder_id: i64) -> Result<(), rusqlite::Error> {
@@ -7112,6 +7144,12 @@ pub struct OcrClaim {
     pub token: i64,
 }
 
+fn ocr_path_is_blocked(path: &str, blocked: &[String]) -> bool {
+    blocked
+        .iter()
+        .any(|prefix| crate::pathutil::path_starts_with(path, prefix))
+}
+
 fn ocr_page_from_row(row: &rusqlite::Row<'_>) -> Result<OcrPageRecord, rusqlite::Error> {
     Ok(OcrPageRecord {
         page: row.get(0)?,
@@ -7162,7 +7200,11 @@ fn write_ocr_pages(
                 path,
                 page.page,
                 file_hash,
-                engine,
+                if page.engine.is_empty() {
+                    engine
+                } else {
+                    page.engine.as_str()
+                },
                 page.ocr_text,
                 corrected,
                 page.boxes_json,
