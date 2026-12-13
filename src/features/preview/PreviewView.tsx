@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import ChatDestPicker, { attachToChat } from "../chat/ChatDestPicker";
@@ -203,19 +203,29 @@ export default function PreviewView({
       return;
     }
     let cancelled = false;
-    void invoke<
-      { page: number; aiCorrected: boolean; skipReason: string; status: string }[]
-    >("ocr_page_marks", { path })
-      .then((marks) => {
-        if (cancelled) return;
-        const next = Array.isArray(marks) ? marks : [];
-        setOcrMarks((prev) => (prev.length === 0 && next.length === 0 ? prev : next));
-      })
-      .catch(() => {
-        if (!cancelled) setOcrMarks([]);
-      });
+    const load = () => {
+      void invoke<
+        { page: number; aiCorrected: boolean; skipReason: string; status: string }[]
+      >("ocr_page_marks", { path })
+        .then((marks) => {
+          if (cancelled) return;
+          const next = Array.isArray(marks) ? marks : [];
+          setOcrMarks((prev) => (prev.length === 0 && next.length === 0 ? prev : next));
+        })
+        .catch(() => {
+          if (!cancelled) setOcrMarks([]);
+        });
+    };
+    load();
+    let unlisten: (() => void) | undefined;
+    void listen("ocr-progress", () => {
+      if (!cancelled) load();
+    }).then((fn) => {
+      unlisten = fn;
+    });
     return () => {
       cancelled = true;
+      unlisten?.();
     };
   }, [target?.path]);
   const previewScrollRef = useRef<HTMLDivElement>(null);

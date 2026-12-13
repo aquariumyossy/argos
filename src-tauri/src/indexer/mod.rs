@@ -1951,8 +1951,82 @@ impl Indexer {
         }
 
         if crate::ocr::is_scan_image(path) {
-            if self.keep_scan_if_bytes_match(folder, store_path, path, size, mtime)? {
-                return Self::mark(io, false, Ok(IndexAction::Skipped));
+            if self
+                .db
+                .ocr_content_hash(store_path)
+                .map_err(|err| err.to_string())?
+                .is_some()
+            {
+                #[cfg(test)]
+                self.read_count.fetch_add(1, Ordering::SeqCst);
+                let max_bytes = self.max_index_bytes();
+                let loaded = self.host_call(false, true, |host, timeout| {
+                    host.extract(&io_path, timeout, max_bytes)
+                });
+                match loaded {
+                    Ok(loaded) => {
+                        if self.keep_scan_if_hash_matches(
+                            folder,
+                            path,
+                            store_path,
+                            &loaded.hash,
+                            size,
+                            mtime,
+                        )? {
+                            return Self::mark(io, false, Ok(IndexAction::Skipped));
+                        }
+                    }
+                    Err(IoFail::TimedOut) => {
+                        eprintln!("argos: {REASON_TIMEOUT_EXTRACT}: {display}");
+                        return Self::mark(
+                            io,
+                            true,
+                            self.note_extract_failure(
+                                folder,
+                                path,
+                                store_path,
+                                size,
+                                mtime,
+                                &display,
+                                REASON_TIMEOUT_EXTRACT,
+                            ),
+                        );
+                    }
+                    Err(IoFail::Crashed(message)) => {
+                        eprintln!("argos: extractor crashed on {display}: {message}");
+                        return Self::mark(
+                            io,
+                            false,
+                            self.note_extract_failure(
+                                folder,
+                                path,
+                                store_path,
+                                size,
+                                mtime,
+                                &display,
+                                REASON_CRASH,
+                            ),
+                        );
+                    }
+                    Err(IoFail::Unavailable(err)) => {
+                        let reason = format!("open failed: {err}");
+                        eprintln!("argos: {reason}: {display}");
+                        return Self::mark(
+                            io,
+                            true,
+                            self.note_transient(folder, path, store_path, &display, &reason),
+                        );
+                    }
+                    Err(IoFail::Failed(err)) => {
+                        let reason = format!("open failed: {err}");
+                        eprintln!("argos: {reason}: {display}");
+                        return Self::mark(
+                            io,
+                            false,
+                            self.note_transient(folder, path, store_path, &display, &reason),
+                        );
+                    }
+                }
             }
             self.queue_scan_ocr(folder, path, store_path, size, mtime)?;
             return Self::mark(io, false, Ok(IndexAction::Indexed));
@@ -2118,34 +2192,6 @@ impl Indexer {
             io.note_progress();
         }
         result
-    }
-
-    /// Same bytes with a new mtime keep OCR and AI補正.
-    fn keep_scan_if_bytes_match(
-        &self,
-        folder: &str,
-        store_path: &str,
-        path: &Path,
-        size: u64,
-        mtime: u64,
-    ) -> Result<bool, String> {
-        if self
-            .db
-            .ocr_content_hash(store_path)
-            .map_err(|err| err.to_string())?
-            .is_none()
-        {
-            return Ok(false);
-        }
-        let bytes = std::fs::read(path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
-        self.keep_scan_if_hash_matches(
-            folder,
-            path,
-            store_path,
-            &crate::extractor::content_hash(&bytes),
-            size,
-            mtime,
-        )
     }
 
     fn keep_scan_if_hash_matches(

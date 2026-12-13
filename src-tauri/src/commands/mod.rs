@@ -256,6 +256,7 @@ pub fn update_settings(
     }
     *state.settings.write() = settings.clone();
     if settings.ocr_engine != prev_engine {
+        crate::ocr::clear_engine_hold();
         let _ = state.db.requeue_ocr_jobs();
     }
     state.sync_remote_server();

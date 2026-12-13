@@ -359,9 +359,23 @@ mod tests {
             db.ocr_job_status(r"D:\New\a.png").unwrap().as_deref(),
             Some("pending")
         );
-        db.mark_file_deleted(r"D:\New\a.png").unwrap();
-        assert!(db.ocr_page(r"D:\New\a.png", 2).unwrap().is_none());
-        assert!(db.ocr_job_status(r"D:\New\a.png").unwrap().is_none());
+        let running = db.claim_next_ocr_job().unwrap().unwrap();
+        assert_eq!(running.path, r"D:\New\a.png");
+        assert_eq!(
+            db.remap_ocr_paths_prefix(folder.id, r"D:\New", r"E:\Moved")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.ocr_job_status(r"E:\Moved\a.png").unwrap().as_deref(),
+            Some("pending")
+        );
+        assert!(!db
+            .finish_ocr_job(&running.path, running.token, "done", "")
+            .unwrap());
+        db.mark_file_deleted(r"E:\Moved\a.png").unwrap();
+        assert!(db.ocr_page(r"E:\Moved\a.png", 2).unwrap().is_none());
+        assert!(db.ocr_job_status(r"E:\Moved\a.png").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -160,10 +160,12 @@ fn tick(app: &AppHandle) -> u64 {
     *active_claim().lock() = None;
     match outcome {
         Ok(JobEnd::Done) => {
+            clear_engine_hold();
             let _ = state.db.finish_ocr_job(&claim.path, claim.token, "done", "");
             let _ = app.emit("folders-updated", ());
         }
         Ok(JobEnd::Skipped(reason)) => {
+            clear_engine_hold();
             let _ = state
                 .db
                 .finish_ocr_job(&claim.path, claim.token, "skipped", &reason);
@@ -238,31 +240,35 @@ fn process_job(
 ) -> Result<JobEnd, String> {
     let db = &state.db;
     let store_path = claim.path.as_str();
-    let fs_path = Path::new(store_path);
-    if !fs_path.is_file() {
-        return Err("ファイルが見つからないため OCR できません。".into());
-    }
-    let Some(file) = db
+    if db
         .find_indexed_file(store_path)
         .map_err(|err| err.to_string())?
-    else {
+        .is_none()
+    {
         return Ok(JobEnd::Skipped("索引から外れたため読み飛ばしました。".into()));
-    };
-    let enabled = db
-        .get_folder(file.folder_id)
-        .map_err(|err| err.to_string())?
-        .is_some_and(|folder| folder.enabled);
-    if !enabled {
-        let _ = db.release_ocr_claim(store_path, claim.token);
-        return Ok(JobEnd::Released);
     }
-    let bytes = std::fs::read(fs_path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
+    let fs_path = match crate::indexed_read::resolve_indexed_file(
+        db,
+        store_path,
+        &["pdf", "png", "jpg", "jpeg"],
+    ) {
+        Ok(path) => path,
+        Err(err) if err.contains("検索対象外") => {
+            let _ = db.release_ocr_claim(store_path, claim.token);
+            return Ok(JobEnd::Released);
+        }
+        Err(err) if err.contains("索引にそのファイルはありません") => {
+            return Ok(JobEnd::Skipped("索引から外れたため読み飛ばしました。".into()));
+        }
+        Err(err) => return Err(err),
+    };
+    let bytes = std::fs::read(&fs_path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
     let hash = crate::extractor::content_hash(&bytes);
-    let pages = if is_scan_image(fs_path) {
+    let pages = if is_scan_image(&fs_path) {
         vec![recognize_bytes(&bytes, 1, settings)?]
-    } else if is_pdf(fs_path) {
+    } else if is_pdf(&fs_path) {
         let snapshot = write_snapshot(&bytes, "pdf")?;
-        match recognize_pdf(state, settings, claim, snapshot.path())? {
+        match recognize_pdf(state, settings, claim, snapshot.path(), &hash)? {
             PdfRead::Released => return Ok(JobEnd::Released),
             PdfRead::Pages(pages) => pages,
         }
@@ -272,7 +278,7 @@ fn process_job(
     if !still_ours(db, claim)? {
         return Ok(JobEnd::Released);
     }
-    let again = std::fs::read(fs_path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
+    let again = std::fs::read(&fs_path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
     if crate::extractor::content_hash(&again) != hash {
         let _ = db.release_ocr_claim(store_path, claim.token);
         return Ok(JobEnd::Released);
@@ -286,7 +292,7 @@ fn process_job(
     if !saved {
         return Ok(JobEnd::Released);
     }
-    republish_path(db, &state.indexer, fs_path, store_path)?;
+    republish_path(db, &state.indexer, &fs_path, store_path)?;
     if pages.iter().all(|page| page.status == "skipped") {
         let reason = pages
             .iter()
@@ -303,16 +309,29 @@ fn process_job(
     Ok(JobEnd::Done)
 }
 
+/// `(block new file work, keep the Settings message)`.
+/// The message stays through a retry so it does not flicker off and on.
+/// A different engine drops it. Download and the settings screen also clear it.
+pub(crate) fn hold_decision(same_engine: bool, expired: bool) -> (bool, bool) {
+    if !same_engine {
+        return (false, false);
+    }
+    (!expired, true)
+}
+
 fn blocking_fault(engine: &str) -> bool {
     let mut guard = hold_slot().lock();
     let Some(fault) = guard.as_ref() else {
         return false;
     };
-    if fault.engine != engine || std::time::Instant::now() >= fault.until {
+    let (block, keep) = hold_decision(
+        fault.engine == engine,
+        std::time::Instant::now() >= fault.until,
+    );
+    if !keep {
         *guard = None;
-        return false;
     }
-    true
+    block
 }
 
 fn still_ours(db: &Db, claim: &OcrClaim) -> Result<bool, String> {
@@ -330,21 +349,75 @@ fn recognize_pdf(
     settings: &Settings,
     claim: &OcrClaim,
     snapshot: &Path,
+    file_hash: &str,
 ) -> Result<PdfRead, String> {
+    let existing = state
+        .db
+        .list_ocr_pages(&claim.path)
+        .map_err(|err| err.to_string())?;
+    let mut pages = reusable_pages(&existing, file_hash);
+    let done = pages.iter().map(|page| page.page).collect::<Vec<_>>();
     let info = crate::llm::pdf_win::pdf_preview_info(snapshot)?;
-    let mut pages = Vec::new();
+    let mut rendered = false;
     for index in 0..info.page_count {
-        if state.settings.read().ocr_paused {
-            let _ = state.db.release_ocr_claim(&claim.path, claim.token);
-            return Ok(PdfRead::Released);
+        let page_no = index + 1;
+        if done.contains(&page_no) {
+            continue;
         }
-        if !still_ours(&state.db, claim)? {
+        if state.settings.read().ocr_paused || !still_ours(&state.db, claim)? {
+            save_partial(&state.db, claim, file_hash, &settings.ocr_engine, &pages, rendered);
+            if state.settings.read().ocr_paused {
+                let _ = state.db.release_ocr_claim(&claim.path, claim.token);
+            }
             return Ok(PdfRead::Released);
         }
         let jpeg = crate::llm::pdf_win::pdf_preview_page(snapshot, index, 1600)?;
-        pages.push(recognize_bytes(&jpeg, index + 1, settings)?);
+        match recognize_bytes(&jpeg, page_no, settings) {
+            Ok(page) => {
+                pages.push(page);
+                rendered = true;
+            }
+            Err(err) => {
+                save_partial(
+                    &state.db,
+                    claim,
+                    file_hash,
+                    &settings.ocr_engine,
+                    &pages,
+                    rendered,
+                );
+                return Err(err);
+            }
+        }
     }
+    pages.sort_by_key(|page| page.page);
     Ok(PdfRead::Pages(pages))
+}
+
+fn reusable_pages(existing: &[OcrPageRecord], file_hash: &str) -> Vec<OcrPageRecord> {
+    let mut pages: Vec<OcrPageRecord> = existing
+        .iter()
+        .filter(|page| {
+            page.content_hash == file_hash && matches!(page.status.as_str(), "ok" | "skipped")
+        })
+        .cloned()
+        .collect();
+    pages.sort_by_key(|page| page.page);
+    pages
+}
+
+fn save_partial(
+    db: &Db,
+    claim: &OcrClaim,
+    file_hash: &str,
+    engine: &str,
+    pages: &[OcrPageRecord],
+    rendered: bool,
+) {
+    if !rendered || pages.is_empty() {
+        return;
+    }
+    let _ = db.replace_ocr_pages_if_claimed(&claim.path, claim.token, file_hash, engine, pages);
 }
 
 struct Snapshot {
@@ -489,16 +562,47 @@ mod tests {
     use super::{cleanup_stale_snapshots, fault_still_blocking, snapshot_pid};
 
     #[test]
-    fn an_engine_fault_waits_instead_of_rereading_the_file() {
+    fn an_engine_fault_waits_and_keeps_the_message_until_the_engine_changes() {
         assert!(fault_still_blocking("ppocr-small", 0, 45_000, "ppocr-small"));
-        assert!(fault_still_blocking("ppocr-small", 44_999, 45_000, "ppocr-small"));
         assert!(!fault_still_blocking("ppocr-small", 45_000, 45_000, "ppocr-small"));
-        assert!(!fault_still_blocking(
-            "ppocr-medium",
-            1_000,
-            45_000,
-            "ppocr-small"
-        ));
+        let (block, keep) = super::hold_decision(true, false);
+        assert!(block && keep);
+        let (block, keep) = super::hold_decision(true, true);
+        assert!(!block && keep, "retry without clearing the message");
+        let (block, keep) = super::hold_decision(false, false);
+        assert!(!block && !keep);
+    }
+
+    #[test]
+    fn a_paused_pdf_keeps_pages_that_already_finished() {
+        let saved = [
+            super::OcrPageRecord {
+                page: 1,
+                content_hash: "h".into(),
+                engine: "windows".into(),
+                ocr_text: "1ページ".into(),
+                corrected_text: Some("補正".into()),
+                boxes_json: String::new(),
+                reading_order: "horizontal".into(),
+                status: "ok".into(),
+                skip_reason: String::new(),
+            },
+            super::OcrPageRecord {
+                page: 2,
+                content_hash: "other".into(),
+                engine: "windows".into(),
+                ocr_text: "古い".into(),
+                corrected_text: None,
+                boxes_json: String::new(),
+                reading_order: "horizontal".into(),
+                status: "ok".into(),
+                skip_reason: String::new(),
+            },
+        ];
+        let kept = super::reusable_pages(&saved, "h");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].page, 1);
+        assert_eq!(kept[0].corrected_text.as_deref(), Some("補正"));
     }
 
     #[test]

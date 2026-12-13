@@ -2886,9 +2886,15 @@ impl Db {
         }
         for (old, new_path) in &pairs {
             let temp = format!("{TEMP_MARK}{old}");
+            let now = chrono::Utc::now().to_rfc3339();
             tx.execute(
-                "UPDATE ocr_jobs SET path=?1 WHERE path=?2",
-                rusqlite::params![new_path, temp],
+                "UPDATE ocr_jobs SET
+                    path=?1,
+                    status=CASE WHEN status='running' THEN 'pending' ELSE status END,
+                    claim_token=CASE WHEN status='running' THEN claim_token+1 ELSE claim_token END,
+                    updated_at=CASE WHEN status='running' THEN ?2 ELSE updated_at END
+                 WHERE path=?3",
+                rusqlite::params![new_path, now, temp],
             )?;
             tx.execute(
                 "UPDATE ocr_pages SET path=?1 WHERE path=?2",

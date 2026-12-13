@@ -31,6 +31,9 @@ const SMALL_REC_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_
 const SMALL_REC_SHA256: &str = "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634";
 const SMALL_YML_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml";
 const SMALL_YML_SHA256: &str = "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1";
+/// Parsed `dict.txt` for both small and medium. A file from before the
+/// full-width space was kept does not match, so those characters are not shifted.
+const DICT_SHA256: &str = "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d";
 
 const MEDIUM_DET_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/61323801669c338b7891481ec7bac61ce31b576a/inference.onnx";
 const MEDIUM_DET_SHA256: &str = "eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1";
@@ -73,7 +76,7 @@ pub fn tier_ready(ocr_dir: &Path, tier: Tier) -> bool {
     let dir = model_dir(ocr_dir, tier.as_str());
     dir.join("det.onnx").is_file()
         && dir.join("rec.onnx").is_file()
-        && dir.join("dict.txt").is_file()
+        && cached_sha_eq(&dir.join("dict.txt"), DICT_SHA256)
 }
 
 pub fn runtime_ready(ocr_dir: &Path) -> bool {
@@ -352,6 +355,25 @@ mod tests {
         assert_eq!(ORT_DLL_SHA256.len(), 64);
         assert!(Tier::parse("tiny").is_none());
         assert!(Tier::parse("ppocr-small").is_some());
+        assert_eq!(DICT_SHA256.len(), 64);
+    }
+
+    #[test]
+    fn a_dictionary_missing_the_pinned_text_is_not_ready() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-dict-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let model = model_dir(&dir, "small");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("det.onnx"), b"det").unwrap();
+        std::fs::write(model.join("rec.onnx"), b"rec").unwrap();
+        std::fs::write(model.join("dict.txt"), "あ\n").unwrap();
+        assert!(!tier_ready(&dir, Tier::Small));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

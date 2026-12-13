@@ -33,6 +33,7 @@ pub use storage::{
     runtime_dll_path,
 };
 pub use worker::spawn;
+pub use worker::clear_engine_hold;
 
 pub fn is_scan_image(path: &std::path::Path) -> bool {
     matches!(extension(path).as_str(), "jpg" | "jpeg" | "png")
