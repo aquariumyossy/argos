@@ -222,6 +222,8 @@ pub fn update_settings(
     if settings.llm_system_prompt.trim().is_empty() {
         settings.llm_system_prompt = crate::db::DEFAULT_LLM_SYSTEM_PROMPT.into();
     }
+    settings.ocr_engine = crate::db::normalize_ocr_engine(&settings.ocr_engine);
+    let prev_engine = state.settings.read().ocr_engine.clone();
     search::ensure_server_token(&mut settings);
 
     if settings.notes_shortcut.trim().is_empty() {
@@ -253,6 +255,9 @@ pub fn update_settings(
         let _ = launcher.disable();
     }
     *state.settings.write() = settings.clone();
+    if settings.ocr_engine != prev_engine {
+        let _ = state.db.requeue_ocr_jobs();
+    }
     state.sync_remote_server();
     if settings.shortcut != prev_search || settings.notes_shortcut != prev_notes {
         if let Err(e) =

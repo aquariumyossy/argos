@@ -1,0 +1,279 @@
+//! Download PP-OCRv6 (Apache-2.0) and ONNX Runtime into the per-user folder.
+//! Tiny is intentionally absent: that recognition dictionary cannot read Japanese.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use super::storage::{model_dir, runtime_dir, runtime_dll_path, shared_provider_dll_name};
+
+pub const ORT_VERSION: &str = "1.31.0";
+const ORT_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip";
+const ORT_SHA256: &str = "3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195";
+const ORT_ZIP_BYTES: u64 = 82_887_349;
+
+const SMALL_DET_URL: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx";
+const SMALL_DET_SHA256: &str = "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e";
+const SMALL_REC_URL: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx";
+const SMALL_REC_SHA256: &str = "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634";
+const SMALL_YML_URL: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml";
+
+const MEDIUM_DET_URL: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/main/inference.onnx";
+const MEDIUM_DET_SHA256: &str = "eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1";
+const MEDIUM_REC_URL: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/main/inference.onnx";
+const MEDIUM_REC_SHA256: &str = "9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba";
+const MEDIUM_YML_URL: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/main/inference.yml";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Small,
+    Medium,
+}
+
+impl Tier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+        }
+    }
+
+    pub fn engine_name(self) -> &'static str {
+        match self {
+            Self::Small => "ppocr-small",
+            Self::Medium => "ppocr-medium",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "small" | "ppocr-small" => Some(Self::Small),
+            "medium" | "ppocr-medium" => Some(Self::Medium),
+            _ => None,
+        }
+    }
+}
+
+pub fn tier_ready(ocr_dir: &Path, tier: Tier) -> bool {
+    let dir = model_dir(ocr_dir, tier.as_str());
+    dir.join("det.onnx").is_file()
+        && dir.join("rec.onnx").is_file()
+        && dir.join("dict.txt").is_file()
+}
+
+pub fn runtime_ready(ocr_dir: &Path) -> bool {
+    runtime_dll_path(ocr_dir).is_file()
+}
+
+pub fn download_tier(
+    ocr_dir: &Path,
+    tier: Tier,
+    mut on_progress: impl FnMut(f32, &str),
+) -> Result<(), String> {
+    fs::create_dir_all(ocr_dir).map_err(|err| format!("保存先を作れません（{err}）。"))?;
+    if !runtime_ready(ocr_dir) {
+        on_progress(0.0, "ONNX Runtime をダウンロードしています");
+        download_runtime(ocr_dir, |fraction| {
+            on_progress(fraction * 0.45, "ONNX Runtime をダウンロードしています");
+        })?;
+    }
+    let (det_url, det_hash, rec_url, rec_hash, yml_url) = match tier {
+        Tier::Small => (
+            SMALL_DET_URL,
+            SMALL_DET_SHA256,
+            SMALL_REC_URL,
+            SMALL_REC_SHA256,
+            SMALL_YML_URL,
+        ),
+        Tier::Medium => (
+            MEDIUM_DET_URL,
+            MEDIUM_DET_SHA256,
+            MEDIUM_REC_URL,
+            MEDIUM_REC_SHA256,
+            MEDIUM_YML_URL,
+        ),
+    };
+    let dir = model_dir(ocr_dir, tier.as_str());
+    fs::create_dir_all(&dir).map_err(|err| format!("保存先を作れません（{err}）。"))?;
+    on_progress(0.5, "検出モデルをダウンロードしています");
+    download_verified(&dir.join("det.onnx"), det_url, det_hash, |fraction| {
+        on_progress(0.5 + fraction * 0.2, "検出モデルをダウンロードしています");
+    })?;
+    on_progress(0.72, "認識モデルをダウンロードしています");
+    download_verified(&dir.join("rec.onnx"), rec_url, rec_hash, |fraction| {
+        on_progress(0.72 + fraction * 0.23, "認識モデルをダウンロードしています");
+    })?;
+    on_progress(0.96, "辞書をダウンロードしています");
+    let yml = download_bytes(yml_url, |_| {})?;
+    let chars = super::dict::parse_character_dict(&String::from_utf8_lossy(&yml))?;
+    let mut dict_text = String::new();
+    for ch in chars {
+        dict_text.push_str(&ch);
+        dict_text.push('\n');
+    }
+    fs::write(dir.join("dict.txt"), dict_text)
+        .map_err(|err| format!("辞書を保存できません（{err}）。"))?;
+    on_progress(1.0, "ダウンロードが完了しました");
+    Ok(())
+}
+
+fn download_runtime(ocr_dir: &Path, on_progress: impl FnMut(f32)) -> Result<(), String> {
+    let dir = runtime_dir(ocr_dir);
+    fs::create_dir_all(&dir).map_err(|err| format!("保存先を作れません（{err}）。"))?;
+    let zip_path = ocr_dir.join("onnxruntime.zip.partial");
+    download_verified(&zip_path, ORT_URL, ORT_SHA256, on_progress)?;
+    let file = File::open(&zip_path).map_err(|err| format!("展開できません（{err}）。"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|err| format!("展開できません（{err}）。"))?;
+    extract_named(&mut archive, "onnxruntime.dll", &runtime_dll_path(ocr_dir))?;
+    extract_named(
+        &mut archive,
+        "onnxruntime_providers_shared.dll",
+        &dir.join(shared_provider_dll_name()),
+    )?;
+    let _ = fs::remove_file(&zip_path);
+    if !runtime_dll_path(ocr_dir).is_file() {
+        return Err(format!(
+            "展開後に ONNX Runtime {ORT_VERSION} の onnxruntime.dll が見つかりません。"
+        ));
+    }
+    Ok(())
+}
+
+fn extract_named(
+    archive: &mut zip::ZipArchive<File>,
+    suffix: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    let name = names
+        .into_iter()
+        .find(|name| name.replace('\\', "/").ends_with(&format!("/{suffix}")) || name == suffix)
+        .ok_or_else(|| format!("{suffix} が配布物にありません。"))?;
+    let mut entry = archive
+        .by_name(&name)
+        .map_err(|err| format!("{suffix} を展開できません（{err}）。"))?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let mut out =
+        File::create(dest).map_err(|err| format!("{suffix} を保存できません（{err}）。"))?;
+    std::io::copy(&mut entry, &mut out)
+        .map_err(|err| format!("{suffix} を保存できません（{err}）。"))?;
+    Ok(())
+}
+
+fn download_verified(
+    dest: &Path,
+    url: &str,
+    sha256_hex: &str,
+    on_progress: impl FnMut(f32),
+) -> Result<(), String> {
+    if dest.is_file() && file_sha256(dest).ok().as_deref() == Some(sha256_hex) {
+        return Ok(());
+    }
+    let bytes = download_bytes(url, on_progress)?;
+    if url == ORT_URL && (bytes.len() as u64) + 4096 < ORT_ZIP_BYTES {
+        return Err("ONNX Runtime のダウンロードが途中で切れました。".into());
+    }
+    let actual = sha256_hex_of(&bytes);
+    if !actual.eq_ignore_ascii_case(sha256_hex) {
+        return Err(format!(
+            "ダウンロードしたファイルの照合に失敗しました。期待した値と違います（{url}）。"
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let partial = dest.with_extension("partial");
+    fs::write(&partial, &bytes).map_err(|err| format!("保存できません（{err}）。"))?;
+    fs::rename(&partial, dest).map_err(|err| format!("保存できません（{err}）。"))?;
+    Ok(())
+}
+
+fn download_bytes(url: &str, mut on_progress: impl FnMut(f32)) -> Result<Vec<u8>, String> {
+    let response = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|err| err.to_string())?
+        .get(url)
+        .send()
+        .map_err(|err| format!("ダウンロードできません（{err}）。"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "ダウンロードできません（HTTP {}）。",
+            response.status()
+        ));
+    }
+    let total = response.content_length().unwrap_or(0);
+    let mut reader = response;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| format!("ダウンロードできません（{err}）。"))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if total > 0 {
+            on_progress((bytes.len() as f32 / total as f32).min(1.0));
+        }
+    }
+    Ok(bytes)
+}
+
+fn file_sha256(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|err| err.to_string())?;
+    Ok(sha256_hex_of(&bytes))
+}
+
+fn sha256_hex_of(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn load_dict(path: &Path) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(path).map_err(|err| format!("辞書を読めません（{err}）。"))?;
+    let chars: Vec<String> = text
+        .lines()
+        .map(|line| line.to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if chars.is_empty() {
+        return Err("認識辞書が空です。".into());
+    }
+    Ok(chars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_package_is_the_pinned_official_zip() {
+        assert_eq!(ORT_ZIP_BYTES, 82_887_349);
+        assert_eq!(ORT_SHA256.len(), 64);
+        assert!(ORT_URL.contains("1.31.0"));
+        assert!(Tier::parse("tiny").is_none());
+        assert!(Tier::parse("ppocr-small").is_some());
+    }
+}
+
+pub fn model_paths(ocr_dir: &Path, tier: Tier) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = model_dir(ocr_dir, tier.as_str());
+    (
+        dir.join("det.onnx"),
+        dir.join("rec.onnx"),
+        dir.join("dict.txt"),
+    )
+}

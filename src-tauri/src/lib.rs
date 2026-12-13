@@ -14,6 +14,7 @@ pub mod note_keep;
 pub mod notes_md;
 pub mod notes_search;
 pub mod notices;
+pub mod ocr;
 pub mod office_edit;
 pub mod office_preview;
 pub mod pathutil;
@@ -355,6 +356,7 @@ pub fn run() {
             }
 
             spawn_periodic_folder_sync(indexer.clone(), app.handle().clone());
+            crate::ocr::spawn(app.handle().clone());
 
             // Periodic Outlook mail sync (dedicated interval; 0 = manual only).
             {
@@ -463,6 +465,13 @@ pub fn run() {
             commands::pdf_preview_info,
             commands::pdf_preview_page,
             commands::pdf_preview_close,
+            ocr::api::ocr_status,
+            ocr::api::ocr_pause,
+            ocr::api::ocr_resume,
+            ocr::api::ocr_set_engine,
+            ocr::api::ocr_download,
+            ocr::api::ocr_check_runtime,
+            ocr::api::ocr_page_marks,
             commands::register_indexed_html_preview,
             commands::list_search_scopes,
             commands::push_recent_search_scope,

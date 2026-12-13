@@ -215,7 +215,9 @@ fn schema_named(name: &str) -> Value {
         tools
             .iter()
             .filter(|tool| {
-                tool.pointer("/function/name").and_then(|item| item.as_str()) == Some(name)
+                tool.pointer("/function/name")
+                    .and_then(|item| item.as_str())
+                    == Some(name)
             })
             .cloned()
             .collect(),
@@ -386,13 +388,15 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_LOOK_IMAGE,
-                "description": "添付画像の書き起こしでは足りないとき、その画像をもう一度見る。画素を送るのはこの呼び出しだけ。結果は文章で会話に残る。cite_no は出典番号 [n]。複数ページは page にページ番号。focus に確認したい点（矢印の接続、続柄、表の行と列など）を書く。画像を読めないときは失敗するので、書き起こしだけを根拠にする。",
+                "description": "添付画像の書き起こしでは足りないとき、または索引にあるスキャンPDF・画像のOCRが疑わしいとき、原本のそのページを画像で見る。画素を送るのはこの呼び出しだけ。必要なときだけ呼ぶ。結果は文章で会話に残り、スキャンのページは AI補正 としてそのページだけ索引に保存される。元のOCR文も検索できる。cite_no は出典番号 [n]。page はページ番号。path は索引のファイルパス。focus に確認したい点を書く。画像を読めないときは失敗するので、OCR文だけを根拠にする。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "cite_no": { "type": "integer", "description": "出典番号 [n]。画像が1件なら省略できる。" },
-                        "page": { "type": "integer", "description": "複数ページのスキャンのページ番号。1ページなら省略できる。" },
-                        "focus": { "type": "string", "description": "確認したい点。矢印の接続、続柄、表の行と列など。" }
+                        "page": { "type": "integer", "description": "スキャンPDFのページ番号。1ページなら省略できる。" },
+                        "path": { "type": "string", "description": "索引にあるスキャンPDFまたは画像のパス。cite_no があるときは省略できる。" },
+                        "paragraph_id": { "type": "string", "description": "出典の paragraph_id。そのファイルのページを見る。" },
+                        "focus": { "type": "string", "description": "確認したい点。矢印の接続、続柄、表の行と列、疑わしいOCRなど。" }
                     },
                     "required": ["focus"]
                 }
@@ -879,16 +883,27 @@ fn source_title(hit: &SearchHit) -> String {
         hit.title.as_str()
     };
     if hit.doc_kind != "email" && !crate::mail::is_outlook_path(&hit.path) {
-        return title.to_string();
+        return with_ocr_citation_mark(title.to_string(), &hit.unit_label);
     }
     let from = hit.mail_from.trim();
     let ymd = search::format_unix_ymd(&hit.mail_date);
-    match (from.is_empty(), ymd.is_empty()) {
+    let titled = match (from.is_empty(), ymd.is_empty()) {
         (true, true) => title.to_string(),
         (false, true) => format!("{title}（送信者: {from}）"),
         (true, false) => format!("{title}（{ymd}）"),
         (false, false) => format!("{title}（送信者: {from} / {ymd}）"),
+    };
+    with_ocr_citation_mark(titled, &hit.unit_label)
+}
+
+fn with_ocr_citation_mark(title: String, unit_label: &str) -> String {
+    let Some(suffix) = crate::ocr::citation_suffix(unit_label) else {
+        return title;
+    };
+    if title.contains("AI補正") || title.contains("（OCR ") {
+        return title;
     }
+    format!("{title}{suffix}")
 }
 
 const MAIL_QUERY_NOISE: &[&str] = &[
@@ -1015,7 +1030,134 @@ pub fn thread_has_relook_image(sources: &[crate::db::LlmSourceRow]) -> bool {
 }
 
 pub fn format_look_image_system_line() -> String {
-    "\n添付画像に入っているのは書き起こしだけである。足りないときは look_image を呼ぶ。画像を送るのはその呼び出しだけ。".into()
+    "\n添付画像に入っているのは書き起こしだけである。足りないときは look_image を呼ぶ。画像を送るのはその呼び出しだけ。索引のスキャンPDFや画像はOCR文である。疑わしいときだけ look_image で原本のそのページを見る。画像を読めないときはOCR文だけを根拠にする。".into()
+}
+
+pub fn thread_has_indexed_scan(sources: &[crate::db::LlmSourceRow]) -> bool {
+    sources.iter().any(is_indexed_scan_source)
+}
+
+fn is_indexed_scan_source(row: &crate::db::LlmSourceRow) -> bool {
+    if row.is_image() {
+        return false;
+    }
+    let ext = scan_ext(&row.path);
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        return true;
+    }
+    ext == "pdf" && (row.title.contains("AI補正") || row.title.contains("（OCR "))
+}
+
+fn scan_ext(path: &str) -> String {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedScanLook {
+    pub path: String,
+    pub page: u32,
+    pub focus: String,
+    pub label: String,
+}
+
+/// `Ok(None)` when this call is about an attachment image, not an indexed scan.
+pub fn resolve_indexed_scan_look(
+    sources: &[crate::db::LlmSourceRow],
+    args: &Value,
+) -> Result<Option<IndexedScanLook>, String> {
+    let cite = arg_i64(args.get("cite_no")).filter(|n| *n > 0);
+    let path_arg = args
+        .get("path")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let paragraph = args
+        .get("paragraph_id")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let row = if let Some(cite) = cite {
+        sources
+            .iter()
+            .find(|row| row.cite_no == cite && is_indexed_scan_source(row))
+    } else if !paragraph.is_empty() {
+        sources
+            .iter()
+            .find(|row| row.paragraph_id == paragraph && is_indexed_scan_source(row))
+    } else if !path_arg.is_empty() {
+        sources
+            .iter()
+            .find(|row| row.path == path_arg && is_indexed_scan_source(row))
+    } else {
+        let mut scans: Vec<&crate::db::LlmSourceRow> = sources
+            .iter()
+            .filter(|row| is_indexed_scan_source(row))
+            .collect();
+        if scans.len() == 1 {
+            scans.pop()
+        } else {
+            None
+        }
+    };
+    let (path, title) = if let Some(row) = row {
+        (row.path.clone(), row.title.clone())
+    } else if scan_ext(&path_arg) == "pdf"
+        || matches!(scan_ext(&path_arg).as_str(), "png" | "jpg" | "jpeg")
+    {
+        (path_arg.clone(), path_arg.clone())
+    } else {
+        return Ok(None);
+    };
+    let focus = args
+        .get("focus")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim();
+    if focus.is_empty() {
+        return Err("focus に、確認したい点を書いてください。".into());
+    }
+    let page = arg_i64(args.get("page"))
+        .filter(|n| *n > 0)
+        .map(|n| n as u32)
+        .or_else(|| page_number_in(&title))
+        .or_else(|| page_number_in(&path));
+    let page = match page {
+        Some(page) => page,
+        None if matches!(scan_ext(&path).as_str(), "png" | "jpg" | "jpeg") => 1,
+        None => {
+            return Err("page に、見たいページ番号を指定してください。".into());
+        }
+    };
+    let name = if title.trim().is_empty() {
+        path.clone()
+    } else {
+        title.trim().to_string()
+    };
+    Ok(Some(IndexedScanLook {
+        path,
+        page,
+        focus: focus.to_string(),
+        label: format!("{name} {page}ページ目を見返した結果"),
+    }))
+}
+
+fn page_number_in(text: &str) -> Option<u32> {
+    let index = text.find("ページ目")?;
+    let digits: String = text[..index]
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse().ok().filter(|page: &u32| *page > 0)
 }
 
 pub fn format_look_image_answer(label: &str, answer: &str) -> String {

@@ -51,7 +51,7 @@ notify = "7"
 lindera-tantivy = { version = "4.0.0", features = ["embed-ipadic"] }
 lindera = { version = "4.0.1", features = ["embed-ipadic"] }
 tauri-plugin-autostart = "2.5.1"
-windows = { version = "0.62.2", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation", "Win32_NetworkManagement_WNet", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Globalization", "Data_Pdf", "Foundation", "Storage_Streams", "Graphics_Imaging"] }
+windows = { version = "0.62.2", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation", "Win32_NetworkManagement_WNet", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_LibraryLoader", "Win32_Globalization", "Globalization", "Media_Ocr", "Data_Pdf", "Foundation", "Storage_Streams", "Graphics_Imaging"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "stream", "gzip", "deflate"] }
 base64 = "0.22"
 futures-util = "0.3"
@@ -61,6 +61,15 @@ tower-http = { version = "0.6", features = ["cors"] }
 encoding_rs = "0.8"
 flate2 = "1.1"
 unicode-normalization = "=0.1.25"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ndarray = "0.17"
+sha2 = "0.10"
+# load-dynamic only: do not download or copy onnxruntime next to the exe.
+# Windows can otherwise bind System32's onnxruntime.dll 1.17.1.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "api-31"] }
+
+[target.'cfg(not(windows))'.dependencies]
+libloading = "0.8"
 
 [dev-dependencies]
 serde_json = "1"
@@ -74,3 +83,7 @@ path = "src/main.rs"
 [[example]]
 name = "statute-bundle"
 path = "examples/statute_bundle.rs"
+
+[[example]]
+name = "ocr-runtime-check"
+path = "examples/ocr_runtime_check.rs"
