@@ -1302,6 +1302,7 @@ async fn llm_send_inner<R: Runtime>(
     let mut vision_blocked = false;
     let mut skip_page_images = false;
     let mut page_attachments: u32 = 0;
+    let mut checked_tool_ids: Vec<String> = Vec::new();
     let mut final_reasoning = String::new();
     let mut final_finish_reason = String::new();
     let mut round_limit_final = false;
@@ -1485,6 +1486,28 @@ async fn llm_send_inner<R: Runtime>(
                     );
                 }
                 skip_page_images = true;
+                let line = crate::llm::office_check::unchecked_line(
+                    crate::llm::office_check::dropped_page_reason(&e),
+                );
+                for turn in current_turns.iter_mut() {
+                    let Some(id) = turn.tool_call_id.clone() else {
+                        continue;
+                    };
+                    if !checked_tool_ids.iter().any(|item| item == &id) {
+                        continue;
+                    }
+                    let Some(next) =
+                        crate::llm::office_check::replace_checked_line(&turn.content, &line)
+                    else {
+                        continue;
+                    };
+                    state
+                        .db
+                        .set_tool_message_content(&thread.id, &id, &next)
+                        .map_err(|err| err.to_string())?;
+                    turn.content = next;
+                }
+                checked_tool_ids.clear();
                 // The flag was consumed at the start of this iteration. Put it
                 // back so the retry still offers only write_note.
                 if offer_note_write {
@@ -1813,7 +1836,7 @@ async fn llm_send_inner<R: Runtime>(
                                 .await,
                             )
                         };
-                        let mut exec = match run {
+                        let exec = match run {
                             ToolRun::Cancelled => {
                                 let content =
                                     fit_tool_text("中断しました。".into(), tool_budget, tool_used);
@@ -1836,6 +1859,7 @@ async fn llm_send_inner<R: Runtime>(
                             ToolRun::Done(exec) => exec,
                         };
                         let mut halt_after_this = false;
+                        let mut page_note: Option<String> = None;
                         if !cancel_tools {
                             if let Some(target) = crate::llm::office_check::output_target(
                                 &tc.name,
@@ -1843,16 +1867,16 @@ async fn llm_send_inner<R: Runtime>(
                                 &exec.content,
                             ) {
                                 office_saved = true;
-                                let enabled = state.settings.read().office_self_check
-                                    && !vision_blocked
-                                    && !skip_page_images;
+                                let self_check = state.settings.read().office_self_check;
                                 let app_status = app.clone();
                                 let status_req = request_id.clone();
                                 let status_thread = thread.id.clone();
                                 let plan = crate::llm::office_check::pages_for_saved(
                                     &state_arc,
                                     &target,
-                                    enabled,
+                                    self_check,
+                                    vision_blocked,
+                                    skip_page_images,
                                     page_attachments,
                                     cancel.as_ref(),
                                     move |text| {
@@ -1874,16 +1898,14 @@ async fn llm_send_inner<R: Runtime>(
                                 if plan.cancelled {
                                     halt_after_this = true;
                                 } else {
-                                    exec.content = crate::llm::office_check::with_page_note(
-                                        &exec.content,
-                                        plan.tool_note.as_deref(),
-                                    );
+                                    page_note = plan.tool_note.clone();
                                     if plan
                                         .turn
                                         .as_ref()
                                         .is_some_and(|turn| !turn.images.is_empty())
                                     {
                                         page_attachments = page_attachments.saturating_add(1);
+                                        checked_tool_ids.push(tc.id.clone());
                                     }
                                     crate::llm::office_check::queue_page_turn(
                                         &mut page_turns,
@@ -1954,6 +1976,10 @@ async fn llm_send_inner<R: Runtime>(
                         } else {
                             fit_tool_text(content, tool_budget, tool_used)
                         };
+                        let content = crate::llm::office_check::with_page_note(
+                            &content,
+                            page_note.as_deref(),
+                        );
                         if tc.name == tools::TOOL_LAW {
                             verified_cites
                                 .extend(crate::statute::verified_from_delivered(&content));
@@ -6430,7 +6456,13 @@ mod tests {
         assert!(messages
             .iter()
             .all(|message| !message.content.contains("これは、いま保存したファイルのページ画像です")));
-        assert!(messages.iter().any(|message| message.role == "tool"));
+        assert!(messages.iter().any(|message| {
+            message.role == "tool"
+                && message.content.contains("ページ画像1枚を確認しました（送信1回）")
+        }));
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("image_url")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6467,11 +6499,27 @@ mod tests {
             "the one resend has no images: {}",
             requests[3]
         );
+        assert!(
+            requests[3].contains("このモデルは画像を確認できません"),
+            "the retry tells the model the images were not checked: {}",
+            requests[3]
+        );
+        assert!(
+            !requests[3].contains("確認しました"),
+            "the failed image send is not recorded as checked: {}",
+            requests[3]
+        );
         assert!(requests[3].contains("role\":\"tool") || requests[3].contains("\"role\":\"tool\""));
         let messages = db.list_llm_messages(&thread.id).unwrap();
         assert!(messages
             .iter()
             .all(|message| !message.content.contains("これは、いま保存したファイルのページ画像です")));
+        assert!(messages.iter().any(|message| {
+            message.role == "tool" && message.content.contains("このモデルは画像を確認できません")
+        }));
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("確認しました")));
         let answer = final_answer(&messages);
         assert!(answer.content.contains("できました"), "{}", answer.content);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6608,6 +6656,11 @@ mod tests {
             !requests[5].contains("image_url"),
             "the next send does not render: {}",
             requests[5]
+        );
+        assert!(
+            requests[4].contains("このモデルは画像を確認できません"),
+            "a later turn still sees why the images were not checked: {}",
+            requests[4]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

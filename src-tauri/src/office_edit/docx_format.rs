@@ -52,18 +52,25 @@ pub(crate) fn apply(
     if req.word_format.page.touched() || req.word_format.page_number.is_some() {
         changed |= patch_page(entries, req, notes)?;
     }
-    let legal_needed = req
-        .paragraphs
-        .iter()
-        .any(|item| item.patch.legal_level.is_some());
+    let heading_numbers = req.word_format.heading_numbers.as_deref();
+    let legal_needed = heading_numbers.is_some()
+        || req
+            .paragraphs
+            .iter()
+            .any(|item| item.patch.legal_level.is_some());
     let legal_num = if legal_needed {
         let font_pt_hp = req.word_format.size_hp.or_else(|| current_size_hp(entries));
-        Some(ensure_legal_numbering(
+        let (num_id, numbering_changed) = ensure_legal_numbering(
             entries,
             docx_fmt::em_twips(font_pt_hp),
             req.word_format.font.as_ref(),
+            heading_numbers,
             &mut changed,
-        )?)
+        )?;
+        if numbering_changed && heading_numbers.is_some() {
+            notes.push("書式: 見出し番号の形式を指定どおりにしました。\n".into());
+        }
+        Some(num_id)
     } else {
         None
     };
@@ -739,21 +746,23 @@ fn ensure_legal_numbering(
     entries: &mut Vec<(String, Vec<u8>)>,
     em: i32,
     font: Option<&FontChoice>,
+    levels: Option<&[docx_fmt::HeadingNumberLevel]>,
     changed: &mut bool,
-) -> Result<u32, String> {
+) -> Result<(u32, bool), String> {
     if let Some(index) = find_entry(entries, |name| file_name(name) == "numbering.xml") {
         let xml = decode_owned(&entries[index].1, "numbering.xml")?;
-        let (patched, num_id) = docx_fmt::ensure_legal_num(&xml, em, font)?;
-        *changed |= write_entry(entries, index, &patched);
+        let (patched, num_id) = docx_fmt::ensure_legal_num(&xml, em, font, levels)?;
+        let wrote = write_entry(entries, index, &patched);
+        *changed |= wrote;
         ensure_content_override(
             entries,
             "/word/numbering.xml",
             docx_fmt::NUMBERING_CONTENT_TYPE,
         );
         let _ = ensure_document_rel(entries, docx_fmt::NUMBERING_REL, "numbering.xml");
-        return Ok(num_id);
+        return Ok((num_id, wrote));
     }
-    let (xml, num_id) = docx_fmt::fresh_numbering(em, font);
+    let (xml, num_id) = docx_fmt::fresh_numbering(em, font, levels);
     entries.push(("word/numbering.xml".into(), xml.into_bytes()));
     *changed = true;
     ensure_content_override(
@@ -762,7 +771,7 @@ fn ensure_legal_numbering(
         docx_fmt::NUMBERING_CONTENT_TYPE,
     );
     let _ = ensure_document_rel(entries, docx_fmt::NUMBERING_REL, "numbering.xml");
-    Ok(num_id)
+    Ok((num_id, true))
 }
 
 fn patch_paragraph(

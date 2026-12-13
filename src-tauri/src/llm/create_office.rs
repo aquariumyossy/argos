@@ -22,7 +22,7 @@ pub const OFFICE_MARKER: &str = "[[argos-office]]";
 pub const LLM_OFFICE_SENTINEL: &str = "新しい Word と Excel を作るツールがあります";
 pub const LLM_OFFICE_HINT: &str = "\
 新しい Word と Excel を作るツールがあります。作成を求められたときだけ create_docx と create_xlsx を使います。\
-Word の書体・サイズ・用紙・字数×行数・ページ番号は create_docx の項目です。訴訟文書の第1・1・(1)・ア・(ア) は見出しの legal_level に付け、本文には付けず、階層は飛ばしません。Excel の書体、列幅、行の高さ、太字、罫線、塗り、配置、表示形式、結合、印刷、先頭行の固定は create_xlsx と edit_office の xlsx です。既存の書式を変えるときは edit_office。指定しなかった書式は残します。";
+Word の書体・サイズ・用紙・字数×行数・ページ番号は create_docx の項目です。見出しの番号は legal_level（1〜5）に付け、本文には番号を書かず、階層は飛ばしません。番号の形式は、まず利用者の指示、次に利用者のノートに書かれた手順に従います。どちらも形式を決めていないときは、文書の種類から判断します（契約書や規程は第1条、訴訟文書は第1・1・(1)・ア・(ア) が多いです）。形式は文書全体の heading_numbers で渡します。省略した新しいファイルは、これまでと同じ第1、1、(1)、ア、(ア) になります。既存ファイルの編集で heading_numbers を省略したときは、その文書の形式を残します。Excel の書体、列幅、行の高さ、太字、罫線、塗り、配置、表示形式、結合、印刷、先頭行の固定は create_xlsx と edit_office の xlsx です。既存の書式を変えるときは edit_office。指定しなかった書式は残します。";
 
 const MAX_DOCX_BLOCKS: usize = 80;
 const MAX_TABLE_ROWS: usize = 40;
@@ -351,7 +351,7 @@ fn docx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_DOCX,
-            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。見出し1〜3、本文、箇条書き、番号、表、改ページが使える。訴訟文書の第1・1・(1)・ア・(ア) は heading の legal_level（1〜5。飛ばさない）。level 省略時の見出しは 1→1、2→2、3〜5→3。本文の paragraph には番号を付けない。例: {\"type\":\"heading\",\"legal_level\":1,\"text\":\"趣旨\"}。書体・サイズ・用紙・37字×26行・ページ番号は各項目。省略は従来どおり。既存は edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。見出し1〜3、本文、箇条書き、番号、表、改ページが使える。見出しの番号は legal_level（1〜5。飛ばさない）。形式は heading_numbers。まず利用者の指示、次に利用者のノートの手順、どちらも無ければ文書の種類（契約・規程は第1条、訴訟文書は第1・1・(1)・ア・(ア) が多い）で決め、heading_numbers に書く。省略時は従来の第1、1、(1)、ア、(ア)。level 省略時の見出しは 1→1、2→2、3〜5→3。本文の paragraph には番号を付けない。例: {\"type\":\"heading\",\"legal_level\":1,\"text\":\"趣旨\"}。書体・サイズ・用紙・37字×26行・ページ番号は各項目。省略は従来どおり。既存は edit_office。保存したファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -377,15 +377,29 @@ fn docx_schema() -> Value {
                     "page_number": {
                         "description": "フッターのページ番号。\"center\" や \"right\"、または {position, format}。format は plain、dash（- 1 -）、fraction（1 / N）、または {page} と {pages}。"
                     },
+                    "heading_numbers": {
+                        "type": "array",
+                        "description": "文書全体の見出し番号。階層ごとに1件。書いた階層だけ従来の形式から変える。第1条は {\"level\":1,\"format\":\"decimal\",\"prefix\":\"第\",\"suffix\":\"条\"}。省略すると従来の第1、1、(1)、ア、(ア)。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "level": { "type": "integer", "description": "1〜5。legal_level と同じ階層。" },
+                                "format": { "type": "string", "description": "番号の種類。decimal、decimalFullWidth（全角数字）、aiueo、aiueoFullWidth、iroha、irohaFullWidth、japaneseCounting（漢数字）、japaneseLegal、upperLetter、lowerLetter、upperRoman、lowerRoman、decimalEnclosedParen、decimalEnclosedCircle。" },
+                                "prefix": { "type": "string", "description": "番号の前。例: 第。空でもよい。" },
+                                "suffix": { "type": "string", "description": "番号の後。例: 条。空でもよい。" }
+                            },
+                            "required": ["level", "format"]
+                        }
+                    },
                     "blocks": {
                         "type": "array",
-                        "description": "上から順。訴訟文書は番号付き heading と番号なし paragraph。type は heading, paragraph, bullets, numbered, table, page_break。",
+                        "description": "上から順。番号付きの見出しは heading の legal_level、番号なしの本文は paragraph。type は heading, paragraph, bullets, numbered, table, page_break。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "type": { "type": "string", "description": "heading, paragraph, bullets, numbered, table, page_break" },
                                 "level": { "type": "integer", "description": "見出しの見た目 1〜3。省略時は legal_level（最大3）。" },
-                                "legal_level": { "type": "integer", "description": "見出しの番号。1=第1, 2=1, 3=(1), 4=ア, 5=(ア)。本文には付けない。飛ばさない。level 省略時は 1→見出し1、2→2、3〜5→3。" },
+                                "legal_level": { "type": "integer", "description": "見出しに付ける番号の階層（1〜5）。見た目は heading_numbers。本文には付けない。階層は飛ばさない。level 省略時は 1→見出し1、2→2、3〜5→3。" },
                                 "text": { "type": "string", "description": "heading と paragraph の本文。" },
                                 "restart": { "type": "boolean", "description": "true なら番号を 1 に戻す。" },
                                 "items": {
@@ -625,6 +639,11 @@ fn parse_block(item: &Value, used: &mut usize, fallback_hp: u32) -> Result<Block
         .trim();
     if ty.is_empty() {
         return Err("ブロックの type がありません。".into());
+    }
+    if obj.contains_key("heading_numbers") || obj.contains_key("headingNumbers") {
+        return Err(
+            "heading_numbers は文書全体の項目です。blocks の中には書けません。".into(),
+        );
     }
     let key = fold_width(ty).trim().to_ascii_lowercase();
     match key.as_str() {
@@ -1183,6 +1202,7 @@ fn build_docx_rich(
             2,
             crate::docx_fmt::em_twips(doc.size_hp),
             doc.font.as_ref(),
+            doc.heading_numbers.as_deref(),
         )
     };
     let legal_nums_xml = legal_nums
@@ -4378,6 +4398,61 @@ mod tests {
         assert!(numbering.contains("第%1\u{3000}"));
         assert!(numbering.contains("w:val=\"aiueoFullWidth\""));
         crate::docx_fmt::check_element_order(&document).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp.0);
+    }
+
+    #[test]
+    fn heading_numbers_can_be_article_style_and_bad_specs_fail() {
+        let tmp = Tmp::new();
+        let saved = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "契約",
+                "blocks": [
+                    {"type": "heading", "legal_level": 1, "text": "目的"},
+                    {"type": "heading", "legal_level": 2, "text": "定義"}
+                ],
+                "heading_numbers": [
+                    {"level": 1, "format": "decimal", "prefix": "第", "suffix": "条"}
+                ]
+            }),
+        )
+        .unwrap();
+        let numbering = zip_text(Path::new(&saved.path), "word/numbering.xml");
+        assert!(numbering.contains("第%1条"), "{numbering}");
+        assert!(numbering.contains("%2\u{3000}"), "{numbering}");
+        assert!(!numbering.contains("第%1\u{3000}"), "{numbering}");
+        let err = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "不正",
+                "heading_numbers": [{"level": 1, "format": "第1条"}],
+                "blocks": [{"type": "paragraph", "text": "本文"}]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("使えません"), "{err}");
+        assert!(err.contains("decimal"), "{err}");
+        let nested = write_docx(
+            &tmp.0,
+            &json!({
+                "filename": "場所",
+                "blocks": [{
+                    "type": "heading",
+                    "legal_level": 1,
+                    "text": "目的",
+                    "heading_numbers": [{"level": 1, "format": "decimal", "suffix": "条"}]
+                }]
+            }),
+        )
+        .unwrap_err();
+        assert!(nested.contains("文書全体"), "{nested}");
+        let schema = docx_schema().to_string();
+        assert!(schema.contains("heading_numbers"));
+        assert!(!schema.contains("1=第1"));
+        assert!(LLM_OFFICE_HINT.contains("利用者の指示"));
+        assert!(LLM_OFFICE_HINT.contains("ノート"));
+        assert!(LLM_OFFICE_HINT.contains("第1条"));
         let _ = std::fs::remove_dir_all(&tmp.0);
     }
 

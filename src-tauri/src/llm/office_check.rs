@@ -57,30 +57,12 @@ pub struct PagePlan {
 }
 
 impl PagePlan {
-    fn skip() -> Self {
-        Self {
-            tool_note: None,
-            turn: None,
-            cancelled: false,
-            skip_send: false,
-        }
-    }
-
     fn cancelled() -> Self {
         Self {
             tool_note: None,
             turn: None,
             cancelled: true,
             skip_send: false,
-        }
-    }
-
-    fn silent_skip_send() -> Self {
-        Self {
-            tool_note: None,
-            turn: None,
-            cancelled: false,
-            skip_send: true,
         }
     }
 }
@@ -270,15 +252,29 @@ fn set_page_image_action_text(content: &str, ask_edit: bool) -> String {
     }
 }
 
-/// `rendered` is `None` when the switch is off: nothing is rasterized.
+/// Why this save does not render page images. `Run` is the normal path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageGate {
+    Run,
+    SettingOff,
+    NotVision,
+    /// The process is still inside the pause that follows a render fault.
+    Cooldown,
+    /// An earlier save in this user send already stopped rendering.
+    SendStopped,
+}
+
+/// `rendered` is `None` when rendering produced nothing to classify.
+/// `send_index` is the 1-based count of image attachments in this user send.
 pub fn plan_pages_for(
-    enabled: bool,
+    gate: PageGate,
     kind: &str,
     filename: &str,
     rendered: Option<Result<RenderedPages, office_raster::RenderFail>>,
+    send_index: u32,
 ) -> PagePlan {
-    if !enabled {
-        return PagePlan::skip();
+    if gate != PageGate::Run {
+        return skipped(gate);
     }
     let pages = match rendered {
         Some(Ok(pages)) => pages,
@@ -299,10 +295,17 @@ pub fn plan_pages_for(
     }
     let jpegs: Vec<Vec<u8>> = pages.jpegs.into_iter().take(shown).collect();
     let total = pages.total_pages.max(shown as u32);
-    ready(kind, filename, shown as u32, total, jpegs)
+    ready(kind, filename, shown as u32, total, jpegs, send_index)
 }
 
-fn ready(kind: &str, filename: &str, shown: u32, total: u32, jpegs: Vec<Vec<u8>>) -> PagePlan {
+fn ready(
+    kind: &str,
+    filename: &str,
+    shown: u32,
+    total: u32,
+    jpegs: Vec<Vec<u8>>,
+    send_index: u32,
+) -> PagePlan {
     let mut turn = ChatTurn::text("user", page_image_text(kind, filename, shown, total, true));
     turn.images = jpegs
         .into_iter()
@@ -312,20 +315,102 @@ fn ready(kind: &str, filename: &str, shown: u32, total: u32, jpegs: Vec<Vec<u8>>
         })
         .collect();
     PagePlan {
-        tool_note: None,
+        tool_note: Some(checked_line(shown, send_index)),
         turn: Some(turn),
         cancelled: false,
         skip_send: false,
     }
 }
 
+fn skipped(gate: PageGate) -> PagePlan {
+    PagePlan {
+        tool_note: Some(unchecked_line(gate_reason(gate))),
+        turn: None,
+        cancelled: false,
+        skip_send: gate != PageGate::SettingOff,
+    }
+}
+
 fn failed(fail: office_raster::RenderFail) -> PagePlan {
     PagePlan {
-        tool_note: Some(render_failure_line(fail)),
+        tool_note: Some(unchecked_line(render_reason(fail))),
         turn: None,
         cancelled: false,
         skip_send: true,
     }
+}
+
+/// One line stored with the tool result. Images themselves are not stored.
+pub fn checked_line(pages: u32, send_index: u32) -> String {
+    format!(
+        "ページ画像{}枚を確認しました（送信{}回）",
+        pages.max(1),
+        send_index.max(1)
+    )
+}
+
+pub fn unchecked_line(reason: &str) -> String {
+    format!("ページ画像を作れなかったため確認していません（理由：{reason}）")
+}
+
+fn gate_reason(gate: PageGate) -> &'static str {
+    match gate {
+        PageGate::SettingOff => "設定がオフ",
+        PageGate::NotVision => "このモデルは画像を確認できません",
+        PageGate::Cooldown => "直前の失敗から10分間、ページ画像の作成を止めています",
+        PageGate::SendStopped => {
+            "この送信では、先にページ画像を作れなかったため以降は作っていません"
+        }
+        PageGate::Run => "ページ画像を作れません",
+    }
+}
+
+fn render_reason(fail: office_raster::RenderFail) -> &'static str {
+    match fail {
+        office_raster::RenderFail::Unavailable => "ページ画像を作れません",
+        office_raster::RenderFail::TimedOut => "時間内に終わりませんでした",
+        office_raster::RenderFail::WordDown => "Word を起動できません",
+        office_raster::RenderFail::ExcelDown => "Excel を起動できません",
+        office_raster::RenderFail::Shared => "Office が別の書類を開いています",
+        office_raster::RenderFail::LeftOpen => "ページ画像の作成中に別の書類が開かれました",
+    }
+}
+
+/// The server rejected the image request, so the stored success line is wrong.
+pub fn dropped_page_reason(err: &str) -> &'static str {
+    if err == crate::llm::http_error::VISION_UNSUPPORTED_ERROR {
+        "このモデルは画像を確認できません"
+    } else if err == crate::llm::http_error::CONTEXT_TOO_LONG_ERROR {
+        "会話が長く、画像を付けて送れませんでした"
+    } else {
+        "画像付きの送信が拒否されました"
+    }
+}
+
+fn is_checked_line(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("ページ画像") && line.contains("確認しました（送信") && line.ends_with("回）")
+}
+
+/// Replace a success line with the outcome after the images were dropped.
+/// Returns `None` when this text did not claim that images were checked.
+pub fn replace_checked_line(content: &str, replacement: &str) -> Option<String> {
+    if !content.lines().any(is_checked_line) {
+        return None;
+    }
+    let mut out = String::with_capacity(content.len() + replacement.len());
+    for line in content.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        if is_checked_line(body) {
+            out.push_str(replacement);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    Some(out)
 }
 
 pub fn page_image_text(
@@ -356,30 +441,6 @@ pub fn page_image_text(
     )
 }
 
-fn render_failure_line(fail: office_raster::RenderFail) -> String {
-    match fail {
-        office_raster::RenderFail::Unavailable => {
-            "ページ画像を作れなかったため、仕上がりの画像は添付していません。".into()
-        }
-        office_raster::RenderFail::TimedOut => {
-            "ページ画像の作成が時間内に終わらなかったため、仕上がりの画像は添付していません。"
-                .into()
-        }
-        office_raster::RenderFail::WordDown => {
-            "Word を起動できないため、仕上がりの画像は添付していません。".into()
-        }
-        office_raster::RenderFail::ExcelDown => {
-            "Excel を起動できないため、仕上がりの画像は添付していません。".into()
-        }
-        office_raster::RenderFail::Shared => {
-            "Office が別の書類を開いているため、仕上がりの画像は添付していません。".into()
-        }
-        office_raster::RenderFail::LeftOpen => {
-            "ページ画像の作成中に別の書類が開かれたため、仕上がりの画像は添付していません。".into()
-        }
-    }
-}
-
 fn display_name(name: &str) -> String {
     name.chars()
         .filter(|ch| !ch.is_control())
@@ -390,7 +451,9 @@ fn display_name(name: &str) -> String {
 pub async fn pages_for_saved<F>(
     state: &AppState,
     target: &OfficeTarget,
-    enabled: bool,
+    self_check: bool,
+    vision_blocked_this_send: bool,
+    send_stopped: bool,
     attachments_done: u32,
     cancel: &AtomicBool,
     on_status: F,
@@ -398,8 +461,9 @@ pub async fn pages_for_saved<F>(
 where
     F: Fn(&str),
 {
-    if !enabled {
-        return PagePlan::skip();
+    let send_index = attachments_done.saturating_add(1);
+    if !self_check {
+        return skipped(PageGate::SettingOff);
     }
     if over_page_attachment_cap(attachments_done) {
         return PagePlan {
@@ -414,14 +478,22 @@ where
     }
     {
         let settings = state.settings.read();
-        if vision_blocked_for(&settings.llm_base_url, &settings.llm_model) {
-            return PagePlan::silent_skip_send();
+        if vision_blocked_this_send
+            || vision_blocked_for(&settings.llm_base_url, &settings.llm_model)
+        {
+            return skipped(PageGate::NotVision);
         }
     }
     if let Some(stub) = test_render_override() {
         on_status(STATUS_REVIEW);
         return match stub {
-            Ok(pages) => plan_pages_for(true, &target.kind, &target.name, Some(Ok(pages))),
+            Ok(pages) => plan_pages_for(
+                PageGate::Run,
+                &target.kind,
+                &target.name,
+                Some(Ok(pages)),
+                send_index,
+            ),
             Err(fail) => {
                 remember_render_fault(fail);
                 failed(fail)
@@ -429,10 +501,13 @@ where
         };
     }
     if render_skipped(&target.kind) {
-        return PagePlan::silent_skip_send();
+        return skipped(PageGate::Cooldown);
     }
     if !office_raster::platform_can_render() {
-        return PagePlan::silent_skip_send();
+        return failed(office_raster::RenderFail::Unavailable);
+    }
+    if send_stopped {
+        return skipped(PageGate::SendStopped);
     }
     on_status(STATUS_REVIEW);
     let rendered = match await_render(state, &target.name, cancel).await {
@@ -443,7 +518,13 @@ where
         }
         Wait::Ready(pages) => pages,
     };
-    plan_pages_for(true, &target.kind, &target.name, Some(Ok(rendered)))
+    plan_pages_for(
+        PageGate::Run,
+        &target.kind,
+        &target.name,
+        Some(Ok(rendered)),
+        send_index,
+    )
 }
 
 #[cfg(test)]
@@ -468,8 +549,8 @@ fn test_render_override() -> Option<Result<RenderedPages, office_raster::RenderF
 }
 
 #[cfg(test)]
-fn test_render_slot() -> &'static std::sync::Mutex<Option<Result<RenderedPages, office_raster::RenderFail>>>
-{
+fn test_render_slot(
+) -> &'static std::sync::Mutex<Option<Result<RenderedPages, office_raster::RenderFail>>> {
     static SLOT: std::sync::OnceLock<
         std::sync::Mutex<Option<Result<RenderedPages, office_raster::RenderFail>>>,
     > = std::sync::OnceLock::new();
@@ -538,7 +619,9 @@ pub fn clear_vision_blocks() {
 #[cfg(test)]
 pub(crate) fn office_page_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap()
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -625,10 +708,21 @@ mod tests {
         assert!(!note.contains("吉田"), "{note}");
     }
 
+    fn shown(
+        kind: &str,
+        name: &str,
+        rendered: Option<Result<RenderedPages, office_raster::RenderFail>>,
+    ) -> PagePlan {
+        plan_pages_for(PageGate::Run, kind, name, rendered, 1)
+    }
+
     #[test]
     fn on_attaches_page_images_after_the_tool_result() {
-        let plan = plan_pages_for(true, "docx", "報告.docx", Some(Ok(pages(2, 32, 2))));
-        assert!(plan.tool_note.is_none());
+        let plan = shown("docx", "報告.docx", Some(Ok(pages(2, 32, 2))));
+        assert_eq!(
+            plan.tool_note.as_deref(),
+            Some("ページ画像2枚を確認しました（送信1回）")
+        );
         let turn = plan.turn.clone().expect("user image turn");
         assert_eq!(turn.role, "user");
         assert_eq!(turn.images.len(), 2);
@@ -663,6 +757,13 @@ mod tests {
 
         let tool_msg = super::super::turn_to_message(&turns[0]).expect("tool");
         assert!(tool_msg["content"].is_string(), "{tool_msg}");
+        assert!(
+            tool_msg["content"]
+                .as_str()
+                .unwrap()
+                .contains("ページ画像2枚を確認しました（送信1回）"),
+            "{tool_msg}"
+        );
         assert!(!tool_msg.to_string().contains("image_url"), "{tool_msg}");
 
         let user_msg = super::super::turn_to_message(&turns[1]).expect("user");
@@ -685,9 +786,9 @@ mod tests {
             2
         );
 
-        let capped = plan_pages_for(true, "xlsx", "表.xlsx", Some(Ok(pages(3, 16, 5))));
+        let capped = shown("xlsx", "表.xlsx", Some(Ok(pages(3, 16, 5))));
         assert_eq!(capped.turn.expect("two pages").images.len(), 2);
-        let dropped = plan_pages_for(true, "docx", "報告.docx", Some(Ok(pages(2, 100_000, 2))));
+        let dropped = shown("docx", "報告.docx", Some(Ok(pages(2, 100_000, 2))));
         assert_eq!(dropped.turn.expect("byte cap").images.len(), 1);
 
         let mut mixed = vec![
@@ -702,7 +803,7 @@ mod tests {
         assert_eq!(mixed[2].role, "user");
         assert!(!mixed[2].images.is_empty());
 
-        let sheet = plan_pages_for(true, "xlsx", "表.xlsx", Some(Ok(pages(1, 8, 1))));
+        let sheet = shown("xlsx", "表.xlsx", Some(Ok(pages(1, 8, 1))));
         let mut batch = vec![
             tool_turn("create_docx", "保存しました。"),
             tool_turn("create_xlsx", "保存しました。"),
@@ -735,18 +836,30 @@ mod tests {
 
     #[test]
     fn off_attaches_nothing_and_does_not_use_rendered_pages() {
-        let plan = plan_pages_for(false, "docx", "報告.docx", Some(Ok(pages(2, 32, 2))));
-        assert!(plan.tool_note.is_none());
+        let plan = plan_pages_for(
+            PageGate::SettingOff,
+            "docx",
+            "報告.docx",
+            Some(Ok(pages(2, 32, 2))),
+            1,
+        );
+        let note = plan.tool_note.clone().expect("setting line");
+        assert_one_line(&note);
+        assert!(note.contains("設定がオフ"), "{note}");
+        assert!(note.contains("確認していません"), "{note}");
         assert!(plan.turn.is_none());
         assert!(!plan.cancelled);
+        assert!(!plan.skip_send);
         let content = with_page_note("保存しました。", plan.tool_note.as_deref());
-        assert_eq!(content, "保存しました。");
+        assert!(content.starts_with(&note), "{content}");
+        assert!(content.contains("保存しました。"), "{content}");
         let mut turns = vec![tool_turn("create_docx", &content)];
         let mut queued = Vec::new();
         queue_page_turn(&mut queued, &plan);
         flush_page_turns(&mut turns, queued, true, false);
         assert_eq!(turns.len(), 1);
         assert!(turns[0].images.is_empty());
+        assert!(turns[0].content.contains("設定がオフ"));
         assert!(!turns.iter().any(|turn| turn.role == "user"));
     }
 
@@ -760,11 +873,13 @@ mod tests {
             office_raster::RenderFail::Shared,
             office_raster::RenderFail::LeftOpen,
         ] {
-            let plan = plan_pages_for(true, "docx", "報告.docx", Some(Err(fail)));
+            let plan = shown("docx", "報告.docx", Some(Err(fail)));
             let note = plan.tool_note.clone().expect("failure line");
             assert_one_line(&note);
-            assert!(note.contains("添付していません"), "{note}");
+            assert!(note.contains("確認していません"), "{note}");
+            assert!(note.contains(render_reason(fail)), "{note}");
             assert!(plan.turn.is_none());
+            assert!(plan.skip_send);
             let content = with_page_note("保存しました。", Some(&note));
             assert!(content.starts_with(&note), "{content}");
             assert!(content.contains("保存しました。"), "{content}");
@@ -775,8 +890,7 @@ mod tests {
             assert_eq!(turns.len(), 1);
             assert!(turns[0].images.is_empty());
         }
-        let empty = plan_pages_for(
-            true,
+        let empty = shown(
             "docx",
             "報告.docx",
             Some(Ok(RenderedPages {
@@ -790,8 +904,8 @@ mod tests {
 
     #[test]
     fn latest_page_image_replaces_older_ones_and_counts_tokens() {
-        let older = plan_pages_for(true, "docx", "古い.docx", Some(Ok(pages(1, 4, 1))));
-        let newer = plan_pages_for(true, "docx", "新しい.docx", Some(Ok(pages(2, 4, 2))));
+        let older = shown("docx", "古い.docx", Some(Ok(pages(1, 4, 1))));
+        let newer = shown("docx", "新しい.docx", Some(Ok(pages(2, 4, 2))));
         let mut turns = vec![
             older.turn.clone().expect("old"),
             tool_turn("create_docx", "保存しました。"),
@@ -799,13 +913,25 @@ mod tests {
         let mut queued = Vec::new();
         queue_page_turn(&mut queued, &newer);
         flush_page_turns(&mut turns, queued, true, false);
-        let images: Vec<_> = turns.iter().filter(|turn| !turn.images.is_empty()).collect();
+        let images: Vec<_> = turns
+            .iter()
+            .filter(|turn| !turn.images.is_empty())
+            .collect();
         assert_eq!(images.len(), 1);
-        assert!(images[0].content.contains("新しい.docx"), "{}", images[0].content);
-        assert!(!images[0].content.contains("古い.docx"), "{}", images[0].content);
+        assert!(
+            images[0].content.contains("新しい.docx"),
+            "{}",
+            images[0].content
+        );
+        assert!(
+            !images[0].content.contains("古い.docx"),
+            "{}",
+            images[0].content
+        );
         assert_eq!(images[0].images.len(), 2);
         let tokens = crate::llm::context::turn_tokens(images[0]);
-        let text_only = crate::llm::context::turn_tokens(&ChatTurn::text("user", &images[0].content));
+        let text_only =
+            crate::llm::context::turn_tokens(&ChatTurn::text("user", &images[0].content));
         assert_eq!(
             tokens,
             text_only + 2 * crate::llm::context::PAGE_IMAGE_TOKENS
@@ -853,7 +979,7 @@ mod tests {
 
     #[test]
     fn a_save_without_new_images_drops_the_previous_page_turn() {
-        let plan = plan_pages_for(true, "docx", "報告.docx", Some(Ok(pages(1, 4, 1))));
+        let plan = shown("docx", "報告.docx", Some(Ok(pages(1, 4, 1))));
         let mut turns = vec![
             plan.turn.expect("page"),
             tool_turn("create_docx", "保存しました。"),
@@ -879,7 +1005,7 @@ mod tests {
 
     #[test]
     fn page_images_are_sent_once_and_dropped_on_replay() {
-        let plan = plan_pages_for(true, "docx", "報告.docx", Some(Ok(pages(1, 4, 1))));
+        let plan = shown("docx", "報告.docx", Some(Ok(pages(1, 4, 1))));
         let turn = plan.turn.expect("live turn");
         let live = super::super::turn_to_message(&turn).expect("live");
         assert!(live.to_string().contains("image_url"), "{live}");
@@ -959,5 +1085,168 @@ mod tests {
         assert_eq!(LATER_EDGE_PX, 512);
         assert_eq!(MAX_JPEG_BYTES, 96 * 1024);
         assert_eq!(MAX_TOTAL_JPEG_BYTES, 160 * 1024);
+    }
+
+    #[test]
+    fn every_skip_and_failure_reason_is_one_line() {
+        let gates = [
+            (PageGate::SettingOff, "設定がオフ", false),
+            (
+                PageGate::NotVision,
+                "このモデルは画像を確認できません",
+                true,
+            ),
+            (
+                PageGate::Cooldown,
+                "直前の失敗から10分間、ページ画像の作成を止めています",
+                true,
+            ),
+            (
+                PageGate::SendStopped,
+                "この送信では、先にページ画像を作れなかったため以降は作っていません",
+                true,
+            ),
+        ];
+        for (gate, reason, skip_send) in gates {
+            let plan = plan_pages_for(gate, "docx", "報告.docx", Some(Ok(pages(2, 8, 2))), 4);
+            let note = plan.tool_note.clone().expect("skip line");
+            assert_one_line(&note);
+            assert!(
+                note.starts_with("ページ画像を作れなかったため確認していません"),
+                "{note}"
+            );
+            assert!(note.contains(reason), "{note}");
+            assert!(plan.turn.is_none());
+            assert_eq!(plan.skip_send, skip_send, "{note}");
+            let stored = with_page_note("保存しました。", Some(&note));
+            assert!(stored.starts_with(&note), "{stored}");
+        }
+        let fails = [
+            (
+                office_raster::RenderFail::Unavailable,
+                "ページ画像を作れません",
+            ),
+            (
+                office_raster::RenderFail::TimedOut,
+                "時間内に終わりませんでした",
+            ),
+            (
+                office_raster::RenderFail::Shared,
+                "Office が別の書類を開いています",
+            ),
+            (office_raster::RenderFail::WordDown, "Word を起動できません"),
+            (
+                office_raster::RenderFail::ExcelDown,
+                "Excel を起動できません",
+            ),
+            (
+                office_raster::RenderFail::LeftOpen,
+                "ページ画像の作成中に別の書類が開かれました",
+            ),
+        ];
+        for (fail, reason) in fails {
+            let plan = shown("docx", "報告.docx", Some(Err(fail)));
+            let note = plan.tool_note.expect("failure line");
+            assert_one_line(&note);
+            assert!(note.contains(reason), "{note}");
+            assert!(plan.turn.is_none());
+        }
+        let third = plan_pages_for(
+            PageGate::Run,
+            "docx",
+            "報告.docx",
+            Some(Ok(pages(1, 4, 3))),
+            3,
+        );
+        assert_eq!(
+            third.tool_note.as_deref(),
+            Some("ページ画像1枚を確認しました（送信3回）")
+        );
+        assert_eq!(
+            dropped_page_reason(VISION_UNSUPPORTED_ERROR),
+            "このモデルは画像を確認できません"
+        );
+        assert!(dropped_page_reason(CONTEXT_TOO_LONG_ERROR).contains("会話が長く"));
+        let replaced = replace_checked_line(
+            "ページ画像2枚を確認しました（送信1回）\n保存しました。",
+            &unchecked_line(dropped_page_reason(VISION_UNSUPPORTED_ERROR)),
+        )
+        .expect("replaced");
+        assert!(
+            replaced.contains("このモデルは画像を確認できません"),
+            "{replaced}"
+        );
+        assert!(!replaced.contains("確認しました"), "{replaced}");
+        assert!(replaced.contains("保存しました。"), "{replaced}");
+        assert!(replace_checked_line("保存しました。", "x").is_none());
+    }
+
+    #[test]
+    fn the_check_line_survives_history_without_the_images() {
+        let plan = shown("docx", "報告.docx", Some(Ok(pages(2, 8, 2))));
+        let note = plan.tool_note.clone().expect("success line");
+        assert_eq!(plan.turn.as_ref().expect("images").images.len(), 2);
+        let stored = with_page_note("Wordファイル『報告.docx』を保存しました。", Some(&note));
+        let row = crate::db::LlmMessageRow {
+            id: "tool-1".into(),
+            thread_id: "t".into(),
+            role: "tool".into(),
+            content: stored,
+            created_at: 0,
+            reasoning: String::new(),
+            tool_calls: String::new(),
+            tool_call_id: "call-1".into(),
+            tool_name: "create_docx".into(),
+            kind: String::new(),
+            original_content: String::new(),
+            script_fix: String::new(),
+            carries_summary: false,
+        };
+        let user = crate::db::LlmMessageRow {
+            id: "user-1".into(),
+            thread_id: "t".into(),
+            role: "user".into(),
+            content: "契約書を作って".into(),
+            created_at: 0,
+            reasoning: String::new(),
+            tool_calls: String::new(),
+            tool_call_id: String::new(),
+            tool_name: String::new(),
+            kind: String::new(),
+            original_content: String::new(),
+            script_fix: String::new(),
+            carries_summary: false,
+        };
+        let (turns, _) = crate::llm::context::assemble_turns("", &[], &[user, row], 50_000);
+        let tool = turns
+            .iter()
+            .find(|turn| turn.role == "tool")
+            .expect("tool turn");
+        assert!(
+            tool.content
+                .contains("ページ画像2枚を確認しました（送信1回）"),
+            "{}",
+            tool.content
+        );
+        assert!(turns.iter().all(|turn| turn.images.is_empty()));
+        assert!(!tool.content.contains("image_url"));
+        let again = crate::llm::context::history_turn_for_test(&crate::db::LlmMessageRow {
+            id: "tool-1".into(),
+            thread_id: "t".into(),
+            role: "tool".into(),
+            content: tool.content.clone(),
+            created_at: 0,
+            reasoning: "思考".into(),
+            tool_calls: String::new(),
+            tool_call_id: "call-1".into(),
+            tool_name: "create_docx".into(),
+            kind: String::new(),
+            original_content: String::new(),
+            script_fix: String::new(),
+            carries_summary: false,
+        });
+        assert!(again.content.contains("ページ画像2枚を確認しました"));
+        assert!(again.images.is_empty());
+        assert!(again.reasoning.is_none());
     }
 }

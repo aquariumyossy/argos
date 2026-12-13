@@ -259,6 +259,33 @@ describe("process disclosure", () => {
     expect(items).toHaveLength(2);
     expect(items.every((item) => item.kind === "message")).toBe(true);
   });
+
+  it("shows the page-check line in the tool result", () => {
+    const line = "ページ画像1枚を確認しました（送信1回）";
+    const items = layoutTranscript([
+      msg({ id: "u", role: "user", content: "契約書を作って" }),
+      msg({
+        id: "a1",
+        role: "assistant",
+        toolCalls: calls(["create_docx"]),
+        content: "",
+      }),
+      msg({
+        id: "t1",
+        role: "tool",
+        toolName: "create_docx",
+        content: `${line}\nWordファイル『契約.docx』を保存しました。`,
+      }),
+      msg({ id: "a2", role: "assistant", content: "保存しました。" }),
+    ]);
+    const process = items.find((item) => item.kind === "process");
+    if (!process || process.kind !== "process") throw new Error("process missing");
+    const tool = process.entries.find((entry) => entry.type === "tool");
+    if (!tool || tool.type !== "tool") throw new Error("tool entry missing");
+    expect(tool.name).toBe("create_docx");
+    expect(tool.content.startsWith(line)).toBe(true);
+    expect(tool.content).not.toContain("data:image");
+  });
 });
 
 describe("live process steps", () => {

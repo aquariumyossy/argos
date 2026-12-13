@@ -235,12 +235,32 @@ pub struct PageNumber {
     pub pieces: Vec<FooterPiece>,
 }
 
+/// One heading level's automatic number. `level` is 1–5, the same scale as
+/// `legal_level`. Word substitutes `%n` in the level text, so inserting or
+/// deleting a heading renumbers the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadingNumberLevel {
+    pub level: u8,
+    pub num_fmt: String,
+    pub prefix: String,
+    pub suffix: String,
+}
+
+impl HeadingNumberLevel {
+    pub fn lvl_text(&self) -> String {
+        format!("{}%{}{}", self.prefix, self.level, self.suffix)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DocumentFormat {
     pub font: Option<FontChoice>,
     pub size_hp: Option<u32>,
     pub page: PageSpec,
     pub page_number: Option<PageNumber>,
+    /// `None` keeps the built-in levels on a new file, and the file's own
+    /// levels when editing. `Some` replaces only the levels it names.
+    pub heading_numbers: Option<Vec<HeadingNumberLevel>>,
 }
 
 impl DocumentFormat {
@@ -249,6 +269,7 @@ impl DocumentFormat {
             || self.size_hp.is_some()
             || self.page.touched()
             || self.page_number.is_some()
+            || self.heading_numbers.is_some()
     }
 
     /// Point size used for the document grid. Omitted size stays at the
@@ -768,28 +789,103 @@ fn footer_field(rpr: &str, instr: &str, cached: &str) -> String {
     )
 }
 
-/// Japanese pleading numbers: 第1, 1, (1), ア, (ア). One abstract definition,
-/// real `numbering.xml` levels so Word renumbers on edit.
-pub fn legal_abstract_xml(id: u32, em: i32, font: Option<&FontChoice>) -> String {
-    let levels = [
-        (0, "decimal", "第%1\u{3000}", 3, 3),
-        (1, "decimal", "%2\u{3000}", 5, 2),
-        (2, "decimal", "(%3)\u{3000}", 8, 3),
-        (3, "aiueoFullWidth", "%4\u{3000}", 10, 2),
-        (4, "aiueoFullWidth", "(%5)\u{3000}", 13, 3),
-    ];
-    let rpr = match font {
+struct LegalLevelDefault {
+    num_fmt: &'static str,
+    text: &'static str,
+    left_em: i32,
+    hang_em: i32,
+}
+
+/// Built-in list used when the model names no format: 第1, 1, (1), ア, (ア).
+fn legal_level_default(ilvl: u32) -> LegalLevelDefault {
+    match ilvl {
+        0 => LegalLevelDefault {
+            num_fmt: "decimal",
+            text: "第%1\u{3000}",
+            left_em: 3,
+            hang_em: 3,
+        },
+        1 => LegalLevelDefault {
+            num_fmt: "decimal",
+            text: "%2\u{3000}",
+            left_em: 5,
+            hang_em: 2,
+        },
+        2 => LegalLevelDefault {
+            num_fmt: "decimal",
+            text: "(%3)\u{3000}",
+            left_em: 8,
+            hang_em: 3,
+        },
+        3 => LegalLevelDefault {
+            num_fmt: "aiueoFullWidth",
+            text: "%4\u{3000}",
+            left_em: 10,
+            hang_em: 2,
+        },
+        _ => LegalLevelDefault {
+            num_fmt: "aiueoFullWidth",
+            text: "(%5)\u{3000}",
+            left_em: 13,
+            hang_em: 3,
+        },
+    }
+}
+
+fn lvl_definition(
+    ilvl: u32,
+    num_fmt: &str,
+    text: &str,
+    left: i32,
+    hanging: i32,
+    rpr: &str,
+) -> String {
+    format!(
+        "<w:lvl w:ilvl=\"{ilvl}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{}\"/><w:suff w:val=\"nothing\"/><w:lvlText w:val=\"{}\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{left}\" w:hanging=\"{hanging}\"/></w:pPr>{rpr}</w:lvl>",
+        escape_attr(num_fmt),
+        escape_attr(text)
+    )
+}
+
+fn numbering_rpr(font: Option<&FontChoice>) -> String {
+    match font {
         Some(font) => format!("<w:rPr>{}</w:rPr>", rfonts_xml(font)),
         None => String::new(),
-    };
+    }
+}
+
+/// One abstract definition, real `numbering.xml` levels so Word renumbers on edit.
+/// `levels` overrides only the levels it names. The rest stay on the built-in list.
+pub fn legal_abstract_xml(
+    id: u32,
+    em: i32,
+    font: Option<&FontChoice>,
+    levels: Option<&[HeadingNumberLevel]>,
+) -> String {
+    let rpr = numbering_rpr(font);
     let mut body = format!(
         "<w:abstractNum w:abstractNumId=\"{id}\"><w:nsid w:val=\"{LEGAL_NSID}\"/><w:multiLevelType w:val=\"multilevel\"/>"
     );
-    for (ilvl, fmt, text, left_em, hang_em) in levels {
-        let left = left_em * em;
-        let hanging = hang_em * em;
-        body.push_str(&format!(
-            "<w:lvl w:ilvl=\"{ilvl}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{fmt}\"/><w:suff w:val=\"nothing\"/><w:lvlText w:val=\"{text}\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{left}\" w:hanging=\"{hanging}\"/></w:pPr>{rpr}</w:lvl>"
+    for ilvl in 0..5 {
+        let fallback = legal_level_default(ilvl);
+        let custom = levels.and_then(|levels| {
+            levels
+                .iter()
+                .find(|level| u32::from(level.level.saturating_sub(1)) == ilvl)
+        });
+        let num_fmt = custom
+            .map(|level| level.num_fmt.as_str())
+            .unwrap_or(fallback.num_fmt);
+        let text = custom
+            .map(HeadingNumberLevel::lvl_text)
+            .unwrap_or_else(|| fallback.text.to_string());
+        body.push_str(&lvl_definition(
+            ilvl,
+            num_fmt,
+            &text,
+            fallback.left_em * em,
+            fallback.hang_em * em,
+            &rpr,
         ));
     }
     body.push_str("</w:abstractNum>");
@@ -967,25 +1063,30 @@ pub fn em_twips(size_hp: Option<u32>) -> i32 {
 }
 
 /// Find the legal abstract (by nsid) or append one. Returns the numId to use.
+/// `levels` is `None` when the file's existing formats must stay. A list
+/// rewrites only those levels' number kind and the text around the number.
 pub fn ensure_legal_num(
     numbering_xml: &str,
     em: i32,
     font: Option<&FontChoice>,
+    levels: Option<&[HeadingNumberLevel]>,
 ) -> Result<(String, u32), String> {
     if let Some(abstract_id) = abstract_id_for_nsid(numbering_xml, LEGAL_NSID) {
-        if let Some(num_id) = num_id_for_abstract(numbering_xml, abstract_id) {
-            return Ok((numbering_xml.to_string(), num_id));
+        let xml = if let Some(levels) = levels {
+            patch_legal_levels(numbering_xml, levels, em, font)?
+        } else {
+            numbering_xml.to_string()
+        };
+        if let Some(num_id) = num_id_for_abstract(&xml, abstract_id) {
+            return Ok((xml, num_id));
         }
-        let num_id = next_numeric_attr(numbering_xml, "numId").max(1);
+        let num_id = next_numeric_attr(&xml, "numId").max(1);
         let num = legal_num_xml(num_id, abstract_id);
-        return Ok((
-            insert_before_close(numbering_xml, "</w:numbering>", &num)?,
-            num_id,
-        ));
+        return Ok((insert_before_close(&xml, "</w:numbering>", &num)?, num_id));
     }
     let abstract_id = next_numeric_attr(numbering_xml, "abstractNumId");
     let num_id = next_numeric_attr(numbering_xml, "numId").max(1);
-    let abs = legal_abstract_xml(abstract_id, em, font);
+    let abs = legal_abstract_xml(abstract_id, em, font, levels);
     let num = legal_num_xml(num_id, abstract_id);
     let with_abs = insert_abstract(numbering_xml, &abs)?;
     Ok((
@@ -994,14 +1095,121 @@ pub fn ensure_legal_num(
     ))
 }
 
-pub fn fresh_numbering(em: i32, font: Option<&FontChoice>) -> (String, u32) {
-    let abs = legal_abstract_xml(0, em, font);
+pub fn fresh_numbering(
+    em: i32,
+    font: Option<&FontChoice>,
+    levels: Option<&[HeadingNumberLevel]>,
+) -> (String, u32) {
+    let abs = legal_abstract_xml(0, em, font, levels);
     let num = legal_num_xml(1, 0);
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">{abs}{num}</w:numbering>"
     );
     (xml, 1)
+}
+
+/// Rewrite `numFmt` and `lvlText` on the named levels of the legal abstract.
+/// Other levels, indents, and unrelated numbering definitions stay as they are.
+fn patch_legal_levels(
+    xml: &str,
+    levels: &[HeadingNumberLevel],
+    em: i32,
+    font: Option<&FontChoice>,
+) -> Result<String, String> {
+    let (start, end) =
+        legal_abstract_span(xml).ok_or_else(|| "見出し番号の定義を更新できません。".to_string())?;
+    let rewritten = rewrite_abstract_levels(&xml[start..end], levels, em, font)?;
+    let mut out = String::with_capacity(xml.len() + rewritten.len());
+    out.push_str(&xml[..start]);
+    out.push_str(&rewritten);
+    out.push_str(&xml[end..]);
+    Ok(out)
+}
+
+fn legal_abstract_span(xml: &str) -> Option<(usize, usize)> {
+    let needle = format!("w:val=\"{LEGAL_NSID}\"");
+    let at = xml.find(&needle)?;
+    let head = xml[..at].rfind("<w:abstractNum")?;
+    let el = take_element(xml, head)?;
+    Some((el.start, el.end))
+}
+
+fn rewrite_abstract_levels(
+    abstract_xml: &str,
+    levels: &[HeadingNumberLevel],
+    em: i32,
+    font: Option<&FontChoice>,
+) -> Result<String, String> {
+    let mut abs = abstract_xml.to_string();
+    for level in levels {
+        abs = rewrite_one_level(&abs, level, em, font)?;
+    }
+    Ok(abs)
+}
+
+fn rewrite_one_level(
+    abs: &str,
+    level: &HeadingNumberLevel,
+    em: i32,
+    font: Option<&FontChoice>,
+) -> Result<String, String> {
+    let ilvl = u32::from(level.level.saturating_sub(1));
+    let needle = format!("w:ilvl=\"{ilvl}\"");
+    if let Some(rel) = abs.find(&needle) {
+        let start = abs[..rel]
+            .rfind("<w:lvl")
+            .ok_or_else(|| "見出し番号の定義を更新できません。".to_string())?;
+        let el = take_element(abs, start)
+            .ok_or_else(|| "見出し番号の定義を更新できません。".to_string())?;
+        let updated = set_element_children(
+            &abs[el.start..el.end],
+            vec![
+                Piece {
+                    local: "numFmt".into(),
+                    raw: format!("<w:numFmt w:val=\"{}\"/>", escape_attr(&level.num_fmt)),
+                },
+                Piece {
+                    local: "lvlText".into(),
+                    raw: format!("<w:lvlText w:val=\"{}\"/>", escape_attr(&level.lvl_text())),
+                },
+            ],
+            lvl_child_rank,
+        );
+        let mut out = String::with_capacity(abs.len() + updated.len());
+        out.push_str(&abs[..el.start]);
+        out.push_str(&updated);
+        out.push_str(&abs[el.end..]);
+        return Ok(out);
+    }
+    let fallback = legal_level_default(ilvl);
+    let fresh = lvl_definition(
+        ilvl,
+        &level.num_fmt,
+        &level.lvl_text(),
+        fallback.left_em * em,
+        fallback.hang_em * em,
+        &numbering_rpr(font),
+    );
+    insert_before_close(abs, "</w:abstractNum>", &fresh)
+}
+
+fn lvl_child_rank(local: &str) -> i32 {
+    match local {
+        "start" => 10,
+        "numFmt" => 20,
+        "lvlRestart" => 30,
+        "pStyle" => 40,
+        "isLgl" => 50,
+        "suff" => 60,
+        "lvlText" => 70,
+        "lvlPicBulletId" => 80,
+        "legacy" => 90,
+        "lvlJc" => 100,
+        "pPr" => 110,
+        "rPr" => 120,
+        _ => 10_000,
+    }
 }
 
 fn insert_abstract(xml: &str, abs: &str) -> Result<String, String> {
@@ -1156,12 +1364,170 @@ pub fn parse_document_format(value: &Value) -> Result<DocumentFormat, String> {
         None | Some(Value::Null) => None,
         Some(other) => Some(parse_page_number(other)?),
     };
+    let heading_numbers = parse_heading_numbers(obj)?;
     Ok(DocumentFormat {
         font,
         size_hp,
         page,
         page_number,
+        heading_numbers,
     })
+}
+
+const HEADING_NUMBER_KEYS: &[&str] = &["level", "format", "num_fmt", "numFmt", "prefix", "suffix"];
+
+/// Document-wide heading numbers. Absent or null keeps the current formats.
+pub fn parse_heading_numbers(
+    obj: &Map<String, Value>,
+) -> Result<Option<Vec<HeadingNumberLevel>>, String> {
+    let Some(value) = obj
+        .get("heading_numbers")
+        .or_else(|| obj.get("headingNumbers"))
+    else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(items) = value.as_array() else {
+        return Err("見出し番号は配列にしてください。".into());
+    };
+    if items.is_empty() {
+        return Err("見出し番号の指定が空です。形式を書くか、項目ごと省略してください。".into());
+    }
+    if items.len() > 5 {
+        return Err("見出し番号は階層 1〜5 の5件までです。".into());
+    }
+    let mut seen = [false; 5];
+    let mut levels = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(row) = item.as_object() else {
+            return Err("見出し番号の各項目はオブジェクトにしてください。".into());
+        };
+        if let Some(key) = row
+            .keys()
+            .find(|key| !HEADING_NUMBER_KEYS.contains(&key.as_str()))
+        {
+            return Err(format!(
+                "見出し番号の項目に使えない名前があります: {key}。level、format、prefix、suffix を使ってください。"
+            ));
+        }
+        let level_value = row.get("level").ok_or_else(|| {
+            "見出し番号の level がありません。1〜5 を指定してください。".to_string()
+        })?;
+        let level = parse_heading_level(level_value)?;
+        if seen[usize::from(level - 1)] {
+            return Err(format!("見出し番号の level {level} が重複しています。"));
+        }
+        seen[usize::from(level - 1)] = true;
+        if row.get("format").is_some()
+            && (row.get("num_fmt").is_some() || row.get("numFmt").is_some())
+        {
+            return Err("見出し番号の format は一つだけにしてください。".into());
+        }
+        let format_value = row
+            .get("format")
+            .or_else(|| row.get("num_fmt"))
+            .or_else(|| row.get("numFmt"))
+            .ok_or_else(|| {
+                "見出し番号の format がありません。番号の種類を指定してください。".to_string()
+            })?;
+        let num_fmt = parse_heading_num_fmt(format_value)?;
+        let prefix = parse_heading_affix(row.get("prefix"), "prefix")?;
+        let suffix = parse_heading_affix(row.get("suffix"), "suffix")?;
+        levels.push(HeadingNumberLevel {
+            level,
+            num_fmt,
+            prefix,
+            suffix,
+        });
+    }
+    Ok(Some(levels))
+}
+
+fn parse_heading_level(value: &Value) -> Result<u8, String> {
+    let n = match value {
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| "見出し番号の level は 1〜5 の整数にしてください。".to_string())?,
+        Value::String(text) => fold_width(text)
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "見出し番号の level は 1〜5 の整数にしてください。".to_string())?,
+        _ => return Err("見出し番号の level は 1〜5 の整数にしてください。".into()),
+    };
+    if (1..=5).contains(&n) {
+        Ok(n as u8)
+    } else {
+        Err("見出し番号の level は 1〜5 の整数にしてください。".into())
+    }
+}
+
+fn parse_heading_num_fmt(value: &Value) -> Result<String, String> {
+    let Some(text) = value.as_str() else {
+        return Err("見出し番号の format は文字列にしてください。".into());
+    };
+    let folded = fold_width(text).trim().to_ascii_lowercase();
+    let key: String = folded
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .collect();
+    let canonical = match key.as_str() {
+        "decimal" | "半角" | "半角数字" => "decimal",
+        "decimalfullwidth" | "fullwidth" | "fullwidthdecimal" | "全角" | "全角数字" => {
+            "decimalFullWidth"
+        }
+        "aiueo" | "あいうえお" => "aiueo",
+        "aiueofullwidth" | "アイウエオ" => "aiueoFullWidth",
+        "iroha" | "いろは" => "iroha",
+        "irohafullwidth" | "イロハ" => "irohaFullWidth",
+        "japanesecounting" | "漢数字" => "japaneseCounting",
+        "japaneselegal" => "japaneseLegal",
+        "japanesedigitaltenthousand" => "japaneseDigitalTenThousand",
+        "ideographdigital" => "ideographDigital",
+        "upperroman" => "upperRoman",
+        "lowerroman" => "lowerRoman",
+        "upperletter" => "upperLetter",
+        "lowerletter" => "lowerLetter",
+        "decimalenclosedparen" => "decimalEnclosedParen",
+        "decimalenclosedcircle" => "decimalEnclosedCircle",
+        "decimalenclosedfullstop" => "decimalEnclosedFullstop",
+        "decimalzero" => "decimalZero",
+        _ => {
+            let shown = clip_heading_token(text);
+            return Err(format!(
+                "見出し番号の format「{shown}」は使えません。decimal、decimalFullWidth、aiueo、aiueoFullWidth、iroha、irohaFullWidth、japaneseCounting、japaneseLegal、upperLetter、lowerLetter、upperRoman、lowerRoman、decimalEnclosedParen、decimalEnclosedCircle のいずれかを指定してください。"
+            ));
+        }
+    };
+    Ok(canonical.to_string())
+}
+
+fn parse_heading_affix(value: Option<&Value>, name: &str) -> Result<String, String> {
+    let Some(value) = value else {
+        return Ok(String::new());
+    };
+    let Some(text) = value.as_str() else {
+        return Err(format!("見出し番号の {name} は文字列にしてください。"));
+    };
+    if text.chars().count() > 12 {
+        return Err(format!(
+            "見出し番号の {name} が長すぎます。12文字以内にしてください。"
+        ));
+    }
+    if text.chars().any(|c| c.is_control()) {
+        return Err(format!("見出し番号の {name} に制御文字は使えません。"));
+    }
+    if text.contains('%') {
+        return Err(format!(
+            "見出し番号の {name} に % は使えません。番号そのものは format が付けます。"
+        ));
+    }
+    Ok(text.to_string())
+}
+
+fn clip_heading_token(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(40).collect()
 }
 
 pub fn parse_paragraph_patch(
@@ -1427,7 +1793,7 @@ pub fn parse_legal_level(value: &Value) -> Result<u8, String> {
 }
 
 fn legal_level_error() -> String {
-    "番号の階層は 1（第1）〜5（(ア)）にしてください。".into()
+    "番号の階層は 1〜5 にしてください。".into()
 }
 
 pub fn optional_runs(obj: &Map<String, Value>) -> Result<Option<Vec<StyledRun>>, String> {
@@ -2405,7 +2771,7 @@ mod tests {
             latin: "游明朝".into(),
             east_asia: "游明朝".into(),
         };
-        let abs = legal_abstract_xml(2, 240, Some(&font));
+        let abs = legal_abstract_xml(2, 240, Some(&font), None);
         assert!(abs.contains("第%1\u{3000}"));
         assert!(abs.contains("(%3)\u{3000}"));
         assert!(abs.contains("w:val=\"aiueoFullWidth\""));
@@ -2419,7 +2785,7 @@ mod tests {
             legal_num_xml(1, 2)
         );
         check_element_order(&numbering).unwrap();
-        let (updated, num_id) = ensure_legal_num(&numbering, 240, Some(&font)).unwrap();
+        let (updated, num_id) = ensure_legal_num(&numbering, 240, Some(&font), None).unwrap();
         assert_eq!(num_id, 1);
         assert_eq!(updated.matches(LEGAL_NSID).count(), 1);
     }
@@ -2469,5 +2835,92 @@ mod tests {
         assert!(rpr.starts_with("<w:rPr><w:rFonts"));
         assert!(rpr.find("w:rFonts").unwrap() < rpr.find("<w:b/>").unwrap());
         check_element_order(&rpr).unwrap();
+    }
+
+    #[test]
+    fn heading_numbers_write_article_text_and_keep_the_other_levels() {
+        let spec = parse_heading_numbers(
+            json!({
+                "heading_numbers": [
+                    {"level": 1, "format": "decimal", "prefix": "第", "suffix": "条"}
+                ]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let abs = legal_abstract_xml(2, 240, None, Some(&spec));
+        assert!(abs.contains("第%1条"), "{abs}");
+        assert!(!abs.contains("第%1\u{3000}"), "{abs}");
+        assert!(abs.contains("%2\u{3000}"), "{abs}");
+        assert!(abs.contains("(%5)\u{3000}"), "{abs}");
+        assert!(abs.contains("w:val=\"aiueoFullWidth\""));
+        check_element_order(&format!(
+            "<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">{abs}</w:numbering>"
+        ))
+        .unwrap();
+        let numbering = format!(
+            "<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">{abs}{}</w:numbering>",
+            legal_num_xml(1, 2)
+        );
+        let (kept, _) = ensure_legal_num(&numbering, 240, None, None).unwrap();
+        assert!(kept.contains("第%1条"), "{kept}");
+        let changed = parse_heading_numbers(
+            json!({
+                "heading_numbers": [
+                    {"level": 2, "format": "decimalFullWidth", "prefix": "（", "suffix": "）"}
+                ]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let (patched, _) = ensure_legal_num(&numbering, 240, None, Some(&changed)).unwrap();
+        assert!(patched.contains("第%1条"), "{patched}");
+        assert!(patched.contains("（%2）"), "{patched}");
+        assert!(patched.contains("w:val=\"decimalFullWidth\""));
+        assert!(!patched.contains("%2\u{3000}"), "{patched}");
+        check_element_order(&patched).unwrap();
+    }
+
+    #[test]
+    fn heading_number_specs_are_rejected_in_japanese() {
+        let cases = [
+            (json!({"heading_numbers": "第1条"}), "配列"),
+            (json!({"heading_numbers": []}), "空です"),
+            (
+                json!({"heading_numbers": [{"level": 6, "format": "decimal"}]}),
+                "1〜5",
+            ),
+            (
+                json!({"heading_numbers": [
+                    {"level": 1, "format": "decimal"},
+                    {"level": 1, "format": "decimal"}
+                ]}),
+                "重複",
+            ),
+            (
+                json!({"heading_numbers": [{"level": 1, "format": "bullet", "prefix": "第"}]}),
+                "使えません",
+            ),
+            (
+                json!({"heading_numbers": [{"level": 1, "format": "decimal", "prefix": "第%"}]}),
+                "%",
+            ),
+            (
+                json!({"heading_numbers": [{"level": 1, "format": "decimal", "text": "第1条"}]}),
+                "使えない名前",
+            ),
+        ];
+        for (value, needle) in cases {
+            let err = parse_heading_numbers(value.as_object().unwrap()).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+            assert!(!err.contains("Yoshida") && !err.contains("吉田"), "{err}");
+        }
+        assert!(parse_heading_numbers(json!({}).as_object().unwrap())
+            .unwrap()
+            .is_none());
     }
 }

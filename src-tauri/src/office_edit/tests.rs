@@ -4129,6 +4129,58 @@ fn word_format_edit_keeps_other_markup_and_does_not_touch_the_source() {
 }
 
 #[test]
+fn edit_keeps_heading_numbers_until_the_model_changes_them() {
+    let dir = temp_dir("heading-numbers");
+    let saved = crate::llm::create_office::write_docx(
+        &dir,
+        &json!({
+            "filename": "契約",
+            "blocks": [
+                {"type": "heading", "legal_level": 1, "text": "目的"},
+                {"type": "paragraph", "text": "本文です。"}
+            ],
+            "heading_numbers": [
+                {"level": 1, "format": "decimal", "prefix": "第", "suffix": "条"},
+                {"level": 2, "format": "decimal", "prefix": "", "suffix": ""}
+            ]
+        }),
+    )
+    .unwrap();
+    let src = PathBuf::from(&saved.path);
+    let keep = EditRequest::from_args(&json!({
+        "paragraphs": [{"match": "本文です", "legal_level": 2}]
+    }))
+    .unwrap();
+    let kept = edit_path(&src, &dir, "2026-12-13 00-00-00", &keep).unwrap();
+    let numbering = read_zip_text(&kept.path, "word/numbering.xml");
+    assert!(numbering.contains("第%1条"), "{numbering}");
+    assert!(!numbering.contains("第%1\u{3000}"), "{numbering}");
+    assert!(!kept.report.contains("見出し番号の形式"), "{}", kept.report);
+    let change = EditRequest::from_args(&json!({
+        "heading_numbers": [
+            {"level": 2, "format": "decimal", "prefix": "（", "suffix": "）"}
+        ]
+    }))
+    .unwrap();
+    let changed = edit_path(&kept.path, &dir, "2026-12-13 00-01-00", &change).unwrap();
+    let numbering = read_zip_text(&changed.path, "word/numbering.xml");
+    assert!(numbering.contains("第%1条"), "{numbering}");
+    assert!(numbering.contains("（%2）"), "{numbering}");
+    assert!(!numbering.contains("w:val=\"%2\""), "{numbering}");
+    assert!(
+        changed.report.contains("見出し番号の形式"),
+        "{}",
+        changed.report
+    );
+    let bad = EditRequest::from_args(&json!({
+        "heading_numbers": [{"level": 0, "format": "decimal"}]
+    }))
+    .unwrap_err();
+    assert!(bad.contains("1〜5"), "{bad}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn excel_edit_keeps_unspecified_formatting_and_the_original() {
     let dir = temp_dir("xlsx-keep-format");
     let saved = crate::llm::create_office::write_xlsx(

@@ -4705,6 +4705,25 @@ impl Db {
         conn.execute("DELETE FROM llm_messages WHERE id=?1", [id])
     }
 
+    /// Replace one stored tool result. Used when page images were attached and
+    /// the server then refused them, so the saved line must say they were not checked.
+    pub fn set_tool_message_content(
+        &self,
+        thread_id: &str,
+        tool_call_id: &str,
+        content: &str,
+    ) -> Result<usize, rusqlite::Error> {
+        if tool_call_id.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE llm_messages SET content=?1
+             WHERE thread_id=?2 AND role='tool' AND tool_call_id=?3",
+            rusqlite::params![content, thread_id, tool_call_id],
+        )
+    }
+
     pub fn insert_llm_notice(
         &self,
         thread_id: &str,
