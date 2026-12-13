@@ -628,6 +628,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn attach_main_window_handlers(window: &WebviewWindow) {
+    remember_delete_owner(window);
     let handle = window.clone();
     window.clone().on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
@@ -637,6 +638,13 @@ fn attach_main_window_handlers(window: &WebviewWindow) {
             }
         }
     });
+}
+
+fn remember_delete_owner(window: &WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        crate::llm::created_files::set_delete_owner_hwnd(hwnd.0 as isize);
+    }
 }
 
 fn attach_popup_window_handlers(window: &WebviewWindow) {

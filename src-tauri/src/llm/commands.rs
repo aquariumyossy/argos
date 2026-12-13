@@ -2265,13 +2265,36 @@ async fn llm_send_inner<R: Runtime>(
                             crate::llm::office_check::MAX_CHECK_PAGES,
                             image_budget,
                         );
-                        for (item, pages) in pending_page_checks[pending_at..].iter_mut().zip(kept)
-                        {
-                            item.pages = pages.len() as u32;
+                        let batch = pending_page_checks.split_off(pending_at);
+                        let mut outcomes = kept.into_iter();
+                        for mut item in batch {
+                            let Some(outcome) = outcomes.next() else {
+                                pending_page_checks.push(item);
+                                continue;
+                            };
+                            if outcome.pages.is_empty() {
+                                let reason = outcome.omit.unwrap_or(
+                                    crate::llm::office_check::OmitReason::ContextFull,
+                                );
+                                let line = crate::llm::office_check::omitted_check_line(
+                                    reason,
+                                    item.total_pages,
+                                );
+                                write_page_line(
+                                    &state.db,
+                                    &mut current_turns,
+                                    send_start,
+                                    &item,
+                                    &line,
+                                )?;
+                                continue;
+                            }
+                            item.pages = outcome.pages.len() as u32;
                             item.unchecked = crate::llm::office_check::unchecked_pages_line(
                                 item.total_pages,
-                                &pages,
+                                &outcome.pages,
                             );
+                            pending_page_checks.push(item);
                         }
                     }
                     if cancel_tools {

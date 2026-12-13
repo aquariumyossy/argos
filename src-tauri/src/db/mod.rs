@@ -305,7 +305,10 @@ pub(crate) struct CreatedFileRecord {
     pub name: String,
     pub size: i64,
     pub mtime_secs: i64,
+    /// The row is no longer a live file in the output folder.
     pub recycled: bool,
+    /// The user confirmed a permanent delete. `recycled` is also set.
+    pub permanent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4623,24 +4626,29 @@ impl Db {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
+        let flag = row.get::<_, i64>(3)?;
         Ok(Some(CreatedFileRecord {
             name: row.get(0)?,
             size: row.get(1)?,
             mtime_secs: row.get(2)?,
-            recycled: row.get::<_, i64>(3)? != 0,
+            recycled: flag != 0,
+            permanent: flag == 2,
         }))
     }
 
-    pub(crate) fn mark_created_file_recycled(
+    /// `permanent` stores 2. A recycle stores 1. Either value hides the live file.
+    pub(crate) fn mark_created_file_removed(
         &self,
         thread_id: &str,
         name: &str,
+        permanent: bool,
     ) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
+        let flag = if permanent { 2 } else { 1 };
         conn.execute(
-            "UPDATE llm_created_files SET recycled=1
+            "UPDATE llm_created_files SET recycled=?3
              WHERE thread_id=?1 AND lower(name)=lower(?2)",
-            rusqlite::params![thread_id, name],
+            rusqlite::params![thread_id, name, flag],
         )?;
         Ok(())
     }

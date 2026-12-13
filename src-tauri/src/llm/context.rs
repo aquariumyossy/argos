@@ -207,8 +207,12 @@ pub fn turn_tokens(turn: &ChatTurn) -> usize {
 pub const PAGE_IMAGE_TOKENS: usize = 1_000;
 
 /// Tokens for one JPEG, from its byte size. A 96 KiB page is about [`PAGE_IMAGE_TOKENS`].
+/// Near-blank pages still count as at least [`PAGE_IMAGE_TOKEN_FLOOR`], so a tiny JPEG
+/// is not treated as free context.
+pub const PAGE_IMAGE_TOKEN_FLOOR: usize = 256;
+
 pub fn page_image_tokens(byte_len: usize) -> usize {
-    byte_len.div_ceil(96).max(64)
+    byte_len.div_ceil(96).max(PAGE_IMAGE_TOKEN_FLOOR)
 }
 
 pub fn image_token_cost(turn: &ChatTurn) -> usize {

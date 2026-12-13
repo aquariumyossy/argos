@@ -243,18 +243,48 @@ pub fn queue_page_turn(queue: &mut Vec<QueuedPages>, plan: &PagePlan) {
     });
 }
 
+/// Why a queued file contributed no page images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OmitReason {
+    /// The remaining context could not hold another image.
+    ContextFull,
+    /// Earlier files in this send already used the per-request image cap.
+    ImageCap,
+}
+
+/// Pages actually attached for one queued file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptPages {
+    pub pages: Vec<u32>,
+    pub omit: Option<OmitReason>,
+}
+
+/// The line stored immediately when a file's images are not sent at all.
+pub fn omitted_check_line(reason: OmitReason, total_pages: u32) -> String {
+    let why = match reason {
+        OmitReason::ContextFull => "会話が長く、画像を付けて送れませんでした",
+        OmitReason::ImageCap => "この送信のページ画像は10枚までです",
+    };
+    let pages = unchecked_pages_line(total_pages.max(1), &[]);
+    if pages.is_empty() {
+        not_checked_line(why)
+    } else {
+        format!("{}。{pages}", not_checked_line(why))
+    }
+}
+
 /// One user message after the whole tool batch. Older page-image turns are
 /// dropped so only the latest render stays in the request. `ask_edit` is false
 /// when the next model call cannot use tools. `drop_stale` is set when this
 /// round saved an Office file but attached no new images.
 ///
-/// Returns the page numbers actually attached, one list per queued file, in order.
+/// Returns the pages actually attached, one entry per queued file, in order.
 pub fn flush_page_turns(
     turns: &mut Vec<ChatTurn>,
     queue: Vec<QueuedPages>,
     ask_edit: bool,
     drop_stale: bool,
-) -> Vec<Vec<u32>> {
+) -> Vec<KeptPages> {
     flush_page_turns_capped(turns, queue, ask_edit, drop_stale, usize::MAX, usize::MAX)
 }
 
@@ -268,7 +298,7 @@ pub fn flush_page_turns_capped(
     drop_stale: bool,
     max_images: usize,
     token_budget: usize,
-) -> Vec<Vec<u32>> {
+) -> Vec<KeptPages> {
     if queue.is_empty() {
         if drop_stale {
             turns.retain(|turn| !is_page_image_turn(&turn.content));
@@ -292,12 +322,25 @@ pub fn flush_page_turns_capped(
                 bytes: image.bytes.len(),
             })
             .collect();
+        let slots_before = slots;
+        let budget_before = budget;
         let indexes = take_pages(&slices, item.total_pages, &mut slots, &mut budget);
         let page_nos: Vec<u32> = indexes.iter().map(|index| slices[*index].page_no).collect();
-        kept_pages.push(page_nos.clone());
         if indexes.is_empty() {
+            let omit = match (slots_before == 0, budget_before == 0) {
+                (true, _) => OmitReason::ImageCap,
+                (false, _) => OmitReason::ContextFull,
+            };
+            kept_pages.push(KeptPages {
+                pages: Vec::new(),
+                omit: Some(omit),
+            });
             continue;
         }
+        kept_pages.push(KeptPages {
+            pages: page_nos.clone(),
+            omit: None,
+        });
         let kept_images: Vec<ChatImage> = indexes
             .iter()
             .map(|index| item.turn.images[*index].clone())
@@ -1856,17 +1899,61 @@ mod tests {
         let budget = crate::llm::context::page_image_tokens(200) * 4;
         let kept = flush_page_turns_capped(&mut turns, queued, true, false, 10, budget);
         assert_eq!(kept.len(), 2);
-        assert_eq!(kept[0].first().copied(), Some(1));
-        assert!(kept[0].contains(&10), "{:?}", kept[0]);
-        assert!(kept[0].len() < 10, "{:?}", kept[0]);
-        assert!(kept[1].is_empty(), "the second file waits until the budget has room: {:?}", kept[1]);
-        let sent: usize = kept.iter().map(|pages| pages.len()).sum();
+        assert_eq!(kept[0].pages.first().copied(), Some(1));
+        assert!(kept[0].pages.contains(&10), "{:?}", kept[0].pages);
+        assert!(kept[0].pages.len() < 10, "{:?}", kept[0].pages);
+        assert!(kept[0].omit.is_none());
+        assert!(
+            kept[1].pages.is_empty(),
+            "the second file waits until the budget has room: {:?}",
+            kept[1].pages
+        );
+        assert_eq!(kept[1].omit, Some(OmitReason::ContextFull));
+        let sent: usize = kept.iter().map(|item| item.pages.len()).sum();
         assert!(sent <= 10);
         let images = turns.iter().map(|turn| turn.images.len()).sum::<usize>();
         assert_eq!(images, sent);
-        let omitted = unchecked_pages_line(10, &kept[0]);
+        let omitted = unchecked_pages_line(10, &kept[0].pages);
         assert!(omitted.contains("ページ目は画像で見ていません"), "{omitted}");
-        let omitted_second = unchecked_pages_line(10, &kept[1]);
+        let omitted_second = unchecked_pages_line(10, &kept[1].pages);
         assert_eq!(omitted_second, "1〜10ページ目は画像で見ていません");
+        let line = omitted_check_line(OmitReason::ContextFull, 10);
+        assert!(line.contains("会話が長く"), "{line}");
+        assert!(line.contains("確認していません"), "{line}");
+        assert!(line.contains("1〜10ページ目は画像で見ていません"), "{line}");
+    }
+
+    #[test]
+    fn a_full_context_sends_no_images_and_names_the_reason() {
+        let plan = shown("docx", "長い.docx", Some(Ok(pages(3, 200, 3))));
+        let mut turns = Vec::new();
+        let mut queued = Vec::new();
+        queue_page_turn(&mut queued, &plan);
+        let kept = flush_page_turns_capped(&mut turns, queued, true, false, 10, 0);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].pages.is_empty());
+        assert_eq!(kept[0].omit, Some(OmitReason::ContextFull));
+        assert!(turns.iter().all(|turn| turn.images.is_empty()));
+        assert_eq!(crate::llm::context::page_image_tokens(1), 256);
+        assert_eq!(crate::llm::context::page_image_tokens(32), 256);
+        assert!(crate::llm::context::page_image_tokens(96 * 1024) >= 1_000);
+    }
+
+    #[test]
+    fn a_file_past_the_image_cap_names_that_reason() {
+        let first = shown("docx", "一.docx", Some(Ok(pages(10, 32, 10))));
+        let second = shown("docx", "二.docx", Some(Ok(pages(2, 32, 2))));
+        let mut turns = Vec::new();
+        let mut queued = Vec::new();
+        queue_page_turn(&mut queued, &first);
+        queue_page_turn(&mut queued, &second);
+        let kept = flush_page_turns_capped(&mut turns, queued, true, false, 10, usize::MAX);
+        assert_eq!(kept[0].pages.len(), 10);
+        assert!(kept[1].pages.is_empty(), "{:?}", kept[1]);
+        assert_eq!(kept[1].omit, Some(OmitReason::ImageCap));
+        let line = omitted_check_line(OmitReason::ImageCap, 2);
+        assert!(line.contains("10枚まで"), "{line}");
+        assert!(line.contains("1〜2ページ目は画像で見ていません"), "{line}");
+        assert!(!line.contains("会話が長く"), "{line}");
     }
 }

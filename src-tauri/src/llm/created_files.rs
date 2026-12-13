@@ -3,9 +3,11 @@
 //! `show_output_files` chooses which of this send's files become cards.
 //! `delete_output_file` moves a file to the Windows Recycle Bin. The allowlist
 //! is only files this chat created. A path, a user's original file, a file from
-//! another chat, and anything else is refused. Nothing is permanently deleted.
+//! another chat, and anything else is refused. A permanent delete happens only
+//! when the user confirms Windows' own prompt, and the reply says so.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
@@ -24,6 +26,8 @@ pub const LLM_CREATED_FILE_SENTINEL: &str = "ユーザーに見せるファイ�
 pub const LLM_CREATED_FILE_HINT: &str = "\
 ユーザーに見せるファイルは show_output_files の names に入れてください。指定しないときは、この送信でできたファイルをすべてカードにします。カードに出さないファイルの名前は、その結果に残します。不要なファイルは delete_output_file でごみ箱に移します。移せるのは、この会話で作ったファイルだけです。ユーザーの元のファイルや、別の会話のファイルは削除しません。削除したファイル名は回答に書いてください。";
 
+/// `FOF_ALLOWUNDO`. Ask the shell to keep an undo path, which for a delete is the Recycle Bin.
+pub const FOF_ALLOWUNDO: u32 = 0x0040;
 /// `FOFX_RECYCLEONDELETE`. Delete only by moving into the Recycle Bin.
 pub const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
 /// `FOF_WANTNUKEWARNING`. A permanent delete must not proceed quietly.
@@ -34,13 +38,80 @@ pub const FOF_NOERRORUI: u32 = 0x0400;
 
 pub const RECYCLE_LEFT_AS_IS: &str =
     "ごみ箱に移せなかったため、ファイルはそのまま残しています。";
+pub const DELETE_KEPT: &str = "削除していません。ファイルはそのまま残しています。";
+pub const PERMANENTLY_DELETED: &str =
+    "ユーザーの確認で完全に削除しました。ごみ箱には移していません";
+pub const UNCONFIRMED_DELETE: &str =
+    "ファイルはなくなりました。ごみ箱に移したことは確認できませんでした";
 pub const ALREADY_RECYCLED: &str = "すでにごみ箱に移しています。";
+pub const ALREADY_PERMANENT: &str = "すでに完全に削除しています。ごみ箱には入っていません。";
 pub const LINK_LEFT_AS_IS: &str = "リンク先は削除しません。ファイルはそのまま残しています。";
 
-/// Flags for IFileOperation. No silent confirmation, so a volume that cannot
-/// recycle fails instead of deleting the file permanently.
+/// Flags for IFileOperation. Undo plus recycle-on-delete, and a warning if Windows
+/// would delete permanently. No silent confirmation.
 pub const fn safe_recycle_flags() -> u32 {
-    FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
+    FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
+}
+
+/// What PostDeleteItem reported, combined with whether the file is gone and
+/// whether the user skipped or cancelled the dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteReport {
+    /// hrDelete succeeded and psiNewlyCreated was non-null.
+    Recycled,
+    /// hrDelete succeeded and psiNewlyCreated was null.
+    ConfirmedPermanent,
+    /// The file is gone, but the sink did not record a recycle or a confirmed permanent delete.
+    RemovedUnconfirmed,
+    /// Skip, Cancel, or the file is still in place.
+    Kept,
+}
+
+/// The sink is the source of truth. "Moved to the Recycle Bin" is reported only
+/// when PostDeleteItem saw a new item and a successful hrDelete.
+pub fn deletion_report(
+    saw_post: bool,
+    hr_succeeded: bool,
+    newly_created: bool,
+    aborted: bool,
+    file_gone: bool,
+) -> DeleteReport {
+    if aborted || !file_gone {
+        return DeleteReport::Kept;
+    }
+    if saw_post && hr_succeeded && newly_created {
+        return DeleteReport::Recycled;
+    }
+    if saw_post && hr_succeeded {
+        return DeleteReport::ConfirmedPermanent;
+    }
+    DeleteReport::RemovedUnconfirmed
+}
+
+pub fn kept_message(aborted: bool) -> &'static str {
+    if aborted {
+        DELETE_KEPT
+    } else {
+        RECYCLE_LEFT_AS_IS
+    }
+}
+
+static DELETE_OWNER: AtomicIsize = AtomicIsize::new(0);
+
+/// Remember the main Argos window so a delete dialog is owned by it.
+pub fn set_delete_owner_hwnd(hwnd: isize) {
+    if hwnd != 0 {
+        DELETE_OWNER.store(hwnd, Ordering::Relaxed);
+    }
+}
+
+fn delete_owner_hwnd() -> Option<isize> {
+    let hwnd = DELETE_OWNER.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        None
+    } else {
+        Some(hwnd)
+    }
 }
 
 pub fn tool_schemas() -> Vec<Value> {
@@ -141,17 +212,21 @@ pub fn exec_delete(db: &crate::db::Db, data_dir: &Path, thread_id: &str, args: &
     if requested.is_empty() {
         return "削除するファイル名を指定してください。".into();
     }
-    let mut deleted = Vec::new();
+    let mut recycled = Vec::new();
+    let mut permanent = Vec::new();
+    let mut unconfirmed = Vec::new();
     let mut refused = Vec::new();
     for raw in requested {
         match delete_one(db, data_dir, thread_id, &raw) {
-            Ok(name) => deleted.push(name),
+            Ok(Gone::Recycled(name)) => recycled.push(name),
+            Ok(Gone::ConfirmedPermanent(name)) => permanent.push(name),
+            Ok(Gone::Unconfirmed(name)) => unconfirmed.push(name),
             Err(message) => {
                 refused.push(format!("削除していません（{}）: {message}", one_line(&raw)))
             }
         }
     }
-    delete_result(&deleted, &refused)
+    delete_result(&recycled, &permanent, &unconfirmed, &refused)
 }
 
 /// The bare output name this tool just saved, if it saved one.
@@ -246,22 +321,35 @@ pub fn unshown_names(chosen: &[String], created: &[String], deleted: &[String]) 
         .collect()
 }
 
-pub fn delete_result(deleted: &[String], refused: &[String]) -> String {
+pub fn delete_result(
+    recycled: &[String],
+    permanent: &[String],
+    unconfirmed: &[String],
+    refused: &[String],
+) -> String {
     let mut lines = Vec::new();
-    if !deleted.is_empty() {
-        lines.push(format!(
-            "削除しました。ごみ箱に移しました: {}",
-            deleted.join("、")
-        ));
-        for name in deleted {
-            lines.push(format!("{DELETED_MARKER}\t{name}"));
-        }
-    }
+    push_removed(
+        &mut lines,
+        recycled,
+        "削除しました。ごみ箱に移しました",
+    );
+    push_removed(&mut lines, permanent, PERMANENTLY_DELETED);
+    push_removed(&mut lines, unconfirmed, UNCONFIRMED_DELETE);
     lines.extend(refused.iter().cloned());
     if lines.is_empty() {
         return "削除するファイル名を指定してください。".into();
     }
     lines.join("\n")
+}
+
+fn push_removed(lines: &mut Vec<String>, names: &[String], sentence: &str) {
+    if names.is_empty() {
+        return;
+    }
+    lines.push(format!("{sentence}: {}", names.join("、")));
+    for name in names {
+        lines.push(format!("{DELETED_MARKER}\t{name}"));
+    }
 }
 
 /// The reply names every deleted file. Names already written are left as they are.
@@ -290,7 +378,7 @@ fn delete_one(
     data_dir: &Path,
     thread_id: &str,
     raw: &str,
-) -> Result<String, String> {
+) -> Result<Gone, String> {
     let name = bare_output_name_owned(raw)?;
     let record = db
         .created_file_record(thread_id, &name)
@@ -298,13 +386,16 @@ fn delete_one(
     let Some(record) = record else {
         return Err("この会話で作ったファイルではありません。".into());
     };
+    if record.permanent {
+        return Err(ALREADY_PERMANENT.into());
+    }
     if record.recycled {
         return Err(ALREADY_RECYCLED.into());
     }
     let path = match output_file_for_delete(data_dir, &name) {
         Ok(path) => path,
         Err(message) if message == "ファイルが見つかりません。" => {
-            let _ = db.mark_created_file_recycled(thread_id, &name);
+            let _ = db.mark_created_file_removed(thread_id, &name, false);
             return Err(ALREADY_RECYCLED.into());
         }
         Err(message) => return Err(message),
@@ -316,11 +407,24 @@ fn delete_one(
                 .into(),
         );
     }
-    recycle_path(&path)?;
-    // The file is already in the Recycle Bin. A failed record update still
-    // reports the move, and the card is hidden from the tool result.
-    let _ = db.mark_created_file_recycled(thread_id, &record.name);
-    Ok(record.name)
+    let report = recycle_path(&path)?;
+    let permanent = report != DeleteReport::Recycled;
+    // The file is already gone. A failed record update still reports the
+    // outcome, and the card is hidden from the tool result.
+    let _ = db.mark_created_file_removed(thread_id, &record.name, permanent);
+    let name = record.name;
+    Ok(match report {
+        DeleteReport::Recycled => Gone::Recycled(name),
+        DeleteReport::ConfirmedPermanent => Gone::ConfirmedPermanent(name),
+        DeleteReport::RemovedUnconfirmed => Gone::Unconfirmed(name),
+        DeleteReport::Kept => return Err(DELETE_KEPT.into()),
+    })
+}
+
+enum Gone {
+    Recycled(String),
+    ConfirmedPermanent(String),
+    Unconfirmed(String),
 }
 
 pub struct FileStamp {
@@ -465,8 +569,8 @@ fn is_reparse(meta: &std::fs::Metadata) -> bool {
     false
 }
 
-fn recycle_path(path: &Path) -> Result<(), String> {
-    let hooked = {
+fn recycle_path(path: &Path) -> Result<DeleteReport, String> {
+    let facts = {
         let mut slot = recycle_slot().lock().unwrap_or_else(|err| err.into_inner());
         if let Some(test) = slot.as_mut() {
             if !test.bin_available {
@@ -476,23 +580,48 @@ fn recycle_path(path: &Path) -> Result<(), String> {
             if test.removes_file {
                 let _ = std::fs::remove_file(path);
             }
-            true
+            Some(DeleteFacts {
+                aborted: test.aborted,
+                saw_post: test.saw_post,
+                hr_succeeded: test.hr_succeeded,
+                newly_created: test.newly_created,
+            })
         } else {
-            false
+            None
         }
     };
-    if !hooked {
-        native_recycle(path)?;
+    let facts = match facts {
+        Some(facts) => facts,
+        None => native_recycle(path)?,
+    };
+    let file_gone = std::fs::symlink_metadata(path).is_err();
+    let report = deletion_report(
+        facts.saw_post,
+        facts.hr_succeeded,
+        facts.newly_created,
+        facts.aborted,
+        file_gone,
+    );
+    match report {
+        DeleteReport::Kept => Err(kept_message(facts.aborted).into()),
+        other => Ok(other),
     }
-    if std::fs::symlink_metadata(path).is_ok() {
-        return Err(RECYCLE_LEFT_AS_IS.into());
-    }
-    Ok(())
+}
+
+struct DeleteFacts {
+    aborted: bool,
+    saw_post: bool,
+    hr_succeeded: bool,
+    newly_created: bool,
 }
 
 struct RecycleSlot {
     bin_available: bool,
     removes_file: bool,
+    aborted: bool,
+    saw_post: bool,
+    hr_succeeded: bool,
+    newly_created: bool,
     calls: Vec<PathBuf>,
 }
 
@@ -511,9 +640,25 @@ fn recycle_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 fn set_test_recycle(bin_available: bool, removes_file: bool) {
+    set_test_delete(bin_available, removes_file, false, removes_file, removes_file, removes_file);
+}
+
+#[cfg(test)]
+fn set_test_delete(
+    bin_available: bool,
+    removes_file: bool,
+    aborted: bool,
+    saw_post: bool,
+    hr_succeeded: bool,
+    newly_created: bool,
+) {
     *recycle_slot().lock().unwrap_or_else(|err| err.into_inner()) = Some(RecycleSlot {
         bin_available,
         removes_file,
+        aborted,
+        saw_post,
+        hr_succeeded,
+        newly_created,
         calls: Vec::new(),
     });
 }
@@ -534,25 +679,57 @@ fn test_recycle_calls() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
-fn native_recycle(path: &Path) -> Result<(), String> {
+fn native_recycle(path: &Path) -> Result<DeleteFacts, String> {
+    let path = path.to_path_buf();
+    let owner = delete_owner_hwnd();
+    let join = std::thread::Builder::new()
+        .name("argos-file-delete".into())
+        .spawn(move || sta_delete(&path, owner))
+        .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
+    join.join().unwrap_or(Err(RECYCLE_LEFT_AS_IS.into()))
+}
+
+#[cfg(windows)]
+fn sta_delete(path: &Path, owner: Option<isize>) -> Result<DeleteFacts, String> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_err() {
+        return Err(RECYCLE_LEFT_AS_IS.into());
+    }
+    struct ReleaseCom;
+    impl Drop for ReleaseCom {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    // S_OK means this thread initialized COM. S_FALSE means it was already
+    // initialized, and uninitializing would release someone else's apartment.
+    let _release = if hr.0 == 0 { Some(ReleaseCom) } else { None };
+    delete_on_sta(path, owner)
+}
+
+#[cfg(windows)]
+fn delete_on_sta(path: &Path, owner: Option<isize>) -> Result<DeleteFacts, String> {
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::Arc;
     use windows::core::PCWSTR;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    };
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{
-        FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
+        FileOperation, IFileOperation, IShellItem,
         SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE as WIN_RECYCLE,
-        FOF_WANTNUKEWARNING as WIN_NUKE, FILEOPERATION_FLAGS,
+        FOF_ALLOWUNDO as WIN_UNDO, FOF_WANTNUKEWARNING as WIN_NUKE, FILEOPERATION_FLAGS,
     };
 
+    const _: () = assert!(WIN_UNDO.0 == FOF_ALLOWUNDO);
     const _: () = assert!(WIN_RECYCLE.0 == FOFX_RECYCLEONDELETE);
     const _: () = assert!(WIN_NUKE.0 == FOF_WANTNUKEWARNING);
+    const _: () = assert!(safe_recycle_flags() & FOF_ALLOWUNDO == FOF_ALLOWUNDO);
     const _: () = assert!(safe_recycle_flags() & FOF_NOCONFIRMATION == 0);
     const _: () = assert!(safe_recycle_flags() & FOF_SILENT == 0);
     const _: () = assert!(safe_recycle_flags() & FOF_NOERRORUI == 0);
 
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     if !recycle_bin_available(path) {
         return Err(RECYCLE_LEFT_AS_IS.into());
     }
@@ -561,24 +738,282 @@ fn native_recycle(path: &Path) -> Result<(), String> {
     let item: IShellItem =
         unsafe { SHCreateItemFromParsingName(PCWSTR::from_raw(wide.as_ptr()), None) }
             .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
-    let operation: IFileOperation = unsafe {
-        CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)
-    }
-    .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
-    unsafe {
-        operation.SetOperationFlags(FILEOPERATION_FLAGS(safe_recycle_flags()))
-    }
-    .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
-    unsafe { operation.DeleteItem(&item, None::<&IFileOperationProgressSink>) }
+    let operation: IFileOperation =
+        unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
+    unsafe { operation.SetOperationFlags(FILEOPERATION_FLAGS(safe_recycle_flags())) }
         .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
-    unsafe { operation.PerformOperations() }.map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
-    if unsafe { operation.GetAnyOperationsAborted() }
-        .map(|flag| flag.as_bool())
-        .unwrap_or(true)
-    {
-        return Err(RECYCLE_LEFT_AS_IS.into());
+    if let Some(bits) = owner {
+        let hwnd = HWND(bits as *mut core::ffi::c_void);
+        let _ = unsafe { operation.SetOwnerWindow(hwnd) };
     }
-    Ok(())
+    let watch = Arc::new(WatchState::default());
+    let sink = progress_sink(watch.clone());
+    unsafe { operation.DeleteItem(&item, &sink) }.map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
+    let performed = unsafe { operation.PerformOperations() };
+    let aborted_flag = unsafe { operation.GetAnyOperationsAborted() }
+        .map(|flag| flag.as_bool())
+        .unwrap_or(false);
+    let cancelled = performed
+        .as_ref()
+        .err()
+        .is_some_and(hresult_is_cancel);
+    Ok(DeleteFacts {
+        aborted: aborted_flag || cancelled,
+        saw_post: watch.saw.load(Ordering::Relaxed),
+        hr_succeeded: watch.hr_ok.load(Ordering::Relaxed),
+        newly_created: watch.newly.load(Ordering::Relaxed),
+    })
+}
+
+#[cfg(windows)]
+fn hresult_is_cancel(err: &windows::core::Error) -> bool {
+    let code = err.code().0 as u32;
+    code == 0x8007_04C7 || code == 0x8000_4004
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WatchState {
+    saw: std::sync::atomic::AtomicBool,
+    hr_ok: std::sync::atomic::AtomicBool,
+    newly: std::sync::atomic::AtomicBool,
+}
+
+/// A progress sink kept on its own vtable so the delete thread does not depend
+/// on the `implement` macro's `windows_core` crate.
+#[cfg(windows)]
+#[repr(C)]
+struct DeleteSink {
+    vtbl: *const windows::Win32::UI::Shell::IFileOperationProgressSink_Vtbl,
+    refs: std::sync::atomic::AtomicI32,
+    state: std::sync::Arc<WatchState>,
+}
+
+#[cfg(windows)]
+fn progress_sink(
+    state: std::sync::Arc<WatchState>,
+) -> windows::Win32::UI::Shell::IFileOperationProgressSink {
+    use windows::core::Interface;
+    let sink = Box::new(DeleteSink {
+        vtbl: &SINK_VTBL,
+        refs: std::sync::atomic::AtomicI32::new(1),
+        state,
+    });
+    let raw = Box::into_raw(sink);
+    unsafe { Interface::from_raw(raw as *mut _) }
+}
+
+#[cfg(windows)]
+static SINK_VTBL: windows::Win32::UI::Shell::IFileOperationProgressSink_Vtbl = {
+    use windows::core::IUnknown_Vtbl;
+    use windows::Win32::UI::Shell::IFileOperationProgressSink_Vtbl;
+    IFileOperationProgressSink_Vtbl {
+        base__: IUnknown_Vtbl {
+            QueryInterface: sink_query,
+            AddRef: sink_add,
+            Release: sink_release,
+        },
+        StartOperations: sink_ok0,
+        FinishOperations: sink_ok_hr,
+        PreRenameItem: sink_ok_rename_pre,
+        PostRenameItem: sink_ok_rename_post,
+        PreMoveItem: sink_ok_move_pre,
+        PostMoveItem: sink_ok_move_post,
+        PreCopyItem: sink_ok_copy_pre,
+        PostCopyItem: sink_ok_copy_post,
+        PreDeleteItem: sink_ok_delete_pre,
+        PostDeleteItem: sink_post_delete,
+        PreNewItem: sink_ok_new_pre,
+        PostNewItem: sink_ok_new_post,
+        UpdateProgress: sink_ok_progress,
+        ResetTimer: sink_ok0,
+        PauseTimer: sink_ok0,
+        ResumeTimer: sink_ok0,
+    }
+};
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_query(
+    this: *mut core::ffi::c_void,
+    iid: *const windows::core::GUID,
+    out: *mut *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    if iid.is_null() || out.is_null() {
+        return windows::core::HRESULT(0x8000_4003u32 as i32);
+    }
+    let iid = unsafe { &*iid };
+    let unknown = windows::core::GUID::from_u128(0x0000_0000_0000_0000_C000_0000_0000_0046);
+    let sink = windows::core::GUID::from_u128(0x04b0_f1a7_9490_44bc_96e1_4296_a312_52e2);
+    if iid == &unknown || iid == &sink {
+        unsafe { sink_add(this) };
+        unsafe { *out = this };
+        windows::core::HRESULT(0)
+    } else {
+        unsafe { *out = std::ptr::null_mut() };
+        windows::core::HRESULT(0x8000_4002u32 as i32)
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_add(this: *mut core::ffi::c_void) -> u32 {
+    let sink = unsafe { &*(this as *const DeleteSink) };
+    sink.refs.fetch_add(1, Ordering::Relaxed) as u32 + 1
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_release(this: *mut core::ffi::c_void) -> u32 {
+    let sink = unsafe { &*(this as *const DeleteSink) };
+    let prev = sink.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(unsafe { Box::from_raw(this as *mut DeleteSink) });
+        0
+    } else {
+        prev as u32 - 1
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok0(_this: *mut core::ffi::c_void) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_hr(
+    _this: *mut core::ffi::c_void,
+    _hr: windows::core::HRESULT,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_rename_pre(
+    _this: *mut core::ffi::c_void,
+    _flags: u32,
+    _item: *mut core::ffi::c_void,
+    _name: windows::core::PCWSTR,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_rename_post(
+    _this: *mut core::ffi::c_void,
+    _flags: u32,
+    _item: *mut core::ffi::c_void,
+    _name: windows::core::PCWSTR,
+    _hr: windows::core::HRESULT,
+    _created: *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_move_pre(
+    _this: *mut core::ffi::c_void,
+    _flags: u32,
+    _item: *mut core::ffi::c_void,
+    _dest: *mut core::ffi::c_void,
+    _name: windows::core::PCWSTR,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_move_post(
+    _this: *mut core::ffi::c_void,
+    _flags: u32,
+    _item: *mut core::ffi::c_void,
+    _dest: *mut core::ffi::c_void,
+    _name: windows::core::PCWSTR,
+    _hr: windows::core::HRESULT,
+    _created: *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_copy_pre(
+    _this: *mut core::ffi::c_void,
+    _flags: u32,
+    _item: *mut core::ffi::c_void,
+    _dest: *mut core::ffi::c_void,
+    _name: windows::core::PCWSTR,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_copy_post(
+    _this: *mut core::ffi::c_void,
+    _flags: u32,
+    _item: *mut core::ffi::c_void,
+    _dest: *mut core::ffi::c_void,
+    _name: windows::core::PCWSTR,
+    _hr: windows::core::HRESULT,
+    _created: *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_delete_pre(
+    _this: *mut core::ffi::c_void,
+    _flags: u32,
+    _item: *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_post_delete(
+    this: *mut core::ffi::c_void,
+    _flags: u32,
+    _item: *mut core::ffi::c_void,
+    hr: windows::core::HRESULT,
+    created: *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    let sink = unsafe { &*(this as *const DeleteSink) };
+    sink.state.saw.store(true, Ordering::Relaxed);
+    sink.state.hr_ok.store(hr.is_ok(), Ordering::Relaxed);
+    sink.state
+        .newly
+        .store(!created.is_null(), Ordering::Relaxed);
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_new_pre(
+    _this: *mut core::ffi::c_void,
+    _flags: u32,
+    _dest: *mut core::ffi::c_void,
+    _name: windows::core::PCWSTR,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_new_post(
+    _this: *mut core::ffi::c_void,
+    _flags: u32,
+    _dest: *mut core::ffi::c_void,
+    _name: windows::core::PCWSTR,
+    _template: windows::core::PCWSTR,
+    _attrs: u32,
+    _hr: windows::core::HRESULT,
+    _created: *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sink_ok_progress(
+    _this: *mut core::ffi::c_void,
+    _total: u32,
+    _so_far: u32,
+) -> windows::core::HRESULT {
+    windows::core::HRESULT(0)
 }
 
 #[cfg(windows)]
@@ -610,7 +1045,7 @@ fn drive_root(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn native_recycle(_path: &Path) -> Result<(), String> {
+fn native_recycle(_path: &Path) -> Result<DeleteFacts, String> {
     Err(RECYCLE_LEFT_AS_IS.into())
 }
 
@@ -859,6 +1294,7 @@ mod tests {
     #[test]
     fn recycle_flags_require_the_bin_and_refuse_a_quiet_permanent_delete() {
         let flags = safe_recycle_flags();
+        assert_eq!(flags & FOF_ALLOWUNDO, FOF_ALLOWUNDO);
         assert_eq!(flags & FOFX_RECYCLEONDELETE, FOFX_RECYCLEONDELETE);
         assert_eq!(flags & FOF_WANTNUKEWARNING, FOF_WANTNUKEWARNING);
         assert_eq!(flags & FOF_NOCONFIRMATION, 0);
@@ -866,6 +1302,85 @@ mod tests {
         assert_eq!(flags & FOF_NOERRORUI, 0);
         assert_eq!(drive_root(Path::new(r"C:\output\契約.docx")).as_deref(), Some(r"C:\"));
         assert!(drive_root(Path::new("output/契約.docx")).is_none());
+    }
+
+    #[test]
+    fn sink_result_reports_a_recycle_only_when_a_new_item_was_created() {
+        let report = |saw, hr, newly, aborted, gone| {
+            deletion_report(saw, hr, newly, aborted, gone)
+        };
+        assert_eq!(report(true, true, true, false, true), DeleteReport::Recycled);
+        assert_eq!(
+            report(true, true, false, false, true),
+            DeleteReport::ConfirmedPermanent
+        );
+        assert_eq!(
+            report(true, false, false, false, true),
+            DeleteReport::RemovedUnconfirmed
+        );
+        assert_eq!(
+            report(false, false, false, false, true),
+            DeleteReport::RemovedUnconfirmed
+        );
+        assert_eq!(report(true, true, true, true, true), DeleteReport::Kept);
+        assert_eq!(report(true, true, true, false, false), DeleteReport::Kept);
+        assert_eq!(report(true, true, false, true, false), DeleteReport::Kept);
+        assert_eq!(kept_message(true), DELETE_KEPT);
+        assert_eq!(kept_message(false), RECYCLE_LEFT_AS_IS);
+        assert!(!PERMANENTLY_DELETED.contains("ごみ箱に移しました"));
+        assert!(PERMANENTLY_DELETED.contains("完全に削除"));
+        assert!(PERMANENTLY_DELETED.contains("ごみ箱には移していません"));
+    }
+
+    #[test]
+    fn a_cancelled_delete_keeps_the_file() {
+        let _hold = Hold::new();
+        set_test_delete(true, false, true, true, false, false);
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains(DELETE_KEPT), "{text}");
+        assert!(text.contains("下書き.docx"), "{text}");
+        assert!(!text.contains("ごみ箱に移しました"), "{text}");
+        assert!(!text.contains("[[argos-deleted]]"), "{text}");
+        assert!(dir.join("下書き.docx").is_file());
+        assert!(!db
+            .created_file_record(&thread, "下書き.docx")
+            .unwrap()
+            .unwrap()
+            .recycled);
+        assert_eq!(test_recycle_calls().len(), 1);
+    }
+
+    #[test]
+    fn a_confirmed_permanent_delete_is_not_called_a_recycle() {
+        let _hold = Hold::new();
+        set_test_delete(true, true, false, true, true, false);
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains(PERMANENTLY_DELETED), "{text}");
+        assert!(text.contains("[[argos-deleted]]\t下書き.docx"), "{text}");
+        assert!(!text.contains("ごみ箱に移しました"), "{text}");
+        assert!(!dir.join("下書き.docx").exists());
+        let record = db.created_file_record(&thread, "下書き.docx").unwrap().unwrap();
+        assert!(record.recycled);
+        assert!(record.permanent);
+        let again = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(again.contains(ALREADY_PERMANENT), "{again}");
+        assert!(!again.contains(ALREADY_RECYCLED), "{again}");
+    }
+
+    #[test]
+    fn the_main_window_handle_is_kept_for_delete_dialogs() {
+        set_delete_owner_hwnd(0);
+        assert!(delete_owner_hwnd().is_none());
+        set_delete_owner_hwnd(0x1200);
+        assert_eq!(delete_owner_hwnd(), Some(0x1200));
+        set_delete_owner_hwnd(0);
+        assert_eq!(delete_owner_hwnd(), Some(0x1200));
     }
 
     #[test]
