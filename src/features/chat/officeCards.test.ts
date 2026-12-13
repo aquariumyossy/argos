@@ -270,7 +270,7 @@ describe("officeCardsByMessage", () => {
 
   it("does not give a card to a file deleted in this chat", () => {
     const deleted = [
-      "削除しました。ごみ箱に移しました: 売上集計.xlsx",
+      "削除しました: 売上集計.xlsx",
       "[[argos-deleted]]\t売上集計.xlsx",
     ].join("\n");
     const sameTurn = officeCardsByMessage([
@@ -314,7 +314,7 @@ describe("officeCardsByMessage", () => {
         "ユーザーに見せるファイル: 契約メモ.docx",
         "[[argos-cards]]\t契約メモ.docx",
         "カードに出していないファイル: 売上集計.xlsx",
-        "削除しました。ごみ箱に移しました: 売上集計.xlsx",
+        "削除しました: 売上集計.xlsx",
         "[[argos-deleted]]\t売上集計.xlsx",
       ].join("\n"),
     );
