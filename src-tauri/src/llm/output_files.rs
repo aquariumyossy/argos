@@ -398,6 +398,9 @@ fn rename_output_file(db: &crate::db::Db, data_dir: &Path, args: &Value) -> Resu
     if let Some(path) = backup {
         let _ = fs::remove_file(path);
     }
+    if let Some(stamp) = crate::llm::created_files::stamp_of_output(data_dir, &new_name) {
+        let _ = db.note_created_file_stamp(&new_name, stamp.size, stamp.mtime_secs);
+    }
     Ok(format!(
         "リネームしました。\n旧ファイル名: {old_name}\n新ファイル名: {new_name}"
     ))

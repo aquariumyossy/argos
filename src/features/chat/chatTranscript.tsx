@@ -4,6 +4,7 @@ import {
   searchDisclosureLabel,
   type ProcessEntry,
 } from "./chatReadability";
+import { hideFileMarkers } from "./officeCards";
 import { hideNoteLinkMarker } from "./noteLinks";
 
 export function ProcessDisclosure({
@@ -43,7 +44,7 @@ function ProcessStep({ entry }: { entry: ProcessEntry }) {
   if (entry.type === "aside") {
     return <p className="chat-process-aside">{entry.text}</p>;
   }
-  const content = hideNoteLinkMarker(entry.content);
+  const content = hideFileMarkers(hideNoteLinkMarker(entry.content));
   if (!content.trim()) {
     return <p className="chat-tool-hint">{entry.name}</p>;
   }

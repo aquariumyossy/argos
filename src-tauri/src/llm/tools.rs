@@ -621,6 +621,7 @@ pub fn tools_schema_with(
         }
     }));
     tools.extend(crate::llm::output_files::tool_schemas());
+    tools.extend(crate::llm::created_files::tool_schemas());
     tools.extend(crate::llm::create_office::tool_schemas());
     tools.extend(crate::llm::create_html::tool_schemas());
     Value::Array(tools)
@@ -3942,6 +3943,12 @@ fn execute_tool_inner(
         TOOL_CREATE_NOTE => Ok(tool_create_note(state, thread_id, &args)),
         TOOL_WRITE_NOTE => Ok(tool_write_note(state, thread_id, &args, read_stamps)),
         TOOL_OUTPUT_FILE => Ok(ToolExec::text(output_file_tool(state, &args))),
+        crate::llm::created_files::TOOL_SHOW_OUTPUT => {
+            Ok(ToolExec::text(crate::llm::created_files::exec_show(&args)))
+        }
+        crate::llm::created_files::TOOL_DELETE_OUTPUT => Ok(ToolExec::text(
+            crate::llm::created_files::exec_delete(&state.db, &state.data_dir, thread_id, &args),
+        )),
         "list_output_files" => Ok(ToolExec::text(output_file_alias(state, &args, "list"))),
         "read_output_file" => Ok(ToolExec::text(output_file_alias(state, &args, "read"))),
         TOOL_EDIT_OFFICE => Ok(ToolExec::text(crate::office_edit::edit_from_tool(

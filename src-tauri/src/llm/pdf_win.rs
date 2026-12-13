@@ -38,6 +38,27 @@ pub fn truncation_warning(kept: u32, total: u32) -> String {
     format!("先頭{kept}ページだけ読み取ります（全{total}ページ）。")
 }
 
+/// One page that cannot be compressed is skipped. The rest of the file is still checked.
+pub fn page_too_large_to_attach(keep_last: bool, err: &str) -> bool {
+    keep_last && err.contains("大きすぎます")
+}
+
+/// 1-based pages for an Office self-check. At most `max_pages`.
+/// A longer document keeps the first `max_pages - 1` pages and the last page.
+pub fn office_page_numbers(total_pages: u32, max_pages: u32) -> Vec<u32> {
+    let max_pages = max_pages.max(1);
+    let total = total_pages.max(1);
+    if total <= max_pages {
+        return (1..=total).collect();
+    }
+    let lead = max_pages.saturating_sub(1).max(1);
+    let mut pages: Vec<u32> = (1..=lead.min(total)).collect();
+    if pages.last().copied() != Some(total) {
+        pages.push(total);
+    }
+    pages
+}
+
 pub fn dest_size(width: f32, height: f32, scale: f32) -> (u32, u32) {
     dest_size_capped(width, height, scale, PDF_MAX_EDGE_PX)
 }
@@ -113,6 +134,7 @@ pub fn rasterize_pdf_limited(
     _later_edge_px: f32,
     _first_edge_px: f32,
     _max_jpeg_bytes: u64,
+    _keep_last: bool,
 ) -> Result<RasterizePdf, String> {
     Err("スキャンPDFの画像化は Windows のみです。".into())
 }
@@ -144,6 +166,7 @@ pub fn rasterize_pdf_limited(
     later_edge_px: f32,
     first_edge_px: f32,
     max_jpeg_bytes: u64,
+    keep_last: bool,
 ) -> Result<RasterizePdf, String> {
     win::rasterize_pdf_limited(
         path,
@@ -151,6 +174,7 @@ pub fn rasterize_pdf_limited(
         later_edge_px,
         first_edge_px,
         max_jpeg_bytes,
+        keep_last,
     )
 }
 
@@ -285,6 +309,7 @@ mod win {
             IMAGE_MAX_BYTES,
             PDF_MIN_EDGE_PX,
             &too_big,
+            false,
         )
     }
 
@@ -294,6 +319,7 @@ mod win {
         later_edge_px: f32,
         first_edge_px: f32,
         max_jpeg_bytes: u64,
+        keep_last: bool,
     ) -> Result<RasterizePdf, String> {
         let max_pages = max_pages.max(1);
         let later_edge = finite_edge(later_edge_px);
@@ -313,6 +339,7 @@ mod win {
             max_jpeg_bytes.max(1),
             min_edge,
             &too_big,
+            keep_last,
         )
     }
 
@@ -332,6 +359,7 @@ mod win {
         max_bytes: u64,
         min_edge: u32,
         too_big: &str,
+        keep_last: bool,
     ) -> Result<RasterizePdf, String> {
         ensure_mta();
         let meta = fs::metadata(path).map_err(|e| format!("PDF を読めません（{e}）。"))?;
@@ -360,13 +388,26 @@ mod win {
         if total == 0 {
             return Err("ページがありません。".into());
         }
-        let take = total.min(max_pages.max(1));
-        let mut pages = Vec::with_capacity(take as usize);
-        for i in 0..take {
+        let indexes: Vec<u32> = if keep_last {
+            super::office_page_numbers(total, max_pages)
+                .into_iter()
+                .map(|page| page.saturating_sub(1))
+                .filter(|index| *index < total)
+                .collect()
+        } else {
+            let take = total.min(max_pages.max(1));
+            (0..take).collect()
+        };
+        let mut pages = Vec::with_capacity(indexes.len());
+        for i in indexes {
             let page = doc.GetPage(i).map_err(win_err)?;
             let edge = if i == 0 { first_edge } else { later_edge };
             let jpeg = match render_page_limited(&page, edge, max_bytes, min_edge, too_big) {
                 Ok(j) => j,
+                Err(e) if page_too_large_to_attach(keep_last, &e) => {
+                    close_page(&page);
+                    continue;
+                }
                 Err(e) => {
                     close_page(&page);
                     return Err(e);
@@ -790,10 +831,26 @@ mod tests {
         assert_eq!(pdf_page_paragraph_id(1), "pdf-page:1");
         assert_eq!(pdf_page_paragraph_id(20), "pdf-page:20");
         assert_eq!(pdf_page_title("契約.pdf", 3), "契約.pdf（3ページ目）");
+        assert_eq!(office_page_numbers(1, 10), vec![1]);
+        assert_eq!(office_page_numbers(10, 10), (1..=10).collect::<Vec<_>>());
+        assert_eq!(
+            office_page_numbers(11, 10),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 11]
+        );
+        assert_eq!(
+            office_page_numbers(15, 10),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 15]
+        );
         assert_eq!(
             truncation_warning(20, 31),
             "先頭20ページだけ読み取ります（全31ページ）。"
         );
+        assert!(page_too_large_to_attach(
+            true,
+            "ページ画像が大きすぎます（96 KBまで）。"
+        ));
+        assert!(!page_too_large_to_attach(false, "ページ画像が大きすぎます。"));
+        assert!(!page_too_large_to_attach(true, "PDF を開けませんでした。"));
     }
 
     #[test]
