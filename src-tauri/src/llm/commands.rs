@@ -314,7 +314,14 @@ struct PendingPageCheck {
     message_id: String,
     pages: u32,
     send_index: u32,
+    unchecked: String,
     content: String,
+}
+
+struct ShowPick {
+    message_id: String,
+    tool_call_id: String,
+    names: Vec<String>,
 }
 
 fn write_page_line(
@@ -340,10 +347,35 @@ fn confirm_page_checks(
     pending: &mut Vec<PendingPageCheck>,
 ) -> Result<(), String> {
     for item in pending.drain(..) {
-        let line = crate::llm::office_check::checked_line(item.pages, item.send_index);
+        let line = crate::llm::office_check::checked_line_for(
+            item.pages,
+            item.send_index,
+            &item.unchecked,
+        );
         write_page_line(db, turns, send_start, &item, &line)?;
     }
     Ok(())
+}
+
+fn refresh_shown_files(
+    db: &crate::db::Db,
+    turns: &mut [ChatTurn],
+    pick: &ShowPick,
+    created: &[String],
+    deleted: &[String],
+) {
+    if pick.names.is_empty() {
+        return;
+    }
+    let unshown = crate::llm::created_files::unshown_names(&pick.names, created, deleted);
+    let content = crate::llm::created_files::show_result(&pick.names, &unshown);
+    let _ = db.set_llm_message_content(&pick.message_id, &content);
+    if let Some(turn) = turns
+        .iter_mut()
+        .find(|turn| turn.tool_call_id.as_deref() == Some(pick.tool_call_id.as_str()))
+    {
+        turn.content = content;
+    }
 }
 
 fn abandon_page_checks(
@@ -1354,6 +1386,10 @@ async fn llm_send_inner<R: Runtime>(
     let mut vision_blocked = false;
     let mut page_attachments: u32 = 0;
     let mut pending_page_checks: Vec<PendingPageCheck> = Vec::new();
+    let mut created_this_send: Vec<String> = Vec::new();
+    let mut deleted_for_reply: Vec<String> = Vec::new();
+    let mut deleted_now: Vec<String> = Vec::new();
+    let mut show_pick: Option<ShowPick> = None;
     let mut later_image_skip = crate::llm::office_check::LaterImageSkip::None;
     let mut later_image_reason = String::new();
     let mut final_reasoning = String::new();
@@ -1977,7 +2013,7 @@ async fn llm_send_inner<R: Runtime>(
                         };
                         let mut halt_after_this = false;
                         let mut page_note: Option<String> = None;
-                        let mut awaiting_check: Option<(u32, u32)> = None;
+                        let mut awaiting_check: Option<crate::llm::office_check::PageConfirm> = None;
                         if !cancel_tools {
                             if let Some(target) = crate::llm::office_check::output_target(
                                 &tc.name,
@@ -2020,7 +2056,7 @@ async fn llm_send_inner<R: Runtime>(
                                     page_note = plan.tool_note.clone();
                                     if plan.confirm.is_some() {
                                         page_attachments = page_attachments.saturating_add(1);
-                                        awaiting_check = plan.confirm;
+                                        awaiting_check = plan.confirm.clone();
                                     }
                                     crate::llm::office_check::queue_page_turn(
                                         &mut page_turns,
@@ -2057,6 +2093,38 @@ async fn llm_send_inner<R: Runtime>(
                         }
                         let saved_file = exec.saved_file.clone();
                         let content = exec.content;
+                        if let Some(name) = crate::llm::created_files::created_output_name(
+                            &tc.name,
+                            saved_file.as_ref(),
+                            &content,
+                        ) {
+                            if state.db.track_created_file(&thread.id, &name).is_ok() {
+                                deleted_now.retain(|have| !have.eq_ignore_ascii_case(&name));
+                                if !created_this_send
+                                    .iter()
+                                    .any(|have| have.eq_ignore_ascii_case(&name))
+                                {
+                                    created_this_send.push(name);
+                                }
+                            }
+                        }
+                        for name in crate::llm::created_files::deleted_names_in(&content) {
+                            if !deleted_for_reply
+                                .iter()
+                                .any(|have| have.eq_ignore_ascii_case(&name))
+                            {
+                                deleted_for_reply.push(name.clone());
+                            }
+                            if !deleted_now.iter().any(|have| have.eq_ignore_ascii_case(&name)) {
+                                deleted_now.push(name);
+                            }
+                        }
+                        let shown_names = if tc.name == crate::llm::created_files::TOOL_SHOW_OUTPUT
+                        {
+                            Some(crate::llm::created_files::card_names_in(&content))
+                        } else {
+                            None
+                        };
                         if tc.name == tools::TOOL_READ_NOTE {
                             if let Some(note_id) = tools::note_id_in_read_result(&content) {
                                 if let Ok(Some(note)) = state.db.get_note(&note_id) {
@@ -2100,22 +2168,31 @@ async fn llm_send_inner<R: Runtime>(
                                 .extend(crate::statute::verified_from_delivered(&content));
                         }
                         tool_used += estimate_tokens(&content);
+                        let tool_call_id = tc.id.clone();
                         let tool_turn = ChatTurn {
                             role: "tool".into(),
                             content: content.clone(),
                             name: Some(tc.name.clone()),
-                            tool_call_id: Some(tc.id),
+                            tool_call_id: Some(tool_call_id.clone()),
                             tool_calls: None,
                             reasoning: None,
                             images: Vec::new(),
                         };
                         let message_id = store_turn(&state.db, &thread.id, &tool_turn)?;
-                        if let Some((pages, send_index)) = awaiting_check {
+                        if let Some(confirm) = awaiting_check {
                             pending_page_checks.push(PendingPageCheck {
-                                message_id,
-                                pages,
-                                send_index,
+                                message_id: message_id.clone(),
+                                pages: confirm.shown,
+                                send_index: confirm.send_index,
+                                unchecked: confirm.unchecked,
                                 content,
+                            });
+                        }
+                        if let Some(names) = shown_names {
+                            show_pick = Some(ShowPick {
+                                message_id,
+                                tool_call_id,
+                                names,
                             });
                         }
                         current_turns.push(tool_turn);
@@ -2128,6 +2205,15 @@ async fn llm_send_inner<R: Runtime>(
                         ) {
                             let _ = state.db.insert_llm_notice(&thread.id, &notice);
                         }
+                    }
+                    if let Some(pick) = &show_pick {
+                        refresh_shown_files(
+                            &state.db,
+                            &mut current_turns,
+                            pick,
+                            &created_this_send,
+                            &deleted_now,
+                        );
                     }
                     if !cancel_tools {
                         let ask_edit = use_tools
@@ -2412,6 +2498,8 @@ async fn llm_send_inner<R: Runtime>(
     } else {
         ""
     };
+    result_text =
+        crate::llm::created_files::reply_naming_deletes(&result_text, &deleted_for_reply);
     let assistant_message = if result_text.is_empty() {
         None
     } else {
@@ -6542,6 +6630,7 @@ mod tests {
         crate::llm::office_check::set_test_render(Some(Ok(
             crate::llm::office_raster::RenderedPages {
                 jpegs: vec![vec![0xFF, 0xD8, 0x01]],
+                page_nos: vec![1],
                 total_pages: 1,
             },
         )));

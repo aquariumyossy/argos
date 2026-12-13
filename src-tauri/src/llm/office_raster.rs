@@ -39,6 +39,9 @@ pub struct RasterCaps {
 #[derive(Debug, Clone)]
 pub struct RenderedPages {
     pub jpegs: Vec<Vec<u8>>,
+    /// 1-based page numbers, parallel to `jpegs`. Empty means the images are
+    /// pages 1, 2, 3, … in order.
+    pub page_nos: Vec<u32>,
     pub total_pages: u32,
 }
 
@@ -264,13 +267,16 @@ fn rasterize_exported(pdf: &Path, caps: RasterCaps) -> Result<RenderedPages, Ren
         caps.later_edge_px,
         caps.first_edge_px,
         caps.max_jpeg_bytes,
+        true,
     )
     .map_err(|_| RenderFail::Unavailable)?;
     if raster.pages.is_empty() {
         return Err(RenderFail::Unavailable);
     }
+    let page_nos = raster.pages.iter().map(|page| page.page_no).collect();
     Ok(RenderedPages {
         jpegs: raster.pages.into_iter().map(|page| page.jpeg).collect(),
+        page_nos,
         total_pages: raster.total_pages,
     })
 }

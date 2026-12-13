@@ -4,6 +4,7 @@ pub mod articles;
 pub mod commands;
 pub mod completeness;
 pub mod context;
+pub mod created_files;
 pub mod create_html;
 pub mod create_office;
 pub mod fetch_url;
@@ -236,6 +237,14 @@ pub fn system_for_request(settings: &Settings) -> String {
             s.push('\n');
         }
         s.push_str(crate::llm::output_files::LLM_OUTPUT_HINT);
+    }
+    if !s.contains(crate::llm::created_files::LLM_CREATED_FILE_SENTINEL)
+        && !s.contains(crate::llm::created_files::LLM_CREATED_FILE_HINT)
+    {
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        s.push_str(crate::llm::created_files::LLM_CREATED_FILE_HINT);
     }
     if !s.contains(LLM_REREAD_SENTINEL) && !s.contains(LLM_REREAD_HINT) {
         if !s.is_empty() {

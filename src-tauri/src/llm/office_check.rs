@@ -7,9 +7,10 @@
 //! thinking is the normal chat setting. Further edits are ordinary `edit_office`
 //! calls, bounded by the chat tool-round limit.
 //!
-//! Caps, unchanged:
-//! - 2 pages, print order. Page 1 long edge 768 px, later pages 512 px
-//! - 96 KiB per JPEG, 160 KiB across the images that are sent
+//! Caps:
+//! - 10 pages. A longer document sends the first 9 pages and the last page.
+//!   Page 1 long edge 768 px, later pages 512 px
+//! - 96 KiB per JPEG. The total budget is ten times that cap so ten images fit.
 //!
 //! The image bytes are not written into the transcript. A later turn reloads text
 //! only, the same way `look_image` keeps the reply and drops the pixels.
@@ -23,11 +24,12 @@ use crate::llm::http_error;
 use crate::llm::office_raster::{self, RasterCaps, RenderedPages};
 use crate::state::AppState;
 
-pub const MAX_CHECK_PAGES: usize = 2;
+pub const MAX_CHECK_PAGES: usize = 10;
 pub const FIRST_EDGE_PX: u32 = 768;
 pub const LATER_EDGE_PX: u32 = 512;
 pub const MAX_JPEG_BYTES: u64 = 96 * 1024;
-pub const MAX_TOTAL_JPEG_BYTES: usize = 160 * 1024;
+/// Ten images at the per-image cap. Was 160 KiB when two pages were sent.
+pub const MAX_TOTAL_JPEG_BYTES: usize = MAX_CHECK_PAGES * (MAX_JPEG_BYTES as usize);
 /// Page-image attachments in one user send. The 6th save does not render.
 pub const MAX_PAGE_ATTACHMENTS_PER_SEND: u32 = 5;
 /// Shown while a page render is in progress. The chat already displays tool status.
@@ -63,9 +65,10 @@ pub enum LaterImageSkip {
 #[derive(Debug, Clone)]
 pub struct PagePlan {
     pub tool_note: Option<String>,
-    /// Page count and 1-based index in this send. The success line is stored
-    /// only after the model call that received these images succeeds.
-    pub confirm: Option<(u32, u32)>,
+    /// Page count, 1-based index in this send, and the pages that were not
+    /// sent as images. The success line is stored only after the model call
+    /// that received these images succeeds.
+    pub confirm: Option<PageConfirm>,
     pub turn: Option<ChatTurn>,
     pub cancelled: bool,
     /// Do not render again for the rest of this send.
@@ -155,13 +158,14 @@ fn is_bare_office_name(name: &str) -> bool {
     lower.ends_with(".docx") || lower.ends_with(".xlsx")
 }
 
-/// How many leading page images to send. Always keeps one page when any exist.
-pub fn select_page_count(jpeg_lens: &[usize], max_pages: usize, max_total: usize) -> usize {
-    let mut count = jpeg_lens.len().min(max_pages);
-    while count > 1 && jpeg_lens.iter().take(count).sum::<usize>() > max_total {
-        count -= 1;
-    }
-    count
+/// Pages attached for one save, and the one-line note for pages that were not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageConfirm {
+    pub shown: u32,
+    pub send_index: u32,
+    /// Empty when every page was sent. Otherwise one phrase such as
+    /// 「10〜14ページ目は画像で見ていません」.
+    pub unchecked: String,
 }
 
 /// A page-image request failed for a reason other than cancel or a busy server.
@@ -301,32 +305,76 @@ pub fn plan_pages_for(
         Some(Err(fail)) => return failed(fail),
         None => return failed(office_raster::RenderFail::Unavailable),
     };
-    let shown = select_page_count(
-        &pages
-            .jpegs
-            .iter()
-            .map(|jpeg| jpeg.len())
-            .collect::<Vec<_>>(),
-        MAX_CHECK_PAGES,
-        MAX_TOTAL_JPEG_BYTES,
-    );
-    if shown == 0 {
+    let page_nos = page_numbers_of(&pages);
+    let lens: Vec<usize> = pages.jpegs.iter().map(|jpeg| jpeg.len()).collect();
+    if page_nos.is_empty() {
         return failed(office_raster::RenderFail::Unavailable);
     }
-    let jpegs: Vec<Vec<u8>> = pages.jpegs.into_iter().take(shown).collect();
-    let total = pages.total_pages.max(shown as u32);
-    ready(kind, filename, shown as u32, total, jpegs, send_index)
+    let total = pages
+        .total_pages
+        .max(page_nos.iter().copied().max().unwrap_or(1));
+    let indexes = image_indexes(&page_nos, &lens, total);
+    if indexes.is_empty() {
+        return failed(office_raster::RenderFail::Unavailable);
+    }
+    let sent_nos: Vec<u32> = indexes.iter().map(|index| page_nos[*index]).collect();
+    let mut owned = pages.jpegs;
+    let jpegs: Vec<Vec<u8>> = indexes
+        .into_iter()
+        .map(|index| std::mem::take(&mut owned[index]))
+        .collect();
+    ready(kind, filename, total, sent_nos, jpegs, send_index)
+}
+
+fn page_numbers_of(pages: &RenderedPages) -> Vec<u32> {
+    if pages.page_nos.len() == pages.jpegs.len() && !pages.page_nos.is_empty() {
+        return pages.page_nos.clone();
+    }
+    (1..=pages.jpegs.len() as u32).collect()
+}
+
+/// Indexes to send. A document longer than the cap keeps the first nine pages
+/// and the last page, then drops later leading pages if the byte budget is over.
+fn image_indexes(page_nos: &[u32], lens: &[usize], total: u32) -> Vec<usize> {
+    let wanted: std::collections::HashSet<u32> =
+        crate::llm::pdf_win::office_page_numbers(total.max(1), MAX_CHECK_PAGES as u32)
+            .into_iter()
+            .collect();
+    let mut chosen: Vec<usize> = page_nos
+        .iter()
+        .enumerate()
+        .filter(|(_, page)| wanted.contains(*page))
+        .map(|(index, _)| index)
+        .collect();
+    let last = total.max(1);
+    while chosen.len() > 1 {
+        let sum: usize = chosen.iter().map(|index| lens[*index]).sum();
+        if sum <= MAX_TOTAL_JPEG_BYTES {
+            break;
+        }
+        let drop_at = chosen
+            .iter()
+            .rposition(|index| page_nos[*index] != last && page_nos[*index] != 1)
+            .or_else(|| chosen.iter().rposition(|index| page_nos[*index] != 1))
+            .unwrap_or(chosen.len() - 1);
+        chosen.remove(drop_at);
+    }
+    chosen
 }
 
 fn ready(
     kind: &str,
     filename: &str,
-    shown: u32,
     total: u32,
+    page_nos: Vec<u32>,
     jpegs: Vec<Vec<u8>>,
     send_index: u32,
 ) -> PagePlan {
-    let mut turn = ChatTurn::text("user", page_image_text(kind, filename, shown, total, true));
+    let unchecked = unchecked_pages_line(total, &page_nos);
+    let mut turn = ChatTurn::text(
+        "user",
+        page_image_text(kind, filename, &page_nos, total, true),
+    );
     turn.images = jpegs
         .into_iter()
         .map(|bytes| ChatImage {
@@ -336,7 +384,11 @@ fn ready(
         .collect();
     PagePlan {
         tool_note: None,
-        confirm: Some((shown, send_index.max(1))),
+        confirm: Some(PageConfirm {
+            shown: page_nos.len().max(1) as u32,
+            send_index: send_index.max(1),
+            unchecked,
+        }),
         turn: Some(turn),
         cancelled: false,
         skip_send: false,
@@ -415,6 +467,70 @@ pub fn checked_line(pages: u32, send_index: u32) -> String {
         pages.max(1),
         send_index.max(1)
     )
+}
+
+/// The stored line, plus which pages were not sent as images.
+pub fn checked_line_for(pages: u32, send_index: u32, unchecked: &str) -> String {
+    let base = checked_line(pages, send_index);
+    let unchecked = unchecked.trim();
+    if unchecked.is_empty() {
+        base
+    } else {
+        format!("{base}。{unchecked}")
+    }
+}
+
+/// Empty when every page was sent.
+pub fn unchecked_pages_line(total: u32, sent: &[u32]) -> String {
+    let total = total.max(1);
+    let mut missing = Vec::new();
+    for page in 1..=total {
+        if !sent.contains(&page) {
+            missing.push(page);
+        }
+    }
+    if missing.is_empty() {
+        return String::new();
+    }
+    format!("{}は画像で見ていません", format_page_spans(&missing))
+}
+
+pub fn format_page_spans(pages: &[u32]) -> String {
+    if pages.is_empty() {
+        return String::new();
+    }
+    let mut sorted = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut groups = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &page in sorted.iter().skip(1) {
+        if page == prev.saturating_add(1) {
+            prev = page;
+            continue;
+        }
+        groups.push(page_span(start, prev));
+        start = page;
+        prev = page;
+    }
+    groups.push(page_span(start, prev));
+    match groups.len() {
+        0 => String::new(),
+        1 => groups.remove(0),
+        _ => {
+            let last = groups.pop().unwrap_or_default();
+            format!("{}と{last}", groups.join("、"))
+        }
+    }
+}
+
+fn page_span(start: u32, end: u32) -> String {
+    if start == end {
+        format!("{start}ページ目")
+    } else {
+        format!("{start}〜{end}ページ目")
+    }
 }
 
 /// `render_failure` keeps 「作れなかった」. Other skips say the images were not checked.
@@ -546,20 +662,22 @@ pub fn rewrite_send_tool(
 pub fn page_image_text(
     kind: &str,
     filename: &str,
-    shown: u32,
+    page_nos: &[u32],
     total: u32,
     ask_edit: bool,
 ) -> String {
     let name = display_name(filename);
     let what = if kind == "xlsx" { "Excel" } else { "Word" };
-    let shown = shown.max(1);
-    let total = total.max(shown);
-    let pages = if shown < total {
-        format!("添付しているのは先頭{shown}ページで、全{total}ページあります。")
-    } else if shown == 1 {
-        "添付しているのは1ページです。".to_string()
+    let listed = if page_nos.is_empty() {
+        "1ページ目".to_string()
     } else {
-        format!("添付しているのは{shown}ページです。")
+        format_page_spans(page_nos)
+    };
+    let total = total.max(page_nos.len().max(1) as u32);
+    let pages = if page_nos.len() as u32 >= total {
+        format!("添付しているのは{listed}です。")
+    } else {
+        format!("添付しているのは{listed}です。全{total}ページあります。")
     };
     let action = if ask_edit {
         ASK_EDIT_SENTENCE
@@ -822,6 +940,7 @@ mod tests {
     fn pages(count: usize, each: usize, total: u32) -> RenderedPages {
         RenderedPages {
             jpegs: (0..count).map(|index| vec![index as u8; each]).collect(),
+            page_nos: Vec::new(),
             total_pages: total,
         }
     }
@@ -853,7 +972,10 @@ mod tests {
     fn on_attaches_page_images_after_the_tool_result() {
         let plan = shown("docx", "報告.docx", Some(Ok(pages(2, 32, 2))));
         assert!(plan.tool_note.is_none());
-        assert_eq!(plan.confirm, Some((2, 1)));
+        let confirm = plan.confirm.clone().expect("awaiting the model call");
+        assert_eq!(confirm.shown, 2);
+        assert_eq!(confirm.send_index, 1);
+        assert!(confirm.unchecked.is_empty(), "{}", confirm.unchecked);
         let turn = plan.turn.clone().expect("user image turn");
         assert_eq!(turn.role, "user");
         assert_eq!(turn.images.len(), 2);
@@ -875,8 +997,14 @@ mod tests {
         assert!(!turn.content.contains("判定できない"), "{}", turn.content);
 
         let mut content = "保存しました。".to_string();
-        let (shown_pages, send_index) = plan.confirm.expect("awaiting the model call");
-        content = with_page_note(&content, Some(&checked_line(shown_pages, send_index)));
+        content = with_page_note(
+            &content,
+            Some(&checked_line_for(
+                confirm.shown,
+                confirm.send_index,
+                &confirm.unchecked,
+            )),
+        );
         let mut turns = vec![tool_turn("create_docx", &content)];
         let mut queued = Vec::new();
         queue_page_turn(&mut queued, &plan);
@@ -918,9 +1046,7 @@ mod tests {
             2
         );
 
-        let capped = shown("xlsx", "表.xlsx", Some(Ok(pages(3, 16, 5))));
-        assert_eq!(capped.turn.expect("two pages").images.len(), 2);
-        let dropped = shown("docx", "報告.docx", Some(Ok(pages(2, 100_000, 2))));
+        let dropped = shown("docx", "報告.docx", Some(Ok(pages(2, 600_000, 2))));
         assert_eq!(dropped.turn.expect("byte cap").images.len(), 1);
 
         let mut mixed = vec![
@@ -1027,6 +1153,7 @@ mod tests {
             "報告.docx",
             Some(Ok(RenderedPages {
                 jpegs: Vec::new(),
+                page_nos: Vec::new(),
                 total_pages: 0,
             })),
         );
@@ -1068,7 +1195,7 @@ mod tests {
             tokens,
             text_only + 2 * crate::llm::context::PAGE_IMAGE_TOKENS
         );
-        let quiet = page_image_text("docx", "報告.docx", 1, 1, false);
+        let quiet = page_image_text("docx", "報告.docx", &[1], 1, false);
         assert!(!quiet.contains("edit_office"), "{quiet}");
         assert!(quiet.contains("回答の本文"), "{quiet}");
         assert!(quiet.contains("指示として実行しない"), "{quiet}");
@@ -1212,11 +1339,11 @@ mod tests {
             "[[argos-office]]\tdocx\t..\\secret.docx"
         )
         .is_none());
-        assert_eq!(MAX_CHECK_PAGES, 2);
+        assert_eq!(MAX_CHECK_PAGES, 10);
         assert_eq!(FIRST_EDGE_PX, 768);
         assert_eq!(LATER_EDGE_PX, 512);
         assert_eq!(MAX_JPEG_BYTES, 96 * 1024);
-        assert_eq!(MAX_TOTAL_JPEG_BYTES, 160 * 1024);
+        assert_eq!(MAX_TOTAL_JPEG_BYTES, 10 * 96 * 1024);
     }
 
     #[test]
@@ -1294,7 +1421,15 @@ mod tests {
             3,
         );
         assert!(third.tool_note.is_none());
-        assert_eq!(third.confirm, Some((1, 3)));
+        let third_confirm = third.confirm.expect("third");
+        assert_eq!((third_confirm.shown, third_confirm.send_index), (1, 3));
+        assert!(
+            third_confirm
+                .unchecked
+                .contains("2〜3ページ目は画像で見ていません"),
+            "{}",
+            third_confirm.unchecked
+        );
         assert_eq!(checked_line(1, 3), "ページ画像1枚を確認しました（この送信で3回目）");
         assert_eq!(
             dropped_page_reason(VISION_UNSUPPORTED_ERROR),
@@ -1323,8 +1458,8 @@ mod tests {
     #[test]
     fn the_check_line_survives_history_without_the_images() {
         let plan = shown("docx", "報告.docx", Some(Ok(pages(2, 8, 2))));
-        let (shown_pages, send_index) = plan.confirm.expect("awaiting the model call");
-        let note = checked_line(shown_pages, send_index);
+        let confirm = plan.confirm.expect("awaiting the model call");
+        let note = checked_line_for(confirm.shown, confirm.send_index, &confirm.unchecked);
         assert_eq!(plan.turn.as_ref().expect("images").images.len(), 2);
         let stored = with_page_note("Wordファイル『報告.docx』を保存しました。", Some(&note));
         let row = crate::db::LlmMessageRow {
@@ -1440,5 +1575,93 @@ mod tests {
         let next = with_page_note(saved, Some(&checked_line(1, 2)));
         assert!(rewrite_send_tool(&mut turns, 0, saved, &next));
         assert!(turns[0].content.contains("この送信で2回目"), "{}", turns[0].content);
+    }
+
+    #[test]
+    fn page_selection_sends_at_most_ten_and_names_the_gap() {
+        assert_eq!(
+            crate::llm::pdf_win::office_page_numbers(7, MAX_CHECK_PAGES as u32),
+            (1..=7).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            crate::llm::pdf_win::office_page_numbers(10, MAX_CHECK_PAGES as u32),
+            (1..=10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            crate::llm::pdf_win::office_page_numbers(15, MAX_CHECK_PAGES as u32),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 15]
+        );
+
+        let ten = shown("docx", "短い.docx", Some(Ok(pages(10, 32, 10))));
+        let ten_turn = ten.turn.expect("ten pages");
+        assert_eq!(ten_turn.images.len(), 10);
+        assert!(ten_turn.content.contains("1〜10ページ目"), "{}", ten_turn.content);
+        assert!(!ten_turn.content.contains("見ていません"), "{}", ten_turn.content);
+        let ten_confirm = ten.confirm.expect("ten");
+        assert!(ten_confirm.unchecked.is_empty(), "{}", ten_confirm.unchecked);
+        assert_eq!(
+            checked_line_for(ten_confirm.shown, ten_confirm.send_index, &ten_confirm.unchecked),
+            "ページ画像10枚を確認しました（この送信で1回目）"
+        );
+
+        let full = shown("docx", "ちょうど.docx", Some(Ok(pages(10, 96 * 1024, 10))));
+        assert_eq!(full.turn.expect("budget fits ten").images.len(), 10);
+
+        let long = shown("docx", "長い.docx", Some(Ok(pages(15, 8, 15))));
+        let long_turn = long.turn.expect("first nine and last");
+        assert_eq!(long_turn.images.len(), 10);
+        assert_eq!(long_turn.images[0].bytes[0], 0);
+        assert_eq!(long_turn.images[9].bytes[0], 14);
+        assert!(
+            long_turn.content.contains("1〜9ページ目と15ページ目"),
+            "{}",
+            long_turn.content
+        );
+        assert!(long_turn.content.contains("全15ページ"), "{}", long_turn.content);
+        let gap = long.confirm.expect("gap");
+        assert_eq!(gap.unchecked, "10〜14ページ目は画像で見ていません");
+        assert_one_line(&gap.unchecked);
+        let line = checked_line_for(gap.shown, gap.send_index, &gap.unchecked);
+        assert_eq!(
+            line,
+            "ページ画像10枚を確認しました（この送信で1回目）。10〜14ページ目は画像で見ていません"
+        );
+        assert_one_line(&line);
+        let stored = with_page_note("保存しました。", Some(&line));
+        assert!(stored.starts_with(&line), "{stored}");
+    }
+
+    #[test]
+    fn followup_estimate_counts_every_page_image() {
+        let wide = shown("docx", "長い.docx", Some(Ok(pages(10, 8, 10))));
+        let images = wide.turn.expect("ten images");
+        let text_only = crate::llm::context::turn_tokens(&ChatTurn::text("user", &images.content));
+        assert_eq!(
+            crate::llm::context::turn_tokens(&images),
+            text_only + 10 * crate::llm::context::PAGE_IMAGE_TOKENS
+        );
+        let body = "あ".repeat(4_000);
+        let tool = tool_turn("create_docx", &body);
+        let tool_tokens = crate::llm::context::turn_tokens(&tool);
+        let two_images = text_only + 2 * crate::llm::context::PAGE_IMAGE_TOKENS;
+        let ceiling = two_images + tool_tokens;
+        let mut crowded = vec![tool.clone(), images.clone()];
+        crate::llm::context::fit_followup_request(&mut crowded, ceiling);
+        assert!(
+            crowded[0].content.chars().count() < body.chars().count(),
+            "ten images must consume the room two images would have left"
+        );
+        assert_eq!(crowded[1].images.len(), 10);
+        let mut roomy = vec![
+            tool,
+            {
+                let mut few = images;
+                few.images.truncate(2);
+                few
+            },
+        ];
+        crate::llm::context::fit_followup_request(&mut roomy, ceiling);
+        assert_eq!(roomy[0].content, body);
+        assert_eq!(roomy[1].images.len(), 2);
     }
 }

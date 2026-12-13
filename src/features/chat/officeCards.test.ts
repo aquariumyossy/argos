@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { layoutTranscript } from "./chatReadability";
 import { officeCardsByMessage, type OfficeCardMessage } from "./officeCards";
 
 const docxNotice = [
@@ -210,5 +211,100 @@ describe("officeCardsByMessage", () => {
     ]);
     expect(cards.has("n1")).toBe(false);
     expect(cards.has("n4")).toBe(false);
+  });
+
+  it("shows only the files the model chose, and falls back when it chooses none", () => {
+    const chosen = [
+      "ユーザーに見せるファイル: 契約メモ.docx",
+      "[[argos-cards]]\t契約メモ.docx",
+      "カードに出していないファイル: 売上集計.xlsx",
+    ].join("\n");
+    const cards = officeCardsByMessage([
+      msg("u", "user", "作って"),
+      msg("n1", "assistant", docxNotice, { kind: "notice" }),
+      msg("n2", "assistant", xlsxNotice, { kind: "notice" }),
+      msg("show", "tool", chosen, { toolName: "show_output_files" }),
+      msg("reply", "assistant", "契約メモです。"),
+    ]);
+    expect(cards.get("reply")).toEqual([{ kind: "docx", name: "契約メモ.docx" }]);
+    const process = layoutTranscript([
+      msg("u", "user", "作って"),
+      msg("n1", "assistant", docxNotice, { kind: "notice" }),
+      msg("n2", "assistant", xlsxNotice, { kind: "notice" }),
+      msg("show", "tool", chosen, { toolName: "show_output_files" }),
+      msg("reply", "assistant", "契約メモです。"),
+    ]).find((item) => item.kind === "process");
+    expect(process?.kind).toBe("process");
+    if (process?.kind !== "process") return;
+    expect(
+      process.entries.some(
+        (entry) => entry.type === "tool" && entry.content.includes("売上集計.xlsx"),
+      ),
+    ).toBe(true);
+
+    const empty = officeCardsByMessage([
+      msg("u", "user", "作って"),
+      msg("n1", "assistant", docxNotice, { kind: "notice" }),
+      msg("n2", "assistant", xlsxNotice, { kind: "notice" }),
+      msg("show", "tool", "見せるファイルの指定がなかったので、この送信でできたファイルはすべてカードにします。", {
+        toolName: "show_output_files",
+      }),
+      msg("reply", "assistant", "両方です。"),
+    ]);
+    expect(empty.get("reply")).toEqual([
+      { kind: "docx", name: "契約メモ.docx" },
+      { kind: "xlsx", name: "売上集計.xlsx" },
+    ]);
+
+    const omitted = officeCardsByMessage([
+      msg("u", "user", "作って"),
+      msg("n1", "assistant", docxNotice, { kind: "notice" }),
+      msg("n2", "assistant", xlsxNotice, { kind: "notice" }),
+      msg("reply", "assistant", "両方です。"),
+    ]);
+    expect(omitted.get("reply")).toEqual([
+      { kind: "docx", name: "契約メモ.docx" },
+      { kind: "xlsx", name: "売上集計.xlsx" },
+    ]);
+  });
+
+  it("does not give a card to a file deleted in this chat", () => {
+    const deleted = [
+      "削除しました。ごみ箱に移しました: 売上集計.xlsx",
+      "[[argos-deleted]]\t売上集計.xlsx",
+    ].join("\n");
+    const sameTurn = officeCardsByMessage([
+      msg("u", "user", "作って"),
+      msg("n1", "assistant", docxNotice, { kind: "notice" }),
+      msg("n2", "assistant", xlsxNotice, { kind: "notice" }),
+      msg("gone", "tool", deleted, { toolName: "delete_output_file" }),
+      msg("reply", "assistant", "売上集計.xlsx は削除しました。"),
+    ]);
+    expect(sameTurn.get("reply")).toEqual([{ kind: "docx", name: "契約メモ.docx" }]);
+    const process = layoutTranscript([
+      msg("u", "user", "作って"),
+      msg("n1", "assistant", docxNotice, { kind: "notice" }),
+      msg("n2", "assistant", xlsxNotice, { kind: "notice" }),
+      msg("gone", "tool", deleted, { toolName: "delete_output_file" }),
+      msg("reply", "assistant", "売上集計.xlsx は削除しました。"),
+    ]).find((item) => item.kind === "process");
+    if (process?.kind !== "process") throw new Error("process missing");
+    expect(
+      process.entries.some(
+        (entry) => entry.type === "tool" && entry.content.includes("売上集計.xlsx"),
+      ),
+    ).toBe(true);
+
+    const later = officeCardsByMessage([
+      msg("u1", "user", "作って"),
+      msg("n1", "assistant", xlsxNotice, { kind: "notice" }),
+      msg("reply1", "assistant", "できました。"),
+      msg("u2", "user", "消して"),
+      msg("gone", "tool", deleted, { toolName: "delete_output_file" }),
+      msg("reply2", "assistant", "削除したファイル: 売上集計.xlsx"),
+    ]);
+    expect(later.has("reply1")).toBe(false);
+    expect(later.has("n1")).toBe(false);
+    expect(later.has("reply2")).toBe(false);
   });
 });

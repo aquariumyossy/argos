@@ -893,6 +893,15 @@ fn apply_output_file_rename_tx(
 ) -> Result<(), rusqlite::Error> {
     if !old_name.eq_ignore_ascii_case(new_name) {
         conn.execute(
+            "DELETE FROM llm_created_files
+             WHERE lower(name) = lower(?1) AND lower(name) != lower(?2)",
+            rusqlite::params![new_name, old_name],
+        )?;
+        conn.execute(
+            "UPDATE llm_created_files SET name = ?1 WHERE lower(name) = lower(?2)",
+            rusqlite::params![new_name, old_name],
+        )?;
+        conn.execute(
             "DELETE FROM llm_office_edits WHERE lower(output_name) = lower(?1)",
             [new_name],
         )?;
@@ -1195,6 +1204,13 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_llm_office_edits_thread
               ON llm_office_edits(thread_id, id);
+            CREATE TABLE IF NOT EXISTS llm_created_files (
+              thread_id TEXT NOT NULL,
+              name TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              PRIMARY KEY (thread_id, name),
+              FOREIGN KEY(thread_id) REFERENCES llm_threads(id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS llm_thread_sources (
               id TEXT PRIMARY KEY,
               thread_id TEXT NOT NULL,
@@ -4524,6 +4540,54 @@ impl Db {
             "INSERT INTO llm_office_edits(thread_id, output_name, source_path, created_at)
              VALUES(?1, ?2, ?3, ?4)",
             rusqlite::params![thread_id, output_name, source_path, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn track_created_file(
+        &self,
+        thread_id: &str,
+        name: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT OR IGNORE INTO llm_created_files(thread_id, name, created_at)
+             VALUES(?1, ?2, ?3)",
+            rusqlite::params![thread_id, name, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn thread_created_file(
+        &self,
+        thread_id: &str,
+        name: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        Ok(self
+            .created_file_names(thread_id)?
+            .iter()
+            .any(|have| have.eq_ignore_ascii_case(name)))
+    }
+
+    pub(crate) fn created_file_names(&self, thread_id: &str) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT name FROM llm_created_files WHERE thread_id=?1 ORDER BY created_at ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([thread_id], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    pub(crate) fn untrack_created_file(
+        &self,
+        thread_id: &str,
+        name: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM llm_created_files WHERE thread_id=?1 AND lower(name)=lower(?2)",
+            rusqlite::params![thread_id, name],
         )?;
         Ok(())
     }
