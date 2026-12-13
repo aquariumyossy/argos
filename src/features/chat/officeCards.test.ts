@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { layoutTranscript } from "./chatReadability";
-import { officeCardsByMessage, type OfficeCardMessage } from "./officeCards";
+import { hideFileMarkers, officeCardsByMessage, type OfficeCardMessage } from "./officeCards";
 
 const docxNotice = [
   "Wordファイルを保存しました（Argos の出力フォルダ）",
@@ -306,5 +306,22 @@ describe("officeCardsByMessage", () => {
     expect(later.has("reply1")).toBe(false);
     expect(later.has("n1")).toBe(false);
     expect(later.has("reply2")).toBe(false);
+  });
+
+  it("hides card and delete marker lines but keeps the file names", () => {
+    const shown = hideFileMarkers(
+      [
+        "ユーザーに見せるファイル: 契約メモ.docx",
+        "[[argos-cards]]\t契約メモ.docx",
+        "カードに出していないファイル: 売上集計.xlsx",
+        "削除しました。ごみ箱に移しました: 売上集計.xlsx",
+        "[[argos-deleted]]\t売上集計.xlsx",
+      ].join("\n"),
+    );
+    expect(shown).not.toContain("[[argos-cards]]");
+    expect(shown).not.toContain("[[argos-deleted]]");
+    expect(shown).toContain("契約メモ.docx");
+    expect(shown).toContain("売上集計.xlsx");
+    expect(shown).toContain("カードに出していないファイル");
   });
 });

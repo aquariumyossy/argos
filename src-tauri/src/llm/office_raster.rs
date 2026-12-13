@@ -271,7 +271,11 @@ fn rasterize_exported(pdf: &Path, caps: RasterCaps) -> Result<RenderedPages, Ren
     )
     .map_err(|_| RenderFail::Unavailable)?;
     if raster.pages.is_empty() {
-        return Err(RenderFail::Unavailable);
+        return Ok(RenderedPages {
+            jpegs: Vec::new(),
+            page_nos: Vec::new(),
+            total_pages: raster.total_pages,
+        });
     }
     let page_nos = raster.pages.iter().map(|page| page.page_no).collect();
     Ok(RenderedPages {

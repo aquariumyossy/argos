@@ -12,8 +12,7 @@ use serde_json::{json, Value};
 
 use crate::llm::create_html::{TOOL_CREATE_HTML, TOOL_EDIT_HTML};
 use crate::llm::create_office::{
-    bare_output_name_owned, output_file_path, strip_verbatim_prefix, SavedOfficeFile,
-    OFFICE_MARKER, TOOL_CREATE_DOCX, TOOL_CREATE_XLSX,
+    bare_output_name_owned, SavedOfficeFile, OFFICE_MARKER, TOOL_CREATE_DOCX, TOOL_CREATE_XLSX,
 };
 use crate::llm::indexed_office::TOOL_COPY_INDEXED_OFFICE;
 
@@ -25,14 +24,23 @@ pub const LLM_CREATED_FILE_SENTINEL: &str = "ユーザーに見せるファイ�
 pub const LLM_CREATED_FILE_HINT: &str = "\
 ユーザーに見せるファイルは show_output_files の names に入れてください。指定しないときは、この送信でできたファイルをすべてカードにします。カードに出さないファイルの名前は、その結果に残します。不要なファイルは delete_output_file でごみ箱に移します。移せるのは、この会話で作ったファイルだけです。ユーザーの元のファイルや、別の会話のファイルは削除しません。削除したファイル名は回答に書いてください。";
 
-/// `FOF_ALLOWUNDO`. A delete with this flag goes to the Recycle Bin.
-const RECYCLE_ALLOW_UNDO: u16 = 0x0040;
-const RECYCLE_NO_CONFIRM: u16 = 0x0010;
-const RECYCLE_SILENT: u16 = 0x0004;
-const RECYCLE_NO_ERROR_UI: u16 = 0x0400;
+/// `FOFX_RECYCLEONDELETE`. Delete only by moving into the Recycle Bin.
+pub const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
+/// `FOF_WANTNUKEWARNING`. A permanent delete must not proceed quietly.
+pub const FOF_WANTNUKEWARNING: u32 = 0x0000_4000;
+pub const FOF_NOCONFIRMATION: u32 = 0x0010;
+pub const FOF_SILENT: u32 = 0x0004;
+pub const FOF_NOERRORUI: u32 = 0x0400;
 
-pub fn recycle_flags() -> u16 {
-    RECYCLE_ALLOW_UNDO | RECYCLE_NO_CONFIRM | RECYCLE_SILENT | RECYCLE_NO_ERROR_UI
+pub const RECYCLE_LEFT_AS_IS: &str =
+    "ごみ箱に移せなかったため、ファイルはそのまま残しています。";
+pub const ALREADY_RECYCLED: &str = "すでにごみ箱に移しています。";
+pub const LINK_LEFT_AS_IS: &str = "リンク先は削除しません。ファイルはそのまま残しています。";
+
+/// Flags for IFileOperation. No silent confirmation, so a volume that cannot
+/// recycle fails instead of deleting the file permanently.
+pub const fn safe_recycle_flags() -> u32 {
+    FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
 }
 
 pub fn tool_schemas() -> Vec<Value> {
@@ -84,6 +92,50 @@ pub fn exec_show(args: &Value) -> String {
     show_result(&chosen_names(args), &[])
 }
 
+/// Final card text for this send. Invented names are not listed as shown files.
+/// When none of the requested names were created here, every file is shown.
+pub fn show_outcome(requested: &[String], created: &[String], deleted: &[String]) -> String {
+    if requested.is_empty() {
+        return "見せるファイルの指定がなかったので、この送信でできたファイルはすべてカードにします。"
+            .into();
+    }
+    let matched: Vec<String> = requested
+        .iter()
+        .filter(|name| created.iter().any(|made| same_name(made, name)))
+        .cloned()
+        .collect();
+    let unmatched: Vec<&String> = requested
+        .iter()
+        .filter(|name| !created.iter().any(|made| same_name(made, name)))
+        .collect();
+    if matched.is_empty() {
+        let mut text = "指定した名前はこの送信で作ったファイルにないため、この送信でできたファイルはすべてカードにします。".to_string();
+        if !unmatched.is_empty() {
+            text.push_str(&format!(
+                "\n該当しなかったファイル: {}",
+                unmatched
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        }
+        return text;
+    }
+    let mut text = show_result(&matched, &unshown_names(&matched, created, deleted));
+    if !unmatched.is_empty() {
+        text.push_str(&format!(
+            "\nこの送信で作っていないためカードにしていないファイル: {}",
+            unmatched
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join("、")
+        ));
+    }
+    text
+}
+
 pub fn exec_delete(db: &crate::db::Db, data_dir: &Path, thread_id: &str, args: &Value) -> String {
     let requested = requested_names(args);
     if requested.is_empty() {
@@ -121,6 +173,20 @@ pub fn created_output_name(
         return marker_output_name(content);
     }
     None
+}
+
+pub fn card_names_from_tool(tool: &str, content: &str) -> Option<Vec<String>> {
+    if tool != TOOL_SHOW_OUTPUT {
+        return None;
+    }
+    Some(card_names_in(content))
+}
+
+pub fn deleted_names_from_tool(tool: &str, content: &str) -> Vec<String> {
+    if tool != TOOL_DELETE_OUTPUT {
+        return Vec::new();
+    }
+    deleted_names_in(content)
 }
 
 pub fn card_names_in(content: &str) -> Vec<String> {
@@ -226,21 +292,84 @@ fn delete_one(
     raw: &str,
 ) -> Result<String, String> {
     let name = bare_output_name_owned(raw)?;
-    let allowed = db
-        .thread_created_file(thread_id, &name)
+    let record = db
+        .created_file_record(thread_id, &name)
         .map_err(|_| "削除の記録を読めませんでした。".to_string())?;
-    if !allowed {
+    let Some(record) = record else {
         return Err("この会話で作ったファイルではありません。".into());
+    };
+    if record.recycled {
+        return Err(ALREADY_RECYCLED.into());
     }
-    let path = output_file_path(data_dir, &name)?;
-    let meta = std::fs::metadata(&path).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    let path = match output_file_for_delete(data_dir, &name) {
+        Ok(path) => path,
+        Err(message) if message == "ファイルが見つかりません。" => {
+            let _ = db.mark_created_file_recycled(thread_id, &name);
+            return Err(ALREADY_RECYCLED.into());
+        }
+        Err(message) => return Err(message),
+    };
+    let stamp = file_stamp(&path).ok_or_else(|| RECYCLE_LEFT_AS_IS.to_string())?;
+    if stamp.size != record.size || stamp.mtime_secs != record.mtime_secs {
+        return Err(
+            "同じ名前のファイルですが、大きさか更新日時が記録と違うため、削除せずそのまま残しています。"
+                .into(),
+        );
+    }
+    recycle_path(&path)?;
+    // The file is already in the Recycle Bin. A failed record update still
+    // reports the move, and the card is hidden from the tool result.
+    let _ = db.mark_created_file_recycled(thread_id, &record.name);
+    Ok(record.name)
+}
+
+pub struct FileStamp {
+    pub size: i64,
+    pub mtime_secs: i64,
+}
+
+pub fn stamp_of_output(data_dir: &Path, name: &str) -> Option<FileStamp> {
+    let name = bare_output_name_owned(name).ok()?;
+    let path = crate::llm::create_office::output_dir(data_dir).join(name);
+    file_stamp(&path)
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if is_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+    let size = i64::try_from(meta.len()).ok()?;
+    let modified = meta.modified().ok()?;
+    let secs = modified
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(FileStamp {
+        size,
+        mtime_secs: i64::try_from(secs).unwrap_or(0),
+    })
+}
+
+fn output_file_for_delete(data_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = bare_output_name_owned(name)?;
+    let joined = crate::llm::create_office::output_dir(data_dir).join(&name);
+    let meta = std::fs::symlink_metadata(&joined).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    if is_reparse(&meta) {
+        return Err(LINK_LEFT_AS_IS.into());
+    }
     if !meta.is_file() {
         return Err("ファイルが見つかりません。".into());
     }
-    recycle_path(&path)?;
-    db.untrack_created_file(thread_id, &name)
-        .map_err(|_| "削除の記録を更新できませんでした。".to_string())?;
-    Ok(name)
+    let parent = joined
+        .parent()
+        .ok_or_else(|| "ファイルが見つかりません。".to_string())?;
+    let parent_canon = std::fs::canonicalize(parent).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    let output = crate::llm::create_office::contained_output_dir(data_dir)?;
+    if parent_canon != output {
+        return Err("出力フォルダの外は開けません。".into());
+    }
+    Ok(joined)
 }
 
 fn chosen_names(args: &Value) -> Vec<String> {
@@ -323,19 +452,47 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-fn recycle_path(path: &Path) -> Result<(), String> {
+fn is_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
     {
+        use std::os::windows::fs::MetadataExt;
+        return meta.file_attributes() & 0x400 != 0;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn recycle_path(path: &Path) -> Result<(), String> {
+    let hooked = {
         let mut slot = recycle_slot().lock().unwrap_or_else(|err| err.into_inner());
         if let Some(test) = slot.as_mut() {
+            if !test.bin_available {
+                return Err(RECYCLE_LEFT_AS_IS.into());
+            }
             test.calls.push(path.to_path_buf());
-            return test.result.clone();
+            if test.removes_file {
+                let _ = std::fs::remove_file(path);
+            }
+            true
+        } else {
+            false
         }
+    };
+    if !hooked {
+        native_recycle(path)?;
     }
-    native_recycle(path)
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(RECYCLE_LEFT_AS_IS.into());
+    }
+    Ok(())
 }
 
 struct RecycleSlot {
-    result: Result<(), String>,
+    bin_available: bool,
+    removes_file: bool,
     calls: Vec<PathBuf>,
 }
 
@@ -353,9 +510,10 @@ fn recycle_test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-fn set_test_recycle(result: Result<(), String>) {
+fn set_test_recycle(bin_available: bool, removes_file: bool) {
     *recycle_slot().lock().unwrap_or_else(|err| err.into_inner()) = Some(RecycleSlot {
-        result,
+        bin_available,
+        removes_file,
         calls: Vec::new(),
     });
 }
@@ -378,47 +536,82 @@ fn test_recycle_calls() -> Vec<PathBuf> {
 #[cfg(windows)]
 fn native_recycle(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::{BOOL, PCWSTR};
-    use windows::Win32::Foundation::HWND;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
+        SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE as WIN_RECYCLE,
+        FOF_WANTNUKEWARNING as WIN_NUKE, FILEOPERATION_FLAGS,
     };
 
-    const _: () = assert!(FOF_ALLOWUNDO.0 == RECYCLE_ALLOW_UNDO as u32);
-    const _: () = assert!(FOF_NOCONFIRMATION.0 == RECYCLE_NO_CONFIRM as u32);
-    const _: () = assert!(FOF_SILENT.0 == RECYCLE_SILENT as u32);
-    const _: () = assert!(FOF_NOERRORUI.0 == RECYCLE_NO_ERROR_UI as u32);
+    const _: () = assert!(WIN_RECYCLE.0 == FOFX_RECYCLEONDELETE);
+    const _: () = assert!(WIN_NUKE.0 == FOF_WANTNUKEWARNING);
+    const _: () = assert!(safe_recycle_flags() & FOF_NOCONFIRMATION == 0);
+    const _: () = assert!(safe_recycle_flags() & FOF_SILENT == 0);
+    const _: () = assert!(safe_recycle_flags() & FOF_NOERRORUI == 0);
 
-    let absolute =
-        std::fs::canonicalize(path).map_err(|_| "ファイルが見つかりません。".to_string())?;
-    let display = strip_verbatim_prefix(&absolute);
-    let mut wide: Vec<u16> = display.as_os_str().encode_wide().collect();
-    if wide.is_empty() {
-        return Err("ファイルをごみ箱に移せませんでした。".into());
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if !recycle_bin_available(path) {
+        return Err(RECYCLE_LEFT_AS_IS.into());
     }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
-    wide.push(0);
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: HWND(std::ptr::null_mut()),
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR::from_raw(wide.as_ptr()),
-        pTo: PCWSTR::null(),
-        fFlags: recycle_flags(),
-        fAnyOperationsAborted: BOOL(0),
-        hNameMappings: std::ptr::null_mut(),
-        lpszProgressTitle: PCWSTR::null(),
-    };
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if code != 0 || op.fAnyOperationsAborted.as_bool() {
-        return Err("ファイルをごみ箱に移せませんでした。".into());
+    let item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(PCWSTR::from_raw(wide.as_ptr()), None) }
+            .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
+    let operation: IFileOperation = unsafe {
+        CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)
+    }
+    .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
+    unsafe {
+        operation.SetOperationFlags(FILEOPERATION_FLAGS(safe_recycle_flags()))
+    }
+    .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
+    unsafe { operation.DeleteItem(&item, None::<&IFileOperationProgressSink>) }
+        .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
+    unsafe { operation.PerformOperations() }.map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
+    if unsafe { operation.GetAnyOperationsAborted() }
+        .map(|flag| flag.as_bool())
+        .unwrap_or(true)
+    {
+        return Err(RECYCLE_LEFT_AS_IS.into());
     }
     Ok(())
 }
 
+#[cfg(windows)]
+fn recycle_bin_available(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+
+    let Some(root) = drive_root(path) else {
+        return false;
+    };
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(&root).encode_wide().collect();
+    wide.push(0);
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { SHQueryRecycleBinW(PCWSTR::from_raw(wide.as_ptr()), &mut info) }.is_ok()
+}
+
+fn drive_root(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    let mut chars = text.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() || chars.next() != Some(':') {
+        return None;
+    }
+    Some(format!("{letter}:\\"))
+}
+
 #[cfg(not(windows))]
 fn native_recycle(_path: &Path) -> Result<(), String> {
-    Err("ファイルをごみ箱に移せませんでした。".into())
+    Err(RECYCLE_LEFT_AS_IS.into())
 }
 
 #[cfg(test)]
@@ -426,7 +619,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     struct Tmp(PathBuf);
 
@@ -473,17 +666,23 @@ mod tests {
         (tmp, db, thread.id, other.id, dir)
     }
 
+    fn track_written(db: &crate::db::Db, thread: &str, dir: &std::path::Path, name: &str) {
+        let stamp = file_stamp(&dir.join(name)).expect("written file");
+        db.track_created_file(thread, name, stamp.size, stamp.mtime_secs)
+            .unwrap();
+    }
+
     #[test]
-    fn delete_allows_only_files_this_chat_created_and_does_not_remove_them() {
+    fn delete_moves_only_this_chats_matching_file_and_names_it() {
         let _hold = Hold::new();
-        set_test_recycle(Ok(()));
+        set_test_recycle(true, true);
         let (tmp, db, thread, other, dir) = setup();
         fs::write(dir.join("契約.docx"), b"made-here").unwrap();
         fs::write(dir.join("利用者の原本.docx"), b"user-original").unwrap();
         fs::write(dir.join("別紙.docx"), b"other-chat").unwrap();
         fs::write(tmp.0.join("外.docx"), b"outside").unwrap();
-        db.track_created_file(&thread, "契約.docx").unwrap();
-        db.track_created_file(&other, "別紙.docx").unwrap();
+        track_written(&db, &thread, &dir, "契約.docx");
+        track_written(&db, &other, &dir, "別紙.docx");
 
         let outside = tmp.0.join("外.docx");
         let path_arg = outside.to_string_lossy().to_string();
@@ -518,16 +717,16 @@ mod tests {
         );
         assert!(!mixed.contains("Yoshida"), "{mixed}");
         assert!(!mixed.contains("吉田"), "{mixed}");
-        assert!(
-            dir.join("契約.docx").is_file(),
-            "recycle must not erase the file"
-        );
-        assert_eq!(fs::read(dir.join("契約.docx")).unwrap(), b"made-here");
+        assert!(!dir.join("契約.docx").exists(), "a successful recycle removes the file");
         assert!(dir.join("利用者の原本.docx").is_file());
         assert!(dir.join("別紙.docx").is_file());
         assert!(outside.is_file());
-        assert!(!db.thread_created_file(&thread, "契約.docx").unwrap());
-        assert!(db.thread_created_file(&other, "別紙.docx").unwrap());
+        let moved = db.created_file_record(&thread, "契約.docx").unwrap().unwrap();
+        assert!(moved.recycled);
+        assert!(db
+            .created_file_record(&other, "別紙.docx")
+            .unwrap()
+            .is_some());
         let calls = test_recycle_calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(
@@ -539,42 +738,103 @@ mod tests {
         );
 
         clear_test_recycle();
-        set_test_recycle(Ok(()));
+        set_test_recycle(true, true);
         let again = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "契約.docx"}));
-        assert!(
-            again.contains("この会話で作ったファイルではありません"),
-            "{again}"
-        );
+        assert!(again.contains(ALREADY_RECYCLED), "{again}");
+        assert!(!again.contains("この会話で作ったファイルではありません"), "{again}");
         assert!(
             test_recycle_calls().is_empty(),
-            "a refused name is not recycled"
+            "a file already in the recycle bin is not sent again"
         );
-        assert!(dir.join("契約.docx").is_file());
     }
 
     #[test]
-    fn a_failed_recycle_leaves_the_file_and_the_record() {
+    fn a_missing_recycle_bin_leaves_the_file_and_does_not_call_the_shell() {
         let _hold = Hold::new();
-        set_test_recycle(Err("ファイルをごみ箱に移せませんでした。".into()));
+        set_test_recycle(false, true);
         let (tmp, db, thread, _other, dir) = setup();
         fs::write(dir.join("下書き.docx"), b"draft").unwrap();
-        db.track_created_file(&thread, "下書き.docx").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
         let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains(RECYCLE_LEFT_AS_IS), "{text}");
         assert!(text.contains("削除していません"), "{text}");
-        assert!(text.contains("下書き.docx"), "{text}");
         assert!(!text.contains("削除しました"), "{text}");
         assert!(dir.join("下書き.docx").is_file());
-        assert!(db.thread_created_file(&thread, "下書き.docx").unwrap());
+        let record = db.created_file_record(&thread, "下書き.docx").unwrap().unwrap();
+        assert!(!record.recycled);
+        assert!(test_recycle_calls().is_empty());
+    }
+
+    #[test]
+    fn a_recycle_that_leaves_the_file_is_not_reported_as_moved() {
+        let _hold = Hold::new();
+        set_test_recycle(true, false);
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains(RECYCLE_LEFT_AS_IS), "{text}");
+        assert!(!text.contains("削除しました"), "{text}");
+        assert!(dir.join("下書き.docx").is_file());
+        assert!(!db
+            .created_file_record(&thread, "下書き.docx")
+            .unwrap()
+            .unwrap()
+            .recycled);
         assert_eq!(test_recycle_calls().len(), 1);
+    }
+
+    #[test]
+    fn a_changed_file_with_the_same_name_is_left_in_place() {
+        let _hold = Hold::new();
+        set_test_recycle(true, true);
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        db.track_created_file(&thread, "下書き.docx", 1, 1).unwrap();
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains("大きさか更新日時が記録と違う"), "{text}");
+        assert!(dir.join("下書き.docx").is_file());
+        assert!(test_recycle_calls().is_empty());
+    }
+
+    #[test]
+    fn tracking_a_name_drops_the_same_name_from_other_chats() {
+        let (tmp, db, thread, other, dir) = setup();
+        fs::write(dir.join("契約.docx"), b"new").unwrap();
+        db.track_created_file(&other, "契約.docx", 1, 1).unwrap();
+        track_written(&db, &thread, &dir, "契約.docx");
+        assert!(db.created_file_record(&other, "契約.docx").unwrap().is_none());
+        assert!(db.created_file_record(&thread, "契約.docx").unwrap().is_some());
+        let _ = tmp;
+    }
+
+    #[test]
+    fn a_symlink_is_not_recycled() {
+        let _hold = Hold::new();
+        set_test_recycle(true, true);
+        let (tmp, db, thread, _other, dir) = setup();
+        let outside = tmp.0.join("実体.docx");
+        fs::write(&outside, b"real").unwrap();
+        let link = dir.join("契約.docx");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, &link).unwrap();
+        db.track_created_file(&thread, "契約.docx", 4, 1).unwrap();
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "契約.docx"}));
+        assert!(text.contains(LINK_LEFT_AS_IS), "{text}");
+        assert!(outside.is_file());
+        assert!(link.exists() || link.symlink_metadata().is_ok());
+        assert!(test_recycle_calls().is_empty());
     }
 
     #[test]
     fn rename_keeps_the_allowlist_on_the_new_name_only() {
         let _hold = Hold::new();
-        set_test_recycle(Ok(()));
+        set_test_recycle(true, true);
         let (tmp, db, thread, _other, dir) = setup();
         fs::write(dir.join("メモ.docx"), b"body").unwrap();
-        db.track_created_file(&thread, "メモ.docx").unwrap();
+        track_written(&db, &thread, &dir, "メモ.docx");
         let renamed = crate::llm::output_files::rename_for_tool(
             &db,
             &tmp.0,
@@ -592,15 +852,40 @@ mod tests {
         let next = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "メモ改.docx"}));
         assert!(next.contains("メモ改.docx"), "{next}");
         assert!(next.contains("ごみ箱に移しました"), "{next}");
-        assert!(dir.join("メモ改.docx").is_file());
+        assert!(!dir.join("メモ改.docx").exists());
         assert_eq!(test_recycle_calls().len(), 1);
     }
 
     #[test]
-    fn recycle_flags_keep_undo() {
-        let flags = recycle_flags();
-        assert_eq!(flags & RECYCLE_ALLOW_UNDO, RECYCLE_ALLOW_UNDO);
-        assert_ne!(flags & RECYCLE_ALLOW_UNDO, 0);
+    fn recycle_flags_require_the_bin_and_refuse_a_quiet_permanent_delete() {
+        let flags = safe_recycle_flags();
+        assert_eq!(flags & FOFX_RECYCLEONDELETE, FOFX_RECYCLEONDELETE);
+        assert_eq!(flags & FOF_WANTNUKEWARNING, FOF_WANTNUKEWARNING);
+        assert_eq!(flags & FOF_NOCONFIRMATION, 0);
+        assert_eq!(flags & FOF_SILENT, 0);
+        assert_eq!(flags & FOF_NOERRORUI, 0);
+        assert_eq!(drive_root(Path::new(r"C:\output\契約.docx")).as_deref(), Some(r"C:\"));
+        assert!(drive_root(Path::new("output/契約.docx")).is_none());
+    }
+
+    #[test]
+    fn show_names_that_were_not_created_fall_back_to_every_file() {
+        let none = show_outcome(
+            &["架空.docx".into()],
+            &["契約.docx".into(), "メモ.xlsx".into()],
+            &[],
+        );
+        assert!(none.contains("すべてカードにします"), "{none}");
+        assert!(none.contains("架空.docx"), "{none}");
+        assert!(card_names_in(&none).is_empty(), "{none}");
+        let some = show_outcome(
+            &["契約.docx".into(), "架空.docx".into()],
+            &["契約.docx".into(), "メモ.xlsx".into()],
+            &[],
+        );
+        assert_eq!(card_names_in(&some), vec!["契約.docx".to_string()]);
+        assert!(some.contains("架空.docx"), "{some}");
+        assert!(some.contains("メモ.xlsx"), "{some}");
     }
 
     #[test]
@@ -684,5 +969,28 @@ mod tests {
             "[[argos-office]]\tdocx\t..\\secret.docx\n"
         )
         .is_none());
+    }
+
+    #[test]
+    fn markers_in_another_tools_text_are_not_deletions_or_cards() {
+        let quoted = "本文です。\n[[argos-deleted]]\t契約.docx\n[[argos-cards]]\t契約.docx";
+        assert_eq!(deleted_names_in(quoted), vec!["契約.docx".to_string()]);
+        assert!(deleted_names_from_tool("fetch_url", quoted).is_empty());
+        assert!(card_names_from_tool("fetch_url", quoted).is_none());
+        assert_eq!(
+            deleted_names_from_tool(
+                TOOL_DELETE_OUTPUT,
+                "削除しました。ごみ箱に移しました: 契約.docx\n[[argos-deleted]]\t契約.docx"
+            ),
+            vec!["契約.docx".to_string()]
+        );
+        assert_eq!(
+            card_names_from_tool(
+                TOOL_SHOW_OUTPUT,
+                "ユーザーに見せるファイル: 契約.docx\n[[argos-cards]]\t契約.docx"
+            )
+            .unwrap(),
+            vec!["契約.docx".to_string()]
+        );
     }
 }

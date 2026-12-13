@@ -75,17 +75,32 @@ pub struct PagePlan {
     pub skip_send: bool,
     /// Set when this result should change the reason used for later saves.
     pub later: LaterImageSkip,
+    pub kind: String,
+    pub filename: String,
+    pub total_pages: u32,
+    pub page_nos: Vec<u32>,
 }
 
 impl PagePlan {
-    fn cancelled() -> Self {
+    fn quiet() -> Self {
         Self {
             tool_note: None,
             confirm: None,
             turn: None,
-            cancelled: true,
+            cancelled: false,
             skip_send: false,
             later: LaterImageSkip::None,
+            kind: String::new(),
+            filename: String::new(),
+            total_pages: 0,
+            page_nos: Vec::new(),
+        }
+    }
+
+    fn cancelled() -> Self {
+        Self {
+            cancelled: true,
+            ..Self::quiet()
         }
     }
 }
@@ -166,6 +181,7 @@ pub struct PageConfirm {
     /// Empty when every page was sent. Otherwise one phrase such as
     /// 「10〜14ページ目は画像で見ていません」.
     pub unchecked: String,
+    pub total_pages: u32,
 }
 
 /// A page-image request failed for a reason other than cancel or a busy server.
@@ -198,48 +214,162 @@ pub fn with_page_note(content: &str, note: Option<&str>) -> String {
     }
 }
 
-pub fn queue_page_turn(queue: &mut Vec<ChatTurn>, plan: &PagePlan) {
-    if let Some(turn) = &plan.turn {
-        queue.push(turn.clone());
+pub struct QueuedPages {
+    pub kind: String,
+    pub filename: String,
+    pub total_pages: u32,
+    pub page_nos: Vec<u32>,
+    pub turn: ChatTurn,
+}
+
+pub fn queue_page_turn(queue: &mut Vec<QueuedPages>, plan: &PagePlan) {
+    let Some(turn) = plan.turn.clone() else {
+        return;
+    };
+    if turn.images.is_empty() {
+        return;
     }
+    let page_nos = if plan.page_nos.len() == turn.images.len() {
+        plan.page_nos.clone()
+    } else {
+        (1..=turn.images.len() as u32).collect()
+    };
+    queue.push(QueuedPages {
+        kind: plan.kind.clone(),
+        filename: plan.filename.clone(),
+        total_pages: plan.total_pages.max(page_nos.iter().copied().max().unwrap_or(1)),
+        page_nos,
+        turn,
+    });
 }
 
 /// One user message after the whole tool batch. Older page-image turns are
 /// dropped so only the latest render stays in the request. `ask_edit` is false
 /// when the next model call cannot use tools. `drop_stale` is set when this
 /// round saved an Office file but attached no new images.
+///
+/// Returns the page numbers actually attached, one list per queued file, in order.
 pub fn flush_page_turns(
     turns: &mut Vec<ChatTurn>,
-    queue: Vec<ChatTurn>,
+    queue: Vec<QueuedPages>,
     ask_edit: bool,
     drop_stale: bool,
-) {
-    let queued: Vec<ChatTurn> = queue
-        .into_iter()
-        .filter(|turn| !turn.images.is_empty())
-        .collect();
-    if queued.is_empty() {
+) -> Vec<Vec<u32>> {
+    flush_page_turns_capped(turns, queue, ask_edit, drop_stale, usize::MAX, usize::MAX)
+}
+
+/// Like [`flush_page_turns`], but the whole request may send at most `max_images`
+/// pages, and those images may cost at most `token_budget` tokens. Files are cut
+/// in order. Page 1 and the last page of a file are kept first when they fit.
+pub fn flush_page_turns_capped(
+    turns: &mut Vec<ChatTurn>,
+    queue: Vec<QueuedPages>,
+    ask_edit: bool,
+    drop_stale: bool,
+    max_images: usize,
+    token_budget: usize,
+) -> Vec<Vec<u32>> {
+    if queue.is_empty() {
         if drop_stale {
             turns.retain(|turn| !is_page_image_turn(&turn.content));
         } else if !ask_edit {
             set_page_image_action(turns, false);
         }
-        return;
+        return Vec::new();
     }
-    turns.retain(|turn| !is_page_image_turn(&turn.content));
+    let mut slots = max_images;
+    let mut budget = token_budget;
+    let mut kept_pages = Vec::with_capacity(queue.len());
     let mut text = String::new();
     let mut images = Vec::new();
-    for (index, turn) in queued.into_iter().enumerate() {
-        if index > 0 {
+    for item in queue {
+        let slices: Vec<PageSlice> = item
+            .page_nos
+            .iter()
+            .zip(item.turn.images.iter())
+            .map(|(page_no, image)| PageSlice {
+                page_no: *page_no,
+                bytes: image.bytes.len(),
+            })
+            .collect();
+        let indexes = take_pages(&slices, item.total_pages, &mut slots, &mut budget);
+        let page_nos: Vec<u32> = indexes.iter().map(|index| slices[*index].page_no).collect();
+        kept_pages.push(page_nos.clone());
+        if indexes.is_empty() {
+            continue;
+        }
+        let kept_images: Vec<ChatImage> = indexes
+            .iter()
+            .map(|index| item.turn.images[*index].clone())
+            .collect();
+        if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(turn.content.trim());
-        images.extend(turn.images);
+        let kind = if item.kind.is_empty() { "docx" } else { item.kind.as_str() };
+        let name = if item.filename.is_empty() {
+            "file.docx"
+        } else {
+            item.filename.as_str()
+        };
+        text.push_str(page_image_text(kind, name, &page_nos, item.total_pages, true).trim());
+        images.extend(kept_images);
+    }
+    turns.retain(|turn| !is_page_image_turn(&turn.content));
+    if images.is_empty() {
+        return kept_pages;
     }
     let text = dedupe_sentence(&text, NOT_INSTRUCTIONS);
     let mut merged = ChatTurn::text("user", set_page_image_action_text(&text, ask_edit));
     merged.images = images;
     turns.push(merged);
+    kept_pages
+}
+
+pub struct PageSlice {
+    pub page_no: u32,
+    pub bytes: usize,
+}
+
+/// Choose indexes into `pages`. Page 1 is kept even when it is the only page
+/// that fits. The document's last page is next. Other pages follow in order.
+pub fn take_pages(
+    pages: &[PageSlice],
+    total_pages: u32,
+    slots: &mut usize,
+    token_budget: &mut usize,
+) -> Vec<usize> {
+    let mut chosen = Vec::new();
+    let mut consider = |index: usize| {
+        if chosen.contains(&index) || *slots == 0 || *token_budget == 0 {
+            return;
+        }
+        let cost = crate::llm::context::page_image_tokens(pages[index].bytes);
+        let first_page = chosen.is_empty() && pages[index].page_no == 1;
+        if cost > *token_budget && !first_page {
+            return;
+        }
+        chosen.push(index);
+        *slots = slots.saturating_sub(1);
+        *token_budget = token_budget.saturating_sub(cost);
+    };
+    if let Some(index) = pages.iter().position(|page| page.page_no == 1) {
+        consider(index);
+    }
+    let last = total_pages.max(1);
+    if let Some(index) = pages.iter().position(|page| page.page_no == last) {
+        consider(index);
+    }
+    for index in 0..pages.len() {
+        consider(index);
+    }
+    chosen.sort_unstable();
+    chosen
+}
+
+/// Remove page-image pixels after the model has already seen them.
+/// The tool result line stays.
+pub fn drop_consumed_page_images(turns: &mut Vec<ChatTurn>) {
+    turns.retain(|turn| !is_page_image_turn(&turn.content));
 }
 
 fn dedupe_sentence(text: &str, sentence: &str) -> String {
@@ -308,7 +438,12 @@ pub fn plan_pages_for(
     let page_nos = page_numbers_of(&pages);
     let lens: Vec<usize> = pages.jpegs.iter().map(|jpeg| jpeg.len()).collect();
     if page_nos.is_empty() {
-        return failed(office_raster::RenderFail::Unavailable);
+        let total = pages.total_pages.max(1);
+        let unchecked = unchecked_pages_line(total, &[]);
+        return PagePlan {
+            tool_note: Some(format!("ページ画像は確認していません。{unchecked}")),
+            ..PagePlan::quiet()
+        };
     }
     let total = pages
         .total_pages
@@ -388,11 +523,16 @@ fn ready(
             shown: page_nos.len().max(1) as u32,
             send_index: send_index.max(1),
             unchecked,
+            total_pages: total,
         }),
         turn: Some(turn),
         cancelled: false,
         skip_send: false,
         later: LaterImageSkip::None,
+        kind: kind.to_string(),
+        filename: filename.to_string(),
+        total_pages: total,
+        page_nos: page_nos.clone(),
     }
 }
 
@@ -405,6 +545,7 @@ fn skipped(gate: PageGate) -> PagePlan {
         cancelled: false,
         skip_send: gate != PageGate::SettingOff,
         later: LaterImageSkip::None,
+        ..PagePlan::quiet()
     }
 }
 
@@ -416,6 +557,7 @@ fn failed(fail: office_raster::RenderFail) -> PagePlan {
         cancelled: false,
         skip_send: true,
         later: LaterImageSkip::AfterRenderFailure,
+        ..PagePlan::quiet()
     }
 }
 
@@ -430,6 +572,7 @@ fn failed_on_this_pc() -> PagePlan {
         cancelled: false,
         skip_send: true,
         later: LaterImageSkip::AfterRenderFailure,
+        ..PagePlan::quiet()
     }
 }
 
@@ -457,6 +600,7 @@ pub fn later_skip_plan(later: LaterImageSkip, reason: &str) -> PagePlan {
         cancelled: false,
         skip_send: true,
         later,
+        ..PagePlan::quiet()
     }
 }
 
@@ -722,6 +866,7 @@ where
             cancelled: false,
             skip_send: false,
             later: LaterImageSkip::None,
+            ..PagePlan::quiet()
         };
     }
     if cancel.load(Ordering::SeqCst) {
@@ -1158,7 +1303,20 @@ mod tests {
             })),
         );
         assert!(empty.turn.is_none());
-        assert!(empty.tool_note.is_some());
+        let note = empty.tool_note.expect("every page was skipped");
+        assert!(note.contains("1ページ目は画像で見ていません"), "{note}");
+        assert!(!note.contains("作れなかった"), "{note}");
+        let gap = shown(
+            "docx",
+            "報告.docx",
+            Some(Ok(RenderedPages {
+                jpegs: vec![vec![1], vec![2]],
+                page_nos: vec![1, 3],
+                total_pages: 3,
+            })),
+        );
+        let skipped = gap.confirm.expect("the other pages were sent").unchecked;
+        assert!(skipped.contains("2ページ目は画像で見ていません"), "{skipped}");
     }
 
     #[test]
@@ -1191,9 +1349,15 @@ mod tests {
         let tokens = crate::llm::context::turn_tokens(images[0]);
         let text_only =
             crate::llm::context::turn_tokens(&ChatTurn::text("user", &images[0].content));
-        assert_eq!(
-            tokens,
-            text_only + 2 * crate::llm::context::PAGE_IMAGE_TOKENS
+        let image_cost: usize = images[0]
+            .images
+            .iter()
+            .map(|image| crate::llm::context::page_image_tokens(image.bytes.len()))
+            .sum();
+        assert_eq!(tokens, text_only + image_cost);
+        assert!(
+            crate::llm::context::page_image_tokens(96 * 1024)
+                > crate::llm::context::page_image_tokens(32)
         );
         let quiet = page_image_text("docx", "報告.docx", &[1], 1, false);
         assert!(!quiet.contains("edit_office"), "{quiet}");
@@ -1526,6 +1690,32 @@ mod tests {
     }
 
     #[test]
+    fn the_same_tool_text_from_an_earlier_send_is_not_rewritten() {
+        let text = "ユーザーに見せるファイル: 契約.docx";
+        let mut earlier = tool_turn("show_output_files", text);
+        earlier.tool_call_id = Some("call-0".into());
+        let mut current = tool_turn("show_output_files", text);
+        current.tool_call_id = Some("call-0".into());
+        let mut turns = vec![earlier, current];
+        assert!(rewrite_send_tool(&mut turns, 1, text, "新しい結果"));
+        assert_eq!(turns[0].content, text);
+        assert_eq!(turns[1].content, "新しい結果");
+    }
+
+    #[test]
+    fn consumed_page_images_leave_the_tool_result() {
+        let plan = shown("docx", "報告.docx", Some(Ok(pages(1, 32, 1))));
+        let mut turns = vec![
+            tool_turn("create_docx", "保存しました。"),
+            plan.turn.expect("image"),
+        ];
+        drop_consumed_page_images(&mut turns);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].content, "保存しました。");
+        assert!(turns[0].images.is_empty());
+    }
+
+    #[test]
     fn a_repeated_tool_call_id_in_history_is_not_rewritten() {
         let old = tool_turn("search_index", "検索結果です。");
         let fresh = tool_turn("create_docx", "保存しました。");
@@ -1632,36 +1822,51 @@ mod tests {
     }
 
     #[test]
-    fn followup_estimate_counts_every_page_image() {
-        let wide = shown("docx", "長い.docx", Some(Ok(pages(10, 8, 10))));
+    fn followup_does_not_cut_tool_text_to_make_room_for_images() {
+        let wide = shown("docx", "長い.docx", Some(Ok(pages(10, 8_000, 10))));
         let images = wide.turn.expect("ten images");
         let text_only = crate::llm::context::turn_tokens(&ChatTurn::text("user", &images.content));
+        let image_cost: usize = images
+            .images
+            .iter()
+            .map(|image| crate::llm::context::page_image_tokens(image.bytes.len()))
+            .sum();
         assert_eq!(
             crate::llm::context::turn_tokens(&images),
-            text_only + 10 * crate::llm::context::PAGE_IMAGE_TOKENS
+            text_only + image_cost
         );
-        let body = "あ".repeat(4_000);
+        assert!(image_cost > 10 * 64);
+        let body = "あ".repeat(400);
         let tool = tool_turn("create_docx", &body);
-        let tool_tokens = crate::llm::context::turn_tokens(&tool);
-        let two_images = text_only + 2 * crate::llm::context::PAGE_IMAGE_TOKENS;
-        let ceiling = two_images + tool_tokens;
-        let mut crowded = vec![tool.clone(), images.clone()];
-        crate::llm::context::fit_followup_request(&mut crowded, ceiling);
-        assert!(
-            crowded[0].content.chars().count() < body.chars().count(),
-            "ten images must consume the room two images would have left"
-        );
-        assert_eq!(crowded[1].images.len(), 10);
-        let mut roomy = vec![
-            tool,
-            {
-                let mut few = images;
-                few.images.truncate(2);
-                few
-            },
-        ];
-        crate::llm::context::fit_followup_request(&mut roomy, ceiling);
-        assert_eq!(roomy[0].content, body);
-        assert_eq!(roomy[1].images.len(), 2);
+        let ceiling = text_only + crate::llm::context::turn_tokens(&tool);
+        let mut turns = vec![tool, images];
+        crate::llm::context::fit_followup_request(&mut turns, ceiling);
+        assert_eq!(turns[0].content, body);
+        assert_eq!(turns[1].images.len(), 10);
+    }
+
+    #[test]
+    fn a_request_keeps_at_most_ten_images_and_names_each_files_gap() {
+        let first = shown("docx", "一.docx", Some(Ok(pages(10, 200, 10))));
+        let second = shown("docx", "二.docx", Some(Ok(pages(10, 200, 10))));
+        let mut turns = Vec::new();
+        let mut queued = Vec::new();
+        queue_page_turn(&mut queued, &first);
+        queue_page_turn(&mut queued, &second);
+        let budget = crate::llm::context::page_image_tokens(200) * 4;
+        let kept = flush_page_turns_capped(&mut turns, queued, true, false, 10, budget);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].first().copied(), Some(1));
+        assert!(kept[0].contains(&10), "{:?}", kept[0]);
+        assert!(kept[0].len() < 10, "{:?}", kept[0]);
+        assert!(kept[1].is_empty(), "the second file waits until the budget has room: {:?}", kept[1]);
+        let sent: usize = kept.iter().map(|pages| pages.len()).sum();
+        assert!(sent <= 10);
+        let images = turns.iter().map(|turn| turn.images.len()).sum::<usize>();
+        assert_eq!(images, sent);
+        let omitted = unchecked_pages_line(10, &kept[0]);
+        assert!(omitted.contains("ページ目は画像で見ていません"), "{omitted}");
+        let omitted_second = unchecked_pages_line(10, &kept[1]);
+        assert_eq!(omitted_second, "1〜10ページ目は画像で見ていません");
     }
 }

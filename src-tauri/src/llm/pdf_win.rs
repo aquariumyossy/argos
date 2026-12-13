@@ -38,6 +38,11 @@ pub fn truncation_warning(kept: u32, total: u32) -> String {
     format!("先頭{kept}ページだけ読み取ります（全{total}ページ）。")
 }
 
+/// One page that cannot be compressed is skipped. The rest of the file is still checked.
+pub fn page_too_large_to_attach(keep_last: bool, err: &str) -> bool {
+    keep_last && err.contains("大きすぎます")
+}
+
 /// 1-based pages for an Office self-check. At most `max_pages`.
 /// A longer document keeps the first `max_pages - 1` pages and the last page.
 pub fn office_page_numbers(total_pages: u32, max_pages: u32) -> Vec<u32> {
@@ -399,6 +404,10 @@ mod win {
             let edge = if i == 0 { first_edge } else { later_edge };
             let jpeg = match render_page_limited(&page, edge, max_bytes, min_edge, too_big) {
                 Ok(j) => j,
+                Err(e) if page_too_large_to_attach(keep_last, &e) => {
+                    close_page(&page);
+                    continue;
+                }
                 Err(e) => {
                     close_page(&page);
                     return Err(e);
@@ -836,6 +845,12 @@ mod tests {
             truncation_warning(20, 31),
             "先頭20ページだけ読み取ります（全31ページ）。"
         );
+        assert!(page_too_large_to_attach(
+            true,
+            "ページ画像が大きすぎます（96 KBまで）。"
+        ));
+        assert!(!page_too_large_to_attach(false, "ページ画像が大きすぎます。"));
+        assert!(!page_too_large_to_attach(true, "PDF を開けませんでした。"));
     }
 
     #[test]

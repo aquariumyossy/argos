@@ -7,6 +7,18 @@ export const DELETED_MARKER = "[[argos-deleted]]";
 export const SHOW_OUTPUT_TOOL = "show_output_files";
 export const DELETE_OUTPUT_TOOL = "delete_output_file";
 
+/** Drop internal card and delete markers from text shown in 処理の過程. */
+export function hideFileMarkers(content: string): string {
+  return content
+    .split(/\r?\n/)
+    .filter((line) => {
+      const trimmed = line.trim();
+      return !trimmed.startsWith(`${CARDS_MARKER}\t`) && !trimmed.startsWith(`${DELETED_MARKER}\t`);
+    })
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n");
+}
+
 export type OfficeCardFile = {
   kind: OfficeKind;
   name: string;

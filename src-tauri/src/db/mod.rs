@@ -299,6 +299,15 @@ pub(crate) struct LlmOfficeEdit {
     pub source_path: String,
 }
 
+/// A file Argos saved in one chat, with the size and time used to recognize it.
+#[derive(Debug, Clone)]
+pub(crate) struct CreatedFileRecord {
+    pub name: String,
+    pub size: i64,
+    pub mtime_secs: i64,
+    pub recycled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmSourceRow {
@@ -1207,6 +1216,9 @@ impl Db {
             CREATE TABLE IF NOT EXISTS llm_created_files (
               thread_id TEXT NOT NULL,
               name TEXT NOT NULL,
+              size INTEGER NOT NULL DEFAULT 0,
+              mtime_secs INTEGER NOT NULL DEFAULT 0,
+              recycled INTEGER NOT NULL DEFAULT 0,
               created_at INTEGER NOT NULL,
               PRIMARY KEY (thread_id, name),
               FOREIGN KEY(thread_id) REFERENCES llm_threads(id) ON DELETE CASCADE
@@ -1346,6 +1358,18 @@ impl Db {
         );
         let _ = conn.execute(
             "ALTER TABLE llm_messages ADD COLUMN script_fix TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE llm_created_files ADD COLUMN size INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE llm_created_files ADD COLUMN mtime_secs INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE llm_created_files ADD COLUMN recycled INTEGER NOT NULL DEFAULT 0",
             [],
         );
         // Stamp assistant rows written before `kind` existed. Only on the startup that
@@ -4548,46 +4572,90 @@ impl Db {
         &self,
         thread_id: &str,
         name: &str,
+        size: i64,
+        mtime_secs: i64,
     ) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         let now = chrono::Utc::now().timestamp();
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let result = (|| {
+            conn.execute(
+                "DELETE FROM llm_created_files WHERE lower(name)=lower(?1) AND thread_id<>?2",
+                rusqlite::params![name, thread_id],
+            )?;
+            conn.execute(
+                "INSERT INTO llm_created_files(
+                    thread_id, name, size, mtime_secs, recycled, created_at
+                 ) VALUES(?1, ?2, ?3, ?4, 0, ?5)
+                 ON CONFLICT(thread_id, name) DO UPDATE SET
+                    size=excluded.size,
+                    mtime_secs=excluded.mtime_secs,
+                    recycled=0,
+                    created_at=excluded.created_at",
+                rusqlite::params![thread_id, name, size, mtime_secs, now],
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                conn.execute("COMMIT", [])?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn created_file_record(
+        &self,
+        thread_id: &str,
+        name: &str,
+    ) -> Result<Option<CreatedFileRecord>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT name, size, mtime_secs, recycled FROM llm_created_files
+             WHERE thread_id=?1 AND lower(name)=lower(?2)
+             ORDER BY created_at DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![thread_id, name])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(CreatedFileRecord {
+            name: row.get(0)?,
+            size: row.get(1)?,
+            mtime_secs: row.get(2)?,
+            recycled: row.get::<_, i64>(3)? != 0,
+        }))
+    }
+
+    pub(crate) fn mark_created_file_recycled(
+        &self,
+        thread_id: &str,
+        name: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
         conn.execute(
-            "INSERT OR IGNORE INTO llm_created_files(thread_id, name, created_at)
-             VALUES(?1, ?2, ?3)",
-            rusqlite::params![thread_id, name, now],
+            "UPDATE llm_created_files SET recycled=1
+             WHERE thread_id=?1 AND lower(name)=lower(?2)",
+            rusqlite::params![thread_id, name],
         )?;
         Ok(())
     }
 
-    pub(crate) fn thread_created_file(
+    pub(crate) fn note_created_file_stamp(
         &self,
-        thread_id: &str,
         name: &str,
-    ) -> Result<bool, rusqlite::Error> {
-        Ok(self
-            .created_file_names(thread_id)?
-            .iter()
-            .any(|have| have.eq_ignore_ascii_case(name)))
-    }
-
-    pub(crate) fn created_file_names(&self, thread_id: &str) -> Result<Vec<String>, rusqlite::Error> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT name FROM llm_created_files WHERE thread_id=?1 ORDER BY created_at ASC, name ASC",
-        )?;
-        let rows = stmt.query_map([thread_id], |row| row.get(0))?;
-        rows.collect()
-    }
-
-    pub(crate) fn untrack_created_file(
-        &self,
-        thread_id: &str,
-        name: &str,
+        size: i64,
+        mtime_secs: i64,
     ) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         conn.execute(
-            "DELETE FROM llm_created_files WHERE thread_id=?1 AND lower(name)=lower(?2)",
-            rusqlite::params![thread_id, name],
+            "UPDATE llm_created_files SET size=?1, mtime_secs=?2, recycled=0
+             WHERE lower(name)=lower(?3)",
+            rusqlite::params![size, mtime_secs, name],
         )?;
         Ok(())
     }

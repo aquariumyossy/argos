@@ -199,12 +199,33 @@ pub fn turn_tokens(turn: &ChatTurn) -> usize {
     if let Some(reasoning) = turn.reasoning.as_deref() {
         total += estimate_tokens(reasoning);
     }
-    total += turn.images.len().saturating_mul(PAGE_IMAGE_TOKENS);
+    total += image_token_cost(turn);
     total + 4
 }
 
-/// A rendered page is not in the text, so it is counted as a fixed estimate.
+/// A rendered page is not in the text. A full-size page is about this many tokens.
 pub const PAGE_IMAGE_TOKENS: usize = 1_000;
+
+/// Tokens for one JPEG, from its byte size. A 96 KiB page is about [`PAGE_IMAGE_TOKENS`].
+pub fn page_image_tokens(byte_len: usize) -> usize {
+    byte_len.div_ceil(96).max(64)
+}
+
+pub fn image_token_cost(turn: &ChatTurn) -> usize {
+    turn.images
+        .iter()
+        .map(|image| page_image_tokens(image.bytes.len()))
+        .sum()
+}
+
+/// Message tokens with page images counted as zero, so a later fit does not
+/// shorten tool results only to make room for those images.
+pub fn tokens_ignoring_images(turns: &[ChatTurn]) -> usize {
+    turns
+        .iter()
+        .map(|turn| turn_tokens(turn).saturating_sub(image_token_cost(turn)))
+        .sum()
+}
 
 pub fn silent_end_notice(finish_reason: &str) -> String {
     let reason = finish_reason.trim();
@@ -250,6 +271,11 @@ pub fn fit_followup_request(turns: &mut [ChatTurn], ceiling: usize) {
         }
     }
     if turn_list_tokens(turns) <= ceiling {
+        return;
+    }
+    // Images are capped before they are attached. Do not cut tool results
+    // merely because those images make the request larger.
+    if tokens_ignoring_images(turns) <= ceiling {
         return;
     }
     let non_tool: usize = turns
