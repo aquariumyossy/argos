@@ -41,10 +41,11 @@ pub const RECYCLE_LEFT_AS_IS: &str =
 pub const DELETE_KEPT: &str = "削除していません。ファイルはそのまま残しています。";
 pub const PERMANENTLY_DELETED: &str =
     "ユーザーの確認で完全に削除しました。ごみ箱には移していません";
-pub const UNCONFIRMED_DELETE: &str =
-    "ファイルはなくなりました。ごみ箱に移したことは確認できませんでした";
+pub const UNCONFIRMED_DELETE: &str = "削除しました（ごみ箱に入ったかは確認できませんでした）";
 pub const ALREADY_RECYCLED: &str = "すでにごみ箱に移しています。";
 pub const ALREADY_PERMANENT: &str = "すでに完全に削除しています。ごみ箱には入っていません。";
+pub const ALREADY_UNCONFIRMED: &str =
+    "すでに削除しています（ごみ箱に入ったかは確認できませんでした）。";
 pub const LINK_LEFT_AS_IS: &str = "リンク先は削除しません。ファイルはそのまま残しています。";
 
 /// Flags for IFileOperation. Undo plus recycle-on-delete, and a warning if Windows
@@ -75,6 +76,7 @@ pub fn deletion_report(
     newly_created: bool,
     aborted: bool,
     file_gone: bool,
+    accepted_permanent_warning: bool,
 ) -> DeleteReport {
     if aborted || !file_gone {
         return DeleteReport::Kept;
@@ -82,10 +84,40 @@ pub fn deletion_report(
     if saw_post && hr_succeeded && newly_created {
         return DeleteReport::Recycled;
     }
-    if saw_post && hr_succeeded {
+    // psiNewlyCreated being null does not prove the user accepted the
+    // permanent-delete warning. Say so only when that acceptance is known.
+    if saw_post && hr_succeeded && accepted_permanent_warning {
         return DeleteReport::ConfirmedPermanent;
     }
     DeleteReport::RemovedUnconfirmed
+}
+
+/// `COPYENGINE_E_USER_CANCELLED`, `ERROR_CANCELLED`, and `E_ABORT`.
+pub fn hresult_code_is_cancel(code: u32) -> bool {
+    code == 0x8007_04C7 || code == 0x8000_4004 || code == 0x8027_0000
+}
+
+/// A visible top-level window can own the delete dialog. A hidden tray window cannot.
+pub fn owner_hwnd_if_usable(stored: isize, is_window: bool, is_visible: bool) -> Option<isize> {
+    if stored == 0 || !is_window || !is_visible {
+        None
+    } else {
+        Some(stored)
+    }
+}
+
+/// After the delete thread panics, look at the file before saying it was left in place.
+pub fn facts_after_thread_panic(file_gone: bool) -> Result<DeleteFacts, &'static str> {
+    if file_gone {
+        Ok(DeleteFacts {
+            aborted: false,
+            saw_post: false,
+            hr_succeeded: false,
+            newly_created: false,
+        })
+    } else {
+        Err(RECYCLE_LEFT_AS_IS)
+    }
 }
 
 pub fn kept_message(aborted: bool) -> &'static str {
@@ -106,11 +138,36 @@ pub fn set_delete_owner_hwnd(hwnd: isize) {
 }
 
 fn delete_owner_hwnd() -> Option<isize> {
-    let hwnd = DELETE_OWNER.load(Ordering::Relaxed);
+    let stored = DELETE_OWNER.load(Ordering::Relaxed);
+    let (is_window, is_visible) = owner_window_flags(stored);
+    owner_hwnd_if_usable(stored, is_window, is_visible)
+}
+
+#[cfg(test)]
+fn clear_delete_owner_hwnd() {
+    DELETE_OWNER.store(0, Ordering::Relaxed);
+}
+
+fn owner_window_flags(hwnd: isize) -> (bool, bool) {
     if hwnd == 0 {
-        None
-    } else {
-        Some(hwnd)
+        return (false, false);
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+        let handle = HWND(hwnd as *mut core::ffi::c_void);
+        let is_window = unsafe { IsWindow(Some(handle)).as_bool() };
+        if !is_window {
+            return (false, false);
+        }
+        let visible = unsafe { IsWindowVisible(handle).as_bool() };
+        return (true, visible);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        (true, true)
     }
 }
 
@@ -389,13 +446,16 @@ fn delete_one(
     if record.permanent {
         return Err(ALREADY_PERMANENT.into());
     }
+    if record.unconfirmed {
+        return Err(ALREADY_UNCONFIRMED.into());
+    }
     if record.recycled {
         return Err(ALREADY_RECYCLED.into());
     }
     let path = match output_file_for_delete(data_dir, &name) {
         Ok(path) => path,
         Err(message) if message == "ファイルが見つかりません。" => {
-            let _ = db.mark_created_file_removed(thread_id, &name, false);
+            let _ = db.mark_created_file_removed(thread_id, &name, 1);
             return Err(ALREADY_RECYCLED.into());
         }
         Err(message) => return Err(message),
@@ -408,10 +468,15 @@ fn delete_one(
         );
     }
     let report = recycle_path(&path)?;
-    let permanent = report != DeleteReport::Recycled;
+    let flag = match report {
+        DeleteReport::Recycled => 1,
+        DeleteReport::ConfirmedPermanent => 2,
+        DeleteReport::RemovedUnconfirmed => 3,
+        DeleteReport::Kept => return Err(DELETE_KEPT.into()),
+    };
     // The file is already gone. A failed record update still reports the
     // outcome, and the card is hidden from the tool result.
-    let _ = db.mark_created_file_removed(thread_id, &record.name, permanent);
+    let _ = db.mark_created_file_removed(thread_id, &record.name, flag);
     let name = record.name;
     Ok(match report {
         DeleteReport::Recycled => Gone::Recycled(name),
@@ -592,7 +657,17 @@ fn recycle_path(path: &Path) -> Result<DeleteReport, String> {
     };
     let facts = match facts {
         Some(facts) => facts,
-        None => native_recycle(path)?,
+        None => match native_recycle(path) {
+            Ok(facts) => facts,
+            Err(NativeFail::Panic) => {
+                let gone = std::fs::symlink_metadata(path).is_err();
+                match facts_after_thread_panic(gone) {
+                    Ok(facts) => facts,
+                    Err(message) => return Err(message.into()),
+                }
+            }
+            Err(NativeFail::Error) => return Err(RECYCLE_LEFT_AS_IS.into()),
+        },
     };
     let file_gone = std::fs::symlink_metadata(path).is_err();
     let report = deletion_report(
@@ -601,11 +676,17 @@ fn recycle_path(path: &Path) -> Result<DeleteReport, String> {
         facts.newly_created,
         facts.aborted,
         file_gone,
+        false,
     );
     match report {
         DeleteReport::Kept => Err(kept_message(facts.aborted).into()),
         other => Ok(other),
     }
+}
+
+enum NativeFail {
+    Error,
+    Panic,
 }
 
 struct DeleteFacts {
@@ -679,14 +760,30 @@ fn test_recycle_calls() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
-fn native_recycle(path: &Path) -> Result<DeleteFacts, String> {
-    let path = path.to_path_buf();
-    let owner = delete_owner_hwnd();
-    let join = std::thread::Builder::new()
-        .name("argos-file-delete".into())
-        .spawn(move || sta_delete(&path, owner))
-        .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
-    join.join().unwrap_or(Err(RECYCLE_LEFT_AS_IS.into()))
+fn native_recycle(path: &Path) -> Result<DeleteFacts, NativeFail> {
+    // Unit tests must not reach the real Recycle Bin when the hook is unset.
+    #[cfg(test)]
+    {
+        let _ = path;
+        return Err(NativeFail::Error);
+    }
+    #[cfg(not(test))]
+    {
+        let path = path.to_path_buf();
+        let owner = delete_owner_hwnd();
+        let join = match std::thread::Builder::new()
+            .name("argos-file-delete".into())
+            .spawn(move || sta_delete(&path, owner))
+        {
+            Ok(join) => join,
+            Err(_) => return Err(NativeFail::Error),
+        };
+        match join.join() {
+            Ok(Ok(facts)) => Ok(facts),
+            Ok(Err(_)) => Err(NativeFail::Error),
+            Err(_) => Err(NativeFail::Panic),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -768,8 +865,9 @@ fn delete_on_sta(path: &Path, owner: Option<isize>) -> Result<DeleteFacts, Strin
 
 #[cfg(windows)]
 fn hresult_is_cancel(err: &windows::core::Error) -> bool {
-    let code = err.code().0 as u32;
-    code == 0x8007_04C7 || code == 0x8000_4004
+    use windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
+    const _: () = assert!(COPYENGINE_E_USER_CANCELLED.0 as u32 == 0x8027_0000);
+    hresult_code_is_cancel(err.code().0 as u32)
 }
 
 #[cfg(windows)]
@@ -1045,8 +1143,8 @@ fn drive_root(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn native_recycle(_path: &Path) -> Result<DeleteFacts, String> {
-    Err(RECYCLE_LEFT_AS_IS.into())
+fn native_recycle(_path: &Path) -> Result<DeleteFacts, NativeFail> {
+    Err(NativeFail::Error)
 }
 
 #[cfg(test)]
@@ -1305,25 +1403,63 @@ mod tests {
 
     #[test]
     fn sink_result_reports_a_recycle_only_when_a_new_item_was_created() {
-        let report = |saw, hr, newly, aborted, gone| {
-            deletion_report(saw, hr, newly, aborted, gone)
+        let report = |saw, hr, newly, aborted, gone, accepted| {
+            deletion_report(saw, hr, newly, aborted, gone, accepted)
         };
-        assert_eq!(report(true, true, true, false, true), DeleteReport::Recycled);
         assert_eq!(
-            report(true, true, false, false, true),
+            report(true, true, true, false, true, false),
+            DeleteReport::Recycled
+        );
+        assert_eq!(
+            report(true, true, false, false, true, false),
+            DeleteReport::RemovedUnconfirmed
+        );
+        assert_eq!(
+            report(true, true, false, false, true, true),
             DeleteReport::ConfirmedPermanent
         );
         assert_eq!(
-            report(true, false, false, false, true),
+            report(true, false, false, false, true, false),
             DeleteReport::RemovedUnconfirmed
         );
         assert_eq!(
-            report(false, false, false, false, true),
+            report(false, false, false, false, true, false),
             DeleteReport::RemovedUnconfirmed
         );
-        assert_eq!(report(true, true, true, true, true), DeleteReport::Kept);
-        assert_eq!(report(true, true, true, false, false), DeleteReport::Kept);
-        assert_eq!(report(true, true, false, true, false), DeleteReport::Kept);
+        assert_eq!(
+            report(true, true, true, true, true, false),
+            DeleteReport::Kept
+        );
+        assert_eq!(
+            report(true, true, true, false, false, false),
+            DeleteReport::Kept
+        );
+        assert!(!UNCONFIRMED_DELETE.contains("完全に削除"));
+        assert!(UNCONFIRMED_DELETE.contains("ごみ箱に入ったかは確認できませんでした"));
+        assert!(hresult_code_is_cancel(0x8027_0000));
+        assert!(hresult_code_is_cancel(0x8007_04C7));
+        assert!(hresult_code_is_cancel(0x8000_4004));
+        assert!(!hresult_code_is_cancel(0x8000_4005));
+        assert_eq!(owner_hwnd_if_usable(0x1200, true, false), None);
+        assert_eq!(owner_hwnd_if_usable(0x1200, false, true), None);
+        assert_eq!(owner_hwnd_if_usable(0, true, true), None);
+        assert_eq!(owner_hwnd_if_usable(0x1200, true, true), Some(0x1200));
+        let panicked = facts_after_thread_panic(true).unwrap();
+        assert_eq!(
+            deletion_report(
+                panicked.saw_post,
+                panicked.hr_succeeded,
+                panicked.newly_created,
+                panicked.aborted,
+                true,
+                false,
+            ),
+            DeleteReport::RemovedUnconfirmed
+        );
+        assert!(matches!(
+            facts_after_thread_panic(false),
+            Err(RECYCLE_LEFT_AS_IS)
+        ));
         assert_eq!(kept_message(true), DELETE_KEPT);
         assert_eq!(kept_message(false), RECYCLE_LEFT_AS_IS);
         assert!(!PERMANENTLY_DELETED.contains("ごみ箱に移しました"));
@@ -1353,33 +1489,63 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmed_permanent_delete_is_not_called_a_recycle() {
+    fn a_delete_without_a_recycled_item_stays_neutral() {
         let _hold = Hold::new();
         set_test_delete(true, true, false, true, true, false);
         let (tmp, db, thread, _other, dir) = setup();
         fs::write(dir.join("下書き.docx"), b"draft").unwrap();
         track_written(&db, &thread, &dir, "下書き.docx");
         let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
-        assert!(text.contains(PERMANENTLY_DELETED), "{text}");
+        assert!(text.contains(UNCONFIRMED_DELETE), "{text}");
         assert!(text.contains("[[argos-deleted]]\t下書き.docx"), "{text}");
         assert!(!text.contains("ごみ箱に移しました"), "{text}");
+        assert!(!text.contains("完全に削除"), "{text}");
         assert!(!dir.join("下書き.docx").exists());
         let record = db.created_file_record(&thread, "下書き.docx").unwrap().unwrap();
-        assert!(record.recycled);
-        assert!(record.permanent);
+        assert!(record.unconfirmed);
+        assert!(!record.permanent);
+        assert!(!record.recycled);
         let again = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
-        assert!(again.contains(ALREADY_PERMANENT), "{again}");
+        assert!(again.contains(ALREADY_UNCONFIRMED), "{again}");
+        assert!(!again.contains(ALREADY_PERMANENT), "{again}");
         assert!(!again.contains(ALREADY_RECYCLED), "{again}");
     }
 
     #[test]
+    fn a_missing_recycle_hook_does_not_touch_the_file() {
+        let _hold = Hold::new();
+        clear_test_recycle();
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains(RECYCLE_LEFT_AS_IS), "{text}");
+        assert!(dir.join("下書き.docx").is_file());
+        assert!(test_recycle_calls().is_empty());
+    }
+
+    #[test]
     fn the_main_window_handle_is_kept_for_delete_dialogs() {
-        set_delete_owner_hwnd(0);
+        struct ClearOwner;
+        impl Drop for ClearOwner {
+            fn drop(&mut self) {
+                clear_delete_owner_hwnd();
+            }
+        }
+        let _clear = ClearOwner;
+        clear_delete_owner_hwnd();
         assert!(delete_owner_hwnd().is_none());
         set_delete_owner_hwnd(0x1200);
-        assert_eq!(delete_owner_hwnd(), Some(0x1200));
         set_delete_owner_hwnd(0);
+        #[cfg(windows)]
+        assert!(
+            delete_owner_hwnd().is_none(),
+            "a handle that is not a visible window is not the dialog owner"
+        );
+        #[cfg(not(windows))]
         assert_eq!(delete_owner_hwnd(), Some(0x1200));
+        clear_delete_owner_hwnd();
+        assert!(delete_owner_hwnd().is_none());
     }
 
     #[test]
