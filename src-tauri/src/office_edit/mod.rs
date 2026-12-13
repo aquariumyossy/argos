@@ -441,6 +441,13 @@ pub(crate) fn edit_path_mode_as(
             );
         }
         if request.format_only() {
+            if let Some(note) = stats
+                .notes
+                .iter()
+                .find(|note| note.contains("見出し番号は変えていません"))
+            {
+                return Err(note.trim().to_string());
+            }
             return Err(
                 "指定した書式は、すでにその内容でした。ファイルは保存していません。".into(),
             );

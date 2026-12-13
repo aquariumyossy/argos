@@ -379,14 +379,15 @@ fn docx_schema() -> Value {
                     },
                     "heading_numbers": {
                         "type": "array",
-                        "description": "文書全体の見出し番号。階層ごとに1件。書いた階層だけ従来の形式から変える。第1条は {\"level\":1,\"format\":\"decimal\",\"prefix\":\"第\",\"suffix\":\"条\"}。省略すると従来の第1、1、(1)、ア、(ア)。",
+                        "description": "文書全体の見出し番号。階層ごとに1件。書いた階層だけ従来の形式から変える。第1条は {\"level\":1,\"format\":\"decimal\",\"prefix\":\"第\",\"suffix\":\"条\"}。番号の直後には全角スペースを付ける。suffix が空白で終わるときは足さない。付けないときは space を false。省略すると従来の第1、1、(1)、ア、(ア)。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "level": { "type": "integer", "description": "1〜5。legal_level と同じ階層。" },
                                 "format": { "type": "string", "description": "番号の種類。decimal、decimalFullWidth（全角数字）、aiueo、aiueoFullWidth、iroha、irohaFullWidth、japaneseCounting（漢数字）、japaneseLegal、upperLetter、lowerLetter、upperRoman、lowerRoman、decimalEnclosedParen、decimalEnclosedCircle。" },
                                 "prefix": { "type": "string", "description": "番号の前。例: 第。空でもよい。" },
-                                "suffix": { "type": "string", "description": "番号の後。例: 条。空でもよい。" }
+                                "suffix": { "type": "string", "description": "番号の後。例: 条。空でもよい。" },
+                                "space": { "type": "boolean", "description": "false なら番号の後の全角スペースを付けない。省略は付ける。suffix が空白で終わるときは付けない。" }
                             },
                             "required": ["level", "format"]
                         }
@@ -4419,7 +4420,7 @@ mod tests {
         )
         .unwrap();
         let numbering = zip_text(Path::new(&saved.path), "word/numbering.xml");
-        assert!(numbering.contains("第%1条"), "{numbering}");
+        assert!(numbering.contains("第%1条\u{3000}"), "{numbering}");
         assert!(numbering.contains("%2\u{3000}"), "{numbering}");
         assert!(!numbering.contains("第%1\u{3000}"), "{numbering}");
         let err = write_docx(

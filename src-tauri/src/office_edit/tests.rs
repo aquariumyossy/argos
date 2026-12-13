@@ -4153,7 +4153,7 @@ fn edit_keeps_heading_numbers_until_the_model_changes_them() {
     .unwrap();
     let kept = edit_path(&src, &dir, "2026-12-13 00-00-00", &keep).unwrap();
     let numbering = read_zip_text(&kept.path, "word/numbering.xml");
-    assert!(numbering.contains("第%1条"), "{numbering}");
+    assert!(numbering.contains("第%1条\u{3000}"), "{numbering}");
     assert!(!numbering.contains("第%1\u{3000}"), "{numbering}");
     assert!(!kept.report.contains("見出し番号の形式"), "{}", kept.report);
     let change = EditRequest::from_args(&json!({
@@ -4164,8 +4164,8 @@ fn edit_keeps_heading_numbers_until_the_model_changes_them() {
     .unwrap();
     let changed = edit_path(&kept.path, &dir, "2026-12-13 00-01-00", &change).unwrap();
     let numbering = read_zip_text(&changed.path, "word/numbering.xml");
-    assert!(numbering.contains("第%1条"), "{numbering}");
-    assert!(numbering.contains("（%2）"), "{numbering}");
+    assert!(numbering.contains("第%1条\u{3000}"), "{numbering}");
+    assert!(numbering.contains("（%2）\u{3000}"), "{numbering}");
     assert!(!numbering.contains("w:val=\"%2\""), "{numbering}");
     assert!(
         changed.report.contains("見出し番号の形式"),
@@ -4177,6 +4177,81 @@ fn edit_keeps_heading_numbers_until_the_model_changes_them() {
     }))
     .unwrap_err();
     assert!(bad.contains("1〜5"), "{bad}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn heading_numbers_on_another_schemes_headings_are_not_claimed() {
+    let dir = temp_dir("foreign-numbering");
+    let src = dir.join("他番号.docx");
+    write_zip(
+        &src,
+        &[
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>見出し</w:t></w:r></w:p>
+<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+</w:body></w:document>"#,
+            ),
+            (
+                "word/numbering.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:abstractNum w:abstractNumId="0"><w:nsid w:val="00AA00BB"/><w:multiLevelType w:val="multilevel"/>
+<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>
+<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#,
+            ),
+        ],
+    );
+    let before = fs::read(&src).unwrap();
+    let only = EditRequest::from_args(&json!({
+        "heading_numbers": [
+            {"level": 1, "format": "decimal", "prefix": "第", "suffix": "条"}
+        ]
+    }))
+    .unwrap();
+    let err = edit_path(&src, &dir.join("out"), "2026-12-13 00-00-00", &only).unwrap_err();
+    assert!(err.contains("見出し番号は変えていません"), "{err}");
+    assert!(err.contains("legal_level"), "{err}");
+    assert!(!err.contains("指定どおりにしました"), "{err}");
+    assert_eq!(fs::read(&src).unwrap(), before);
+    let mixed = EditRequest::from_args(&json!({
+        "font": "游明朝",
+        "heading_numbers": [
+            {"level": 1, "format": "decimal", "prefix": "第", "suffix": "条"}
+        ]
+    }))
+    .unwrap();
+    let mixed_out = edit_path(&src, &dir.join("out"), "2026-12-13 00-00-30", &mixed).unwrap();
+    assert!(
+        mixed_out.report.contains("見出し番号は変えていません"),
+        "{}",
+        mixed_out.report
+    );
+    let mixed_numbering = read_zip_text(&mixed_out.path, "word/numbering.xml");
+    assert!(!mixed_numbering.contains("2C1D1E1F"), "{mixed_numbering}");
+    assert!(mixed_numbering.contains("00AA00BB"), "{mixed_numbering}");
+    let with_level = EditRequest::from_args(&json!({
+        "heading_numbers": [
+            {"level": 1, "format": "decimal", "prefix": "第", "suffix": "条"}
+        ],
+        "paragraphs": [{"match": "見出し", "legal_level": 1}]
+    }))
+    .unwrap();
+    let changed = edit_path(&src, &dir.join("out"), "2026-12-13 00-01-00", &with_level).unwrap();
+    let numbering = read_zip_text(&changed.path, "word/numbering.xml");
+    assert!(numbering.contains("2C1D1E1F"), "{numbering}");
+    assert!(numbering.contains("第%1条\u{3000}"), "{numbering}");
+    assert!(numbering.contains("00AA00BB"), "{numbering}");
+    assert!(
+        changed.report.contains("見出し番号の形式"),
+        "{}",
+        changed.report
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

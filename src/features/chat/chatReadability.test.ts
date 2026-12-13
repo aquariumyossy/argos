@@ -261,7 +261,7 @@ describe("process disclosure", () => {
   });
 
   it("shows the page-check line in the tool result", () => {
-    const line = "ページ画像1枚を確認しました（送信1回）";
+    const line = "ページ画像1枚を確認しました（この送信で1回目）";
     const items = layoutTranscript([
       msg({ id: "u", role: "user", content: "契約書を作って" }),
       msg({

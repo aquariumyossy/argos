@@ -53,11 +53,20 @@ pub(crate) fn apply(
         changed |= patch_page(entries, req, notes)?;
     }
     let heading_numbers = req.word_format.heading_numbers.as_deref();
-    let legal_needed = heading_numbers.is_some()
-        || req
-            .paragraphs
-            .iter()
-            .any(|item| item.patch.legal_level.is_some());
+    let assigns_legal = req
+        .paragraphs
+        .iter()
+        .any(|item| item.patch.legal_level.is_some());
+    let foreign_heading = heading_numbers.is_some()
+        && !assigns_legal
+        && !stories_use_argos_numbering(entries)?;
+    if foreign_heading {
+        notes.push(
+            "見出し番号は変えていません。この文書の見出しは Argos の自動番号を使っていないため、形式の指定だけでは見た目は変わりません。番号を付けたい段落に legal_level を指定してください。\n"
+                .into(),
+        );
+    }
+    let legal_needed = !foreign_heading && (heading_numbers.is_some() || assigns_legal);
     let legal_num = if legal_needed {
         let font_pt_hp = req.word_format.size_hp.or_else(|| current_size_hp(entries));
         let (num_id, numbering_changed) = ensure_legal_numbering(
@@ -1581,6 +1590,21 @@ fn attr_after(xml: &str, start_marker: &str, name: &str) -> Option<String> {
     // a multibyte character such as a Japanese style name.
     let end = tail.find('>').unwrap_or(tail.len());
     attr_raw(&tail[..end], name)
+}
+
+fn stories_use_argos_numbering(entries: &[(String, Vec<u8>)]) -> Result<bool, String> {
+    let Some(index) = find_entry(entries, |name| file_name(name) == "numbering.xml") else {
+        return Ok(false);
+    };
+    let numbering = decode_owned(&entries[index].1, "numbering.xml")?;
+    let mut stories = Vec::new();
+    for index in story_indexes(entries) {
+        stories.push(decode_owned(&entries[index].1, &entries[index].0)?);
+    }
+    Ok(docx_fmt::stories_reference_legal_numbering(
+        &numbering,
+        &stories,
+    ))
 }
 
 fn story_indexes(entries: &[(String, Vec<u8>)]) -> Vec<usize> {

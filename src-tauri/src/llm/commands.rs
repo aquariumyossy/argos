@@ -288,7 +288,7 @@ fn emit_chat_reset<R: Runtime>(app: &AppHandle<R>, request_id: &str, thread_id: 
     );
 }
 
-fn store_turn(db: &crate::db::Db, thread_id: &str, turn: &ChatTurn) -> Result<(), String> {
+fn store_turn(db: &crate::db::Db, thread_id: &str, turn: &ChatTurn) -> Result<String, String> {
     let calls = turn
         .tool_calls
         .as_ref()
@@ -304,8 +304,64 @@ fn store_turn(db: &crate::db::Db, thread_id: &str, turn: &ChatTurn) -> Result<()
         turn.name.as_deref().unwrap_or(""),
         "",
     )
-    .map(|_| ())
+    .map(|row| row.id)
     .map_err(|e| e.to_string())
+}
+
+/// A page-image check whose success line is not stored until the model call
+/// that received the images succeeds. `content` is the tool text without that line.
+struct PendingPageCheck {
+    message_id: String,
+    pages: u32,
+    send_index: u32,
+    content: String,
+    turn_index: usize,
+}
+
+fn write_page_line(
+    db: &crate::db::Db,
+    turns: &mut [ChatTurn],
+    send_start: usize,
+    pending: &PendingPageCheck,
+    line: &str,
+) -> Result<(), String> {
+    let next = crate::llm::office_check::with_page_note(&pending.content, Some(line));
+    db.set_llm_message_content(&pending.message_id, &next)
+        .map_err(|err| err.to_string())?;
+    if pending.turn_index >= send_start {
+        if let Some(turn) = turns.get_mut(pending.turn_index) {
+            if turn.role == "tool" && turn.content == pending.content {
+                turn.content = next;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn confirm_page_checks(
+    db: &crate::db::Db,
+    turns: &mut [ChatTurn],
+    send_start: usize,
+    pending: &mut Vec<PendingPageCheck>,
+) -> Result<(), String> {
+    for item in pending.drain(..) {
+        let line = crate::llm::office_check::checked_line(item.pages, item.send_index);
+        write_page_line(db, turns, send_start, &item, &line)?;
+    }
+    Ok(())
+}
+
+fn abandon_page_checks(
+    db: &crate::db::Db,
+    turns: &mut [ChatTurn],
+    send_start: usize,
+    pending: &mut Vec<PendingPageCheck>,
+    line: &str,
+) -> Result<(), String> {
+    for item in pending.drain(..) {
+        write_page_line(db, turns, send_start, &item, line)?;
+    }
+    Ok(())
 }
 
 fn budget_fields(base: &str) -> (String, Option<u32>) {
@@ -1287,6 +1343,7 @@ async fn llm_send_inner<R: Runtime>(
     let max_rounds = tools::max_tool_rounds(settings.llm_max_tool_rounds);
     let unlimited_rounds = max_rounds == 0;
     let mut current_turns = assembled;
+    let send_start = current_turns.len();
     let mut source_turn_injected = false;
     // In-turn tool results spend the allowance left after the attachment excerpt.
     let mut tool_used = 0usize;
@@ -1300,9 +1357,9 @@ async fn llm_send_inner<R: Runtime>(
     // return the same text and do not send the pixels again. Page images
     // attached after an Office save use the same flag.
     let mut vision_blocked = false;
-    let mut skip_page_images = false;
     let mut page_attachments: u32 = 0;
-    let mut checked_tool_ids: Vec<String> = Vec::new();
+    let mut pending_page_checks: Vec<PendingPageCheck> = Vec::new();
+    let mut later_image_skip = crate::llm::office_check::LaterImageSkip::None;
     let mut final_reasoning = String::new();
     let mut final_finish_reason = String::new();
     let mut round_limit_final = false;
@@ -1450,6 +1507,13 @@ async fn llm_send_inner<R: Runtime>(
 
         match outcome {
             Err(e) if llm::is_cancelled_error(&e) => {
+                abandon_page_checks(
+                    &state.db,
+                    &mut current_turns,
+                    send_start,
+                    &mut pending_page_checks,
+                    &crate::llm::office_check::not_checked_line("送信が中断されました"),
+                )?;
                 busy.finish();
                 kick_pending_ocr(&app, state_arc.clone());
                 let _ = state.db.delete_uncited_tool_sources(&thread.id);
@@ -1485,29 +1549,36 @@ async fn llm_send_inner<R: Runtime>(
                         &settings.llm_model,
                     );
                 }
-                skip_page_images = true;
-                let line = crate::llm::office_check::unchecked_line(
-                    crate::llm::office_check::dropped_page_reason(&e),
-                );
-                for turn in current_turns.iter_mut() {
-                    let Some(id) = turn.tool_call_id.clone() else {
-                        continue;
-                    };
-                    if !checked_tool_ids.iter().any(|item| item == &id) {
-                        continue;
-                    }
-                    let Some(next) =
-                        crate::llm::office_check::replace_checked_line(&turn.content, &line)
-                    else {
-                        continue;
-                    };
-                    state
-                        .db
-                        .set_tool_message_content(&thread.id, &id, &next)
-                        .map_err(|err| err.to_string())?;
-                    turn.content = next;
-                }
-                checked_tool_ids.clear();
+                let (line, next_later) = if e == crate::llm::http_error::VISION_UNSUPPORTED_ERROR {
+                    (
+                        crate::llm::office_check::not_checked_line(
+                            "このモデルは画像を確認できません",
+                        ),
+                        crate::llm::office_check::LaterImageSkip::None,
+                    )
+                } else if e == crate::llm::http_error::CONTEXT_TOO_LONG_ERROR {
+                    (
+                        crate::llm::office_check::not_checked_line(
+                            "会話が長く、画像を付けて送れませんでした",
+                        ),
+                        crate::llm::office_check::LaterImageSkip::ContextTooLong,
+                    )
+                } else {
+                    (
+                        crate::llm::office_check::not_checked_line(
+                            crate::llm::office_check::dropped_page_reason(&e),
+                        ),
+                        crate::llm::office_check::LaterImageSkip::Rejected,
+                    )
+                };
+                abandon_page_checks(
+                    &state.db,
+                    &mut current_turns,
+                    send_start,
+                    &mut pending_page_checks,
+                    &line,
+                )?;
+                later_image_skip = next_later;
                 // The flag was consumed at the start of this iteration. Put it
                 // back so the retry still offers only write_note.
                 if offer_note_write {
@@ -1517,6 +1588,17 @@ async fn llm_send_inner<R: Runtime>(
                 continue;
             }
             Err(e) if round_limit_final => {
+                if turns_now.iter().any(|turn| !turn.images.is_empty()) {
+                    abandon_page_checks(
+                        &state.db,
+                        &mut current_turns,
+                        send_start,
+                        &mut pending_page_checks,
+                        &crate::llm::office_check::not_checked_line(
+                            &crate::llm::office_check::failure_reason(&e),
+                        ),
+                    )?;
+                }
                 if let Some(kept) = take_kept_answer(&mut phantom_fallback, &mut recovered_cut) {
                     final_reasoning = kept.reasoning;
                     result_text = kept.content;
@@ -1529,10 +1611,21 @@ async fn llm_send_inner<R: Runtime>(
                 }
                 break;
             }
-            Err(_)
+            Err(e)
                 if recovered_cut_to_keep(&recovered_cut).is_some()
                     || phantom_fallback.is_some() =>
             {
+                if turns_now.iter().any(|turn| !turn.images.is_empty()) {
+                    abandon_page_checks(
+                        &state.db,
+                        &mut current_turns,
+                        send_start,
+                        &mut pending_page_checks,
+                        &crate::llm::office_check::not_checked_line(
+                            &crate::llm::office_check::failure_reason(&e),
+                        ),
+                    )?;
+                }
                 // A later phantom or citation retry failed. Keep the cut answer,
                 // and only the sources that existed when it was written.
                 if let Some(kept) = take_kept_answer(&mut phantom_fallback, &mut recovered_cut) {
@@ -1548,6 +1641,17 @@ async fn llm_send_inner<R: Runtime>(
             Err(e)
                 if use_tools && !retried_without_tools && llm::is_tools_unsupported_error(&e) =>
             {
+                if turns_now.iter().any(|turn| !turn.images.is_empty()) {
+                    abandon_page_checks(
+                        &state.db,
+                        &mut current_turns,
+                        send_start,
+                        &mut pending_page_checks,
+                        &crate::llm::office_check::not_checked_line(
+                            "このモデルは画像を確認できません",
+                        ),
+                    )?;
+                }
                 use_tools = false;
                 retried_without_tools = true;
                 warning = Some(match warning.take() {
@@ -1563,6 +1667,15 @@ async fn llm_send_inner<R: Runtime>(
                 continue;
             }
             Err(e) => {
+                abandon_page_checks(
+                    &state.db,
+                    &mut current_turns,
+                    send_start,
+                    &mut pending_page_checks,
+                    &crate::llm::office_check::not_checked_line(
+                        &crate::llm::office_check::failure_reason(&e),
+                    ),
+                )?;
                 busy.finish();
                 kick_pending_ocr(&app, state_arc.clone());
                 let _ = state.db.delete_uncited_tool_sources(&thread.id);
@@ -1595,6 +1708,14 @@ async fn llm_send_inner<R: Runtime>(
                 });
             }
             Ok(out) => {
+                if turns_now.iter().any(|turn| !turn.images.is_empty()) {
+                    confirm_page_checks(
+                        &state.db,
+                        &mut current_turns,
+                        send_start,
+                        &mut pending_page_checks,
+                    )?;
+                }
                 let source_ids = state
                     .db
                     .list_llm_sources(&thread.id)
@@ -1860,6 +1981,7 @@ async fn llm_send_inner<R: Runtime>(
                         };
                         let mut halt_after_this = false;
                         let mut page_note: Option<String> = None;
+                        let mut awaiting_check: Option<(u32, u32)> = None;
                         if !cancel_tools {
                             if let Some(target) = crate::llm::office_check::output_target(
                                 &tc.name,
@@ -1876,7 +1998,7 @@ async fn llm_send_inner<R: Runtime>(
                                     &target,
                                     self_check,
                                     vision_blocked,
-                                    skip_page_images,
+                                    later_image_skip,
                                     page_attachments,
                                     cancel.as_ref(),
                                     move |text| {
@@ -1892,20 +2014,16 @@ async fn llm_send_inner<R: Runtime>(
                                     },
                                 )
                                 .await;
-                                if plan.skip_send {
-                                    skip_page_images = true;
+                                if plan.later != crate::llm::office_check::LaterImageSkip::None {
+                                    later_image_skip = plan.later;
                                 }
                                 if plan.cancelled {
                                     halt_after_this = true;
                                 } else {
                                     page_note = plan.tool_note.clone();
-                                    if plan
-                                        .turn
-                                        .as_ref()
-                                        .is_some_and(|turn| !turn.images.is_empty())
-                                    {
+                                    if plan.confirm.is_some() {
                                         page_attachments = page_attachments.saturating_add(1);
-                                        checked_tool_ids.push(tc.id.clone());
+                                        awaiting_check = plan.confirm;
                                     }
                                     crate::llm::office_check::queue_page_turn(
                                         &mut page_turns,
@@ -1987,14 +2105,23 @@ async fn llm_send_inner<R: Runtime>(
                         tool_used += estimate_tokens(&content);
                         let tool_turn = ChatTurn {
                             role: "tool".into(),
-                            content,
+                            content: content.clone(),
                             name: Some(tc.name.clone()),
                             tool_call_id: Some(tc.id),
                             tool_calls: None,
                             reasoning: None,
                             images: Vec::new(),
                         };
-                        store_turn(&state.db, &thread.id, &tool_turn)?;
+                        let message_id = store_turn(&state.db, &thread.id, &tool_turn)?;
+                        if let Some((pages, send_index)) = awaiting_check {
+                            pending_page_checks.push(PendingPageCheck {
+                                message_id,
+                                pages,
+                                send_index,
+                                content,
+                                turn_index: current_turns.len(),
+                            });
+                        }
                         current_turns.push(tool_turn);
                         if halt_after_this {
                             cancel_tools = true;
@@ -2021,6 +2148,13 @@ async fn llm_send_inner<R: Runtime>(
                         );
                     }
                     if cancel_tools {
+                        abandon_page_checks(
+                            &state.db,
+                            &mut current_turns,
+                            send_start,
+                            &mut pending_page_checks,
+                            &crate::llm::office_check::not_checked_line("送信が中断されました"),
+                        )?;
                         busy.finish();
                         kick_pending_ocr(&app, state_arc.clone());
                         let _ = state.db.delete_uncited_tool_sources(&thread.id);
@@ -6458,7 +6592,7 @@ mod tests {
             .all(|message| !message.content.contains("これは、いま保存したファイルのページ画像です")));
         assert!(messages.iter().any(|message| {
             message.role == "tool"
-                && message.content.contains("ページ画像1枚を確認しました（送信1回）")
+                && message.content.contains("ページ画像1枚を確認しました（この送信で1回目）")
         }));
         assert!(messages
             .iter()

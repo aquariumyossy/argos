@@ -47,22 +47,42 @@ pub struct OfficeTarget {
     pub name: String,
 }
 
+/// Why later saves in this user send should not render page images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaterImageSkip {
+    #[default]
+    None,
+    /// An earlier render in this send failed.
+    AfterRenderFailure,
+    /// The image-bearing call did not fit the context.
+    ContextTooLong,
+    /// The server refused the image-bearing call for another reason.
+    Rejected,
+}
+
 #[derive(Debug, Clone)]
 pub struct PagePlan {
     pub tool_note: Option<String>,
+    /// Page count and 1-based index in this send. The success line is stored
+    /// only after the model call that received these images succeeds.
+    pub confirm: Option<(u32, u32)>,
     pub turn: Option<ChatTurn>,
     pub cancelled: bool,
     /// Do not render again for the rest of this send.
     pub skip_send: bool,
+    /// Set when this result should change the reason used for later saves.
+    pub later: LaterImageSkip,
 }
 
 impl PagePlan {
     fn cancelled() -> Self {
         Self {
             tool_note: None,
+            confirm: None,
             turn: None,
             cancelled: true,
             skip_send: false,
+            later: LaterImageSkip::None,
         }
     }
 }
@@ -315,42 +335,92 @@ fn ready(
         })
         .collect();
     PagePlan {
-        tool_note: Some(checked_line(shown, send_index)),
+        tool_note: None,
+        confirm: Some((shown, send_index.max(1))),
         turn: Some(turn),
         cancelled: false,
         skip_send: false,
+        later: LaterImageSkip::None,
     }
 }
 
 fn skipped(gate: PageGate) -> PagePlan {
+    let render_failure = matches!(gate, PageGate::Run);
     PagePlan {
-        tool_note: Some(unchecked_line(gate_reason(gate))),
+        tool_note: Some(note_for(render_failure, gate_reason(gate))),
+        confirm: None,
         turn: None,
         cancelled: false,
         skip_send: gate != PageGate::SettingOff,
+        later: LaterImageSkip::None,
     }
 }
 
 fn failed(fail: office_raster::RenderFail) -> PagePlan {
     PagePlan {
-        tool_note: Some(unchecked_line(render_reason(fail))),
+        tool_note: Some(note_for(true, render_reason(fail))),
+        confirm: None,
         turn: None,
         cancelled: false,
         skip_send: true,
+        later: LaterImageSkip::AfterRenderFailure,
+    }
+}
+
+fn failed_on_this_pc() -> PagePlan {
+    PagePlan {
+        tool_note: Some(note_for(
+            true,
+            "この PC では Word も Excel もページ画像に使えません",
+        )),
+        confirm: None,
+        turn: None,
+        cancelled: false,
+        skip_send: true,
+        later: LaterImageSkip::AfterRenderFailure,
+    }
+}
+
+pub fn later_skip_plan(later: LaterImageSkip) -> PagePlan {
+    let (render_failure, reason) = match later {
+        LaterImageSkip::AfterRenderFailure => (
+            false,
+            "この送信では、先にページ画像を作れなかったため以降は作っていません",
+        ),
+        LaterImageSkip::ContextTooLong => (false, "会話が長く、画像を付けて送れませんでした"),
+        LaterImageSkip::Rejected => (false, "画像付きの送信が拒否されました"),
+        LaterImageSkip::None => (false, "ページ画像を確認できません"),
+    };
+    PagePlan {
+        tool_note: Some(note_for(render_failure, reason)),
+        confirm: None,
+        turn: None,
+        cancelled: false,
+        skip_send: true,
+        later,
     }
 }
 
 /// One line stored with the tool result. Images themselves are not stored.
 pub fn checked_line(pages: u32, send_index: u32) -> String {
     format!(
-        "ページ画像{}枚を確認しました（送信{}回）",
+        "ページ画像{}枚を確認しました（この送信で{}回目）",
         pages.max(1),
         send_index.max(1)
     )
 }
 
-pub fn unchecked_line(reason: &str) -> String {
-    format!("ページ画像を作れなかったため確認していません（理由：{reason}）")
+/// `render_failure` keeps 「作れなかった」. Other skips say the images were not checked.
+pub fn note_for(render_failure: bool, reason: &str) -> String {
+    if render_failure {
+        format!("ページ画像を作れなかったため確認していません（理由：{reason}）")
+    } else {
+        format!("ページ画像は確認していません（理由：{reason}）")
+    }
+}
+
+pub fn not_checked_line(reason: &str) -> String {
+    note_for(false, reason)
 }
 
 fn gate_reason(gate: PageGate) -> &'static str {
@@ -367,7 +437,7 @@ fn gate_reason(gate: PageGate) -> &'static str {
 
 fn render_reason(fail: office_raster::RenderFail) -> &'static str {
     match fail {
-        office_raster::RenderFail::Unavailable => "ページ画像を作れません",
+        office_raster::RenderFail::Unavailable => "ページ画像の作成処理が完了しませんでした",
         office_raster::RenderFail::TimedOut => "時間内に終わりませんでした",
         office_raster::RenderFail::WordDown => "Word を起動できません",
         office_raster::RenderFail::ExcelDown => "Excel を起動できません",
@@ -387,9 +457,39 @@ pub fn dropped_page_reason(err: &str) -> &'static str {
     }
 }
 
+/// Why this image-bearing call did not finish. Known cases keep a fixed phrase.
+/// Anything else uses the error text, so a context overflow is not described as
+/// a failure to draw the page.
+pub fn failure_reason(err: &str) -> String {
+    if crate::llm::http_error::is_busy_message(err) {
+        return "LLM サーバが混雑しています".into();
+    }
+    if err == crate::llm::http_error::VISION_UNSUPPORTED_ERROR
+        || err == crate::llm::http_error::CONTEXT_TOO_LONG_ERROR
+    {
+        return dropped_page_reason(err).to_string();
+    }
+    let clean: String = err
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(80)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        "送信が完了しませんでした".into()
+    } else {
+        clean.to_string()
+    }
+}
+
 fn is_checked_line(line: &str) -> bool {
     let line = line.trim();
-    line.starts_with("ページ画像") && line.contains("確認しました（送信") && line.ends_with("回）")
+    line.starts_with("ページ画像")
+        && line.contains("確認しました（この送信で")
+        && line.ends_with("回目）")
 }
 
 /// Replace a success line with the outcome after the images were dropped.
@@ -411,6 +511,26 @@ pub fn replace_checked_line(content: &str, replacement: &str) -> Option<String> 
         }
     }
     Some(out)
+}
+
+/// Update one tool result created in this send. Turns loaded from earlier
+/// sends sit before `send_start` and are left alone, even when `tool_call_id`
+/// repeats.
+pub fn rewrite_send_tool(
+    turns: &mut [ChatTurn],
+    send_start: usize,
+    previous: &str,
+    next: &str,
+) -> bool {
+    let Some(turn) = turns
+        .iter_mut()
+        .skip(send_start)
+        .find(|turn| turn.role == "tool" && turn.content == previous)
+    else {
+        return false;
+    };
+    turn.content = next.to_string();
+    true
 }
 
 pub fn page_image_text(
@@ -453,7 +573,7 @@ pub async fn pages_for_saved<F>(
     target: &OfficeTarget,
     self_check: bool,
     vision_blocked_this_send: bool,
-    send_stopped: bool,
+    later: LaterImageSkip,
     attachments_done: u32,
     cancel: &AtomicBool,
     on_status: F,
@@ -468,9 +588,11 @@ where
     if over_page_attachment_cap(attachments_done) {
         return PagePlan {
             tool_note: Some(page_limit_note()),
+            confirm: None,
             turn: None,
             cancelled: false,
             skip_send: false,
+            later: LaterImageSkip::None,
         };
     }
     if cancel.load(Ordering::SeqCst) {
@@ -483,6 +605,9 @@ where
         {
             return skipped(PageGate::NotVision);
         }
+    }
+    if later != LaterImageSkip::None {
+        return later_skip_plan(later);
     }
     if let Some(stub) = test_render_override() {
         on_status(STATUS_REVIEW);
@@ -504,10 +629,7 @@ where
         return skipped(PageGate::Cooldown);
     }
     if !office_raster::platform_can_render() {
-        return failed(office_raster::RenderFail::Unavailable);
-    }
-    if send_stopped {
-        return skipped(PageGate::SendStopped);
+        return failed_on_this_pc();
     }
     on_status(STATUS_REVIEW);
     let rendered = match await_render(state, &target.name, cancel).await {
@@ -719,10 +841,8 @@ mod tests {
     #[test]
     fn on_attaches_page_images_after_the_tool_result() {
         let plan = shown("docx", "報告.docx", Some(Ok(pages(2, 32, 2))));
-        assert_eq!(
-            plan.tool_note.as_deref(),
-            Some("ページ画像2枚を確認しました（送信1回）")
-        );
+        assert!(plan.tool_note.is_none());
+        assert_eq!(plan.confirm, Some((2, 1)));
         let turn = plan.turn.clone().expect("user image turn");
         assert_eq!(turn.role, "user");
         assert_eq!(turn.images.len(), 2);
@@ -744,7 +864,8 @@ mod tests {
         assert!(!turn.content.contains("判定できない"), "{}", turn.content);
 
         let mut content = "保存しました。".to_string();
-        content = with_page_note(&content, plan.tool_note.as_deref());
+        let (shown_pages, send_index) = plan.confirm.expect("awaiting the model call");
+        content = with_page_note(&content, Some(&checked_line(shown_pages, send_index)));
         let mut turns = vec![tool_turn("create_docx", &content)];
         let mut queued = Vec::new();
         queue_page_turn(&mut queued, &plan);
@@ -761,7 +882,7 @@ mod tests {
             tool_msg["content"]
                 .as_str()
                 .unwrap()
-                .contains("ページ画像2枚を確認しました（送信1回）"),
+                .contains("ページ画像2枚を確認しました（この送信で1回目）"),
             "{tool_msg}"
         );
         assert!(!tool_msg.to_string().contains("image_url"), "{tool_msg}");
@@ -1112,9 +1233,12 @@ mod tests {
             let note = plan.tool_note.clone().expect("skip line");
             assert_one_line(&note);
             assert!(
-                note.starts_with("ページ画像を作れなかったため確認していません"),
+                note.starts_with("ページ画像は確認していません"),
                 "{note}"
             );
+            if !matches!(gate, PageGate::SendStopped) {
+                assert!(!note.contains("作れなかった"), "{note}");
+            }
             assert!(note.contains(reason), "{note}");
             assert!(plan.turn.is_none());
             assert_eq!(plan.skip_send, skip_send, "{note}");
@@ -1124,7 +1248,7 @@ mod tests {
         let fails = [
             (
                 office_raster::RenderFail::Unavailable,
-                "ページ画像を作れません",
+                "ページ画像の作成処理が完了しませんでした",
             ),
             (
                 office_raster::RenderFail::TimedOut,
@@ -1158,18 +1282,17 @@ mod tests {
             Some(Ok(pages(1, 4, 3))),
             3,
         );
-        assert_eq!(
-            third.tool_note.as_deref(),
-            Some("ページ画像1枚を確認しました（送信3回）")
-        );
+        assert!(third.tool_note.is_none());
+        assert_eq!(third.confirm, Some((1, 3)));
+        assert_eq!(checked_line(1, 3), "ページ画像1枚を確認しました（この送信で3回目）");
         assert_eq!(
             dropped_page_reason(VISION_UNSUPPORTED_ERROR),
             "このモデルは画像を確認できません"
         );
         assert!(dropped_page_reason(CONTEXT_TOO_LONG_ERROR).contains("会話が長く"));
         let replaced = replace_checked_line(
-            "ページ画像2枚を確認しました（送信1回）\n保存しました。",
-            &unchecked_line(dropped_page_reason(VISION_UNSUPPORTED_ERROR)),
+            "ページ画像2枚を確認しました（この送信で1回目）\n保存しました。",
+            &not_checked_line(dropped_page_reason(VISION_UNSUPPORTED_ERROR)),
         )
         .expect("replaced");
         assert!(
@@ -1184,7 +1307,8 @@ mod tests {
     #[test]
     fn the_check_line_survives_history_without_the_images() {
         let plan = shown("docx", "報告.docx", Some(Ok(pages(2, 8, 2))));
-        let note = plan.tool_note.clone().expect("success line");
+        let (shown_pages, send_index) = plan.confirm.expect("awaiting the model call");
+        let note = checked_line(shown_pages, send_index);
         assert_eq!(plan.turn.as_ref().expect("images").images.len(), 2);
         let stored = with_page_note("Wordファイル『報告.docx』を保存しました。", Some(&note));
         let row = crate::db::LlmMessageRow {
@@ -1224,7 +1348,7 @@ mod tests {
             .expect("tool turn");
         assert!(
             tool.content
-                .contains("ページ画像2枚を確認しました（送信1回）"),
+                .contains("ページ画像2枚を確認しました（この送信で1回目）"),
             "{}",
             tool.content
         );
@@ -1248,5 +1372,43 @@ mod tests {
         assert!(again.content.contains("ページ画像2枚を確認しました"));
         assert!(again.images.is_empty());
         assert!(again.reasoning.is_none());
+    }
+
+    #[test]
+    fn a_repeated_tool_call_id_in_history_is_not_rewritten() {
+        let old = tool_turn("search_index", "検索結果です。");
+        let fresh = tool_turn("create_docx", "保存しました。");
+        let mut turns = vec![old, fresh.clone()];
+        let line = checked_line(1, 1);
+        let next = with_page_note(&fresh.content, Some(&line));
+        assert!(rewrite_send_tool(&mut turns, 1, &fresh.content, &next));
+        assert_eq!(turns[0].content, "検索結果です。");
+        assert_eq!(turns[0].tool_call_id, fresh.tool_call_id);
+        assert!(turns[1].content.contains("この送信で1回目"));
+        assert!(!rewrite_send_tool(&mut turns, 1, "保存しました。", "x"));
+        let context = later_skip_plan(LaterImageSkip::ContextTooLong);
+        let note = context.tool_note.expect("context");
+        assert!(note.starts_with("ページ画像は確認していません"), "{note}");
+        assert!(note.contains("会話が長く"), "{note}");
+        assert!(!note.contains("作れなかったため"), "{note}");
+        let after = later_skip_plan(LaterImageSkip::AfterRenderFailure);
+        let note = after.tool_note.expect("after");
+        assert!(note.contains("先にページ画像を作れなかった"), "{note}");
+        assert!(note.starts_with("ページ画像は確認していません"), "{note}");
+    }
+
+    #[test]
+    fn confirming_one_check_does_not_clear_the_wording_of_another() {
+        let first = with_page_note("一つ目。", Some(&checked_line(1, 1)));
+        let second = "二つ目。".to_string();
+        let mut turns = vec![
+            tool_turn("create_docx", &first),
+            tool_turn("create_docx", &second),
+        ];
+        let failed = with_page_note(&second, Some(&not_checked_line("送信が中断されました")));
+        assert!(rewrite_send_tool(&mut turns, 0, &second, &failed));
+        assert!(turns[0].content.contains("確認しました"));
+        assert!(turns[1].content.contains("確認していません"));
+        assert!(!turns[1].content.contains("確認しました"));
     }
 }

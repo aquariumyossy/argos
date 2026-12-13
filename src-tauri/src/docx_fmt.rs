@@ -244,12 +244,23 @@ pub struct HeadingNumberLevel {
     pub num_fmt: String,
     pub prefix: String,
     pub suffix: String,
+    /// When true, a full-width space follows the number unless `suffix` already
+    /// ends with a space. `false` is the explicit opt-out.
+    pub space: bool,
 }
 
 impl HeadingNumberLevel {
     pub fn lvl_text(&self) -> String {
-        format!("{}%{}{}", self.prefix, self.level, self.suffix)
+        let mut text = format!("{}%{}{}", self.prefix, self.level, self.suffix);
+        if self.space && !affix_ends_with_space(&self.suffix) {
+            text.push('\u{3000}');
+        }
+        text
     }
+}
+
+fn affix_ends_with_space(text: &str) -> bool {
+    matches!(text.chars().next_back(), Some('\u{3000}' | ' ' | '\t'))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1242,10 +1253,53 @@ fn abstract_id_for_nsid(xml: &str, nsid: &str) -> Option<u32> {
 }
 
 fn num_id_for_abstract(xml: &str, abstract_id: u32) -> Option<u32> {
-    let needle = format!("<w:abstractNumId w:val=\"{abstract_id}\"/>");
-    let at = xml.find(&needle)?;
-    let head = xml[..at].rfind("<w:num ")?;
-    attr_u32(&xml[head..at], "numId")
+    num_ids_for_abstract(xml, abstract_id).into_iter().next()
+}
+
+fn num_ids_for_abstract(xml: &str, abstract_id: u32) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find("<w:abstractNumId") {
+        let tail = &rest[at..];
+        let end = tail.find('>').unwrap_or(tail.len());
+        if attr_u32(&tail[..end], "val") == Some(abstract_id) {
+            let abs = xml.len() - rest.len() + at;
+            if let Some(head) = xml[..abs].rfind("<w:num ") {
+                if let Some(id) = attr_u32(&xml[head..abs], "numId") {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        rest = &tail[1..];
+    }
+    ids
+}
+
+fn story_uses_num_id(story: &str, id: u32) -> bool {
+    let mut rest = story;
+    while let Some(at) = rest.find("<w:numId") {
+        let tail = &rest[at..];
+        let end = tail.find('>').unwrap_or(tail.len());
+        if attr_u32(&tail[..end], "val") == Some(id) {
+            return true;
+        }
+        rest = &tail[1..];
+    }
+    false
+}
+
+/// True when a story paragraph uses a numId that points at Argos's legal abstract.
+pub fn stories_reference_legal_numbering(numbering_xml: &str, stories: &[String]) -> bool {
+    let Some(abstract_id) = abstract_id_for_nsid(numbering_xml, LEGAL_NSID) else {
+        return false;
+    };
+    let ids = num_ids_for_abstract(numbering_xml, abstract_id);
+    !ids.is_empty()
+        && stories
+            .iter()
+            .any(|story| ids.iter().any(|id| story_uses_num_id(story, *id)))
 }
 
 fn next_numeric_attr(xml: &str, name: &str) -> u32 {
@@ -1374,7 +1428,8 @@ pub fn parse_document_format(value: &Value) -> Result<DocumentFormat, String> {
     })
 }
 
-const HEADING_NUMBER_KEYS: &[&str] = &["level", "format", "num_fmt", "numFmt", "prefix", "suffix"];
+const HEADING_NUMBER_KEYS: &[&str] =
+    &["level", "format", "num_fmt", "numFmt", "prefix", "suffix", "space"];
 
 /// Document-wide heading numbers. Absent or null keeps the current formats.
 pub fn parse_heading_numbers(
@@ -1409,7 +1464,7 @@ pub fn parse_heading_numbers(
             .find(|key| !HEADING_NUMBER_KEYS.contains(&key.as_str()))
         {
             return Err(format!(
-                "見出し番号の項目に使えない名前があります: {key}。level、format、prefix、suffix を使ってください。"
+                "見出し番号の項目に使えない名前があります: {key}。level、format、prefix、suffix、space を使ってください。"
             ));
         }
         let level_value = row.get("level").ok_or_else(|| {
@@ -1435,11 +1490,13 @@ pub fn parse_heading_numbers(
         let num_fmt = parse_heading_num_fmt(format_value)?;
         let prefix = parse_heading_affix(row.get("prefix"), "prefix")?;
         let suffix = parse_heading_affix(row.get("suffix"), "suffix")?;
+        let space = parse_heading_space(row.get("space"))?;
         levels.push(HeadingNumberLevel {
             level,
             num_fmt,
             prefix,
             suffix,
+            space,
         });
     }
     Ok(Some(levels))
@@ -1524,6 +1581,21 @@ fn parse_heading_affix(value: Option<&Value>, name: &str) -> Result<String, Stri
         ));
     }
     Ok(text.to_string())
+}
+
+fn parse_heading_space(value: Option<&Value>) -> Result<bool, String> {
+    let Some(value) = value else {
+        return Ok(true);
+    };
+    match value {
+        Value::Bool(flag) => Ok(*flag),
+        Value::String(text) => match fold_width(text).trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err("見出し番号の space は true か false にしてください。".into()),
+        },
+        _ => Err("見出し番号の space は true か false にしてください。".into()),
+    }
 }
 
 fn clip_heading_token(text: &str) -> String {
@@ -2851,7 +2923,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let abs = legal_abstract_xml(2, 240, None, Some(&spec));
-        assert!(abs.contains("第%1条"), "{abs}");
+        assert!(abs.contains("第%1条\u{3000}"), "{abs}");
         assert!(!abs.contains("第%1\u{3000}"), "{abs}");
         assert!(abs.contains("%2\u{3000}"), "{abs}");
         assert!(abs.contains("(%5)\u{3000}"), "{abs}");
@@ -2879,10 +2951,37 @@ mod tests {
         .unwrap();
         let (patched, _) = ensure_legal_num(&numbering, 240, None, Some(&changed)).unwrap();
         assert!(patched.contains("第%1条"), "{patched}");
-        assert!(patched.contains("（%2）"), "{patched}");
+        assert!(patched.contains("（%2）\u{3000}"), "{patched}");
         assert!(patched.contains("w:val=\"decimalFullWidth\""));
         assert!(!patched.contains("%2\u{3000}"), "{patched}");
         check_element_order(&patched).unwrap();
+        let tight = parse_heading_numbers(
+            json!({
+                "heading_numbers": [
+                    {"level": 1, "format": "decimal", "prefix": "第", "suffix": "条", "space": false},
+                    {"level": 3, "format": "decimal", "suffix": " "}
+                ]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tight[0].lvl_text(), "第%1条");
+        assert_eq!(tight[1].lvl_text(), "%3 ");
+        let already = parse_heading_numbers(
+            json!({
+                "heading_numbers": [
+                    {"level": 1, "format": "decimal", "prefix": "第", "suffix": "条\u{3000}"}
+                ]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(already[0].lvl_text(), "第%1条\u{3000}");
+        assert!(!already[0].lvl_text().ends_with("\u{3000}\u{3000}"));
     }
 
     #[test]
@@ -2912,6 +3011,10 @@ mod tests {
             (
                 json!({"heading_numbers": [{"level": 1, "format": "decimal", "text": "第1条"}]}),
                 "使えない名前",
+            ),
+            (
+                json!({"heading_numbers": [{"level": 1, "format": "decimal", "space": "maybe"}]}),
+                "space",
             ),
         ];
         for (value, needle) in cases {
