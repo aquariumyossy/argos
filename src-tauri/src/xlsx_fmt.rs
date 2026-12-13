@@ -41,6 +41,8 @@ const WORD_KEYS: &[&str] = &[
     "pageBreakBefore",
     "legal_level",
     "legalLevel",
+    "heading_numbers",
+    "headingNumbers",
     "restart",
     "runs",
     "chars_per_line",

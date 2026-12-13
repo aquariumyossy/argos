@@ -2504,6 +2504,11 @@ fn history_turn(message: &LlmMessageRow) -> ChatTurn {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn history_turn_for_test(message: &LlmMessageRow) -> ChatTurn {
+    history_turn(message)
+}
+
 fn trim_keeping(
     built: &mut Vec<BuiltTurn>,
     max_tokens: usize,

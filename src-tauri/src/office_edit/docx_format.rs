@@ -52,18 +52,34 @@ pub(crate) fn apply(
     if req.word_format.page.touched() || req.word_format.page_number.is_some() {
         changed |= patch_page(entries, req, notes)?;
     }
-    let legal_needed = req
+    let heading_numbers = req.word_format.heading_numbers.as_deref();
+    let assigns_legal = req
         .paragraphs
         .iter()
         .any(|item| item.patch.legal_level.is_some());
+    let foreign_heading = heading_numbers.is_some()
+        && !assigns_legal
+        && !stories_use_argos_numbering(entries)?;
+    if foreign_heading {
+        notes.push(
+            "見出し番号は変えていません。この文書の見出しは Argos の自動番号を使っていないため、形式の指定だけでは見た目は変わりません。番号を付けたい段落に legal_level を指定してください。\n"
+                .into(),
+        );
+    }
+    let legal_needed = !foreign_heading && (heading_numbers.is_some() || assigns_legal);
     let legal_num = if legal_needed {
         let font_pt_hp = req.word_format.size_hp.or_else(|| current_size_hp(entries));
-        Some(ensure_legal_numbering(
+        let (num_id, numbering_changed) = ensure_legal_numbering(
             entries,
             docx_fmt::em_twips(font_pt_hp),
             req.word_format.font.as_ref(),
+            heading_numbers,
             &mut changed,
-        )?)
+        )?;
+        if numbering_changed && heading_numbers.is_some() {
+            notes.push("書式: 見出し番号の形式を指定どおりにしました。\n".into());
+        }
+        Some(num_id)
     } else {
         None
     };
@@ -739,21 +755,23 @@ fn ensure_legal_numbering(
     entries: &mut Vec<(String, Vec<u8>)>,
     em: i32,
     font: Option<&FontChoice>,
+    levels: Option<&[docx_fmt::HeadingNumberLevel]>,
     changed: &mut bool,
-) -> Result<u32, String> {
+) -> Result<(u32, bool), String> {
     if let Some(index) = find_entry(entries, |name| file_name(name) == "numbering.xml") {
         let xml = decode_owned(&entries[index].1, "numbering.xml")?;
-        let (patched, num_id) = docx_fmt::ensure_legal_num(&xml, em, font)?;
-        *changed |= write_entry(entries, index, &patched);
+        let (patched, num_id) = docx_fmt::ensure_legal_num(&xml, em, font, levels)?;
+        let wrote = write_entry(entries, index, &patched);
+        *changed |= wrote;
         ensure_content_override(
             entries,
             "/word/numbering.xml",
             docx_fmt::NUMBERING_CONTENT_TYPE,
         );
         let _ = ensure_document_rel(entries, docx_fmt::NUMBERING_REL, "numbering.xml");
-        return Ok(num_id);
+        return Ok((num_id, wrote));
     }
-    let (xml, num_id) = docx_fmt::fresh_numbering(em, font);
+    let (xml, num_id) = docx_fmt::fresh_numbering(em, font, levels);
     entries.push(("word/numbering.xml".into(), xml.into_bytes()));
     *changed = true;
     ensure_content_override(
@@ -762,7 +780,7 @@ fn ensure_legal_numbering(
         docx_fmt::NUMBERING_CONTENT_TYPE,
     );
     let _ = ensure_document_rel(entries, docx_fmt::NUMBERING_REL, "numbering.xml");
-    Ok(num_id)
+    Ok((num_id, true))
 }
 
 fn patch_paragraph(
@@ -1572,6 +1590,21 @@ fn attr_after(xml: &str, start_marker: &str, name: &str) -> Option<String> {
     // a multibyte character such as a Japanese style name.
     let end = tail.find('>').unwrap_or(tail.len());
     attr_raw(&tail[..end], name)
+}
+
+fn stories_use_argos_numbering(entries: &[(String, Vec<u8>)]) -> Result<bool, String> {
+    let Some(index) = find_entry(entries, |name| file_name(name) == "numbering.xml") else {
+        return Ok(false);
+    };
+    let numbering = decode_owned(&entries[index].1, "numbering.xml")?;
+    let mut stories = Vec::new();
+    for index in story_indexes(entries) {
+        stories.push(decode_owned(&entries[index].1, &entries[index].0)?);
+    }
+    Ok(docx_fmt::stories_reference_legal_numbering(
+        &numbering,
+        &stories,
+    ))
 }
 
 fn story_indexes(entries: &[(String, Vec<u8>)]) -> Vec<usize> {

@@ -4705,6 +4705,22 @@ impl Db {
         conn.execute("DELETE FROM llm_messages WHERE id=?1", [id])
     }
 
+    /// Replace one stored message. The id is the row `insert_llm_message_full` returned.
+    pub fn set_llm_message_content(
+        &self,
+        id: &str,
+        content: &str,
+    ) -> Result<usize, rusqlite::Error> {
+        if id.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE llm_messages SET content=?1 WHERE id=?2",
+            rusqlite::params![content, id],
+        )
+    }
+
     pub fn insert_llm_notice(
         &self,
         thread_id: &str,
@@ -7472,6 +7488,50 @@ mod folder_index_status_tests {
         assert_eq!(messages[2].content, "検索結果");
         assert_eq!(messages[2].tool_call_id, "c1");
         assert_eq!(messages[2].tool_name, "search_index");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_llm_message_content_updates_only_that_row() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("argos.db")).unwrap();
+        let thread = db.create_llm_thread("会話", true).unwrap();
+        let first = db
+            .insert_llm_message_full(
+                &thread.id,
+                "tool",
+                "一度目です。",
+                "",
+                "",
+                "call-0",
+                "create_docx",
+                "",
+            )
+            .unwrap();
+        let second = db
+            .insert_llm_message_full(
+                &thread.id,
+                "tool",
+                "二度目です。",
+                "",
+                "",
+                "call-0",
+                "create_docx",
+                "",
+            )
+            .unwrap();
+        let updated = db
+            .set_llm_message_content(&second.id, "二度目を直しました。")
+            .unwrap();
+        assert_eq!(updated, 1);
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        let tools: Vec<_> = messages.iter().filter(|row| row.role == "tool").collect();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].id, first.id);
+        assert_eq!(tools[0].content, "一度目です。");
+        assert_eq!(tools[0].tool_call_id, "call-0");
+        assert_eq!(tools[1].id, second.id);
+        assert_eq!(tools[1].content, "二度目を直しました。");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
