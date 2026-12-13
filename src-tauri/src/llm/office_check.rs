@@ -371,7 +371,7 @@ fn failed_on_this_pc() -> PagePlan {
     PagePlan {
         tool_note: Some(note_for(
             true,
-            "この PC では Word も Excel もページ画像に使えません",
+            "この環境ではページ画像を作れません",
         )),
         confirm: None,
         turn: None,
@@ -381,14 +381,21 @@ fn failed_on_this_pc() -> PagePlan {
     }
 }
 
-pub fn later_skip_plan(later: LaterImageSkip) -> PagePlan {
+pub fn later_skip_plan(later: LaterImageSkip, reason: &str) -> PagePlan {
     let (render_failure, reason) = match later {
         LaterImageSkip::AfterRenderFailure => (
             false,
             "この送信では、先にページ画像を作れなかったため以降は作っていません",
         ),
         LaterImageSkip::ContextTooLong => (false, "会話が長く、画像を付けて送れませんでした"),
-        LaterImageSkip::Rejected => (false, "画像付きの送信が拒否されました"),
+        LaterImageSkip::Rejected => (
+            false,
+            if reason.is_empty() {
+                "送信が完了しませんでした"
+            } else {
+                reason
+            },
+        ),
         LaterImageSkip::None => (false, "ページ画像を確認できません"),
     };
     PagePlan {
@@ -457,60 +464,63 @@ pub fn dropped_page_reason(err: &str) -> &'static str {
     }
 }
 
-/// Why this image-bearing call did not finish. Known cases keep a fixed phrase.
-/// Anything else uses the error text, so a context overflow is not described as
-/// a failure to draw the page.
-pub fn failure_reason(err: &str) -> String {
+/// Why this image-bearing call did not finish. Known failures keep a fixed
+/// Japanese phrase. Anything else, including raw server text, becomes one
+/// generic phrase so the history does not store URLs or English messages.
+pub fn failure_reason(err: &str) -> &'static str {
+    use crate::llm::http_error::{
+        CONTEXT_TOO_LONG_ERROR, DROPPED_BEFORE_MESSAGE, DROPPED_MID_MESSAGE, GENERIC_CALL_MESSAGE,
+        IN_STREAM_FALLBACK, QUESTION_DOES_NOT_FIT_ERROR, TIMEOUT_MESSAGE, TOOLS_UNSUPPORTED_ERROR,
+        UNREACHABLE_MESSAGE, VISION_UNSUPPORTED_ERROR,
+    };
     if crate::llm::http_error::is_busy_message(err) {
-        return "LLM サーバが混雑しています".into();
+        return "LLM サーバが混雑しています";
     }
-    if err == crate::llm::http_error::VISION_UNSUPPORTED_ERROR
-        || err == crate::llm::http_error::CONTEXT_TOO_LONG_ERROR
+    if err == VISION_UNSUPPORTED_ERROR {
+        return "このモデルは画像を確認できません";
+    }
+    if err == CONTEXT_TOO_LONG_ERROR || err == QUESTION_DOES_NOT_FIT_ERROR {
+        return "会話が長く、画像を付けて送れませんでした";
+    }
+    if err == TIMEOUT_MESSAGE {
+        return "LLM サーバへの接続が時間切れになりました";
+    }
+    if err == UNREACHABLE_MESSAGE {
+        return "LLM サーバに接続できません";
+    }
+    if err == DROPPED_BEFORE_MESSAGE || err == DROPPED_MID_MESSAGE {
+        return "LLM サーバとの接続が切れました";
+    }
+    if err == TOOLS_UNSUPPORTED_ERROR {
+        return "このモデルはツール呼び出しに対応していません";
+    }
+    if err == GENERIC_CALL_MESSAGE || err == IN_STREAM_FALLBACK {
+        return "送信が完了しませんでした";
+    }
+    known_status_reason(err).unwrap_or("送信が完了しませんでした")
+}
+
+/// Accept only the fixed status lines this app writes. A longer raw error that
+/// merely starts with the same words is not a known category.
+fn known_status_reason(err: &str) -> Option<&'static str> {
+    let category = if err.starts_with("API キーが拒否されました。") {
+        "API キーが拒否されました"
+    } else if err.starts_with("指定したモデルが見つかりません。") {
+        "指定したモデルが見つかりません"
+    } else if err.starts_with("送信内容が大きすぎます（HTTP ") {
+        "送信内容が大きすぎます"
+    } else if err.starts_with("LLM サーバが要求を拒否しました（HTTP ") {
+        "LLM サーバが要求を拒否しました"
+    } else if err.starts_with("LLM サーバがエラーを返しました（HTTP ")
+        || err == "LLM サーバがエラーを返しました。"
     {
-        return dropped_page_reason(err).to_string();
-    }
-    let clean: String = err
-        .lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(80)
-        .collect();
-    let clean = clean.trim();
-    if clean.is_empty() {
-        "送信が完了しませんでした".into()
+        "LLM サーバがエラーを返しました"
     } else {
-        clean.to_string()
-    }
-}
-
-fn is_checked_line(line: &str) -> bool {
-    let line = line.trim();
-    line.starts_with("ページ画像")
-        && line.contains("確認しました（この送信で")
-        && line.ends_with("回目）")
-}
-
-/// Replace a success line with the outcome after the images were dropped.
-/// Returns `None` when this text did not claim that images were checked.
-pub fn replace_checked_line(content: &str, replacement: &str) -> Option<String> {
-    if !content.lines().any(is_checked_line) {
         return None;
-    }
-    let mut out = String::with_capacity(content.len() + replacement.len());
-    for line in content.split_inclusive('\n') {
-        let body = line.trim_end_matches(['\n', '\r']);
-        if is_checked_line(body) {
-            out.push_str(replacement);
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
-        } else {
-            out.push_str(line);
-        }
-    }
-    Some(out)
+    };
+    (400u16..=599).find_map(|code| {
+        (err == crate::llm::http_error::status_message(code)).then_some(category)
+    })
 }
 
 /// Update one tool result created in this send. Turns loaded from earlier
@@ -574,6 +584,7 @@ pub async fn pages_for_saved<F>(
     self_check: bool,
     vision_blocked_this_send: bool,
     later: LaterImageSkip,
+    later_reason: &str,
     attachments_done: u32,
     cancel: &AtomicBool,
     on_status: F,
@@ -607,7 +618,7 @@ where
         }
     }
     if later != LaterImageSkip::None {
-        return later_skip_plan(later);
+        return later_skip_plan(later, later_reason);
     }
     if let Some(stub) = test_render_override() {
         on_status(STATUS_REVIEW);
@@ -1290,18 +1301,23 @@ mod tests {
             "このモデルは画像を確認できません"
         );
         assert!(dropped_page_reason(CONTEXT_TOO_LONG_ERROR).contains("会話が長く"));
-        let replaced = replace_checked_line(
-            "ページ画像2枚を確認しました（この送信で1回目）\n保存しました。",
-            &not_checked_line(dropped_page_reason(VISION_UNSUPPORTED_ERROR)),
-        )
-        .expect("replaced");
-        assert!(
-            replaced.contains("このモデルは画像を確認できません"),
-            "{replaced}"
-        );
-        assert!(!replaced.contains("確認しました"), "{replaced}");
-        assert!(replaced.contains("保存しました。"), "{replaced}");
-        assert!(replace_checked_line("保存しました。", "x").is_none());
+        let timeout = failure_reason(crate::llm::http_error::TIMEOUT_MESSAGE);
+        assert_eq!(timeout, "LLM サーバへの接続が時間切れになりました");
+        let server = failure_reason(&crate::llm::http_error::status_message(500));
+        assert_eq!(server, "LLM サーバがエラーを返しました");
+        let raw = "connection reset http://127.0.0.1:9/v1 while reading";
+        let generic = failure_reason(raw);
+        assert_eq!(generic, "送信が完了しませんでした");
+        assert!(!generic.contains("http"));
+        assert!(!generic.contains(raw));
+        let later = later_skip_plan(LaterImageSkip::Rejected, timeout);
+        let note = later.tool_note.expect("later");
+        assert!(note.contains(timeout), "{note}");
+        assert!(!note.contains("画像付きの送信が拒否されました"), "{note}");
+        let here = failed_on_this_pc();
+        let note = here.tool_note.expect("environment");
+        assert!(note.contains("この環境ではページ画像を作れません"), "{note}");
+        assert!(!note.contains("Word も Excel"), "{note}");
     }
 
     #[test]
@@ -1386,12 +1402,12 @@ mod tests {
         assert_eq!(turns[0].tool_call_id, fresh.tool_call_id);
         assert!(turns[1].content.contains("この送信で1回目"));
         assert!(!rewrite_send_tool(&mut turns, 1, "保存しました。", "x"));
-        let context = later_skip_plan(LaterImageSkip::ContextTooLong);
+        let context = later_skip_plan(LaterImageSkip::ContextTooLong, "");
         let note = context.tool_note.expect("context");
         assert!(note.starts_with("ページ画像は確認していません"), "{note}");
         assert!(note.contains("会話が長く"), "{note}");
         assert!(!note.contains("作れなかったため"), "{note}");
-        let after = later_skip_plan(LaterImageSkip::AfterRenderFailure);
+        let after = later_skip_plan(LaterImageSkip::AfterRenderFailure, "");
         let note = after.tool_note.expect("after");
         assert!(note.contains("先にページ画像を作れなかった"), "{note}");
         assert!(note.starts_with("ページ画像は確認していません"), "{note}");
@@ -1410,5 +1426,19 @@ mod tests {
         assert!(turns[0].content.contains("確認しました"));
         assert!(turns[1].content.contains("確認していません"));
         assert!(!turns[1].content.contains("確認しました"));
+    }
+
+    #[test]
+    fn removing_an_earlier_image_turn_still_rewrites_the_tool_text() {
+        let saved = "保存しました。";
+        let tool = tool_turn("create_docx", saved);
+        let mut turns = vec![
+            ChatTurn::text("user", "[[argos-office]]ページ画像です。"),
+            tool.clone(),
+        ];
+        turns.remove(0);
+        let next = with_page_note(saved, Some(&checked_line(1, 2)));
+        assert!(rewrite_send_tool(&mut turns, 0, saved, &next));
+        assert!(turns[0].content.contains("この送信で2回目"), "{}", turns[0].content);
     }
 }

@@ -315,7 +315,6 @@ struct PendingPageCheck {
     pages: u32,
     send_index: u32,
     content: String,
-    turn_index: usize,
 }
 
 fn write_page_line(
@@ -328,13 +327,9 @@ fn write_page_line(
     let next = crate::llm::office_check::with_page_note(&pending.content, Some(line));
     db.set_llm_message_content(&pending.message_id, &next)
         .map_err(|err| err.to_string())?;
-    if pending.turn_index >= send_start {
-        if let Some(turn) = turns.get_mut(pending.turn_index) {
-            if turn.role == "tool" && turn.content == pending.content {
-                turn.content = next;
-            }
-        }
-    }
+    // Image turns are removed later in the same send, so a stored index would
+    // point at the wrong row. Match the text saved for this row instead.
+    crate::llm::office_check::rewrite_send_tool(turns, send_start, &pending.content, &next);
     Ok(())
 }
 
@@ -1360,6 +1355,7 @@ async fn llm_send_inner<R: Runtime>(
     let mut page_attachments: u32 = 0;
     let mut pending_page_checks: Vec<PendingPageCheck> = Vec::new();
     let mut later_image_skip = crate::llm::office_check::LaterImageSkip::None;
+    let mut later_image_reason = String::new();
     let mut final_reasoning = String::new();
     let mut final_finish_reason = String::new();
     let mut round_limit_final = false;
@@ -1564,10 +1560,10 @@ async fn llm_send_inner<R: Runtime>(
                         crate::llm::office_check::LaterImageSkip::ContextTooLong,
                     )
                 } else {
+                    let reason = crate::llm::office_check::failure_reason(&e);
+                    later_image_reason = reason.to_string();
                     (
-                        crate::llm::office_check::not_checked_line(
-                            crate::llm::office_check::dropped_page_reason(&e),
-                        ),
+                        crate::llm::office_check::not_checked_line(reason),
                         crate::llm::office_check::LaterImageSkip::Rejected,
                     )
                 };
@@ -1999,6 +1995,7 @@ async fn llm_send_inner<R: Runtime>(
                                     self_check,
                                     vision_blocked,
                                     later_image_skip,
+                                    &later_image_reason,
                                     page_attachments,
                                     cancel.as_ref(),
                                     move |text| {
@@ -2119,7 +2116,6 @@ async fn llm_send_inner<R: Runtime>(
                                 pages,
                                 send_index,
                                 content,
-                                turn_index: current_turns.len(),
                             });
                         }
                         current_turns.push(tool_turn);
