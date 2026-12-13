@@ -26,11 +26,13 @@ pub const LLM_CREATED_FILE_SENTINEL: &str = "ユーザーに見せるファイ�
 pub const LLM_CREATED_FILE_HINT: &str = "\
 ユーザーに見せるファイルは show_output_files の names に入れてください。指定しないときは、この送信でできたファイルをすべてカードにします。カードに出さないファイルの名前は、その結果に残します。不要なファイルは delete_output_file でごみ箱に移します。ごみ箱に入れられないときは、確認なしで完全に削除します。移せるのは、この会話で Argos のフォルダに作ったファイルだけです。ユーザーの元のファイルや、別の会話のファイルは削除しません。削除したファイル名は回答に書いてください。";
 
-/// `FOF_ALLOWUNDO`. Preserve undo if possible. For a delete, that is the Recycle Bin,
-/// and a file that cannot be recycled is deleted.
+/// `FOF_ALLOWUNDO`. Preserve undo information if possible.
+/// On Windows 8 and later, this alone may not move a delete into the Recycle Bin.
 pub const FOF_ALLOWUNDO: u32 = 0x0040;
-/// `FOFX_RECYCLEONDELETE`. Not used: it sends the file to the Recycle Bin
-/// instead of deleting it, and can fail when the bin cannot take the file.
+/// `FOFX_RECYCLEONDELETE`. Windows 8 and later: send a delete to the Recycle Bin
+/// rather than permanently deleting it. The docs do not say the shell then
+/// deletes the file when the bin cannot take it, so that case is retried once
+/// without this flag.
 pub const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
 /// `FOF_WANTNUKEWARNING`. Not used: it would ask before a permanent delete.
 pub const FOF_WANTNUKEWARNING: u32 = 0x0000_4000;
@@ -48,10 +50,15 @@ pub const ALREADY_UNCONFIRMED: &str =
     "すでに削除しています（ごみ箱に入ったかは確認できませんでした）。";
 pub const LINK_LEFT_AS_IS: &str = "リンク先は削除しません。ファイルはそのまま残しています。";
 
-/// Flags for IFileOperation. `FOF_ALLOWUNDO` recycles when it can and otherwise
-/// deletes. No confirmation, no error dialog, and no owner window.
+/// First attempt: recycle on Windows 8 and later, with no dialogs.
 pub const fn safe_recycle_flags() -> u32 {
-    FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
+    FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
+}
+
+/// One retry when the recycle attempt leaves the file and the error is not
+/// cancel, in-use, locked, or access denied. No undo and no recycle flag.
+pub const fn permanent_delete_flags() -> u32 {
+    FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
 }
 
 /// A file that is still present was not deleted. Include the shell's reason when we have one.
@@ -90,7 +97,6 @@ pub fn deletion_report(
     saw_post: bool,
     hr_succeeded: bool,
     newly_created: bool,
-    _aborted: bool,
     file_gone: bool,
 ) -> DeleteReport {
     if !file_gone {
@@ -119,6 +125,7 @@ pub fn facts_after_thread_panic(file_gone: bool) -> Result<DeleteFacts, &'static
             hr_succeeded: false,
             newly_created: false,
             failure: None,
+            failure_code: None,
         })
     } else {
         Err(RECYCLE_LEFT_AS_IS)
@@ -152,6 +159,47 @@ fn non_cancel_failure(code: u32) -> Option<String> {
     } else {
         Some(shell_failure_text(code))
     }
+}
+
+/// The code to classify, preferring PerformOperations, then a failed PostDeleteItem.
+pub fn operation_failure_code(op_code: Option<u32>, post_code: u32, saw_failed_post: bool) -> Option<u32> {
+    if let Some(code) = op_code.filter(|code| *code != 0) {
+        return Some(code);
+    }
+    if saw_failed_post && post_code != 0 {
+        return Some(post_code);
+    }
+    None
+}
+
+const COPYENGINE_SHARING_SRC: u32 = 0x8027_0027;
+const COPYENGINE_SHARING_DEST: u32 = 0x8027_0028;
+const COPYENGINE_ACCESS_SRC: u32 = 0x8027_0021;
+const COPYENGINE_ACCESS_DEST: u32 = 0x8027_0022;
+const COPYENGINE_ACCESS_READONLY: u32 = 0x8027_003F;
+
+/// Cancel, in-use, lock, and access-denied must not be followed by a permanent delete.
+pub fn blocks_permanent_fallback(code: u32) -> bool {
+    if code == 0 || hresult_code_is_cancel(code) {
+        return true;
+    }
+    let low = code & 0xFFFF;
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
+    if matches!(low, 5 | 32 | 33) && (code == low || code & 0xFFFF_0000 == 0x8007_0000) {
+        return true;
+    }
+    matches!(
+        code,
+        COPYENGINE_SHARING_SRC
+            | COPYENGINE_SHARING_DEST
+            | COPYENGINE_ACCESS_SRC
+            | COPYENGINE_ACCESS_DEST
+            | COPYENGINE_ACCESS_READONLY
+    )
+}
+
+pub fn should_retry_as_permanent(code: Option<u32>) -> bool {
+    code.is_some_and(|code| !blocks_permanent_fallback(code))
 }
 
 pub fn tool_schemas() -> Vec<Value> {
@@ -435,7 +483,28 @@ fn delete_one(
     if record.recycled {
         return Err(ALREADY_RECYCLED.into());
     }
-    let path = match output_file_for_delete(data_dir, &name) {
+    let path = prepare_delete_path(data_dir, &name, &record)?;
+    let first = shell_delete(&path, safe_recycle_flags())?;
+    if let Some(report) = report_if_gone(&path, &first) {
+        return finish_delete(db, thread_id, record, report);
+    }
+    if should_retry_as_permanent(first.failure_code) {
+        let path = prepare_delete_path(data_dir, &name, &record)?;
+        let second = shell_delete(&path, permanent_delete_flags())?;
+        if std::fs::symlink_metadata(&path).is_err() {
+            return finish_delete(db, thread_id, record, DeleteReport::Permanent);
+        }
+        return Err(not_deleted_message(second.aborted, second.failure.as_deref()));
+    }
+    Err(not_deleted_message(first.aborted, first.failure.as_deref()))
+}
+
+fn prepare_delete_path(
+    data_dir: &Path,
+    name: &str,
+    record: &crate::db::CreatedFileRecord,
+) -> Result<PathBuf, String> {
+    let path = match output_file_for_delete(data_dir, name) {
         Ok(path) => path,
         Err(message) if message == "ファイルが見つかりません。" => {
             // A missing file is not a confirmed recycle unless this row already says so.
@@ -450,7 +519,26 @@ fn delete_one(
                 .into(),
         );
     }
-    let report = recycle_path(&path)?;
+    Ok(path)
+}
+
+fn report_if_gone(path: &Path, facts: &DeleteFacts) -> Option<DeleteReport> {
+    let file_gone = std::fs::symlink_metadata(path).is_err();
+    let report = deletion_report(
+        facts.saw_post,
+        facts.hr_succeeded,
+        facts.newly_created,
+        file_gone,
+    );
+    if file_gone { Some(report) } else { None }
+}
+
+fn finish_delete(
+    db: &crate::db::Db,
+    thread_id: &str,
+    record: crate::db::CreatedFileRecord,
+    report: DeleteReport,
+) -> Result<Gone, String> {
     let flag = match report {
         DeleteReport::Recycled => 1,
         DeleteReport::Permanent => 2,
@@ -617,48 +705,55 @@ fn is_reparse(meta: &std::fs::Metadata) -> bool {
     false
 }
 
-fn recycle_path(path: &Path) -> Result<DeleteReport, String> {
+fn shell_delete(path: &Path, flags: u32) -> Result<DeleteFacts, String> {
     let hooked = {
         let mut slot = recycle_slot().lock().unwrap_or_else(|err| err.into_inner());
         if let Some(test) = slot.as_mut() {
+            let retry = !test.calls.is_empty();
             test.calls.push(path.to_path_buf());
-            if test.removes_file {
+            test.flags_used.push(flags);
+            if retry && test.fallback_removes {
                 let _ = std::fs::remove_file(path);
+                Some(DeleteFacts {
+                    aborted: false,
+                    saw_post: true,
+                    hr_succeeded: true,
+                    newly_created: false,
+                    failure: None,
+                    failure_code: None,
+                })
+            } else {
+                if test.removes_file {
+                    let _ = std::fs::remove_file(path);
+                } else if test.tamper {
+                    let _ = std::fs::write(path, b"tampered-after-recycle-attempt");
+                }
+                let code = test.failure_code.filter(|code| *code != 0);
+                Some(DeleteFacts {
+                    aborted: test.aborted,
+                    saw_post: test.saw_post,
+                    hr_succeeded: test.hr_succeeded,
+                    newly_created: test.newly_created,
+                    failure: failure_from_codes(code, 0, false),
+                    failure_code: code,
+                })
             }
-            Some(DeleteFacts {
-                aborted: test.aborted,
-                saw_post: test.saw_post,
-                hr_succeeded: test.hr_succeeded,
-                newly_created: test.newly_created,
-                failure: failure_from_codes(test.failure_code, 0, false),
-            })
         } else {
             None
         }
     };
-    let facts = match hooked {
-        Some(facts) => facts,
-        None => match native_recycle(path) {
-            Ok(facts) => facts,
+    match hooked {
+        Some(facts) => Ok(facts),
+        None => match native_recycle(path, flags) {
+            Ok(facts) => Ok(facts),
             Err(NativeFail::Panic) | Err(NativeFail::Error) => {
                 if std::fs::symlink_metadata(path).is_err() {
-                    facts_after_thread_panic(true).map_err(|message| message.to_string())?
+                    facts_after_thread_panic(true).map_err(|message| message.to_string())
                 } else {
-                    return Err(not_deleted_message(false, None));
+                    Err(not_deleted_message(false, None))
                 }
             }
         },
-    };
-    let file_gone = std::fs::symlink_metadata(path).is_err();
-    match deletion_report(
-        facts.saw_post,
-        facts.hr_succeeded,
-        facts.newly_created,
-        facts.aborted,
-        file_gone,
-    ) {
-        DeleteReport::Kept => Err(not_deleted_message(facts.aborted, facts.failure.as_deref())),
-        report => Ok(report),
     }
 }
 
@@ -673,6 +768,7 @@ struct DeleteFacts {
     hr_succeeded: bool,
     newly_created: bool,
     failure: Option<String>,
+    failure_code: Option<u32>,
 }
 
 struct RecycleSlot {
@@ -682,7 +778,10 @@ struct RecycleSlot {
     hr_succeeded: bool,
     newly_created: bool,
     failure_code: Option<u32>,
+    fallback_removes: bool,
+    tamper: bool,
     calls: Vec<PathBuf>,
+    flags_used: Vec<u32>,
 }
 
 fn recycle_slot() -> &'static Mutex<Option<RecycleSlot>> {
@@ -719,8 +818,33 @@ fn set_test_delete(
         hr_succeeded,
         newly_created,
         failure_code,
+        fallback_removes: false,
+        tamper: false,
         calls: Vec::new(),
+        flags_used: Vec::new(),
     });
+}
+
+#[cfg(test)]
+fn enable_fallback_remove() {
+    if let Some(slot) = recycle_slot()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_mut()
+    {
+        slot.fallback_removes = true;
+    }
+}
+
+#[cfg(test)]
+fn enable_tamper_after_attempt() {
+    if let Some(slot) = recycle_slot()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_mut()
+    {
+        slot.tamper = true;
+    }
 }
 
 #[cfg(test)]
@@ -738,13 +862,23 @@ fn test_recycle_calls() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+fn test_delete_flags() -> Vec<u32> {
+    recycle_slot()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+        .map(|slot| slot.flags_used.clone())
+        .unwrap_or_default()
+}
+
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
-fn native_recycle(path: &Path) -> Result<DeleteFacts, NativeFail> {
+fn native_recycle(path: &Path, flags: u32) -> Result<DeleteFacts, NativeFail> {
     // Unit tests must not reach the real Recycle Bin when the hook is unset.
     #[cfg(test)]
     {
-        let _ = path;
+        let _ = (path, flags);
         return Err(NativeFail::Error);
     }
     #[cfg(not(test))]
@@ -752,7 +886,7 @@ fn native_recycle(path: &Path) -> Result<DeleteFacts, NativeFail> {
         let path = path.to_path_buf();
         let join = match std::thread::Builder::new()
             .name("argos-file-delete".into())
-            .spawn(move || sta_delete(&path))
+            .spawn(move || sta_delete(&path, flags))
         {
             Ok(join) => join,
             Err(_) => return Err(NativeFail::Error),
@@ -767,7 +901,7 @@ fn native_recycle(path: &Path) -> Result<DeleteFacts, NativeFail> {
 
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
-fn sta_delete(path: &Path) -> Result<DeleteFacts, String> {
+fn sta_delete(path: &Path, flags: u32) -> Result<DeleteFacts, String> {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -783,12 +917,12 @@ fn sta_delete(path: &Path) -> Result<DeleteFacts, String> {
     // S_OK and S_FALSE are both successful. S_FALSE means this thread was already
     // initialized. Each success, including S_FALSE, is balanced by one CoUninitialize.
     let _release = ReleaseCom;
-    delete_on_sta(path)
+    delete_on_sta(path, flags)
 }
 
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
-fn delete_on_sta(path: &Path) -> Result<DeleteFacts, String> {
+fn delete_on_sta(path: &Path, flags: u32) -> Result<DeleteFacts, String> {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Arc;
     use windows::core::PCWSTR;
@@ -807,11 +941,17 @@ fn delete_on_sta(path: &Path) -> Result<DeleteFacts, String> {
     const _: () = assert!(WIN_NOERROR.0 == FOF_NOERRORUI);
     const _: () = assert!(WIN_NUKE.0 == FOF_WANTNUKEWARNING);
     const _: () = assert!(safe_recycle_flags() & FOF_ALLOWUNDO == FOF_ALLOWUNDO);
-    const _: () = assert!(safe_recycle_flags() & FOFX_RECYCLEONDELETE == 0);
+    const _: () = assert!(safe_recycle_flags() & FOFX_RECYCLEONDELETE == FOFX_RECYCLEONDELETE);
     const _: () = assert!(safe_recycle_flags() & FOF_NOCONFIRMATION == FOF_NOCONFIRMATION);
     const _: () = assert!(safe_recycle_flags() & FOF_SILENT == FOF_SILENT);
     const _: () = assert!(safe_recycle_flags() & FOF_NOERRORUI == FOF_NOERRORUI);
     const _: () = assert!(safe_recycle_flags() & FOF_WANTNUKEWARNING == 0);
+    const _: () = assert!(permanent_delete_flags() & FOF_ALLOWUNDO == 0);
+    const _: () = assert!(permanent_delete_flags() & FOFX_RECYCLEONDELETE == 0);
+    const _: () = assert!(permanent_delete_flags() & FOF_NOCONFIRMATION == FOF_NOCONFIRMATION);
+    const _: () = assert!(permanent_delete_flags() & FOF_SILENT == FOF_SILENT);
+    const _: () = assert!(permanent_delete_flags() & FOF_NOERRORUI == FOF_NOERRORUI);
+    const _: () = assert!(permanent_delete_flags() & FOF_WANTNUKEWARNING == 0);
 
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
@@ -821,7 +961,7 @@ fn delete_on_sta(path: &Path) -> Result<DeleteFacts, String> {
     let operation: IFileOperation =
         unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }
             .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
-    unsafe { operation.SetOperationFlags(FILEOPERATION_FLAGS(safe_recycle_flags())) }
+    unsafe { operation.SetOperationFlags(FILEOPERATION_FLAGS(flags)) }
         .map_err(|_| RECYCLE_LEFT_AS_IS.to_string())?;
     let watch = Arc::new(WatchState::default());
     let sink = progress_sink(watch.clone());
@@ -835,21 +975,32 @@ fn delete_on_sta(path: &Path) -> Result<DeleteFacts, String> {
     let saw_post = watch.saw.load(Ordering::Relaxed);
     let hr_succeeded = watch.hr_ok.load(Ordering::Relaxed);
     let post_code = watch.hr_code.load(Ordering::Relaxed) as u32;
+    let saw_failed_post = saw_post && !hr_succeeded;
     let aborted = aborted_flag || cancelled;
     Ok(DeleteFacts {
         aborted,
         saw_post,
         hr_succeeded,
         newly_created: watch.newly.load(Ordering::Relaxed),
-        failure: failure_from_codes(op_code, post_code, saw_post && !hr_succeeded),
+        failure: failure_from_codes(op_code, post_code, saw_failed_post),
+        failure_code: operation_failure_code(op_code, post_code, saw_failed_post),
     })
 }
 
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
 fn hresult_is_cancel(err: &windows::core::Error) -> bool {
-    use windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
+    use windows::Win32::UI::Shell::{
+        COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
+        COPYENGINE_E_ACCESSDENIED_READONLY, COPYENGINE_E_SHARING_VIOLATION_DEST,
+        COPYENGINE_E_SHARING_VIOLATION_SRC, COPYENGINE_E_USER_CANCELLED,
+    };
     const _: () = assert!(COPYENGINE_E_USER_CANCELLED.0 as u32 == 0x8027_0000);
+    const _: () = assert!(COPYENGINE_E_SHARING_VIOLATION_SRC.0 as u32 == COPYENGINE_SHARING_SRC);
+    const _: () = assert!(COPYENGINE_E_SHARING_VIOLATION_DEST.0 as u32 == COPYENGINE_SHARING_DEST);
+    const _: () = assert!(COPYENGINE_E_ACCESS_DENIED_SRC.0 as u32 == COPYENGINE_ACCESS_SRC);
+    const _: () = assert!(COPYENGINE_E_ACCESS_DENIED_DEST.0 as u32 == COPYENGINE_ACCESS_DEST);
+    const _: () = assert!(COPYENGINE_E_ACCESSDENIED_READONLY.0 as u32 == COPYENGINE_ACCESS_READONLY);
     hresult_code_is_cancel(err.code().0 as u32)
 }
 
@@ -1120,7 +1271,7 @@ unsafe extern "system" fn sink_ok_progress(
 }
 
 #[cfg(not(windows))]
-fn native_recycle(_path: &Path) -> Result<DeleteFacts, NativeFail> {
+fn native_recycle(_path: &Path, _flags: u32) -> Result<DeleteFacts, NativeFail> {
     Err(NativeFail::Error)
 }
 
@@ -1273,10 +1424,111 @@ mod tests {
         assert!(record.permanent);
         assert!(!record.recycled);
         assert!(!record.unconfirmed);
+        clear_test_recycle();
+        set_test_delete(true, false, true, true, false, None);
         let again = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
         assert!(again.contains(ALREADY_PERMANENT), "{again}");
         assert!(!again.contains(ALREADY_RECYCLED), "{again}");
         assert!(test_recycle_calls().is_empty());
+    }
+
+    #[test]
+    fn a_recycle_failure_retries_once_as_a_permanent_delete() {
+        let _hold = Hold::new();
+        set_test_delete(false, true, true, false, false, Some(0x8027_0037));
+        enable_fallback_remove();
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains(PERMANENT_DELETE), "{text}");
+        assert!(text.contains("[[argos-deleted]]\t下書き.docx"), "{text}");
+        assert!(!text.contains("ごみ箱に移しました"), "{text}");
+        assert!(!dir.join("下書き.docx").exists());
+        let record = db.created_file_record(&thread, "下書き.docx").unwrap().unwrap();
+        assert!(record.permanent);
+        assert!(!record.recycled);
+        let flags = test_delete_flags();
+        assert_eq!(flags.len(), 2, "{flags:?}");
+        assert_eq!(flags[0] & FOFX_RECYCLEONDELETE, FOFX_RECYCLEONDELETE);
+        assert_eq!(flags[1] & FOFX_RECYCLEONDELETE, 0);
+        assert_eq!(flags[1] & FOF_ALLOWUNDO, 0);
+        assert_eq!(test_recycle_calls().len(), 2);
+    }
+
+    #[test]
+    fn an_in_use_file_is_not_permanently_retried() {
+        let _hold = Hold::new();
+        set_test_delete(false, true, true, false, false, Some(0x8007_0020));
+        enable_fallback_remove();
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains("ファイルが使用中です"), "{text}");
+        assert!(!text.contains(PERMANENT_DELETE), "{text}");
+        assert!(dir.join("下書き.docx").is_file());
+        assert_eq!(test_recycle_calls().len(), 1);
+        assert!(!db
+            .created_file_record(&thread, "下書き.docx")
+            .unwrap()
+            .unwrap()
+            .permanent);
+    }
+
+    #[test]
+    fn an_access_denied_file_is_not_permanently_retried() {
+        let _hold = Hold::new();
+        set_test_delete(false, true, true, false, false, Some(0x8007_0005));
+        enable_fallback_remove();
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains("アクセスが拒否されました"), "{text}");
+        assert!(!text.contains(PERMANENT_DELETE), "{text}");
+        assert!(dir.join("下書き.docx").is_file());
+        assert_eq!(test_recycle_calls().len(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_failure_is_not_permanently_retried() {
+        let _hold = Hold::new();
+        set_test_delete(false, true, true, false, false, Some(0x8027_0000));
+        enable_fallback_remove();
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains(DELETE_KEPT), "{text}");
+        assert!(!text.contains(PERMANENT_DELETE), "{text}");
+        assert!(dir.join("下書き.docx").is_file());
+        assert_eq!(test_recycle_calls().len(), 1);
+    }
+
+    #[test]
+    fn a_changed_file_is_not_retried_after_the_guard() {
+        let _hold = Hold::new();
+        set_test_delete(false, false, true, false, false, Some(0x8027_0037));
+        enable_fallback_remove();
+        enable_tamper_after_attempt();
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains("大きさか更新日時が記録と違う"), "{text}");
+        assert!(!text.contains(PERMANENT_DELETE), "{text}");
+        assert!(dir.join("下書き.docx").is_file());
+        assert_eq!(test_recycle_calls().len(), 1);
+        assert_eq!(
+            fs::read(dir.join("下書き.docx")).unwrap(),
+            b"tampered-after-recycle-attempt"
+        );
+        assert!(!db
+            .created_file_record(&thread, "下書き.docx")
+            .unwrap()
+            .unwrap()
+            .permanent);
     }
 
     #[test]
@@ -1374,33 +1626,40 @@ mod tests {
     fn recycle_flags_are_silent_and_still_ask_the_shell_to_recycle() {
         let flags = safe_recycle_flags();
         assert_eq!(flags & FOF_ALLOWUNDO, FOF_ALLOWUNDO);
-        assert_eq!(flags & FOFX_RECYCLEONDELETE, 0);
+        assert_eq!(flags & FOFX_RECYCLEONDELETE, FOFX_RECYCLEONDELETE);
         assert_eq!(flags & FOF_NOCONFIRMATION, FOF_NOCONFIRMATION);
         assert_eq!(flags & FOF_SILENT, FOF_SILENT);
         assert_eq!(flags & FOF_NOERRORUI, FOF_NOERRORUI);
         assert_eq!(flags & FOF_WANTNUKEWARNING, 0);
+        let plain = permanent_delete_flags();
+        assert_eq!(plain & FOF_ALLOWUNDO, 0);
+        assert_eq!(plain & FOFX_RECYCLEONDELETE, 0);
+        assert_eq!(plain & FOF_NOCONFIRMATION, FOF_NOCONFIRMATION);
+        assert_eq!(plain & FOF_SILENT, FOF_SILENT);
+        assert_eq!(plain & FOF_NOERRORUI, FOF_NOERRORUI);
+        assert_eq!(plain & FOF_WANTNUKEWARNING, 0);
+        assert!(blocks_permanent_fallback(0x8007_0020));
+        assert!(blocks_permanent_fallback(33));
+        assert!(blocks_permanent_fallback(COPYENGINE_SHARING_SRC));
+        assert!(blocks_permanent_fallback(COPYENGINE_SHARING_DEST));
+        assert!(blocks_permanent_fallback(0x8007_0005));
+        assert!(blocks_permanent_fallback(COPYENGINE_ACCESS_SRC));
+        assert!(blocks_permanent_fallback(COPYENGINE_ACCESS_DEST));
+        assert!(blocks_permanent_fallback(COPYENGINE_ACCESS_READONLY));
+        assert!(blocks_permanent_fallback(0x8027_0000));
+        assert!(!blocks_permanent_fallback(0x8027_0037));
+        assert!(!should_retry_as_permanent(None));
+        assert!(should_retry_as_permanent(Some(0x8027_0037)));
     }
 
     #[test]
     fn sink_result_reports_a_recycle_only_when_a_new_item_was_created() {
-        let report = |saw, hr, newly, aborted, gone| deletion_report(saw, hr, newly, aborted, gone);
-        assert_eq!(report(true, true, true, false, true), DeleteReport::Recycled);
-        assert_eq!(
-            report(true, true, false, false, true),
-            DeleteReport::Permanent
-        );
-        assert_eq!(
-            report(true, false, false, false, true),
-            DeleteReport::RemovedUnconfirmed
-        );
-        assert_eq!(
-            report(false, false, false, false, true),
-            DeleteReport::RemovedUnconfirmed
-        );
-        assert_eq!(report(true, true, true, true, true), DeleteReport::Recycled);
-        assert_eq!(report(true, true, false, true, true), DeleteReport::Permanent);
-        assert_eq!(report(false, false, false, true, true), DeleteReport::RemovedUnconfirmed);
-        assert_eq!(report(true, true, true, true, false), DeleteReport::Kept);
+        let report = |saw, hr, newly, gone| deletion_report(saw, hr, newly, gone);
+        assert_eq!(report(true, true, true, true), DeleteReport::Recycled);
+        assert_eq!(report(true, true, false, true), DeleteReport::Permanent);
+        assert_eq!(report(true, false, false, true), DeleteReport::RemovedUnconfirmed);
+        assert_eq!(report(false, false, false, true), DeleteReport::RemovedUnconfirmed);
+        assert_eq!(report(true, true, true, false), DeleteReport::Kept);
         assert!(!UNCONFIRMED_DELETE.contains("完全に削除"));
         assert!(UNCONFIRMED_DELETE.contains("ごみ箱に入ったかは確認できませんでした"));
         assert!(PERMANENT_DELETE.contains("完全に削除しました"));
@@ -1430,7 +1689,6 @@ mod tests {
                 panicked.saw_post,
                 panicked.hr_succeeded,
                 panicked.newly_created,
-                panicked.aborted,
                 true,
             ),
             DeleteReport::RemovedUnconfirmed
