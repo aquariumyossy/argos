@@ -26,14 +26,14 @@ pub const LLM_CREATED_FILE_SENTINEL: &str = "ユーザーに見せるファイ�
 pub const LLM_CREATED_FILE_HINT: &str = "\
 ユーザーに見せるファイルは show_output_files の names に入れてください。指定しないときは、この送信でできたファイルをすべてカードにします。カードに出さないファイルの名前は、その結果に残します。不要なファイルは delete_output_file でごみ箱に移します。ごみ箱に入れられないときは、確認なしで完全に削除します。移せるのは、この会話で Argos のフォルダに作ったファイルだけです。ユーザーの元のファイルや、別の会話のファイルは削除しません。削除したファイル名は回答に書いてください。";
 
-/// `FOF_ALLOWUNDO`. Ask the shell to keep an undo path, which for a delete is the Recycle Bin.
+/// `FOF_ALLOWUNDO`. Preserve undo if possible. For a delete, that is the Recycle Bin,
+/// and a file that cannot be recycled is deleted.
 pub const FOF_ALLOWUNDO: u32 = 0x0040;
-/// `FOFX_RECYCLEONDELETE`. Ask the shell to recycle instead of erasing.
+/// `FOFX_RECYCLEONDELETE`. Not used: it sends the file to the Recycle Bin
+/// instead of deleting it, and can fail when the bin cannot take the file.
 pub const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
 /// `FOF_WANTNUKEWARNING`. Not used: it would ask before a permanent delete.
 pub const FOF_WANTNUKEWARNING: u32 = 0x0000_4000;
-/// `TSF_DELETE_RECYCLE_IF_POSSIBLE`. Recorded from PostDeleteItem when the shell sends it.
-pub const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
 pub const FOF_NOCONFIRMATION: u32 = 0x0010;
 pub const FOF_SILENT: u32 = 0x0004;
 pub const FOF_NOERRORUI: u32 = 0x0400;
@@ -48,10 +48,10 @@ pub const ALREADY_UNCONFIRMED: &str =
     "すでに削除しています（ごみ箱に入ったかは確認できませんでした）。";
 pub const LINK_LEFT_AS_IS: &str = "リンク先は削除しません。ファイルはそのまま残しています。";
 
-/// Flags for IFileOperation. Recycle when the shell can, otherwise erase the
-/// file. No confirmation, no error dialog, and no owner window.
+/// Flags for IFileOperation. `FOF_ALLOWUNDO` recycles when it can and otherwise
+/// deletes. No confirmation, no error dialog, and no owner window.
 pub const fn safe_recycle_flags() -> u32 {
-    FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
+    FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
 }
 
 /// A file that is still present was not deleted. Include the shell's reason when we have one.
@@ -66,8 +66,9 @@ pub fn not_deleted_message(aborted: bool, why: Option<&str>) -> String {
     }
 }
 
-/// What PostDeleteItem reported, combined with whether the file is gone and
-/// whether the user skipped or cancelled the dialog.
+/// What PostDeleteItem reported, combined with whether the file is gone.
+/// `FOF_NOERRORUI` marks the operation aborted on any error, so that flag
+/// does not by itself mean the file was kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteReport {
     /// hrDelete succeeded and psiNewlyCreated was non-null.
@@ -81,27 +82,18 @@ pub enum DeleteReport {
     Kept,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PostDeleteNote {
-    pub flags: u32,
-    pub hr_succeeded: bool,
-    pub newly_created: bool,
-}
-
-pub fn recycle_was_confirmed(note: PostDeleteNote) -> bool {
-    note.hr_succeeded && note.newly_created
-}
-
 /// The sink is the source of truth. "Moved to the Recycle Bin" is reported only
 /// when PostDeleteItem saw a new item and a successful hrDelete.
+/// A file that is already gone is classified from that sink even when the
+/// operation was marked aborted.
 pub fn deletion_report(
     saw_post: bool,
     hr_succeeded: bool,
     newly_created: bool,
-    aborted: bool,
+    _aborted: bool,
     file_gone: bool,
 ) -> DeleteReport {
-    if aborted || !file_gone {
+    if !file_gone {
         return DeleteReport::Kept;
     }
     if saw_post && hr_succeeded && newly_created {
@@ -126,7 +118,6 @@ pub fn facts_after_thread_panic(file_gone: bool) -> Result<DeleteFacts, &'static
             saw_post: false,
             hr_succeeded: false,
             newly_created: false,
-            post_flags: 0,
             failure: None,
         })
     } else {
@@ -140,6 +131,26 @@ pub fn shell_failure_text(code: u32) -> String {
         32 | 33 => "ファイルが使用中です".into(),
         5 => "アクセスが拒否されました".into(),
         _ => format!("エラー 0x{code:08X}"),
+    }
+}
+
+/// Failure text from PerformOperations or PostDeleteItem. Cancel codes are not reasons.
+/// `FOF_NOERRORUI` also sets the aborted flag for these errors, so the text is kept either way.
+pub fn failure_from_codes(op_code: Option<u32>, post_code: u32, saw_failed_post: bool) -> Option<String> {
+    if let Some(text) = op_code.and_then(non_cancel_failure) {
+        return Some(text);
+    }
+    if saw_failed_post {
+        return non_cancel_failure(post_code);
+    }
+    None
+}
+
+fn non_cancel_failure(code: u32) -> Option<String> {
+    if code == 0 || hresult_code_is_cancel(code) {
+        None
+    } else {
+        Some(shell_failure_text(code))
     }
 }
 
@@ -619,8 +630,7 @@ fn recycle_path(path: &Path) -> Result<DeleteReport, String> {
                 saw_post: test.saw_post,
                 hr_succeeded: test.hr_succeeded,
                 newly_created: test.newly_created,
-                post_flags: test.post_flags,
-                failure: test.failure.clone(),
+                failure: failure_from_codes(test.failure_code, 0, false),
             })
         } else {
             None
@@ -662,9 +672,6 @@ struct DeleteFacts {
     saw_post: bool,
     hr_succeeded: bool,
     newly_created: bool,
-    /// `PostDeleteItem` dwFlags. Recorded with the result.
-    #[allow(dead_code)]
-    post_flags: u32,
     failure: Option<String>,
 }
 
@@ -674,8 +681,7 @@ struct RecycleSlot {
     saw_post: bool,
     hr_succeeded: bool,
     newly_created: bool,
-    post_flags: u32,
-    failure: Option<String>,
+    failure_code: Option<u32>,
     calls: Vec<PathBuf>,
 }
 
@@ -704,7 +710,7 @@ fn set_test_delete(
     saw_post: bool,
     hr_succeeded: bool,
     newly_created: bool,
-    failure: Option<&str>,
+    failure_code: Option<u32>,
 ) {
     *recycle_slot().lock().unwrap_or_else(|err| err.into_inner()) = Some(RecycleSlot {
         removes_file,
@@ -712,8 +718,7 @@ fn set_test_delete(
         saw_post,
         hr_succeeded,
         newly_created,
-        post_flags: 0,
-        failure: failure.map(str::to_string),
+        failure_code,
         calls: Vec::new(),
     });
 }
@@ -775,9 +780,9 @@ fn sta_delete(path: &Path) -> Result<DeleteFacts, String> {
             unsafe { CoUninitialize() };
         }
     }
-    // S_OK means this thread initialized COM. S_FALSE means it was already
-    // initialized, and uninitializing would release someone else's apartment.
-    let _release = if hr.0 == 0 { Some(ReleaseCom) } else { None };
+    // S_OK and S_FALSE are both successful. S_FALSE means this thread was already
+    // initialized. Each success, including S_FALSE, is balanced by one CoUninitialize.
+    let _release = ReleaseCom;
     delete_on_sta(path)
 }
 
@@ -802,7 +807,7 @@ fn delete_on_sta(path: &Path) -> Result<DeleteFacts, String> {
     const _: () = assert!(WIN_NOERROR.0 == FOF_NOERRORUI);
     const _: () = assert!(WIN_NUKE.0 == FOF_WANTNUKEWARNING);
     const _: () = assert!(safe_recycle_flags() & FOF_ALLOWUNDO == FOF_ALLOWUNDO);
-    const _: () = assert!(safe_recycle_flags() & FOFX_RECYCLEONDELETE == FOFX_RECYCLEONDELETE);
+    const _: () = assert!(safe_recycle_flags() & FOFX_RECYCLEONDELETE == 0);
     const _: () = assert!(safe_recycle_flags() & FOF_NOCONFIRMATION == FOF_NOCONFIRMATION);
     const _: () = assert!(safe_recycle_flags() & FOF_SILENT == FOF_SILENT);
     const _: () = assert!(safe_recycle_flags() & FOF_NOERRORUI == FOF_NOERRORUI);
@@ -836,32 +841,8 @@ fn delete_on_sta(path: &Path) -> Result<DeleteFacts, String> {
         saw_post,
         hr_succeeded,
         newly_created: watch.newly.load(Ordering::Relaxed),
-        post_flags: watch.post_flags.load(Ordering::Relaxed),
-        failure: if aborted {
-            None
-        } else {
-            kept_reason(op_code, saw_post, hr_succeeded, post_code)
-        },
+        failure: failure_from_codes(op_code, post_code, saw_post && !hr_succeeded),
     })
-}
-
-#[cfg(windows)]
-#[cfg_attr(test, allow(dead_code))]
-fn kept_reason(
-    op_code: Option<u32>,
-    saw_post: bool,
-    hr_succeeded: bool,
-    post_code: u32,
-) -> Option<String> {
-    if let Some(code) = op_code {
-        if !hresult_code_is_cancel(code) {
-            return Some(shell_failure_text(code));
-        }
-    }
-    if saw_post && !hr_succeeded && post_code != 0 && !hresult_code_is_cancel(post_code) {
-        return Some(shell_failure_text(post_code));
-    }
-    None
 }
 
 #[cfg(windows)]
@@ -880,7 +861,6 @@ struct WatchState {
     hr_ok: std::sync::atomic::AtomicBool,
     hr_code: std::sync::atomic::AtomicI32,
     newly: std::sync::atomic::AtomicBool,
-    post_flags: std::sync::atomic::AtomicU32,
 }
 
 /// A progress sink kept on its own vtable so the delete thread does not depend
@@ -1088,22 +1068,18 @@ unsafe extern "system" fn sink_pre_delete(
 #[cfg_attr(test, allow(dead_code))]
 unsafe extern "system" fn sink_post_delete(
     this: *mut core::ffi::c_void,
-    flags: u32,
+    _flags: u32,
     _item: *mut core::ffi::c_void,
     hr: windows::core::HRESULT,
     created: *mut core::ffi::c_void,
 ) -> windows::core::HRESULT {
     let sink = unsafe { &*(this as *const DeleteSink) };
-    let note = PostDeleteNote {
-        flags,
-        hr_succeeded: hr.is_ok(),
-        newly_created: !created.is_null(),
-    };
     sink.state.saw.store(true, Ordering::Relaxed);
-    sink.state.hr_ok.store(note.hr_succeeded, Ordering::Relaxed);
+    sink.state.hr_ok.store(hr.is_ok(), Ordering::Relaxed);
     sink.state.hr_code.store(hr.0, Ordering::Relaxed);
-    sink.state.newly.store(note.newly_created, Ordering::Relaxed);
-    sink.state.post_flags.store(note.flags, Ordering::Relaxed);
+    sink.state
+        .newly
+        .store(!created.is_null(), Ordering::Relaxed);
     windows::core::HRESULT(0)
 }
 
@@ -1398,7 +1374,7 @@ mod tests {
     fn recycle_flags_are_silent_and_still_ask_the_shell_to_recycle() {
         let flags = safe_recycle_flags();
         assert_eq!(flags & FOF_ALLOWUNDO, FOF_ALLOWUNDO);
-        assert_eq!(flags & FOFX_RECYCLEONDELETE, FOFX_RECYCLEONDELETE);
+        assert_eq!(flags & FOFX_RECYCLEONDELETE, 0);
         assert_eq!(flags & FOF_NOCONFIRMATION, FOF_NOCONFIRMATION);
         assert_eq!(flags & FOF_SILENT, FOF_SILENT);
         assert_eq!(flags & FOF_NOERRORUI, FOF_NOERRORUI);
@@ -1421,8 +1397,10 @@ mod tests {
             report(false, false, false, false, true),
             DeleteReport::RemovedUnconfirmed
         );
-        assert_eq!(report(true, true, true, true, true), DeleteReport::Kept);
-        assert_eq!(report(true, true, true, false, false), DeleteReport::Kept);
+        assert_eq!(report(true, true, true, true, true), DeleteReport::Recycled);
+        assert_eq!(report(true, true, false, true, true), DeleteReport::Permanent);
+        assert_eq!(report(false, false, false, true, true), DeleteReport::RemovedUnconfirmed);
+        assert_eq!(report(true, true, true, true, false), DeleteReport::Kept);
         assert!(!UNCONFIRMED_DELETE.contains("完全に削除"));
         assert!(UNCONFIRMED_DELETE.contains("ごみ箱に入ったかは確認できませんでした"));
         assert!(PERMANENT_DELETE.contains("完全に削除しました"));
@@ -1433,24 +1411,20 @@ mod tests {
         assert!(not_deleted_message(false, Some("ファイルが使用中です")).contains("ファイルが使用中です"));
         assert_eq!(not_deleted_message(true, None), DELETE_KEPT);
         assert_eq!(not_deleted_message(false, None), RECYCLE_LEFT_AS_IS);
-        let recycled = PostDeleteNote {
-            flags: TSF_DELETE_RECYCLE_IF_POSSIBLE,
-            hr_succeeded: true,
-            newly_created: true,
-        };
-        assert!(recycle_was_confirmed(recycled));
-        assert_eq!(recycled.flags, TSF_DELETE_RECYCLE_IF_POSSIBLE);
-        assert!(!recycle_was_confirmed(PostDeleteNote {
-            flags: 0,
-            hr_succeeded: true,
-            newly_created: false,
-        }));
+        assert_eq!(
+            failure_from_codes(Some(0x8007_0020), 0, false).as_deref(),
+            Some("ファイルが使用中です")
+        );
+        assert_eq!(failure_from_codes(Some(0x8027_0000), 0, false), None);
+        assert_eq!(
+            failure_from_codes(None, 0x8007_0020, true).as_deref(),
+            Some("ファイルが使用中です")
+        );
         assert!(hresult_code_is_cancel(0x8027_0000));
         assert!(hresult_code_is_cancel(0x8007_04C7));
         assert!(hresult_code_is_cancel(0x8000_4004));
         assert!(!hresult_code_is_cancel(0x8000_4005));
         let panicked = facts_after_thread_panic(true).unwrap();
-        assert_eq!(panicked.post_flags, 0);
         assert_eq!(
             deletion_report(
                 panicked.saw_post,
@@ -1514,7 +1488,27 @@ mod tests {
     #[test]
     fn a_file_still_present_reports_why_it_was_not_deleted() {
         let _hold = Hold::new();
-        set_test_delete(false, false, true, false, false, Some("ファイルが使用中です"));
+        set_test_delete(false, false, true, false, false, Some(0x8007_0020));
+        let (tmp, db, thread, _other, dir) = setup();
+        fs::write(dir.join("下書き.docx"), b"draft").unwrap();
+        track_written(&db, &thread, &dir, "下書き.docx");
+        let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
+        assert!(text.contains(DELETE_KEPT), "{text}");
+        assert!(text.contains("ファイルが使用中です"), "{text}");
+        assert!(!text.contains("[[argos-deleted]]"), "{text}");
+        assert!(!text.contains("ごみ箱に移しました"), "{text}");
+        assert!(!text.contains("完全に削除しました"), "{text}");
+        assert!(dir.join("下書き.docx").is_file());
+        let record = db.created_file_record(&thread, "下書き.docx").unwrap().unwrap();
+        assert!(!record.recycled);
+        assert!(!record.permanent);
+        assert!(!record.unconfirmed);
+    }
+
+    #[test]
+    fn an_aborted_sharing_violation_keeps_the_reason() {
+        let _hold = Hold::new();
+        set_test_delete(false, true, true, false, false, Some(0x8007_0020));
         let (tmp, db, thread, _other, dir) = setup();
         fs::write(dir.join("下書き.docx"), b"draft").unwrap();
         track_written(&db, &thread, &dir, "下書き.docx");
