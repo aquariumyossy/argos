@@ -40,6 +40,43 @@ def is_license_filename(name: str) -> bool:
         return False
     stems = ("license", "licence", "copying", "notice", "unlicense", "copyright")
     return any(lower == stem or lower.startswith(stem + ".") or lower.startswith(stem + "-") for stem in stems)
+DOWNLOADED_OCR_NOTICE = """Downloaded OCR components
+
+These files are not inside the installer. Argos downloads them into
+%LOCALAPPDATA%\\Argos\\ocr when the user asks for high-accuracy OCR.
+NOTICE carries the same attribution.
+
+PP-OCRv6 small and medium detection/recognition models
+  https://huggingface.co/PaddlePaddle
+  https://github.com/PaddlePaddle/PaddleOCR
+  Apache License, Version 2.0
+  Copyright PaddlePaddle Authors
+
+ONNX Runtime 1.31.0 Windows x64
+  https://github.com/microsoft/onnxruntime/releases/tag/v1.31.0
+  MIT License
+  Copyright (c) Microsoft Corporation.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+"""
+
 COPYLEFT_MARKERS = (
     "GPL",
     "AGPL",
@@ -686,8 +723,9 @@ def render(platform: str, rust: list[dict], javascript: list[dict]) -> str:
         "Argos itself is Apache License, Version 2.0. See LICENSE and NOTICE.",
         "NOTICE also carries the IPADIC notice (including its no-warranty text),",
         "the Unicode License v3 notice for src-tauri/src/llm/japanese_han_map.rs",
-        "(derived from Unihan 18.0), and the e-Gov / 公共データ利用規約 (PDL1.0)",
-        "source and edit statement for resources/statutes.db.gz.",
+        "(derived from Unihan 18.0), the e-Gov / 公共データ利用規約 (PDL1.0)",
+        "source and edit statement for resources/statutes.db.gz, and the",
+        "PP-OCRv6 / ONNX Runtime notices for components downloaded at runtime.",
         "",
         f"Rust packages are the normal (runtime) dependencies of src-tauri for {platform}.",
         "JavaScript packages are the production dependencies of the UI.",
@@ -739,7 +777,11 @@ def main() -> None:
     rust = crate_rows(meta, runtime_package_ids(meta))
     missing = fill_rust_license_texts(rust)
     javascript = js_packages()
-    OUT.write_text(render(args.platform, rust, javascript), encoding="utf-8")
+    text = render(args.platform, rust, javascript)
+    marker = "Downloaded OCR components"
+    if marker not in text:
+        text = text.rstrip() + "\n\n" + DOWNLOADED_OCR_NOTICE
+    OUT.write_text(text, encoding="utf-8")
     if missing:
         print("license text still missing:")
         for item in missing:

@@ -72,6 +72,8 @@ type SettingsData = {
   llmWebSearchTopK: number;
   officeRevisionAuthor: string;
   officeSelfCheck: boolean;
+  ocrEngine: string;
+  ocrPaused: boolean;
 };
 
 type FolderRow = {
@@ -174,6 +176,161 @@ function withLlmPreset(currentUrl: string, port: number): string {
   } catch {
     return `http://127.0.0.1:${port}/v1`;
   }
+}
+
+type OcrStatusPayload = {
+  engine: string;
+  paused: boolean;
+  current: number;
+  total: number;
+  japaneseOcrReady: boolean;
+  japaneseOcrMessage: string;
+  runtimeReady: boolean;
+  runtimeMessage: string;
+  runtimeVersion: string;
+  runtimePath: string;
+  smallReady: boolean;
+  mediumReady: boolean;
+  downloadRunning: boolean;
+  downloadMessage: string;
+  modelDir: string;
+};
+
+function OcrSettings({
+  onSynced,
+}: {
+  onSynced: (engine: string, paused: boolean) => void;
+}) {
+  const [status, setStatus] = useState<OcrStatusPayload | null>(null);
+  const [busy, setBusy] = useState("");
+
+  const refresh = useCallback(async () => {
+    try {
+      const next = await invoke<OcrStatusPayload>("ocr_status");
+      setStatus(next);
+      onSynced(next.engine, next.paused);
+    } catch (err) {
+      setBusy(String(err));
+    }
+  }, [onSynced]);
+
+  useEffect(() => {
+    void refresh();
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenDownload: (() => void) | undefined;
+    void listen("ocr-progress", () => {
+      void refresh();
+    }).then((fn) => {
+      unlistenProgress = fn;
+    });
+    void listen("ocr-download", () => {
+      void refresh();
+    }).then((fn) => {
+      unlistenDownload = fn;
+    });
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, 2000);
+    return () => {
+      unlistenProgress?.();
+      unlistenDownload?.();
+      window.clearInterval(timer);
+    };
+  }, [refresh]);
+
+  async function run(command: string, args?: Record<string, unknown>) {
+    setBusy("");
+    try {
+      await invoke(command, args);
+      await refresh();
+    } catch (err) {
+      setBusy(String(err));
+      await refresh();
+    }
+  }
+
+  const showProgress = status != null && status.total > 0 && (status.current < status.total || status.paused);
+  return (
+    <section>
+      <h2>スキャン文書の読み取り</h2>
+      <p className="muted">
+        文字レイヤーのない PDF と、登録フォルダ内の JPG / PNG を読みます。標準は Windows
+        に入っている文字認識で、ダウンロードはありません。高精度が必要なときは PP-OCRv6
+        （Apache-2.0）を利用者の PC に保存します。インストール先ではなく、更新しても残る場所です（{status?.modelDir || "%LOCALAPPDATA%\\Argos\\ocr"}）。
+      </p>
+      {showProgress ? (
+        <div className="row">
+          <strong>
+            OCR中 {status?.current}/{status?.total}
+            {status?.paused ? "（一時停止）" : ""}
+          </strong>
+          <button type="button" onClick={() => void run(status?.paused ? "ocr_resume" : "ocr_pause")}>
+            {status?.paused ? "再開" : "一時停止"}
+          </button>
+        </div>
+      ) : null}
+      <div className="row">
+        <label>
+          <input
+            type="radio"
+            name="ocr-engine"
+            checked={!status || status.engine === "windows"}
+            onChange={() => void run("ocr_set_engine", { engine: "windows" })}
+          />
+          Windows の文字認識（標準）
+        </label>
+        <label>
+          <input
+            type="radio"
+            name="ocr-engine"
+            checked={status?.engine === "ppocr-small"}
+            disabled={!status?.smallReady}
+            onChange={() => void run("ocr_set_engine", { engine: "ppocr-small" })}
+          />
+          PP-OCRv6 small
+        </label>
+        <label>
+          <input
+            type="radio"
+            name="ocr-engine"
+            checked={status?.engine === "ppocr-medium"}
+            disabled={!status?.mediumReady}
+            onChange={() => void run("ocr_set_engine", { engine: "ppocr-medium" })}
+          />
+          PP-OCRv6 medium
+        </label>
+      </div>
+      {status && !status.japaneseOcrReady ? (
+        <p className="msg">{status.japaneseOcrMessage || "日本語の光学式文字認識を確認できません。"}</p>
+      ) : null}
+      <p className="field-hint">
+        高精度モデルはクリックするとすぐダウンロードします。確認のダイアログはありません。small は約 30MB、medium は約 136MB です。初回だけ ONNX Runtime（約 80MB）も同じ場所に保存します。tiny は日本語を読めないため出しません。エンジンを切り替えると、読み取り済みのスキャンは裏側で読み直します。
+      </p>
+      <div className="row">
+        <button
+          type="button"
+          disabled={status?.downloadRunning}
+          onClick={() => void run("ocr_download", { tier: "small" })}
+        >
+          PP-OCRv6 small をダウンロード（約30MB）
+        </button>
+        <button
+          type="button"
+          disabled={status?.downloadRunning}
+          onClick={() => void run("ocr_download", { tier: "medium" })}
+        >
+          PP-OCRv6 medium をダウンロード（約136MB）
+        </button>
+        <button type="button" onClick={() => void run("ocr_check_runtime")}>
+          ランタイムを確認
+        </button>
+      </div>
+      {status?.runtimeMessage ? <p className="field-hint">{status.runtimeMessage}</p> : null}
+      {status?.runtimePath ? <p className="field-hint">{status.runtimePath}</p> : null}
+      {status?.downloadMessage ? <p className="msg">{status.downloadMessage}</p> : null}
+      {busy ? <p className="msg">{busy}</p> : null}
+    </section>
+  );
 }
 
 function formatIndexProgress(p: IndexProgressPayload | null): string {
@@ -427,6 +584,10 @@ function normalizeSettings(s: SettingsData): SettingsData {
   }
   if (typeof s.officeRevisionAuthor !== "string") s.officeRevisionAuthor = "";
   if (typeof s.officeSelfCheck !== "boolean") s.officeSelfCheck = true;
+  if (s.ocrEngine !== "ppocr-small" && s.ocrEngine !== "ppocr-medium") {
+    s.ocrEngine = "windows";
+  }
+  if (typeof s.ocrPaused !== "boolean") s.ocrPaused = false;
   return clampSettingsData(s);
 }
 
@@ -2252,7 +2413,8 @@ export default function Settings() {
             <h2>インデックス</h2>
             <p className="muted">
               登録フォルダ内の PDF / DOCX / DOC / JTD / XLS / XLSX / TXT / Markdown / HTML / JSON
-              を検索用に登録します。既存フォルダのファイル変更は自動監視されるため、通常はフォルダ追加時の自動インデックスだけで十分です。全フォルダ再構築は、インデックスの不整合を直すときだけ使ってください。
+              を検索用に登録します。文字のないスキャン PDF と JPG / PNG
+              は、そのインデックスが終わってから 1 件ずつ OCR します。既存フォルダのファイル変更は自動監視されるため、通常はフォルダ追加時の自動インデックスだけで十分です。全フォルダ再構築は、インデックスの不整合を直すときだけ使ってください。
             </p>
             <button
               type="button"
@@ -2268,6 +2430,17 @@ export default function Settings() {
             </button>
             {message ? <p className="msg">{message}</p> : null}
           </section>
+
+          <OcrSettings
+            onSynced={(engine, paused) => {
+              setSettings((current) => {
+                if (!current || (current.ocrEngine === engine && current.ocrPaused === paused)) {
+                  return current;
+                }
+                return { ...current, ocrEngine: engine, ocrPaused: paused };
+              });
+            }}
+          />
         </div>
       ) : null}
 

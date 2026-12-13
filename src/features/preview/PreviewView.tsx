@@ -186,6 +186,9 @@ export default function PreviewView({
   const pdfModeRef = useRef(pdfMode);
   pdfModeRef.current = pdfMode;
   const [pdfError, setPdfError] = useState("");
+  const [ocrMarks, setOcrMarks] = useState<
+    { page: number; aiCorrected: boolean; skipReason: string; status: string }[]
+  >([]);
   const [pdfScrollNonce, setPdfScrollNonce] = useState(0);
   const [pdfImagePhase, setPdfImagePhase] = useState<"idle" | "ready">("idle");
   const [pdfPhaseTarget, setPdfPhaseTarget] = useState(target);
@@ -193,6 +196,26 @@ export default function PreviewView({
     setPdfPhaseTarget(target);
     setPdfImagePhase("idle");
   }
+  useEffect(() => {
+    const path = target?.path?.trim() ?? "";
+    if (!path) {
+      setOcrMarks([]);
+      return;
+    }
+    let cancelled = false;
+    void invoke<
+      { page: number; aiCorrected: boolean; skipReason: string; status: string }[]
+    >("ocr_page_marks", { path })
+      .then((marks) => {
+        if (!cancelled) setOcrMarks(Array.isArray(marks) ? marks : []);
+      })
+      .catch(() => {
+        if (!cancelled) setOcrMarks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [target?.path]);
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const layoutSeq = useRef(0);
   const mdSeq = useRef(0);
@@ -985,7 +1008,19 @@ export default function PreviewView({
       <section className="preview">
         <div className="preview-title">
           {preview?.title || target.title || fileBaseName(target.path)}
+          {(ocrMarks ?? []).some((mark) => mark.aiCorrected) ||
+          (previewFile?.units ?? []).some((unit) => (unit.unitLabel ?? "").includes("AI補正")) ? (
+            <span className="ocr-mark">AI補正</span>
+          ) : null}
         </div>
+        {(ocrMarks ?? []).some((mark) => mark.skipReason) ? (
+          <p className="preview-path">
+            {(ocrMarks ?? [])
+              .filter((mark) => mark.skipReason)
+              .map((mark) => `${mark.page}ページ: ${mark.skipReason}`)
+              .join(" ")}
+          </p>
+        ) : null}
         <div className="preview-path" title={target.path}>
           {preview && mail
             ? [

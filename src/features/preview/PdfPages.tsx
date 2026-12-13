@@ -52,6 +52,20 @@ export function PdfPages({
   urlsRef.current = urls;
 
   const [errors, setErrors] = useState<(string | null)[]>([]);
+  const [marks, setMarks] = useState<{ page: number; aiCorrected: boolean; skipReason: string }[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<{ page: number; aiCorrected: boolean; skipReason: string }[]>("ocr_page_marks", { path })
+      .then((rows) => {
+        if (!cancelled) setMarks(Array.isArray(rows) ? rows : []);
+      })
+      .catch(() => {
+        if (!cancelled) setMarks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
   const inflight = useRef<Map<number, number>>(new Map());
   const docGen = useRef(0);
 
@@ -289,6 +303,14 @@ export function PdfPages({
           <section key={index} className="pdf-page" data-pdf-page={index}>
             <div className="pdf-page-label">
               {index + 1} / {pages.length}
+              {(marks ?? []).find((mark) => mark.page === index + 1)?.aiCorrected ? (
+                <span className="ocr-mark">AI補正</span>
+              ) : null}
+              {(marks ?? []).find((mark) => mark.page === index + 1)?.skipReason ? (
+                <span className="ocr-mark">
+                  {(marks ?? []).find((mark) => mark.page === index + 1)?.skipReason}
+                </span>
+              ) : null}
             </div>
             <div className="pdf-page-frame" style={{ aspectRatio: ratio }}>
               {urls[index] ? (

@@ -25,6 +25,17 @@
   font-weight: 600;
 }
 
+.ocr-mark {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: #efe6c9;
+  color: #5c4310;
+  font-size: 0.85em;
+  font-weight: 600;
+}
+
 .preview-path {
   color: var(--muted);
   font-size: 12px;
