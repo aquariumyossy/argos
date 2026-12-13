@@ -1068,7 +1068,6 @@ mod tests {
 
     impl Drop for Tmp {
         fn drop(&mut self) {
-            clear_test_recycle();
             let _ = fs::remove_dir_all(&self.0);
         }
     }
