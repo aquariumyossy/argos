@@ -21,14 +21,39 @@ pub struct SearchPiece {
     pub ai_corrected: bool,
 }
 
-pub fn apply_correction(page: &mut PageText, file_hash: &str, text: &str) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorrectionReject {
+    /// The model returned nothing. Leave OCR and other pages' corrections in place.
+    Empty,
+    /// The file bytes no longer match the page that was corrected.
+    FileChanged,
+}
+
+impl CorrectionReject {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Empty => "補正の本文が空です。",
+            Self::FileChanged => "元ファイルが変わったため、AI補正は捨てて読み直します。",
+        }
+    }
+
+    pub fn discards_stored_pages(self) -> bool {
+        matches!(self, Self::FileChanged)
+    }
+}
+
+pub fn apply_correction(
+    page: &mut PageText,
+    file_hash: &str,
+    text: &str,
+) -> Result<(), CorrectionReject> {
     if file_hash.is_empty() || page.content_hash != file_hash {
         discard_for_changed_file(page);
-        return Err("元ファイルが変わったため、AI補正は捨てて読み直します。".into());
+        return Err(CorrectionReject::FileChanged);
     }
     let text = text.trim();
     if text.is_empty() {
-        return Err("補正の本文が空です。".into());
+        return Err(CorrectionReject::Empty);
     }
     page.corrected_text = Some(text.to_string());
     page.needs_reread = false;
@@ -119,7 +144,8 @@ mod tests {
         );
 
         let err = apply_correction(&mut page, "h2", "新しい補正").unwrap_err();
-        assert!(err.contains("AI補正は捨てて"), "{err}");
+        assert!(err.discards_stored_pages());
+        assert!(err.message().contains("AI補正は捨てて"), "{}", err.message());
         assert!(page.corrected_text.is_none());
         assert!(page.ocr_text.is_empty());
         assert!(page.needs_reread);
@@ -137,6 +163,10 @@ mod tests {
             citation_suffix(&label).as_deref(),
             Some("（OCR 3ページ目）")
         );
-        assert!(apply_correction(&mut page.clone(), "h1", "   ").is_err());
+        let mut empty = page.clone();
+        let err = apply_correction(&mut empty, "h1", "   ").unwrap_err();
+        assert!(!err.discards_stored_pages());
+        assert_eq!(empty.ocr_text, page.ocr_text);
+        assert!(empty.corrected_text.is_none());
     }
 }

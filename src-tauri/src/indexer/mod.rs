@@ -2,18 +2,18 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::{Condvar, Mutex};
 
 use crate::db::{Db, FolderRow, FOLDER_INDEX_OK, FOLDER_INDEX_UNREACHABLE};
+use crate::extract_host::{EntryKind, ExtractOutcome, FileStat, IoFail};
 #[cfg(test)]
 use crate::extract_host::LoadedFile;
-use crate::extract_host::{EntryKind, ExtractOutcome, FileStat, IoFail};
 use crate::extractor;
 use crate::pathutil;
 use crate::search::tantivy_backend::TantivyBackend;
@@ -84,6 +84,20 @@ struct PdfPrepared {
 const KIND_STARTUP: u8 = 1;
 /// `reindex_kind` while a user reindex, folder load, or relink holds the index.
 const KIND_USER: u8 = 2;
+/// One file from the watcher, or one OCR publish. Does not cancel startup.
+const KIND_OCR: u8 = 3;
+
+thread_local! {
+    static IN_REINDEX_REPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ClearReplayFlag;
+
+impl Drop for ClearReplayFlag {
+    fn drop(&mut self) {
+        IN_REINDEX_REPLAY.with(|flag| flag.set(false));
+    }
+}
 
 /// Pushed to the host settings list when one folder's freshness changes.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -441,7 +455,22 @@ impl Indexer {
             && self.cancel_startup.load(Ordering::SeqCst)
     }
 
+    pub fn is_reindex_busy(&self) -> bool {
+        self.reindex_busy.load(Ordering::SeqCst)
+    }
+
     fn end_reindex(&self) {
+        let already = IN_REINDEX_REPLAY.with(|flag| flag.get());
+        let _clear = if already {
+            None
+        } else {
+            IN_REINDEX_REPLAY.with(|flag| flag.set(true));
+            Some(ClearReplayFlag)
+        };
+        self.end_reindex_inner();
+    }
+
+    fn end_reindex_inner(&self) {
         // Replay must not observe the startup cancel flag and abandon a moved folder.
         self.cancel_startup.store(false, Ordering::SeqCst);
         let kind = self.reindex_kind.load(Ordering::SeqCst);
@@ -527,7 +556,10 @@ impl Indexer {
         for id in &ids {
             self.mark_folder_updating(*id);
         }
-        let _busy = BusySetGuard { indexer: self, ids };
+        let _busy = BusySetGuard {
+            indexer: self,
+            ids,
+        };
 
         // Full rebuild so removed folders / orphaned chunks disappear
         self.backend.clear_all()?;
@@ -857,10 +889,7 @@ impl Indexer {
         let pending = std::mem::take(batch);
         let mut keep = Vec::new();
         for item in pending {
-            let Some(state) = self
-                .db
-                .file_state(&item.store_path)
-                .map_err(|e| e.to_string())?
+            let Some(state) = self.db.file_state(&item.store_path).map_err(|e| e.to_string())?
             else {
                 continue;
             };
@@ -919,7 +948,10 @@ impl Indexer {
     /// A root that is not crawled (confirmed missing, or a stat that timed out or
     /// could not be taken) is marked unreachable. Its last success time and its
     /// rows stay. A finished crawl records ok and a new success time.
-    pub fn sync_enabled_folders_periodic<F>(&self, mut rearm: F) -> Result<PeriodicSync, String>
+    pub fn sync_enabled_folders_periodic<F>(
+        &self,
+        mut rearm: F,
+    ) -> Result<PeriodicSync, String>
     where
         F: FnMut(&str, bool) -> Result<(), String>,
     {
@@ -930,9 +962,7 @@ impl Indexer {
                 return Ok(PeriodicSync::Skipped);
             }
         };
-        Ok(PeriodicSync::Finished(
-            self.crawl_enabled_for_periodic(&mut rearm)?,
-        ))
+        Ok(PeriodicSync::Finished(self.crawl_enabled_for_periodic(&mut rearm)?))
     }
 
     fn crawl_enabled_for_periodic<F>(&self, rearm: &mut F) -> Result<IndexStats, String>
@@ -1214,10 +1244,7 @@ impl Indexer {
                 let Some(updated_at) = trailing.lock().remove(&folder_id) else {
                     return;
                 };
-                if db
-                    .set_folder_index_watcher_ok(folder_id, updated_at)
-                    .is_err()
-                {
+                if db.set_folder_index_watcher_ok(folder_id, updated_at).is_err() {
                     return;
                 }
                 status_at.lock().insert(folder_id, Instant::now());
@@ -1383,10 +1410,7 @@ impl Indexer {
 
         let mut purge_failed = false;
         if let Err(e) = self.finish_batch() {
-            eprintln!(
-                "argos: index commit failed, skip orphan purge for folder {}: {e}",
-                folder.id
-            );
+            eprintln!("argos: index commit failed, skip orphan purge for folder {}: {e}", folder.id);
             aborted = true;
             stats.errors += 1;
         }
@@ -1485,7 +1509,9 @@ impl Indexer {
     }
 
     fn index_if_in_folder(&self, path: &Path) -> Result<bool, String> {
-        if !path.is_file() || !(extractor::is_supported(path) || crate::ocr::is_scan_image(path)) {
+        if !path.is_file()
+            || !(extractor::is_supported(path) || crate::ocr::is_scan_image(path))
+        {
             return Ok(false);
         }
         let excludes = self.load_excludes()?;
@@ -1494,6 +1520,12 @@ impl Indexer {
         }
         let Some(folder) = self.folder_for_path(path)? else {
             return Ok(false);
+        };
+        let nested = IN_REINDEX_REPLAY.with(|flag| flag.get());
+        let _guard = if nested {
+            None
+        } else {
+            Some(self.begin_reindex(KIND_OCR))
         };
         let io = WalkIo::default();
         let indexed = self.index_one(&folder.path, &folder.public_path, path, &io);
@@ -1598,7 +1630,8 @@ impl Indexer {
     ) -> Result<u32, String> {
         let raw = dir.to_string_lossy();
         let fs_str = pathutil::simplify_windows_path(&raw);
-        let indexed_prefix = pathutil::to_indexed_path(&raw, &folder.path, &folder.public_path);
+        let indexed_prefix =
+            pathutil::to_indexed_path(&raw, &folder.path, &folder.public_path);
         let existing = self
             .db
             .list_file_paths_by_folder(folder.id)
@@ -1701,13 +1734,19 @@ impl Indexer {
         }
         self.backend.delete_paths(paths)?;
         for path in paths {
-            self.db.mark_file_deleted(path).map_err(|e| e.to_string())?;
+            self.db
+                .mark_file_deleted(path)
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
     /// Rebind a registered folder to a new filesystem path without re-extracting content.
-    pub fn rebind_folder_path(&self, folder_id: i64, new_path: &str) -> Result<FolderRow, String> {
+    pub fn rebind_folder_path(
+        &self,
+        folder_id: i64,
+        new_path: &str,
+    ) -> Result<FolderRow, String> {
         let _guard = self.begin_reindex(KIND_USER);
         let result = (|| {
             let folder = self
@@ -1726,8 +1765,10 @@ impl Indexer {
                 return Ok(folder);
             }
 
-            let old_indexed = pathutil::effective_public_root(&folder.path, &folder.public_path);
-            let new_indexed = pathutil::effective_public_root(&new_path, &folder.public_path);
+            let old_indexed =
+                pathutil::effective_public_root(&folder.path, &folder.public_path);
+            let new_indexed =
+                pathutil::effective_public_root(&new_path, &folder.public_path);
 
             // Tantivy first while docs still key off the old `folder` field.
             self.backend.remap_folder_prefix(
@@ -1742,6 +1783,13 @@ impl Indexer {
                 .map_err(|e| {
                     format!(
                         "インデックスのパス更新後に DB 更新へ失敗しました（{e}）。設定から「読込」で復旧を試してください"
+                    )
+                })?;
+            self.db
+                .remap_ocr_paths_prefix(folder_id, &old_indexed, &new_indexed)
+                .map_err(|e| {
+                    format!(
+                        "ファイルのパスは更新しましたが、OCR のパス更新に失敗しました（{e}）。"
                     )
                 })?;
 
@@ -1817,12 +1865,9 @@ impl Indexer {
         io: &WalkIo,
     ) -> Result<IndexAction, String> {
         #[cfg(test)]
-        if self
-            .test_panic_path
-            .lock()
-            .as_deref()
-            .is_some_and(|name| path.file_name().and_then(|n| n.to_str()) == Some(name))
-        {
+        if self.test_panic_path.lock().as_deref().is_some_and(|name| {
+            path.file_name().and_then(|n| n.to_str()) == Some(name)
+        }) {
             panic!("test panic in index_one");
         }
 
@@ -1888,7 +1933,11 @@ impl Indexer {
             )?;
             return Self::mark(io, false, Ok(IndexAction::Skipped));
         }
+
         if crate::ocr::is_scan_image(path) {
+            if self.keep_scan_if_bytes_match(store_path, path, size, mtime)? {
+                return Self::mark(io, false, Ok(IndexAction::Skipped));
+            }
             self.queue_scan_ocr(folder, path, store_path, size, mtime)?;
             return Self::mark(io, false, Ok(IndexAction::Indexed));
         }
@@ -1996,14 +2045,22 @@ impl Indexer {
                 Self::mark(io, false, Ok(IndexAction::Indexed))
             }
             ExtractOutcome::NoText => {
+                if crate::ocr::is_pdf(path) {
+                    if self.keep_scan_if_hash_matches(store_path, &loaded.hash, size, mtime)? {
+                        return Self::mark(io, false, Ok(IndexAction::Skipped));
+                    }
+                    self.remember_filename_only(folder, path, store_path, size, mtime, "ok", "")?;
+                    let folder_id = self.folder_id(folder)?;
+                    self.db
+                        .discard_ocr_for_rescan(store_path)
+                        .map_err(|err| err.to_string())?;
+                    self.db
+                        .enqueue_ocr_job(store_path, folder_id)
+                        .map_err(|err| err.to_string())?;
+                    return Self::mark(io, false, Ok(IndexAction::Indexed));
+                }
                 eprintln!("index skip {display}: no extractable text");
                 self.remember_filename_only(folder, path, store_path, size, mtime, "ok", "")?;
-                if crate::ocr::is_pdf(path) {
-                    if let Ok(folder_id) = self.folder_id(folder) {
-                        let _ = self.db.discard_ocr_for_rescan(store_path);
-                        let _ = self.db.enqueue_ocr_job(store_path, folder_id);
-                    }
-                }
                 Self::mark(io, false, Ok(IndexAction::Indexed))
             }
             ExtractOutcome::Failed(err) => {
@@ -2014,7 +2071,13 @@ impl Indexer {
                 };
                 eprintln!("argos: {reason}: {display}");
                 self.remember_filename_only(
-                    folder, path, store_path, size, mtime, "skipped", &reason,
+                    folder,
+                    path,
+                    store_path,
+                    size,
+                    mtime,
+                    "skipped",
+                    &reason,
                 )?;
                 Self::mark(io, false, Ok(IndexAction::Skipped))
             }
@@ -2034,8 +2097,52 @@ impl Indexer {
         result
     }
 
-    pub fn is_reindex_busy(&self) -> bool {
-        self.reindex_busy.load(Ordering::SeqCst)
+    /// Same bytes with a new mtime keep OCR and AI補正.
+    fn keep_scan_if_bytes_match(
+        &self,
+        store_path: &str,
+        path: &Path,
+        size: u64,
+        mtime: u64,
+    ) -> Result<bool, String> {
+        if self
+            .db
+            .ocr_content_hash(store_path)
+            .map_err(|err| err.to_string())?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let bytes = std::fs::read(path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
+        self.keep_scan_if_hash_matches(
+            store_path,
+            &crate::extractor::content_hash(&bytes),
+            size,
+            mtime,
+        )
+    }
+
+    fn keep_scan_if_hash_matches(
+        &self,
+        store_path: &str,
+        hash: &str,
+        size: u64,
+        mtime: u64,
+    ) -> Result<bool, String> {
+        let Some(prev) = self
+            .db
+            .ocr_content_hash(store_path)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(false);
+        };
+        if prev != hash {
+            return Ok(false);
+        }
+        self.db
+            .touch_file_seen(store_path, size as i64, mtime as i64)
+            .map_err(|err| err.to_string())?;
+        Ok(true)
     }
 
     fn queue_scan_ocr(
@@ -2050,11 +2157,80 @@ impl Indexer {
         let folder_id = self.folder_id(folder)?;
         self.db
             .discard_ocr_for_rescan(store_path)
-            .map_err(|e| e.to_string())?;
+            .map_err(|err| err.to_string())?;
         self.db
             .enqueue_ocr_job(store_path, folder_id)
-            .map_err(|e| e.to_string())?;
+            .map_err(|err| err.to_string())?;
         Ok(())
+    }
+
+    /// Publish OCR text while holding the index, so a crawl's staged documents
+    /// are not committed in the middle of a folder.
+    pub fn publish_ocr_units(
+        &self,
+        fs_path: &Path,
+        store_path: &str,
+        units: &[crate::extractor::SearchUnit],
+    ) -> Result<bool, String> {
+        let Some(file) = self
+            .db
+            .find_indexed_file(store_path)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(false);
+        };
+        let Some(folder) = self
+            .db
+            .get_folder(file.folder_id)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(false);
+        };
+        if !folder.enabled {
+            return Ok(false);
+        }
+        let state = self
+            .db
+            .file_state(store_path)
+            .map_err(|err| err.to_string())?;
+        let (size, mtime) = match &state {
+            Some(state) => (state.size.max(0) as u64, state.mtime.max(0) as u64),
+            None => (0, 0),
+        };
+        let title = fs_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("untitled");
+        let _guard = self.begin_reindex(KIND_OCR);
+        let Some(folder) = self
+            .db
+            .get_folder(file.folder_id)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(false);
+        };
+        if !folder.enabled {
+            return Ok(false);
+        }
+        if self
+            .db
+            .find_indexed_file(store_path)
+            .map_err(|err| err.to_string())?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.backend.stage_search_units(
+            fs_path,
+            store_path,
+            &folder.path,
+            mtime,
+            size,
+            title,
+            units,
+        )?;
+        self.backend.publish_staged()?;
+        Ok(true)
     }
 
     fn remember_filename_only(
@@ -2257,7 +2433,11 @@ impl Indexer {
             };
             match result {
                 Err(IoFail::TimedOut) if attempt + 1 < attempts => {
-                    eprintln!("argos: timed out, retrying ({}/{})", attempt + 1, attempts);
+                    eprintln!(
+                        "argos: timed out, retrying ({}/{})",
+                        attempt + 1,
+                        attempts
+                    );
                     last = IoFail::TimedOut;
                 }
                 other => return other,
@@ -2636,8 +2816,7 @@ fn extended_length_path(path: &Path) -> PathBuf {
 }
 
 fn should_index(path: &Path, excludes: &[String]) -> bool {
-    (extractor::is_supported(path) || crate::ocr::is_scan_image(path))
-        && !is_excluded(path, excludes)
+    (extractor::is_supported(path) || crate::ocr::is_scan_image(path)) && !is_excluded(path, excludes)
 }
 
 fn push_blocked(blocked: &mut Vec<String>, raw: &Path, folder: &str, public_path: &str) {
@@ -2679,17 +2858,13 @@ fn metadata_unchanged(
 
 fn is_excluded(path: &Path, excludes: &[String]) -> bool {
     let s = pathutil::simplify_windows_path(&path.to_string_lossy());
-    excludes
-        .iter()
-        .any(|ex| pathutil::path_starts_with(&s, &pathutil::simplify_windows_path(ex)))
+    excludes.iter().any(|ex| {
+        pathutil::path_starts_with(&s, &pathutil::simplify_windows_path(ex))
+    })
 }
 
 fn push_unique_path(paths: &mut Vec<String>, path: String) -> bool {
-    if path.is_empty()
-        || paths
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&path))
-    {
+    if path.is_empty() || paths.iter().any(|existing| existing.eq_ignore_ascii_case(&path)) {
         return false;
     }
     paths.push(path);
@@ -2764,8 +2939,8 @@ pub enum IndexAction {
 mod tests {
     use std::sync::Arc;
 
-    use super::*;
     use super::{path_is_blocked, KIND_STARTUP, KIND_USER};
+    use super::*;
     use crate::db::{Db, FOLDER_INDEX_OK, FOLDER_INDEX_UNREACHABLE};
     use crate::search::tantivy_backend::TantivyBackend;
     use crate::search::SearchBackend;
@@ -2789,7 +2964,11 @@ mod tests {
             fs::create_dir_all(&files).unwrap();
             let db = Arc::new(Db::open(&root.join("argos.db")).unwrap());
             db.add_folder(files.to_str().unwrap(), "").unwrap();
-            let backend = Arc::new(TantivyBackend::open(&root.join("index")).unwrap().backend);
+            let backend = Arc::new(
+                TantivyBackend::open(&root.join("index"))
+                    .unwrap()
+                    .backend,
+            );
             let indexer = Arc::new(Indexer::new(db.clone(), backend.clone()));
             Self {
                 indexer: Some(indexer),
@@ -2858,14 +3037,8 @@ mod tests {
         let env = Env::new("move");
         env.write("keep.txt", "契約のメモ。このファイルは残す。追加の本文。");
         env.write("old.txt", "損害賠償の対象となる記述。契約にも触れる。");
-        env.write(
-            "sub/inner.txt",
-            "契約の下位フォルダにある文書。本文を足す。",
-        );
-        env.write(
-            "sibling/other.txt",
-            "契約の兄弟フォルダ。これは動かす対象ではない。",
-        );
+        env.write("sub/inner.txt", "契約の下位フォルダにある文書。本文を足す。");
+        env.write("sibling/other.txt", "契約の兄弟フォルダ。これは動かす対象ではない。");
         env.index_all();
 
         let old = env.files.join("old.txt");
@@ -2889,20 +3062,11 @@ mod tests {
             .unwrap();
 
         assert!(!env.backend().has_path(&env.stored("old.txt")).unwrap());
-        assert!(!env
-            .backend()
-            .has_path(&env.stored("sub/inner.txt"))
-            .unwrap());
+        assert!(!env.backend().has_path(&env.stored("sub/inner.txt")).unwrap());
         assert!(env.backend().has_path(&env.stored("renamed.txt")).unwrap());
-        assert!(env
-            .backend()
-            .has_path(&env.stored("moved/inner.txt"))
-            .unwrap());
+        assert!(env.backend().has_path(&env.stored("moved/inner.txt")).unwrap());
         assert!(env.backend().has_path(&env.stored("keep.txt")).unwrap());
-        assert!(env
-            .backend()
-            .has_path(&env.stored("sibling/other.txt"))
-            .unwrap());
+        assert!(env.backend().has_path(&env.stored("sibling/other.txt")).unwrap());
 
         let hits = env.paths_for("損害賠償");
         assert!(
@@ -2912,18 +3076,9 @@ mod tests {
         assert!(hits.iter().all(|p| p != &env.stored("old.txt")), "{hits:?}");
 
         let all = env.paths_for("契約");
-        assert!(
-            all.iter().any(|p| p == &env.stored("moved/inner.txt")),
-            "{all:?}"
-        );
-        assert!(
-            all.iter().all(|p| p != &env.stored("sub/inner.txt")),
-            "{all:?}"
-        );
-        assert!(
-            all.iter().any(|p| p == &env.stored("sibling/other.txt")),
-            "{all:?}"
-        );
+        assert!(all.iter().any(|p| p == &env.stored("moved/inner.txt")), "{all:?}");
+        assert!(all.iter().all(|p| p != &env.stored("sub/inner.txt")), "{all:?}");
+        assert!(all.iter().any(|p| p == &env.stored("sibling/other.txt")), "{all:?}");
         assert!(all.iter().any(|p| p == &env.stored("keep.txt")), "{all:?}");
     }
 
@@ -2933,10 +3088,7 @@ mod tests {
         env.write("keep.txt", "契約のメモ。このファイルは残す。追加の本文。");
         env.write("gone.txt", "慰謝料の請求について記載したメモ。本文を足す。");
         env.write("move.txt", "損害賠償の対象となる記述。契約にも触れる。");
-        env.write(
-            "sub/inner.txt",
-            "契約の下位フォルダにある文書。本文を足す。",
-        );
+        env.write("sub/inner.txt", "契約の下位フォルダにある文書。本文を足す。");
         env.index_all();
 
         fs::remove_file(env.files.join("gone.txt")).unwrap();
@@ -2955,15 +3107,9 @@ mod tests {
 
         assert!(!env.backend().has_path(&env.stored("gone.txt")).unwrap());
         assert!(!env.backend().has_path(&env.stored("move.txt")).unwrap());
-        assert!(!env
-            .backend()
-            .has_path(&env.stored("sub/inner.txt"))
-            .unwrap());
+        assert!(!env.backend().has_path(&env.stored("sub/inner.txt")).unwrap());
         assert!(env.backend().has_path(&env.stored("moved.txt")).unwrap());
-        assert!(env
-            .backend()
-            .has_path(&env.stored("sub2/inner.txt"))
-            .unwrap());
+        assert!(env.backend().has_path(&env.stored("sub2/inner.txt")).unwrap());
         assert!(env.backend().has_path(&env.stored("fresh.txt")).unwrap());
         assert!(env.backend().has_path(&env.stored("keep.txt")).unwrap());
 
@@ -2987,22 +3133,20 @@ mod tests {
     #[test]
     fn events_during_reindex_are_applied_afterwards() {
         let env = Env::new("defer");
-        env.write(
-            "a.txt",
-            "契約についての最初の文書。本文を足して長さを確保する。",
-        );
+        env.write("a.txt", "契約についての最初の文書。本文を足して長さを確保する。");
         env.index_all();
         assert!(env.backend().has_path(&env.stored("a.txt")).unwrap());
 
         let guard = env.indexer().begin_reindex(KIND_USER);
         let a = env.files.join("a.txt");
-        let b = env.write(
-            "b.txt",
-            "損害賠償について後から追加した文書。契約にも触れる。",
-        );
+        let b = env.write("b.txt", "損害賠償について後から追加した文書。契約にも触れる。");
         fs::remove_file(&a).unwrap();
-        env.indexer().handle_fs_event(FsEvent::Removed(a)).unwrap();
-        env.indexer().handle_fs_event(FsEvent::Appeared(b)).unwrap();
+        env.indexer()
+            .handle_fs_event(FsEvent::Removed(a))
+            .unwrap();
+        env.indexer()
+            .handle_fs_event(FsEvent::Appeared(b))
+            .unwrap();
 
         assert!(
             env.backend().has_path(&env.stored("a.txt")).unwrap(),
@@ -3044,14 +3188,8 @@ mod tests {
             .unwrap();
         let skipped = env.indexer().sync_enabled_folders().unwrap();
         assert_eq!(skipped.indexed, 0, "{skipped:?}");
-        assert!(env
-            .paths_for("契約")
-            .iter()
-            .any(|p| p == &env.stored("a.txt")));
-        assert!(
-            env.paths_for("別件").is_empty(),
-            "same size and mtime must not reindex"
-        );
+        assert!(env.paths_for("契約").iter().any(|p| p == &env.stored("a.txt")));
+        assert!(env.paths_for("別件").is_empty(), "same size and mtime must not reindex");
 
         let later = mtime + Duration::from_secs(10);
         fs::File::options()
@@ -3062,10 +3200,7 @@ mod tests {
             .unwrap();
         let updated = env.indexer().sync_enabled_folders().unwrap();
         assert!(updated.indexed >= 1, "{updated:?}");
-        assert!(env
-            .paths_for("別件")
-            .iter()
-            .any(|p| p == &env.stored("a.txt")));
+        assert!(env.paths_for("別件").iter().any(|p| p == &env.stored("a.txt")));
     }
 
     #[test]
@@ -3377,10 +3512,7 @@ mod tests {
     fn watcher_does_not_clear_an_unreachable_folder() {
         let env = Env::new("status-watch-unreach");
         let path = env.write("keep.txt", "契約のメモ。本文を足して長さを確保する。");
-        env.write(
-            "sub/old.txt",
-            "損害賠償の下位文書。本文を足して長さを確保する。",
-        );
+        env.write("sub/old.txt", "損害賠償の下位文書。本文を足して長さを確保する。");
         let db = Arc::clone(env.db.as_ref().unwrap());
         let id = db.list_folders().unwrap()[0].id;
         env.indexer().reindex_folder(id, |_| {}).unwrap();
@@ -3395,10 +3527,7 @@ mod tests {
                 .unwrap(),
             true
         );
-        let extra = env.write(
-            "sub/new.txt",
-            "慰謝料の下位文書。本文を足して長さを確保する。",
-        );
+        let extra = env.write("sub/new.txt", "慰謝料の下位文書。本文を足して長さを確保する。");
         assert_eq!(
             env.indexer()
                 .handle_fs_event(FsEvent::Appeared(extra.parent().unwrap().to_path_buf()))
@@ -3439,10 +3568,7 @@ mod tests {
         assert_eq!(row.index_status, FOLDER_INDEX_UNREACHABLE);
         assert_eq!(row.index_updated_at, Some(1_600_000_000));
         assert!(!row.index_busy);
-        assert!(env
-            .paths_for("更新済")
-            .iter()
-            .any(|p| p == &env.stored("keep.txt")));
+        assert!(env.paths_for("更新済").iter().any(|p| p == &env.stored("keep.txt")));
     }
 
     #[test]
@@ -3475,7 +3601,9 @@ mod tests {
 
         // Queue a removal while the crawl still holds the index. The file stays on
         // disk, so the crawl indexes it, then end_reindex replays the removal.
-        indexer.handle_fs_event(FsEvent::Removed(path)).unwrap();
+        indexer
+            .handle_fs_event(FsEvent::Removed(path))
+            .unwrap();
 
         let locked = env.files.join("locked");
         if !deny_directory_listing(&locked) {
@@ -3519,11 +3647,7 @@ mod tests {
         env.write("a.txt", "契約のメモ。本文を足して長さを確保する。");
         let other = env.root.join("other");
         fs::create_dir_all(&other).unwrap();
-        fs::write(
-            other.join("b.txt"),
-            "損害賠償のメモ。本文を足して長さを確保する。",
-        )
-        .unwrap();
+        fs::write(other.join("b.txt"), "損害賠償のメモ。本文を足して長さを確保する。").unwrap();
         let db = Arc::clone(env.db.as_ref().unwrap());
         db.add_folder(other.to_str().unwrap(), "").unwrap();
         env.indexer().reindex_all(|_| {}).unwrap();
@@ -3544,10 +3668,7 @@ mod tests {
                 }
             })
             .unwrap();
-        assert!(
-            saw_both_busy,
-            "a folder still waiting should already say in progress"
-        );
+        assert!(saw_both_busy, "a folder still waiting should already say in progress");
         for row in db.list_folders().unwrap() {
             assert!(!row.index_busy, "{row:?}");
             assert_eq!(row.index_status, FOLDER_INDEX_OK);
@@ -3701,10 +3822,7 @@ mod tests {
     #[test]
     fn symlink_file_is_indexed_and_kept() {
         let env = Env::new("symlink");
-        let target = env.write(
-            "target.txt",
-            "リンク先の固有語オリオンを本文に書く。追加の文字。",
-        );
+        let target = env.write("target.txt", "リンク先の固有語オリオンを本文に書く。追加の文字。");
         let link = env.files.join("link.txt");
         std::os::windows::fs::symlink_file(&target, &link).unwrap();
         // This Wine build reports success and does not leave a reparse point.
@@ -3756,10 +3874,7 @@ mod tests {
         assert_eq!(after.content_hash, before.content_hash);
         assert_eq!(after.size, before.size);
         assert_eq!(after.mtime, before.mtime);
-        assert_eq!(
-            after.fail_count, 0,
-            "a stat timeout is not an extract attempt"
-        );
+        assert_eq!(after.fail_count, 0, "a stat timeout is not an extract attempt");
         assert!(
             env.paths_for("カロン")
                 .iter()
@@ -3783,10 +3898,7 @@ mod tests {
         let stats = env.indexer().sync_enabled_folders().unwrap();
         let delta = env.indexer().stat_count.load(Ordering::SeqCst) - before;
         assert_eq!(stats.removed, 0, "{stats:?}");
-        assert_eq!(
-            delta, 4,
-            "root stat plus three file stats, then stop; delta {delta}"
-        );
+        assert_eq!(delta, 4, "root stat plus three file stats, then stop; delta {delta}");
         assert!(
             env.backend().has_path(&env.stored("keep.txt")).unwrap(),
             "incomplete walk purged a file that was not visited"
@@ -4200,10 +4312,7 @@ mod tests {
         assert!(stats.removed >= 1, "{stats:?}");
         assert!(stats.errors >= 1, "{stats:?}");
         assert!(!env.backend().has_path(&env.stored("gone.txt")).unwrap());
-        assert!(env
-            .backend()
-            .has_path(&env.stored("locked/secret.txt"))
-            .unwrap());
+        assert!(env.backend().has_path(&env.stored("locked/secret.txt")).unwrap());
         assert!(env.backend().has_path(&env.stored("keep.txt")).unwrap());
         let hits = env.paths_for("損害賠償");
         assert!(
@@ -4215,10 +4324,7 @@ mod tests {
     #[test]
     fn periodic_tick_skips_when_a_sync_already_holds_the_index() {
         let env = Env::new("periodic-skip");
-        env.write(
-            "a.txt",
-            "契約についての最初の文書。本文を足して長さを確保する。",
-        );
+        env.write("a.txt", "契約についての最初の文書。本文を足して長さを確保する。");
         let indexer = Arc::clone(env.indexer.as_ref().unwrap());
         for kind in [KIND_STARTUP, KIND_USER] {
             let guard = indexer.begin_reindex(kind);
@@ -4257,8 +4363,9 @@ mod tests {
         let _release = ReleaseStartupHold(&indexer);
 
         let worker = Arc::clone(&indexer);
-        let sync_thread =
-            std::thread::spawn(move || worker.sync_enabled_folders_periodic(|_, _| Ok(())));
+        let sync_thread = std::thread::spawn(move || {
+            worker.sync_enabled_folders_periodic(|_, _| Ok(()))
+        });
         wait_until(
             Duration::from_secs(5),
             "periodic sync did not take the index",
@@ -4336,10 +4443,7 @@ mod tests {
             panic!("periodic sync did not run: {outcome:?}");
         };
         assert_eq!(calls.len(), 2, "{calls:?}");
-        assert!(
-            !calls[0].1,
-            "the missing root should be reported offline: {calls:?}"
-        );
+        assert!(!calls[0].1, "the missing root should be reported offline: {calls:?}");
         assert!(calls[1].1, "the live root should be re-armed: {calls:?}");
         assert!(stats.indexed >= 1, "{stats:?}");
         assert_eq!(stats.removed, 0, "{stats:?}");
@@ -4418,7 +4522,10 @@ mod tests {
                 matches!(outcome, PeriodicSync::Finished(_)),
                 "{fault:?}: {outcome:?}"
             );
-            assert!(!unwatched, "{fault:?}: unknown stat unwatched the root");
+            assert!(
+                !unwatched,
+                "{fault:?}: unknown stat unwatched the root"
+            );
         }
         assert!(env.backend().has_path(&env.stored("keep.txt")).unwrap());
     }
@@ -4426,18 +4533,16 @@ mod tests {
     #[test]
     fn events_during_a_periodic_sync_are_applied_afterwards() {
         let env = Env::new("periodic-events");
-        env.write(
-            "a.txt",
-            "契約についての最初の文書。本文を足して長さを確保する。",
-        );
+        env.write("a.txt", "契約についての最初の文書。本文を足して長さを確保する。");
         env.index_all();
         let indexer = Arc::clone(env.indexer.as_ref().unwrap());
         indexer.startup_test_hold.store(true, Ordering::SeqCst);
         let _release = ReleaseStartupHold(&indexer);
 
         let worker = Arc::clone(&indexer);
-        let sync_thread =
-            std::thread::spawn(move || worker.sync_enabled_folders_periodic(|_, _| Ok(())));
+        let sync_thread = std::thread::spawn(move || {
+            worker.sync_enabled_folders_periodic(|_, _| Ok(()))
+        });
         wait_until(
             Duration::from_secs(5),
             "periodic sync did not take the index",
@@ -4445,13 +4550,14 @@ mod tests {
         );
 
         let a = env.files.join("a.txt");
-        let b = env.write(
-            "b.txt",
-            "損害賠償について後から追加した文書。契約にも触れる。",
-        );
+        let b = env.write("b.txt", "損害賠償について後から追加した文書。契約にも触れる。");
         fs::remove_file(&a).unwrap();
-        env.indexer().handle_fs_event(FsEvent::Removed(a)).unwrap();
-        env.indexer().handle_fs_event(FsEvent::Appeared(b)).unwrap();
+        env.indexer()
+            .handle_fs_event(FsEvent::Removed(a))
+            .unwrap();
+        env.indexer()
+            .handle_fs_event(FsEvent::Appeared(b))
+            .unwrap();
         assert!(
             env.backend().has_path(&env.stored("a.txt")).unwrap(),
             "a remove during the periodic sync must wait until it finishes"
@@ -4480,7 +4586,10 @@ mod tests {
 
     #[test]
     fn periodic_interval_is_one_hour_measured_from_the_end_of_the_previous_tick() {
-        assert_eq!(PERIODIC_FOLDER_SYNC_INTERVAL, Duration::from_secs(60 * 60));
+        assert_eq!(
+            PERIODIC_FOLDER_SYNC_INTERVAL,
+            Duration::from_secs(60 * 60)
+        );
         let now = AtomicU64::new(0);
         let mut starts = Vec::new();
         let mut ends = Vec::new();
@@ -4502,10 +4611,7 @@ mod tests {
         assert_eq!(starts[0], 60 * 60);
         assert_eq!(ends[0] - starts[0], 7 * 60);
         assert_eq!(starts[1] - ends[0], 60 * 60);
-        assert_eq!(
-            ends[1], starts[1],
-            "a skipped tick must not look like a crawl"
-        );
+        assert_eq!(ends[1], starts[1], "a skipped tick must not look like a crawl");
         assert_eq!(starts[2] - ends[1], 60 * 60);
         assert_eq!(ends[2] - starts[2], 7 * 60);
     }
@@ -4513,10 +4619,7 @@ mod tests {
     #[test]
     fn user_reindex_waits_for_startup_instead_of_failing() {
         let env = Env::new("wait");
-        env.write(
-            "a.txt",
-            "契約についての最初の文書。本文を足して長さを確保する。",
-        );
+        env.write("a.txt", "契約についての最初の文書。本文を足して長さを確保する。");
         env.index_all();
         let indexer = Arc::clone(env.indexer.as_ref().unwrap());
         let guard = indexer.begin_reindex(KIND_STARTUP);
@@ -4553,10 +4656,7 @@ mod tests {
     #[test]
     fn case_only_rename_drops_the_old_spelling() {
         let env = Env::new("case");
-        let path = env.write(
-            "Note.txt",
-            "契約の大文字ファイル。本文を足して長さを確保する。",
-        );
+        let path = env.write("Note.txt", "契約の大文字ファイル。本文を足して長さを確保する。");
         env.index_all();
         let old = env.stored("Note.txt");
         let renamed = env.files.join("note.txt");
@@ -4585,10 +4685,7 @@ mod tests {
         let folder = db.list_folders().unwrap().into_iter().next().unwrap();
         db.update_folder_public_path(folder.id, r"\\server\share\cases")
             .unwrap();
-        env.write(
-            "memo.txt",
-            "契約の公開パスにある文書。本文を足して長さを確保する。",
-        );
+        env.write("memo.txt", "契約の公開パスにある文書。本文を足して長さを確保する。");
         let private_dir = env.root.join("private");
         fs::create_dir_all(private_dir.join("nested")).unwrap();
         fs::write(
@@ -4605,7 +4702,10 @@ mod tests {
             &folder.path,
             r"\\server\share\cases",
         );
-        assert!(stored.starts_with(r"\\server\share\cases\"), "{stored}");
+        assert!(
+            stored.starts_with(r"\\server\share\cases\"),
+            "{stored}"
+        );
         assert!(env.backend().has_path(&stored).unwrap());
 
         for prefix in [
@@ -4660,10 +4760,7 @@ mod tests {
             )
             .unwrap();
         assert!(remote.iter().any(|h| h.path == stored), "{remote:?}");
-        assert!(
-            remote.iter().all(|h| !h.path.contains("secret")),
-            "{remote:?}"
-        );
+        assert!(remote.iter().all(|h| !h.path.contains("secret")), "{remote:?}");
 
         let hidden = env
             .backend()
@@ -4693,13 +4790,8 @@ mod tests {
         let db = env.db.as_ref().unwrap();
         let stored = env.stored("a.txt");
         let note = db.create_note("検討メモ").unwrap();
-        db.insert_note_item(
-            &note.id,
-            "契約",
-            "p1",
-            &format!("{{\"path\":\"{stored}\"}}"),
-        )
-        .unwrap();
+        db.insert_note_item(&note.id, "契約", "p1", &format!("{{\"path\":\"{stored}\"}}"))
+            .unwrap();
         let thread = db.create_llm_thread("会話", true).unwrap();
         db.insert_llm_source(&thread.id, "attach", &stored, "a", "p1", "引用本文", "契約")
             .unwrap();
@@ -4738,10 +4830,7 @@ mod tests {
         fs::write(&path, blank_pdf_bytes()).unwrap();
         env.index_all();
 
-        let hits = env
-            .backend()
-            .search("契約書", 10, None, None, false)
-            .unwrap();
+        let hits = env.backend().search("契約書", 10, None, None, false).unwrap();
         let hit = hits
             .iter()
             .find(|hit| hit.path == env.stored("画像のみ契約書.pdf"))
@@ -4803,30 +4892,96 @@ mod tests {
         fs::write(env.files.join("scan.tif"), b"not-a-tif").unwrap();
         let id = env.db.as_ref().unwrap().list_folders().unwrap()[0].id;
         let mut total = None;
-        env.indexer()
-            .reindex_folder(id, |progress| {
-                if progress.phase == IndexPhase::Indexing {
-                    total = Some(progress.total);
-                }
-            })
-            .unwrap();
-        assert_eq!(total, Some(2), "png is queued for OCR; tif is not");
-        let db = env.db.as_ref().unwrap();
-        assert!(db.file_state(&env.stored("photo.png")).unwrap().is_some());
+        env.indexer().reindex_folder(id, |progress| {
+            if progress.phase == IndexPhase::Indexing {
+                total = Some(progress.total);
+            }
+        }).unwrap();
+        assert_eq!(total, Some(2), "jpg/png are indexed; tif is not");
+        assert!(env
+            .db
+            .as_ref()
+            .unwrap()
+            .file_state(&env.stored("photo.png"))
+            .unwrap()
+            .is_some());
+        assert!(env
+            .db
+            .as_ref()
+            .unwrap()
+            .file_state(&env.stored("scan.tif"))
+            .unwrap()
+            .is_none());
         assert_eq!(
-            db.ocr_job_status(&env.stored("photo.png"))
+            env.db()
+                .ocr_job_status(&env.stored("photo.png"))
                 .unwrap()
                 .as_deref(),
             Some("pending")
         );
-        assert!(db.file_state(&env.stored("scan.tif")).unwrap().is_none());
         assert_eq!(
             env.indexer().read_count.load(Ordering::SeqCst),
             1,
-            "png is registered now and read later by OCR, not during the text pass"
+            "png and tif must not be read"
         );
-        // Root directory stat, the text file, and the png. Not the tif.
         assert_eq!(env.indexer().stat_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn mtime_touch_keeps_ocr_and_ai_correction_when_bytes_match() {
+        let env = Env::new("ocrmtime");
+        let path = env.files.join("画像のみ契約書.pdf");
+        let bytes = blank_pdf_bytes();
+        fs::write(&path, &bytes).unwrap();
+        env.index_all();
+        let stored = env.stored("画像のみ契約書.pdf");
+        let hash = crate::extractor::content_hash(&bytes);
+        let claim = env.db().claim_next_ocr_job().unwrap().unwrap();
+        assert_eq!(claim.path, stored);
+        env.db()
+            .replace_ocr_pages(
+                &stored,
+                &hash,
+                "windows",
+                &[crate::db::OcrPageRecord {
+                    page: 1,
+                    content_hash: hash.clone(),
+                    engine: "windows".into(),
+                    ocr_text: "契約の本文です。".into(),
+                    corrected_text: None,
+                    boxes_json: String::new(),
+                    reading_order: "horizontal".into(),
+                    status: "ok".into(),
+                    skip_reason: String::new(),
+                }],
+            )
+            .unwrap();
+        env.db()
+            .set_ocr_correction(&stored, 1, Some("補正した契約の本文です。"))
+            .unwrap();
+        assert!(env
+            .db()
+            .finish_ocr_job(&claim.path, claim.token, "done", "")
+            .unwrap());
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime + Duration::from_secs(10))
+            .unwrap();
+        let updated = env.indexer().sync_enabled_folders().unwrap();
+        assert_eq!(updated.indexed, 0, "{updated:?}");
+        let page = env.db().ocr_page(&stored, 1).unwrap().unwrap();
+        assert_eq!(page.ocr_text, "契約の本文です。");
+        assert_eq!(
+            page.corrected_text.as_deref(),
+            Some("補正した契約の本文です。")
+        );
+        assert_eq!(
+            env.db().ocr_job_status(&stored).unwrap().as_deref(),
+            Some("done")
+        );
     }
 
     #[test]
@@ -4863,13 +5018,14 @@ mod tests {
             .unwrap()
             .expect("timed-out file is recorded");
         assert_eq!(row.status, "skipped");
-        assert!(row.skip_reason.contains("timed out"), "{}", row.skip_reason);
+        assert!(
+            row.skip_reason.contains("timed out"),
+            "{}",
+            row.skip_reason
+        );
         assert_eq!(row.size, 0);
         assert_eq!(row.mtime, 0);
-        assert!(env
-            .backend()
-            .has_path(&env.stored("停止ファイル.txt"))
-            .unwrap());
+        assert!(env.backend().has_path(&env.stored("停止ファイル.txt")).unwrap());
         let named = env.paths_for("停止ファイル");
         assert!(
             named.iter().any(|p| p == &env.stored("停止ファイル.txt")),
@@ -4915,10 +5071,7 @@ mod tests {
             .expect("panicking file is recorded");
         assert_eq!(row.status, "skipped");
         assert_eq!(row.skip_reason, "extract panicked");
-        assert!(env
-            .paths_for("ヘリオス")
-            .iter()
-            .any(|p| p.contains("sibling")));
+        assert!(env.paths_for("ヘリオス").iter().any(|p| p.contains("sibling")));
     }
 
     #[test]
@@ -4972,8 +5125,11 @@ mod tests {
         )
         .unwrap();
         env.index_all();
-        let stored =
-            pathutil::to_indexed_path(&file.to_string_lossy(), &env.files.to_string_lossy(), "");
+        let stored = pathutil::to_indexed_path(
+            &file.to_string_lossy(),
+            &env.files.to_string_lossy(),
+            "",
+        );
         assert!(env.backend().has_path(&stored).unwrap(), "{stored}");
         assert!(
             env.paths_for("ネメシス").iter().any(|p| p == &stored),
@@ -5078,10 +5234,7 @@ mod tests {
             "page 2 missing: {units:?}"
         );
         assert_eq!(env.indexer().migrate_pdf_page_numbers().unwrap(), 0);
-        assert_eq!(
-            env.indexer().read_count.load(Ordering::SeqCst),
-            after_migrate
-        );
+        assert_eq!(env.indexer().read_count.load(Ordering::SeqCst), after_migrate);
     }
 
     /// Linux turns `/tmp` into `\tmp` before the walk, so these only run where
@@ -5091,16 +5244,8 @@ mod tests {
     fn pdf_page_migration_resumes_after_the_cursor() {
         let env = Env::new("pdf-cursor");
         let body = "ALPHA page body is long enough that this paragraph stays on page one alone.";
-        fs::write(
-            env.files.join("a.pdf"),
-            crate::extractor::pdf_with_page_texts(&[body]),
-        )
-        .unwrap();
-        fs::write(
-            env.files.join("b.pdf"),
-            crate::extractor::pdf_with_page_texts(&[body]),
-        )
-        .unwrap();
+        fs::write(env.files.join("a.pdf"), crate::extractor::pdf_with_page_texts(&[body])).unwrap();
+        fs::write(env.files.join("b.pdf"), crate::extractor::pdf_with_page_texts(&[body])).unwrap();
         env.index_all();
         let earlier = env.stored("a.pdf");
         let later = env.stored("b.pdf");
@@ -5305,10 +5450,7 @@ mod tests {
         {
             out.push(format!("{prefix}/drive_c/{rel}"));
         }
-        if let Some(home) = std::env::var("HOME")
-            .ok()
-            .filter(|home| home.starts_with('/'))
-        {
+        if let Some(home) = std::env::var("HOME").ok().filter(|home| home.starts_with('/')) {
             out.push(format!("{home}/.wine/drive_c/{rel}"));
         }
         if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("USERNAME")) {

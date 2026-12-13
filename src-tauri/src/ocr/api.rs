@@ -10,10 +10,10 @@ use crate::db::normalize_ocr_engine;
 use crate::state::AppState;
 
 use super::download::{self, Tier};
-use super::runtime::check_runtime;
+use super::runtime::{check_runtime_cached, check_runtime_fresh};
 use super::storage::{default_ocr_dir, runtime_dll_path};
 use super::windows_ocr::{self, JA_OCR_INSTALL};
-use super::worker::OcrProgress;
+use super::worker::{self, OcrProgress};
 
 struct DownloadState {
     running: bool,
@@ -46,6 +46,8 @@ pub struct OcrStatus {
     pub download_running: bool,
     pub download_message: String,
     pub model_dir: String,
+    /// Set when the engine cannot run. Queued files stay pending.
+    pub hold_message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,8 +61,12 @@ pub struct OcrPageMark {
 }
 
 #[tauri::command]
-pub fn ocr_status(state: State<'_, Arc<AppState>>) -> Result<OcrStatus, String> {
-    status(state.inner())
+pub async fn ocr_status(state: State<'_, Arc<AppState>>) -> Result<OcrStatus, String> {
+    let state = Arc::clone(state.inner());
+    match tauri::async_runtime::spawn_blocking(move || status(&state)).await {
+        Ok(result) => result,
+        Err(err) => Err(format!("OCRの状態を読めません（{err}）。")),
+    }
 }
 
 #[tauri::command]
@@ -81,10 +87,12 @@ pub fn ocr_set_engine(
 ) -> Result<OcrStatus, String> {
     let engine = normalize_ocr_engine(&engine);
     if let Some(tier) = Tier::parse(&engine) {
-        if !download::tier_ready(&default_ocr_dir(), tier) {
+        let dir = default_ocr_dir()?;
+        if !download::tier_ready(&dir, tier) || !download::runtime_ready(&dir) {
             return Err("そのモデルはまだダウンロードされていません。".into());
         }
     }
+    worker::clear_engine_hold();
     apply_engine(state.inner(), &engine)?;
     let _ = app.emit("settings-updated", ());
     status(state.inner())
@@ -113,10 +121,19 @@ pub fn ocr_download(
     let app_for_thread = app.clone();
     let db = state.db.clone();
     let settings = state.settings.clone();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("argos-ocr-download".into())
         .spawn(move || {
-            let dir = default_ocr_dir();
+            let dir = match default_ocr_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let mut download = download_state().lock();
+                    download.running = false;
+                    download.message = err;
+                    let _ = app_for_thread.emit("ocr-progress", serde_json::json!({ "refresh": true }));
+                    return;
+                }
+            };
             let result = download::download_tier(&dir, tier, |fraction, message| {
                 let _ = app_for_thread.emit(
                     "ocr-download",
@@ -128,7 +145,7 @@ pub fn ocr_download(
             match result {
                 Ok(()) => {
                     let dll = runtime_dll_path(&dir);
-                    match check_runtime(&dll) {
+                    match check_runtime_fresh(&dll) {
                         Ok(report) => {
                             download.message = format!(
                                 "ONNX Runtime {} を読み込みました（{}）。",
@@ -145,6 +162,7 @@ pub fn ocr_download(
                                     drop(settings);
                                     let _ = db.save_settings(&saved);
                                     let _ = db.requeue_ocr_jobs();
+                                    worker::clear_engine_hold();
                                 }
                             }
                         }
@@ -158,21 +176,34 @@ pub fn ocr_download(
                 }
             }
             let _ = app_for_thread.emit("ocr-progress", serde_json::json!({ "refresh": true }));
-        })
-        .map_err(|err| format!("ダウンロードを開始できません（{err}）。"))?;
+        });
+    if let Err(err) = spawned {
+        let mut download = download_state().lock();
+        download.running = false;
+        download.message = format!("ダウンロードを開始できません（{err}）。");
+        return Err(download.message.clone());
+    }
     Ok(())
 }
 
 #[tauri::command]
-pub fn ocr_check_runtime() -> Result<String, String> {
-    let dll = runtime_dll_path(&default_ocr_dir());
-    if !dll.is_file() {
+pub async fn ocr_check_runtime() -> Result<String, String> {
+    match tauri::async_runtime::spawn_blocking(check_runtime_now).await {
+        Ok(result) => result,
+        Err(err) => Err(format!("ランタイムを確認できません（{err}）。")),
+    }
+}
+
+fn check_runtime_now() -> Result<String, String> {
+    let dir = default_ocr_dir()?;
+    let dll = runtime_dll_path(&dir);
+    if !download::runtime_ready(&dir) {
         return Err(
-            "ONNX Runtime はまだダウンロードされていません。設定の高精度OCRから入手できます。"
+            "ONNX Runtime はまだダウンロードされていないか、ファイルの中身が想定と違います。設定の高精度OCRから入手できます。"
                 .into(),
         );
     }
-    let report = check_runtime(&dll)?;
+    let report = check_runtime_fresh(&dll)?;
     Ok(format!(
         "ONNX Runtime {} を読み込みました（{}）。",
         report.version,
@@ -181,12 +212,19 @@ pub fn ocr_check_runtime() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn ocr_page_marks(
+pub async fn ocr_page_marks(
     state: State<'_, Arc<AppState>>,
     path: String,
 ) -> Result<Vec<OcrPageMark>, String> {
-    let pages = state
-        .db
+    let db = state.db.clone();
+    match tauri::async_runtime::spawn_blocking(move || page_marks(&db, &path)).await {
+        Ok(result) => result,
+        Err(err) => Err(format!("OCRの印を読めません（{err}）。")),
+    }
+}
+
+fn page_marks(db: &crate::db::Db, path: &str) -> Result<Vec<OcrPageMark>, String> {
+    let pages = db
         .list_ocr_pages(path.trim())
         .map_err(|err| err.to_string())?;
     Ok(pages
@@ -210,32 +248,23 @@ fn status(state: &AppState) -> Result<OcrStatus, String> {
         .db
         .ocr_progress_counts()
         .map_err(|err| err.to_string())?;
-    let dir = default_ocr_dir();
-    let (japanese_ocr_ready, japanese_ocr_message) = match windows_ocr::japanese_ocr_ready() {
+    let dir = default_ocr_dir().ok();
+    let (japanese_ocr_ready, japanese_ocr_message) = match windows_ocr::japanese_ocr_ready_cached() {
         Ok(()) => (true, String::new()),
         Err(err) => (false, err),
     };
-    let dll = runtime_dll_path(&dir);
-    let (runtime_ready, runtime_message, runtime_version, runtime_path) = if dll.is_file() {
-        match check_runtime(&dll) {
-            Ok(report) => (
-                true,
-                format!("ONNX Runtime {} を読み込みました。", report.version),
-                report.version,
-                report.loaded_path.display().to_string(),
-            ),
-            Err(err) => (false, err, String::new(), dll.display().to_string()),
-        }
-    } else {
-        (
+    let (runtime_ready, runtime_message, runtime_version, runtime_path) = match &dir {
+        Some(dir) => runtime_status(dir),
+        None => (
             false,
-            "ONNX Runtime はまだありません。高精度OCRを選ぶと、利用者の PC に保存されます。".into(),
+            "利用者ごとの保存先（ローカルアプリデータ）が見つかりません。".into(),
             String::new(),
-            dll.display().to_string(),
-        )
+            String::new(),
+        ),
     };
     let download = download_state().lock();
     let _ = JA_OCR_INSTALL;
+    let hold_message = worker::engine_hold_message().unwrap_or_default();
     Ok(OcrStatus {
         engine: settings.ocr_engine,
         paused: settings.ocr_paused,
@@ -247,12 +276,46 @@ fn status(state: &AppState) -> Result<OcrStatus, String> {
         runtime_message,
         runtime_version,
         runtime_path,
-        small_ready: download::tier_ready(&dir, Tier::Small),
-        medium_ready: download::tier_ready(&dir, Tier::Medium),
+        small_ready: dir
+            .as_ref()
+            .is_some_and(|dir| download::tier_ready(dir, Tier::Small)),
+        medium_ready: dir
+            .as_ref()
+            .is_some_and(|dir| download::tier_ready(dir, Tier::Medium)),
         download_running: download.running,
         download_message: download.message.clone(),
-        model_dir: dir.display().to_string(),
+        model_dir: dir
+            .as_ref()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default(),
+        hold_message,
     })
+}
+
+fn runtime_status(dir: &std::path::Path) -> (bool, String, String, String) {
+    let dll = runtime_dll_path(dir);
+    if !download::runtime_ready(dir) {
+        let message = if dll.is_file() {
+            "ONNX Runtime のファイルの中身が想定と違います。設定から入れ直してください。高精度OCRは使いません。"
+        } else {
+            "ONNX Runtime はまだありません。高精度OCRを選ぶと、利用者の PC に保存されます。"
+        };
+        return (
+            false,
+            message.into(),
+            String::new(),
+            dll.display().to_string(),
+        );
+    }
+    match check_runtime_cached(&dll) {
+        Ok(report) => (
+            true,
+            format!("ONNX Runtime {} を読み込みました。", report.version),
+            report.version,
+            report.loaded_path.display().to_string(),
+        ),
+        Err(err) => (false, err, String::new(), dll.display().to_string()),
+    }
 }
 
 fn set_paused(app: &AppHandle, state: &AppState, paused: bool) -> Result<OcrStatus, String> {
@@ -264,6 +327,10 @@ fn set_paused(app: &AppHandle, state: &AppState, paused: bool) -> Result<OcrStat
         .db
         .save_settings(&saved)
         .map_err(|err| err.to_string())?;
+    if !paused {
+        windows_ocr::clear_japanese_ocr_cache();
+        worker::clear_engine_hold();
+    }
     let (current, total) = state.db.ocr_progress_counts().unwrap_or((0, 0));
     let _ = app.emit(
         "ocr-progress",

@@ -207,7 +207,9 @@ export default function PreviewView({
       { page: number; aiCorrected: boolean; skipReason: string; status: string }[]
     >("ocr_page_marks", { path })
       .then((marks) => {
-        if (!cancelled) setOcrMarks(Array.isArray(marks) ? marks : []);
+        if (cancelled) return;
+        const next = Array.isArray(marks) ? marks : [];
+        setOcrMarks((prev) => (prev.length === 0 && next.length === 0 ? prev : next));
       })
       .catch(() => {
         if (!cancelled) setOcrMarks([]);
@@ -1242,6 +1244,7 @@ export default function PreviewView({
                   page={pdfScrollPage}
                   scrollNonce={pdfScrollNonce}
                   quiet={showInterimText}
+                  marks={ocrMarks}
                   onReady={() => setPdfImagePhase("ready")}
                   onError={(message) => {
                     if (pdfModeRef.current === "text") return;

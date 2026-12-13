@@ -8,13 +8,14 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::db::{LlmMessageRow, LlmSourceRow, LlmThreadRow, NoteReview};
 use crate::llm::context::{
-    answer_has_phantom_cites, assemble_turns, cap_chars, citation_retry_warranted,
-    consumed_cited_in_answer, context_budget, estimate_tokens, fit_injected_turn, fit_tool_text,
-    is_synthetic_user_turn, meter_question, meter_request_tokens, meter_usage_tokens,
-    parse_cited_nos, sent_usage_tokens, silent_end_notice, sources_for_citation_retry,
-    sources_for_consumed, summary_trigger_reached, thread_sources_cited_in_answer,
-    tool_schema_tokens, ChatTurn, ContextBudget, PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS,
-    REASONING_CARRY_CAP, STOP_TOOLS_HINT,
+    answer_has_phantom_cites, assemble_turns, cap_chars, consumed_cited_in_answer, context_budget,
+    estimate_tokens, fit_injected_turn, fit_tool_text, is_synthetic_user_turn, meter_question,
+    meter_request_tokens, meter_usage_tokens, parse_cited_nos, sent_usage_tokens,
+    silent_end_notice, citation_retry_warranted, sources_for_citation_retry, sources_for_consumed,
+    summary_trigger_reached, thread_sources_cited_in_answer,
+    tool_schema_tokens, ChatTurn,
+    ContextBudget, PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS, REASONING_CARRY_CAP,
+    STOP_TOOLS_HINT,
 };
 use crate::llm::summary::{self, SummaryAttempt};
 use crate::llm::tools::{self, ToolExec};
@@ -136,11 +137,6 @@ async fn run_look_image(
     let args: serde_json::Value =
         serde_json::from_str(&arguments).unwrap_or_else(|_| serde_json::json!({}));
     let sources = state.db.list_llm_sources(&thread_id).unwrap_or_default();
-    match tools::resolve_indexed_scan_look(&sources, &args) {
-        Ok(Some(scan)) => return run_indexed_scan_look(state, scan, cancel).await,
-        Ok(None) => {}
-        Err(message) => return ToolRun::Done(ToolExec::text(message)),
-    }
     let target = match tools::resolve_look_image(&sources, &args) {
         Ok(target) => target,
         Err(message) => return ToolRun::Done(ToolExec::text(message)),
@@ -174,64 +170,154 @@ async fn run_look_image(
     }
 }
 
+struct PreparedScan {
+    store_path: String,
+    fs_path: std::path::PathBuf,
+    mime: String,
+    bytes: Vec<u8>,
+    page: u32,
+    label: String,
+    focus: String,
+}
+
+fn prepare_indexed_scan(state: &AppState, thread_id: &str, arguments: &str) -> Result<PreparedScan, String> {
+    let args: serde_json::Value =
+        serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::json!({}));
+    let sources = state
+        .db
+        .list_llm_sources(thread_id)
+        .map_err(|err| err.to_string())?;
+    let scan = tools::resolve_indexed_scan_look(&sources, &args)?.ok_or_else(|| {
+        "見返せるスキャン文書がありません。".to_string()
+    })?;
+    let indexed = state
+        .db
+        .find_indexed_file(&scan.path)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "索引にそのファイルはありません。".to_string())?;
+    let fs_path = std::path::PathBuf::from(&indexed.path);
+    let file_bytes = std::fs::read(&fs_path)
+        .map_err(|err| format!("元ファイルを読めません（{err}）。"))?;
+    let ext = files::file_ext(&fs_path);
+    let (bytes, mime) = if ext == "pdf" {
+        let snapshot = std::env::temp_dir().join(format!(
+            "argos-ocr-look-{}-{}.pdf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&snapshot, &file_bytes)
+            .map_err(|err| format!("作業用のコピーを作れません（{err}）。"))?;
+        let image = crate::llm::pdf_win::pdf_preview_page(
+            &snapshot,
+            scan.page.saturating_sub(1),
+            1400,
+        );
+        let _ = std::fs::remove_file(&snapshot);
+        (image?, "image/jpeg".to_string())
+    } else {
+        (file_bytes, files::mime_for_ext(&ext).to_string())
+    };
+    Ok(PreparedScan {
+        store_path: indexed.path,
+        fs_path,
+        mime,
+        bytes,
+        page: scan.page,
+        label: scan.label,
+        focus: scan.focus,
+    })
+}
+
 async fn run_indexed_scan_look(
     state: Arc<AppState>,
-    scan: tools::IndexedScanLook,
+    thread_id: String,
+    arguments: String,
     cancel: Arc<AtomicBool>,
 ) -> ToolRun {
-    let fs_path = match crate::indexed_read::resolve_indexed_file(
-        &state.db,
-        &scan.path,
-        &["pdf", "png", "jpg", "jpeg"],
-    ) {
-        Ok(path) => path,
-        Err(message) => return ToolRun::Done(ToolExec::text(message)),
-    };
-    let (bytes, mime) = if crate::ocr::is_scan_image(&fs_path) {
-        match std::fs::read(&fs_path) {
-            Ok(bytes) => {
-                let mime = crate::llm::files::mime_for_ext(&crate::llm::files::file_ext(&fs_path));
-                (bytes, mime.to_string())
+    let prepared = {
+        let state = Arc::clone(&state);
+        let thread_id = thread_id.clone();
+        let arguments = arguments.clone();
+        match tauri::async_runtime::spawn_blocking(move || {
+            prepare_indexed_scan(&state, &thread_id, &arguments)
+        })
+        .await
+        {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(message)) => return ToolRun::Done(ToolExec::text(message)),
+            Err(_) => {
+                return ToolRun::Done(ToolExec::text(
+                    "ページ画像の準備が中断しました。".to_string(),
+                ))
             }
-            Err(err) => {
-                return ToolRun::Done(ToolExec::text(format!("画像を読めません（{err}）。")));
-            }
-        }
-    } else {
-        match crate::llm::pdf_win::pdf_preview_page(&fs_path, scan.page.saturating_sub(1), 1400) {
-            Ok(jpeg) => (jpeg, "image/jpeg".to_string()),
-            Err(err) => return ToolRun::Done(ToolExec::text(err)),
         }
     };
     let settings = state.settings.read().clone();
-    let prompt = llm::look_image_prompt(&scan.focus);
-    match llm::ask_vision(&settings, &mime, &bytes, &prompt, cancel).await {
-        Ok(text) => {
-            let saved = crate::ocr::save_page_correction(
-                &state.db,
-                &state.backend,
-                &fs_path,
-                &scan.path,
-                scan.page,
-                &text,
-            );
-            let mut answer = tools::format_look_image_answer(&scan.label, &text);
-            match saved {
-                Ok(()) => answer.push_str(
-                    "\nこのページの読みを AI補正 として索引に保存しました。元のOCR文も検索できます。",
-                ),
-                Err(err) => {
-                    answer.push_str(&format!("\n索引への保存はできませんでした（{err}）。"));
-                }
-            }
-            ToolRun::Done(ToolExec::text(answer))
-        }
-        Err(err) if llm::is_cancelled_error(&err) => ToolRun::Cancelled,
+    let prompt = llm::look_image_prompt(&prepared.focus);
+    let answer = match llm::ask_vision(
+        &settings,
+        &prepared.mime,
+        &prepared.bytes,
+        &prompt,
+        cancel.clone(),
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(err) if llm::is_cancelled_error(&err) => return ToolRun::Cancelled,
         Err(err) if err == crate::llm::http_error::VISION_UNSUPPORTED_ERROR => {
-            ToolRun::VisionUnsupported(ToolExec::text(tools::look_image_failure(&err)))
+            return ToolRun::VisionUnsupported(ToolExec::text(tools::look_image_failure(&err)));
         }
-        Err(err) => ToolRun::Done(ToolExec::text(tools::look_image_failure(&err))),
+        Err(err) => return ToolRun::Done(ToolExec::text(tools::look_image_failure(&err))),
+    };
+    let transcript = match llm::transcribe_page(
+        &settings,
+        &prepared.mime,
+        &prepared.bytes,
+        cancel,
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(err) if llm::is_cancelled_error(&err) => return ToolRun::Cancelled,
+        Err(_) => String::new(),
+    };
+    let mut body = tools::format_look_image_answer(&prepared.label, &answer);
+    if transcript.chars().any(|ch| !ch.is_whitespace()) {
+        let state = Arc::clone(&state);
+        let store_path = prepared.store_path.clone();
+        let fs_path = prepared.fs_path.clone();
+        let page = prepared.page;
+        let transcript = transcript.clone();
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            crate::ocr::save_page_correction(
+                &state.db,
+                &state.indexer,
+                &fs_path,
+                &store_path,
+                page,
+                &transcript,
+            )
+        })
+        .await;
+        match saved {
+            Ok(Ok(true)) => {
+                body.push_str("\n\nこのページの全文を索引に保存しました（AI補正）。");
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                body.push_str("\n\n");
+                body.push_str(&err);
+            }
+            Err(_) => {
+                body.push_str("\n\n全文の保存が中断しました。");
+            }
+        }
     }
+    ToolRun::Done(ToolExec::text(body))
 }
 
 fn push_tool_turn(
@@ -285,8 +371,7 @@ async fn execute_tool_off_runtime(
             content: format!("ツール実行に失敗しました: {e}"),
             consumed: Vec::new(),
             saved_file: None,
-            wrote_note_id: None,
-            removed_keep_keys: Vec::new(),
+            wrote_note_id: None, removed_keep_keys: Vec::new(),
         },
     }
 }
@@ -416,14 +501,16 @@ fn confirm_page_checks(
     for item in pending.drain(..) {
         let line = if item.pages == 0 {
             if item.unchecked.is_empty() {
-                crate::llm::office_check::not_checked_line(
-                    "会話が長く、画像を付けて送れませんでした",
-                )
+                crate::llm::office_check::not_checked_line("会話が長く、画像を付けて送れませんでした")
             } else {
                 format!("ページ画像は確認していません。{}", item.unchecked)
             }
         } else {
-            crate::llm::office_check::checked_line_for(item.pages, item.send_index, &item.unchecked)
+            crate::llm::office_check::checked_line_for(
+                item.pages,
+                item.send_index,
+                &item.unchecked,
+            )
         };
         write_page_line(db, turns, send_start, &item, &line)?;
     }
@@ -1059,8 +1146,10 @@ fn plan_chat_request(
             system.push_str(&crate::llm::indexed_office::format_system_line());
         }
     }
-    let calendar =
-        tools::calendar_data_ready(settings.calendar_enabled, &settings.calendar_last_sync_at);
+    let calendar = tools::calendar_data_ready(
+        settings.calendar_enabled,
+        &settings.calendar_last_sync_at,
+    );
     let web_search = web_search && !settings.searxng_url.trim().is_empty();
     if web_search && index_search {
         system.push_str(&tools::format_web_search_system_line());
@@ -2043,13 +2132,32 @@ async fn llm_send_inner<R: Runtime>(
                         }
                         let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
                         let run = if tc.name == tools::TOOL_LOOK_IMAGE {
-                            run_look_image(
-                                state_arc.clone(),
-                                thread.id.clone(),
-                                tc.arguments.clone(),
-                                cancel.clone(),
-                            )
-                            .await
+                            let args: serde_json::Value = serde_json::from_str(&tc.arguments)
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                            let sources = state
+                                .db
+                                .list_llm_sources(&thread.id)
+                                .unwrap_or_default();
+                            match tools::resolve_indexed_scan_look(&sources, &args) {
+                                Ok(None) => {
+                                    run_look_image(
+                                        state_arc.clone(),
+                                        thread.id.clone(),
+                                        tc.arguments.clone(),
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                }
+                                _ => {
+                                    run_indexed_scan_look(
+                                        state_arc.clone(),
+                                        thread.id.clone(),
+                                        tc.arguments.clone(),
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                }
+                            }
                         } else {
                             ToolRun::Done(
                                 execute_tool_off_runtime(
@@ -2089,8 +2197,7 @@ async fn llm_send_inner<R: Runtime>(
                         };
                         let mut halt_after_this = false;
                         let mut page_note: Option<String> = None;
-                        let mut awaiting_check: Option<crate::llm::office_check::PageConfirm> =
-                            None;
+                        let mut awaiting_check: Option<crate::llm::office_check::PageConfirm> = None;
                         if !cancel_tools {
                             if let Some(target) = crate::llm::office_check::output_target(
                                 &tc.name,
@@ -2199,9 +2306,9 @@ async fn llm_send_inner<R: Runtime>(
                             }
                         }
                         if tc.name == crate::llm::created_files::TOOL_DELETE_OUTPUT {
-                            for name in crate::llm::created_files::deleted_names_from_tool(
-                                &tc.name, &content,
-                            ) {
+                            for name in
+                                crate::llm::created_files::deleted_names_from_tool(&tc.name, &content)
+                            {
                                 if !deleted_for_reply
                                     .iter()
                                     .any(|have| have.eq_ignore_ascii_case(&name))
@@ -2294,9 +2401,10 @@ async fn llm_send_inner<R: Runtime>(
                         if halt_after_this {
                             cancel_tools = true;
                         }
-                        if let Some(notice) =
-                            tools::office_saved_notice(&tc.name, saved_file.as_ref())
-                        {
+                        if let Some(notice) = tools::office_saved_notice(
+                            &tc.name,
+                            saved_file.as_ref(),
+                        ) {
                             let _ = state.db.insert_llm_notice(&thread.id, &notice);
                         }
                     }
@@ -2335,9 +2443,9 @@ async fn llm_send_inner<R: Runtime>(
                                 continue;
                             };
                             if outcome.pages.is_empty() {
-                                let reason = outcome
-                                    .omit
-                                    .unwrap_or(crate::llm::office_check::OmitReason::ContextFull);
+                                let reason = outcome.omit.unwrap_or(
+                                    crate::llm::office_check::OmitReason::ContextFull,
+                                );
                                 let line = crate::llm::office_check::omitted_check_line(
                                     reason,
                                     item.total_pages,
@@ -2564,8 +2672,7 @@ async fn llm_send_inner<R: Runtime>(
         result_text = crate::statute::mark_unverified(&result_text, &verified_cites);
         (String::new(), String::new())
     } else {
-        let mapped =
-            crate::llm::han_fix::prepare_reply(&recent_user_prompt(&history), &result_text);
+        let mapped = crate::llm::han_fix::prepare_reply(&recent_user_prompt(&history), &result_text);
         // Stopping here keeps the step-1 reply. It is not a cancelled generation.
         let rewrite = if mapped.needs_rewrite {
             match rewrite_foreign_reply(
@@ -2583,9 +2690,7 @@ async fn llm_send_inner<R: Runtime>(
             .await
             {
                 Ok(pieces) => crate::llm::han_fix::RewriteInput::Pieces(pieces),
-                Err(error) if error == "rewrite-stopped" => {
-                    crate::llm::han_fix::RewriteInput::Stopped
-                }
+                Err(error) if error == "rewrite-stopped" => crate::llm::han_fix::RewriteInput::Stopped,
                 Err(_) => crate::llm::han_fix::RewriteInput::Failed,
             }
         } else {
@@ -2631,7 +2736,8 @@ async fn llm_send_inner<R: Runtime>(
     } else {
         ""
     };
-    result_text = crate::llm::created_files::reply_naming_deletes(&result_text, &deleted_for_reply);
+    result_text =
+        crate::llm::created_files::reply_naming_deletes(&result_text, &deleted_for_reply);
     let assistant_message = if result_text.is_empty() {
         None
     } else {
@@ -4307,9 +4413,7 @@ fn recent_user_prompt(history: &[crate::db::LlmMessageRow]) -> String {
             texts.push(message.content.as_str());
         }
     }
-    let start = texts
-        .len()
-        .saturating_sub(crate::llm::han_fix::RECENT_USER_TURNS);
+    let start = texts.len().saturating_sub(crate::llm::han_fix::RECENT_USER_TURNS);
     texts[start..].join("\n")
 }
 
@@ -5841,7 +5945,8 @@ mod tests {
         let thread = state.db.get_llm_thread(&created.id).unwrap().unwrap();
         let note = state.db.get_note(&note.id).unwrap().unwrap();
         let scope = tools::format_thread_scope_system_line(&thread.path_prefix).unwrap();
-        let note_line = tools::format_note_target_system_line(&note.id, &note.title, &note.memo);
+        let note_line =
+            tools::format_note_target_system_line(&note.id, &note.title, &note.memo);
         assert!(baseline
             .system
             .contains("事務所の独自ルールだけを守ってください。"));
@@ -6243,14 +6348,8 @@ mod tests {
         let index_off = plan_now(&state, &thread);
         assert_eq!(offered(&index_off), (true, true), "{}", index_off.system);
         assert!(!schema_names(&index_off.tools_schema).contains(&tools::TOOL_SEARCH.to_string()));
-        assert!(
-            !schema_names(&index_off.tools_schema).contains(&tools::TOOL_SEARCH_WEB.to_string())
-        );
-        assert!(
-            !index_off.system.contains("search_index"),
-            "{}",
-            index_off.system
-        );
+        assert!(!schema_names(&index_off.tools_schema).contains(&tools::TOOL_SEARCH_WEB.to_string()));
+        assert!(!index_off.system.contains("search_index"), "{}", index_off.system);
         {
             let mut settings = state.settings.write();
             settings.calendar_enabled = false;
@@ -6811,14 +6910,12 @@ mod tests {
             requests[1]
         );
         let messages = db.list_llm_messages(&thread.id).unwrap();
-        assert!(messages.iter().all(|message| !message
-            .content
-            .contains("これは、いま保存したファイルのページ画像です")));
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("これは、いま保存したファイルのページ画像です")));
         assert!(messages.iter().any(|message| {
             message.role == "tool"
-                && message
-                    .content
-                    .contains("ページ画像1枚を確認しました（この送信で1回目）")
+                && message.content.contains("ページ画像1枚を確認しました（この送信で1回目）")
         }));
         assert!(messages
             .iter()
@@ -6853,10 +6950,7 @@ mod tests {
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(requests.len(), 4, "resend once: {requests:?}");
         assert!(requests[1].contains("image_url"), "first image try");
-        assert!(
-            requests[2].contains("image_url"),
-            "thinking retry still has images"
-        );
+        assert!(requests[2].contains("image_url"), "thinking retry still has images");
         assert!(
             !requests[3].contains("image_url"),
             "the one resend has no images: {}",
@@ -6874,9 +6968,9 @@ mod tests {
         );
         assert!(requests[3].contains("role\":\"tool") || requests[3].contains("\"role\":\"tool\""));
         let messages = db.list_llm_messages(&thread.id).unwrap();
-        assert!(messages.iter().all(|message| !message
-            .content
-            .contains("これは、いま保存したファイルのページ画像です")));
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("これは、いま保存したファイルのページ画像です")));
         assert!(messages.iter().any(|message| {
             message.role == "tool" && message.content.contains("このモデルは画像を確認できません")
         }));
@@ -6923,8 +7017,14 @@ mod tests {
             script.push(create_docx_call());
         }
         script.push(edit_office_call());
-        let (dir, db, thread, result, requests) =
-            send_question("page-limit", 8, script, false, "Wordでメモを作って").await;
+        let (dir, db, thread, result, requests) = send_question(
+            "page-limit",
+            8,
+            script,
+            false,
+            "Wordでメモを作って",
+        )
+        .await;
         crate::llm::office_check::set_test_render(None);
         assert!(
             result.error.is_none(),
@@ -6951,9 +7051,9 @@ mod tests {
             message.kind == crate::db::LLM_MESSAGE_NOTICE
                 && message.content.contains("残りの操作はしていません")
         }));
-        assert!(messages
-            .iter()
-            .any(|message| { message.role == "tool" && message.content.contains("5回まで") }));
+        assert!(messages.iter().any(|message| {
+            message.role == "tool" && message.content.contains("5回まで")
+        }));
         assert!(messages
             .iter()
             .all(|message| !message.content.contains("直します")));
@@ -7008,10 +7108,7 @@ mod tests {
         .expect("second send");
         assert!(second.error.is_none(), "{:?}", second.error);
         let requests = seen.lock().unwrap().clone();
-        assert!(
-            requests[1].contains("image_url"),
-            "the first send still tries images"
-        );
+        assert!(requests[1].contains("image_url"), "the first send still tries images");
         assert!(
             !requests[5].contains("image_url"),
             "the next send does not render: {}",
@@ -7688,10 +7785,7 @@ mod tests {
         let messages = db.list_llm_messages(&thread.id).unwrap();
         assert_one_user_turn(&messages, &question);
         let answer = final_answer(&messages);
-        assert_eq!(
-            answer.content, "解除は",
-            "a failed retry keeps the first answer"
-        );
+        assert_eq!(answer.content, "解除は", "a failed retry keeps the first answer");
         assert_eq!(answer.kind, llm::completeness::KIND_INCOMPLETE);
         assert!(
             !messages
@@ -7799,11 +7893,7 @@ mod tests {
         )
         .await;
         assert!(result.error.is_none(), "{:?}", result.error);
-        assert_eq!(
-            requests.len(),
-            2,
-            "tool work must not add a shortness retry"
-        );
+        assert_eq!(requests.len(), 2, "tool work must not add a shortness retry");
         let messages = db.list_llm_messages(&thread.id).unwrap();
         let answer = final_answer(&messages);
         assert_eq!(answer.content, report);
@@ -7876,7 +7966,10 @@ mod tests {
         let (dir, db, thread, result, requests) = send_question(
             "trunc-length",
             8,
-            vec![content_stop(&first), content_finish(cut_tail, "length")],
+            vec![
+                content_stop(&first),
+                content_finish(cut_tail, "length"),
+            ],
             false,
             &question,
         )
@@ -7980,9 +8073,7 @@ mod tests {
         assert_eq!(answer.kind, llm::completeness::KIND_RETRIED);
         let sources = db.list_llm_sources(&thread.id).unwrap();
         assert!(
-            sources
-                .iter()
-                .any(|source| source.cited_assistant_message_id == answer.id),
+            sources.iter().any(|source| source.cited_assistant_message_id == answer.id),
             "a cite only in the replaced body must stay: {sources:?}"
         );
         drop(db);
@@ -8001,8 +8092,9 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot: std::sync::Arc<
+            std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(None));
         let slot_for_server = std::sync::Arc::clone(&slot);
         let (port, _seen) = serve_script_hold_last(vec![content_stop(&first)], move || {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -8053,7 +8145,10 @@ mod tests {
             .insert_llm_message(&thread.id, "tool", "検索結果の本文")
             .unwrap();
         let note = state.db.create_note("事件メモ").unwrap();
-        state.db.update_note_memo(&note.id, "既存のメモ").unwrap();
+        state
+            .db
+            .update_note_memo(&note.id, "既存のメモ")
+            .unwrap();
         let saved = crate::llm::note_summary::summarize_into_note(
             &state,
             &thread.id,
@@ -8108,14 +8203,20 @@ mod tests {
 
     #[test]
     fn note_write_uses_only_a_full_read_from_an_earlier_call_this_send() {
-        let dir = std::env::temp_dir().join(format!("argos-note-write-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "argos-note-write-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let state = test_state(&dir, 9, 8);
         let thread = state.db.create_llm_thread("編集", true).unwrap();
         let note = state.db.create_note("準備書面").unwrap();
         let original = "## 3.\n元\n### 3-1\n子";
         state.db.update_note_memo(&note.id, original).unwrap();
-        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        state
+            .db
+            .set_llm_thread_note(&thread.id, &note.id)
+            .unwrap();
         let none = std::collections::HashMap::new();
 
         let unread = write_note(&state, &thread.id, "追記だけ", &none);
@@ -8151,11 +8252,7 @@ mod tests {
         );
         assert!(previous.is_empty(), "a replayed read is not this send");
         let from_history = write_note(&state, &thread.id, "追記だけ", &previous);
-        assert!(
-            from_history.wrote_note_id.is_none(),
-            "{}",
-            from_history.content
-        );
+        assert!(from_history.wrote_note_id.is_none(), "{}", from_history.content);
         assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, original);
 
         let same_response = stamps_granted_for_write(
@@ -8220,19 +8317,14 @@ mod tests {
         assert!(first.wrote_note_id.is_some(), "{}", first.content);
         let wrote_id = first.wrote_note_id.clone().unwrap();
         assert!(
-            first.content.contains(&format!("argos://note/{wrote_id}")),
+            first
+                .content
+                .contains(&format!("argos://note/{wrote_id}")),
             "{}",
             first.content
         );
-        assert!(
-            first.content.contains(tools::NOTE_LINK_MARKER),
-            "{}",
-            first.content
-        );
-        assert_eq!(
-            state.db.get_note(&note.id).unwrap().unwrap().memo,
-            first_memo
-        );
+        assert!(first.content.contains(tools::NOTE_LINK_MARKER), "{}", first.content);
+        assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, first_memo);
 
         let written = state.db.get_note(&note.id).unwrap().unwrap();
         current.stamp = tools::note_content_stamp(&written.memo, &written.title);
@@ -8250,10 +8342,7 @@ mod tests {
             .iter()
             .find(|v| v.memo_len == first_memo.chars().count() as u32)
             .expect("the first write stays in history");
-        let restored = state
-            .db
-            .revert_note_to_version(&note.id, &prior.id)
-            .unwrap();
+        let restored = state.db.revert_note_to_version(&note.id, &prior.id).unwrap();
         assert_eq!(restored.memo, first_memo);
 
         let long = "あ".repeat(crate::notes_md::NOTE_SPLIT_HINT_CHARS + 1);
@@ -8268,10 +8357,7 @@ mod tests {
             "req",
             &none,
         );
-        assert!(
-            long_read.content.contains(&long),
-            "the long note is returned whole"
-        );
+        assert!(long_read.content.contains(&long), "the long note is returned whole");
         assert!(long_read.content.contains("2万字"), "{}", long_read.content);
         let under = "い".repeat(12_001);
         state.db.update_note_memo(&note.id, &under).unwrap();
@@ -8286,11 +8372,7 @@ mod tests {
             &none,
         );
         assert!(under_read.content.contains(&under));
-        assert!(
-            !under_read.content.contains("2万字"),
-            "{}",
-            under_read.content
-        );
+        assert!(!under_read.content.contains("2万字"), "{}", under_read.content);
         let long_note = state.db.get_note(&note.id).unwrap().unwrap();
         let long_grant = ThisSendRead {
             tool_call_id: "call-long".into(),
@@ -8371,8 +8453,7 @@ mod tests {
             &none,
         );
         assert!(
-            read.content
-                .contains(&format!("1. keep_id={keep_id} 契約書")),
+            read.content.contains(&format!("1. keep_id={keep_id} 契約書")),
             "{}",
             read.content
         );
@@ -8391,11 +8472,7 @@ mod tests {
             "req",
             &none,
         );
-        assert!(
-            blocked.content.contains("変更していません"),
-            "{}",
-            blocked.content
-        );
+        assert!(blocked.content.contains("変更していません"), "{}", blocked.content);
         assert_eq!(state.db.list_note_items(&note.id).unwrap().len(), 1);
 
         let empty = tools::execute_tool(
@@ -8430,11 +8507,7 @@ mod tests {
             &badge_grant(&state, &note.id, original, &note.title),
         );
         assert!(removed.wrote_note_id.is_some(), "{}", removed.content);
-        assert!(
-            removed.content.contains("出典バッジを外しました: 契約書"),
-            "{}",
-            removed.content
-        );
+        assert!(removed.content.contains("出典バッジを外しました: 契約書"), "{}", removed.content);
         assert!(state.db.list_note_items(&note.id).unwrap().is_empty());
 
         let history = state.db.list_note_history(&note.id).unwrap().unwrap();
@@ -8444,10 +8517,7 @@ mod tests {
             .rev()
             .find(|v| v.source != "ai")
             .expect("the pre-write version stays");
-        state
-            .db
-            .revert_note_to_version(&note.id, &prior.id)
-            .unwrap();
+        state.db.revert_note_to_version(&note.id, &prior.id).unwrap();
         let restored = state.db.list_note_items(&note.id).unwrap();
         assert_eq!(restored.len(), 1, "{restored:?}");
         assert_eq!(restored[0].id, keep_id);
@@ -8476,16 +8546,8 @@ mod tests {
             "req",
             &badge_grant(&state, &note.id, &current.memo, &current.title),
         );
-        assert!(
-            both.content.contains("出典バッジを外しました: 契約書"),
-            "{}",
-            both.content
-        );
-        assert!(
-            both.content.contains("キープに追加しました: 条文"),
-            "{}",
-            both.content
-        );
+        assert!(both.content.contains("出典バッジを外しました: 契約書"), "{}", both.content);
+        assert!(both.content.contains("キープに追加しました: 条文"), "{}", both.content);
         let titles = state
             .db
             .list_note_items(&note.id)
@@ -8497,12 +8559,7 @@ mod tests {
         assert!(titles.contains(&"条文".to_string()), "{titles:?}");
         assert!(!titles.contains(&"契約書".to_string()), "{titles:?}");
         assert!(
-            state
-                .db
-                .list_note_items(&note.id)
-                .unwrap()
-                .iter()
-                .any(|item| item.id == second),
+            state.db.list_note_items(&note.id).unwrap().iter().any(|item| item.id == second),
             "the badge that was not removed stays"
         );
 
@@ -8520,22 +8577,9 @@ mod tests {
             "req",
             &badge_grant(&state, &note.id, "書き直した本文", &current.title),
         );
-        assert!(
-            unknown
-                .content
-                .contains("出典バッジが見つかりません: does-not-exist"),
-            "{}",
-            unknown.content
-        );
-        assert!(
-            unknown.content.contains("出典バッジが見つかりません: 99"),
-            "{}",
-            unknown.content
-        );
-        assert_eq!(
-            state.db.get_note(&note.id).unwrap().unwrap().memo,
-            "未知のidのあと"
-        );
+        assert!(unknown.content.contains("出典バッジが見つかりません: does-not-exist"), "{}", unknown.content);
+        assert!(unknown.content.contains("出典バッジが見つかりません: 99"), "{}", unknown.content);
+        assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, "未知のidのあと");
         let still = state
             .db
             .list_note_items(&note.id)
@@ -8543,10 +8587,7 @@ mod tests {
             .into_iter()
             .map(|item| crate::db::note_item_label(&item))
             .collect::<Vec<_>>();
-        assert!(
-            still.contains(&"判例".to_string()) && still.contains(&"条文".to_string()),
-            "{still:?}"
-        );
+        assert!(still.contains(&"判例".to_string()) && still.contains(&"条文".to_string()), "{still:?}");
 
         let history = state.db.list_note_history(&note.id).unwrap().unwrap();
         let before_edit = history
@@ -8566,18 +8607,9 @@ mod tests {
             .into_iter()
             .map(|item| crate::db::note_item_label(&item))
             .collect::<Vec<_>>();
-        assert!(
-            brought_back.contains(&"契約書".to_string()),
-            "{brought_back:?}"
-        );
-        assert!(
-            brought_back.contains(&"判例".to_string()),
-            "{brought_back:?}"
-        );
-        assert!(
-            !brought_back.contains(&"条文".to_string()),
-            "{brought_back:?}"
-        );
+        assert!(brought_back.contains(&"契約書".to_string()), "{brought_back:?}");
+        assert!(brought_back.contains(&"判例".to_string()), "{brought_back:?}");
+        assert!(!brought_back.contains(&"条文".to_string()), "{brought_back:?}");
         assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, original);
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
@@ -8619,11 +8651,7 @@ mod tests {
             "req",
             &stale,
         );
-        assert!(
-            refused.content.contains("出典バッジ"),
-            "{}",
-            refused.content
-        );
+        assert!(refused.content.contains("出典バッジ"), "{}", refused.content);
         assert!(refused.content.contains("read_note"), "{}", refused.content);
         assert!(refused.wrote_note_id.is_none(), "{}", refused.content);
         assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, memo);
@@ -8676,11 +8704,7 @@ mod tests {
             &std::collections::HashMap::from([(note.id.clone(), chained)]),
         );
         assert!(second.wrote_note_id.is_some(), "{}", second.content);
-        assert!(
-            second.content.contains("出典バッジを外しました: 乙"),
-            "{}",
-            second.content
-        );
+        assert!(second.content.contains("出典バッジを外しました: 乙"), "{}", second.content);
         let titles = state
             .db
             .list_note_items(&note.id)
@@ -8798,7 +8822,10 @@ mod tests {
             ),
             content_stop("ノートを書き直しました。変えた箇所は本文の長さです。"),
         ];
-        let dir = std::env::temp_dir().join(format!("argos-note-budget-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "argos-note-budget-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let (port, seen) = serve_script(script);
         let state = test_state(&dir, port, 8);
@@ -8810,7 +8837,10 @@ mod tests {
         let thread = state.db.create_llm_thread("編集", true).unwrap();
         let note = state.db.create_note("長いノート").unwrap();
         state.db.update_note_memo(&note.id, &memo).unwrap();
-        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        state
+            .db
+            .set_llm_thread_note(&thread.id, &note.id)
+            .unwrap();
         let app = tauri::test::mock_app();
         let result = llm_send_inner(
             app.handle(),
@@ -8825,11 +8855,7 @@ mod tests {
         let saved = state.db.get_note(&note.id).unwrap().unwrap();
         assert_eq!(saved.memo, rewritten);
         let requests = seen.lock().unwrap();
-        assert!(
-            requests.len() >= 3,
-            "read, write, then the result: {}",
-            requests.len()
-        );
+        assert!(requests.len() >= 3, "read, write, then the result: {}", requests.len());
         assert!(
             requests[1].contains("write_note"),
             "the call after the read must still offer write_note: {}",
@@ -8865,8 +8891,10 @@ mod tests {
             ),
             content_stop("新しいノートを作りました。"),
         ];
-        let dir =
-            std::env::temp_dir().join(format!("argos-note-create-budget-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "argos-note-create-budget-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let (port, seen) = serve_script(script);
         let state = test_state(&dir, port, 8);
@@ -8878,7 +8906,10 @@ mod tests {
         let thread = state.db.create_llm_thread("編集", true).unwrap();
         let note = state.db.create_note("長いノート").unwrap();
         state.db.update_note_memo(&note.id, &memo).unwrap();
-        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        state
+            .db
+            .set_llm_thread_note(&thread.id, &note.id)
+            .unwrap();
         let app = tauri::test::mock_app();
         let result = llm_send_inner(
             app.handle(),
@@ -8905,7 +8936,10 @@ mod tests {
             .into_iter()
             .find(|row| row.tool_name == tools::TOOL_CREATE_NOTE)
             .expect("create_note result is stored");
-        let marker = format!("{}\t{}\t事件メモ", tools::NOTE_LINK_MARKER, created.id);
+        let marker = format!(
+            "{}\t{}\t事件メモ",
+            tools::NOTE_LINK_MARKER, created.id
+        );
         assert!(
             stored.content.contains(&marker),
             "tight budget must keep the note marker: {}",
@@ -8924,11 +8958,7 @@ mod tests {
             stored.content
         );
         let requests = seen.lock().unwrap();
-        assert!(
-            requests.len() >= 3,
-            "read, create, then the result: {}",
-            requests.len()
-        );
+        assert!(requests.len() >= 3, "read, create, then the result: {}", requests.len());
         // The recorded body is JSON, so the marker's tabs are escaped as `\t`.
         let marker_in_json = marker.replace('\t', "\\t");
         assert!(
@@ -8957,7 +8987,10 @@ mod tests {
             ),
             content_stop("ノートは変えられませんでした。理由をそのまま伝えます。"),
         ];
-        let dir = std::env::temp_dir().join(format!("argos-note-refuse-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "argos-note-refuse-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -8972,7 +9005,10 @@ mod tests {
         let thread = state.db.create_llm_thread("編集", true).unwrap();
         let note = state.db.create_note("長いノート").unwrap();
         state.db.update_note_memo(&note.id, &memo).unwrap();
-        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        state
+            .db
+            .set_llm_thread_note(&thread.id, &note.id)
+            .unwrap();
         let db = state.db.clone();
         let note_id = note.id.clone();
         std::thread::spawn(move || {
@@ -8982,10 +9018,9 @@ mod tests {
                 };
                 let buf = read_http_request(&mut sock);
                 if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    record
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf[header_end + 4..]).into_owned());
+                    record.lock().unwrap().push(
+                        String::from_utf8_lossy(&buf[header_end + 4..]).into_owned(),
+                    );
                 }
                 if i == 1 {
                     db.update_note_memo(&note_id, edited).unwrap();
@@ -9007,11 +9042,7 @@ mod tests {
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, edited);
         let requests = seen.lock().unwrap();
-        assert!(
-            requests.len() >= 3,
-            "read, refused write, then the reason: {}",
-            requests.len()
-        );
+        assert!(requests.len() >= 3, "read, refused write, then the reason: {}", requests.len());
         assert!(
             requests[2].contains("変わって"),
             "the model must see why the write was refused"
@@ -9050,11 +9081,7 @@ mod tests {
             &stamps,
         );
         assert!(listed.content.contains("表.html"), "{}", listed.content);
-        assert!(
-            !listed.content.contains("未知のツール"),
-            "{}",
-            listed.content
-        );
+        assert!(!listed.content.contains("未知のツール"), "{}", listed.content);
         let read = crate::llm::tools::execute_tool(
             &state,
             "t",

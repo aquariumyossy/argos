@@ -14,9 +14,12 @@ pub fn ocr_dir_from_local_data_dir(local_data: &Path) -> PathBuf {
 
 /// `%LOCALAPPDATA%\Argos\ocr` on Windows. This is not the roaming profile and
 /// not the directory that contains the installed executable.
-pub fn default_ocr_dir() -> PathBuf {
-    let root = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-    ocr_dir_from_local_data_dir(&root)
+pub fn default_ocr_dir() -> Result<PathBuf, String> {
+    let root = dirs::data_local_dir().ok_or_else(|| {
+        "利用者ごとの保存先（ローカルアプリデータ）が見つかりません。高精度OCRのファイルは置きません。"
+            .to_string()
+    })?;
+    Ok(ocr_dir_from_local_data_dir(&root))
 }
 
 pub fn runtime_dir(ocr_dir: &Path) -> PathBuf {

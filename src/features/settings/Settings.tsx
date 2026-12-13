@@ -194,6 +194,7 @@ type OcrStatusPayload = {
   downloadRunning: boolean;
   downloadMessage: string;
   modelDir: string;
+  holdMessage?: string;
 };
 
 function OcrSettings({
@@ -325,6 +326,7 @@ function OcrSettings({
           ランタイムを確認
         </button>
       </div>
+      {status?.holdMessage ? <p className="msg">{status.holdMessage}</p> : null}
       {status?.runtimeMessage ? <p className="field-hint">{status.runtimeMessage}</p> : null}
       {status?.runtimePath ? <p className="field-hint">{status.runtimePath}</p> : null}
       {status?.downloadMessage ? <p className="msg">{status.downloadMessage}</p> : null}

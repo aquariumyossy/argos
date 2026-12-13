@@ -71,6 +71,50 @@ pub fn check_runtime(path: &Path) -> Result<RuntimeReport, String> {
     assess_runtime(path, &loaded.0, &loaded.1)
 }
 
+/// Skip LoadLibrary when the DLL's path, size, and mtime are unchanged.
+pub fn check_runtime_cached(path: &Path) -> Result<RuntimeReport, String> {
+    check_runtime_cached_inner(path, false)
+}
+
+pub fn check_runtime_fresh(path: &Path) -> Result<RuntimeReport, String> {
+    check_runtime_cached_inner(path, true)
+}
+
+fn check_runtime_cached_inner(path: &Path, force: bool) -> Result<RuntimeReport, String> {
+    let meta = std::fs::metadata(path).ok();
+    let key = meta.as_ref().map(|meta| {
+        (
+            path.to_path_buf(),
+            meta.len(),
+            meta.modified().ok(),
+        )
+    });
+    if !force {
+        if let Some(key) = &key {
+            if let Some(hit) = runtime_cache().lock().as_ref() {
+                if hit.key == *key {
+                    return hit.report.clone();
+                }
+            }
+        }
+    }
+    let report = check_runtime(path);
+    if let Some(key) = key {
+        *runtime_cache().lock() = Some(RuntimeCache { key, report: report.clone() });
+    }
+    report
+}
+
+struct RuntimeCache {
+    key: (PathBuf, u64, Option<std::time::SystemTime>),
+    report: Result<RuntimeReport, String>,
+}
+
+fn runtime_cache() -> &'static parking_lot::Mutex<Option<RuntimeCache>> {
+    static CACHE: parking_lot::Mutex<Option<RuntimeCache>> = parking_lot::Mutex::new(None);
+    &CACHE
+}
+
 fn same_library_path(requested: &Path, loaded: &Path) -> bool {
     let requested = canonical_or_raw(requested);
     let loaded = canonical_or_raw(loaded);

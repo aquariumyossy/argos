@@ -24,7 +24,9 @@ pub fn parse_character_dict(yml: &str) -> Result<Vec<String>, String> {
 }
 
 fn parse_yaml_scalar(raw: &str) -> Result<String, String> {
-    let raw = raw.trim_end();
+    // `trim_end` also strips U+3000. The real dictionary has an unquoted
+    // full-width space (`  - 　`), and that character must stay in the list.
+    let raw = raw.trim_end_matches(['\r', ' ', '\t']);
     if let Some(inner) = raw
         .strip_prefix('\'')
         .and_then(|rest| rest.strip_suffix('\''))
@@ -55,5 +57,14 @@ mod tests {
             chars,
             vec!["!", "\"", "#", "$", "%", "&", "'", "(", "あ", "漢"]
         );
+    }
+
+    #[test]
+    fn fullwidth_space_in_the_real_list_layout_is_kept() {
+        // The small and medium inference.yml files both have this line
+        // (two spaces, dash, ASCII space, U+3000) near the middle of character_dict.
+        let yml = "PostProcess:\n  name: CTCLabelDecode\n  character_dict:\n  - '!'\n  - 　\r\n  - あ\n";
+        let chars = parse_character_dict(yml).unwrap();
+        assert_eq!(chars, vec!["!".to_string(), "\u{3000}".to_string(), "あ".to_string()]);
     }
 }

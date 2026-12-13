@@ -52,7 +52,15 @@ fn ensure(ocr_dir: &Path, tier: Tier) -> Result<(), String> {
                 .into(),
         );
     }
-    let report = check_runtime(&dll)?;
+    {
+        let guard = slot().lock();
+        if let Some(loaded) = guard.as_ref() {
+            if loaded.tier == tier && loaded.dll == dll {
+                return Ok(());
+            }
+        }
+    }
+    let report = super::runtime::check_runtime_cached(&dll)?;
     let mut guard = slot().lock();
     if let Some(loaded) = guard.as_ref() {
         if loaded.tier == tier && loaded.dll == dll {

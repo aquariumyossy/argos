@@ -13,24 +13,31 @@ pub const ORT_VERSION: &str = "1.31.0";
 const ORT_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip";
 const ORT_SHA256: &str = "3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195";
 const ORT_ZIP_BYTES: u64 = 82_887_349;
+const ORT_DLL_SHA256: &str = "0c42dc4e278f0968fdf9ebf1b1e54a74c657a9942e70803e453c91993451cf4c";
+const ORT_SHARED_SHA256: &str = "e45d471ea2a842b268c51291b96d53568b0dae10807f43d1fb7dc0eb84e83723";
 
-const SMALL_DET_URL: &str =
-    "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx";
+#[cfg(test)]
+const SMALL_REV: &str = "28fe5895c24fd108c19eb3e8479f4ab385fbfc62";
+#[cfg(test)]
+const SMALL_REC_REV: &str = "b8f84f0b80c529de40b4fbb3544b84fa7233a513";
+#[cfg(test)]
+const MEDIUM_REV: &str = "61323801669c338b7891481ec7bac61ce31b576a";
+#[cfg(test)]
+const MEDIUM_REC_REV: &str = "50c7eacafc52fa7bcf4194e8cd08e46f8558504b";
+
+const SMALL_DET_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx";
 const SMALL_DET_SHA256: &str = "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e";
-const SMALL_REC_URL: &str =
-    "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx";
+const SMALL_REC_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx";
 const SMALL_REC_SHA256: &str = "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634";
-const SMALL_YML_URL: &str =
-    "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml";
+const SMALL_YML_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml";
+const SMALL_YML_SHA256: &str = "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1";
 
-const MEDIUM_DET_URL: &str =
-    "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/main/inference.onnx";
+const MEDIUM_DET_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/61323801669c338b7891481ec7bac61ce31b576a/inference.onnx";
 const MEDIUM_DET_SHA256: &str = "eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1";
-const MEDIUM_REC_URL: &str =
-    "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/main/inference.onnx";
+const MEDIUM_REC_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/50c7eacafc52fa7bcf4194e8cd08e46f8558504b/inference.onnx";
 const MEDIUM_REC_SHA256: &str = "9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba";
-const MEDIUM_YML_URL: &str =
-    "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/main/inference.yml";
+const MEDIUM_YML_URL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/50c7eacafc52fa7bcf4194e8cd08e46f8558504b/inference.yml";
+const MEDIUM_YML_SHA256: &str = "991b700facf5b50a7de193468207d5f4255b538dde0d312ae3b7c7a9b6873129";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
@@ -70,7 +77,11 @@ pub fn tier_ready(ocr_dir: &Path, tier: Tier) -> bool {
 }
 
 pub fn runtime_ready(ocr_dir: &Path) -> bool {
-    runtime_dll_path(ocr_dir).is_file()
+    cached_sha_eq(&runtime_dll_path(ocr_dir), ORT_DLL_SHA256)
+        && cached_sha_eq(
+            &runtime_dir(ocr_dir).join(shared_provider_dll_name()),
+            ORT_SHARED_SHA256,
+        )
 }
 
 pub fn download_tier(
@@ -85,13 +96,14 @@ pub fn download_tier(
             on_progress(fraction * 0.45, "ONNX Runtime をダウンロードしています");
         })?;
     }
-    let (det_url, det_hash, rec_url, rec_hash, yml_url) = match tier {
+    let (det_url, det_hash, rec_url, rec_hash, yml_url, yml_hash) = match tier {
         Tier::Small => (
             SMALL_DET_URL,
             SMALL_DET_SHA256,
             SMALL_REC_URL,
             SMALL_REC_SHA256,
             SMALL_YML_URL,
+            SMALL_YML_SHA256,
         ),
         Tier::Medium => (
             MEDIUM_DET_URL,
@@ -99,6 +111,7 @@ pub fn download_tier(
             MEDIUM_REC_URL,
             MEDIUM_REC_SHA256,
             MEDIUM_YML_URL,
+            MEDIUM_YML_SHA256,
         ),
     };
     let dir = model_dir(ocr_dir, tier.as_str());
@@ -112,15 +125,17 @@ pub fn download_tier(
         on_progress(0.72 + fraction * 0.23, "認識モデルをダウンロードしています");
     })?;
     on_progress(0.96, "辞書をダウンロードしています");
-    let yml = download_bytes(yml_url, |_| {})?;
-    let chars = super::dict::parse_character_dict(&String::from_utf8_lossy(&yml))?;
+    let yml_path = dir.join("inference.yml");
+    download_verified(&yml_path, yml_url, yml_hash, |_| {})?;
+    let yml = fs::read_to_string(&yml_path).map_err(|err| format!("辞書を読めません（{err}）。"))?;
+    let chars = super::dict::parse_character_dict(&yml)?;
     let mut dict_text = String::new();
     for ch in chars {
         dict_text.push_str(&ch);
         dict_text.push('\n');
     }
-    fs::write(dir.join("dict.txt"), dict_text)
-        .map_err(|err| format!("辞書を保存できません（{err}）。"))?;
+    write_atomic(&dir.join("dict.txt"), dict_text.as_bytes())?;
+    let _ = fs::remove_file(&yml_path);
     on_progress(1.0, "ダウンロードが完了しました");
     Ok(())
 }
@@ -133,11 +148,17 @@ fn download_runtime(ocr_dir: &Path, on_progress: impl FnMut(f32)) -> Result<(), 
     let file = File::open(&zip_path).map_err(|err| format!("展開できません（{err}）。"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|err| format!("展開できません（{err}）。"))?;
-    extract_named(&mut archive, "onnxruntime.dll", &runtime_dll_path(ocr_dir))?;
+    extract_named(
+        &mut archive,
+        "onnxruntime.dll",
+        &runtime_dll_path(ocr_dir),
+        Some(ORT_DLL_SHA256),
+    )?;
     extract_named(
         &mut archive,
         "onnxruntime_providers_shared.dll",
         &dir.join(shared_provider_dll_name()),
+        Some(ORT_SHARED_SHA256),
     )?;
     let _ = fs::remove_file(&zip_path);
     if !runtime_dll_path(ocr_dir).is_file() {
@@ -152,6 +173,7 @@ fn extract_named(
     archive: &mut zip::ZipArchive<File>,
     suffix: &str,
     dest: &Path,
+    expected_sha256: Option<&str>,
 ) -> Result<(), String> {
     let names: Vec<String> = archive.file_names().map(str::to_string).collect();
     let name = names
@@ -161,13 +183,38 @@ fn extract_named(
     let mut entry = archive
         .by_name(&name)
         .map_err(|err| format!("{suffix} を展開できません（{err}）。"))?;
+    let mut bytes = Vec::new();
+    std::io::copy(&mut entry, &mut bytes)
+        .map_err(|err| format!("{suffix} を展開できません（{err}）。"))?;
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_hex_of(&bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "{suffix} の照合に失敗しました。配布物の中身が想定と違います。"
+            ));
+        }
+    }
+    write_atomic(dest, &bytes)?;
+    clear_sha_cache();
+    Ok(())
+}
+
+/// `with_extension("partial")` leaves `onnxruntime.zip.partial` unchanged.
+pub fn download_partial_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download");
+    dest.with_file_name(format!("{name}.download"))
+}
+
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let mut out =
-        File::create(dest).map_err(|err| format!("{suffix} を保存できません（{err}）。"))?;
-    std::io::copy(&mut entry, &mut out)
-        .map_err(|err| format!("{suffix} を保存できません（{err}）。"))?;
+    let partial = download_partial_path(dest);
+    fs::write(&partial, bytes).map_err(|err| format!("保存できません（{err}）。"))?;
+    fs::rename(&partial, dest).map_err(|err| format!("保存できません（{err}）。"))?;
     Ok(())
 }
 
@@ -193,7 +240,7 @@ fn download_verified(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let partial = dest.with_extension("partial");
+    let partial = download_partial_path(dest);
     fs::write(&partial, &bytes).map_err(|err| format!("保存できません（{err}）。"))?;
     fs::rename(&partial, dest).map_err(|err| format!("保存できません（{err}）。"))?;
     Ok(())
@@ -232,6 +279,38 @@ fn download_bytes(url: &str, mut on_progress: impl FnMut(f32)) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+fn cached_sha_eq(path: &Path, expected: &str) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let key = format!(
+        "{}:{}:{:?}",
+        path.display(),
+        meta.len(),
+        meta.modified().ok()
+    );
+    if let Some(hit) = sha_cache().lock().iter().find(|(cached, _)| cached == &key) {
+        return hit.1;
+    }
+    let ok = file_sha256(path)
+        .ok()
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(expected));
+    sha_cache().lock().push((key, ok));
+    if sha_cache().lock().len() > 16 {
+        sha_cache().lock().remove(0);
+    }
+    ok
+}
+
+fn sha_cache() -> &'static parking_lot::Mutex<Vec<(String, bool)>> {
+    static CACHE: parking_lot::Mutex<Vec<(String, bool)>> = parking_lot::Mutex::new(Vec::new());
+    &CACHE
+}
+
+fn clear_sha_cache() {
+    sha_cache().lock().clear();
+}
+
 fn file_sha256(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|err| err.to_string())?;
     Ok(sha256_hex_of(&bytes))
@@ -264,8 +343,26 @@ mod tests {
         assert_eq!(ORT_ZIP_BYTES, 82_887_349);
         assert_eq!(ORT_SHA256.len(), 64);
         assert!(ORT_URL.contains("1.31.0"));
+        assert!(!SMALL_DET_URL.contains("/resolve/main/"));
+        assert!(SMALL_DET_URL.contains(SMALL_REV));
+        assert!(SMALL_YML_URL.contains(SMALL_REC_REV));
+        assert!(MEDIUM_DET_URL.contains(MEDIUM_REV));
+        assert!(MEDIUM_YML_URL.contains(MEDIUM_REC_REV));
+        assert_eq!(SMALL_YML_SHA256.len(), 64);
+        assert_eq!(ORT_DLL_SHA256.len(), 64);
         assert!(Tier::parse("tiny").is_none());
         assert!(Tier::parse("ppocr-small").is_some());
+    }
+
+    #[test]
+    fn partial_download_path_is_not_the_destination() {
+        let dest = Path::new("ocr").join("onnxruntime.zip.partial");
+        let partial = download_partial_path(&dest);
+        assert_ne!(partial, dest);
+        assert_eq!(
+            partial.file_name().and_then(|name| name.to_str()),
+            Some("onnxruntime.zip.partial.download")
+        );
     }
 }
 

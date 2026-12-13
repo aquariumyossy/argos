@@ -74,10 +74,18 @@ pub struct Settings {
     pub office_revision_author: String,
     /// After Word/Excel output, look at page images when the model can read them.
     pub office_self_check: bool,
-    /// "windows" | "ppocr-small" | "ppocr-medium". Windows OCR needs no download.
+    /// `windows` (default), `ppocr-small`, or `ppocr-medium`.
     pub ocr_engine: String,
-    /// Background OCR waits between files while this is true.
+    /// When true, background OCR does not claim the next file.
     pub ocr_paused: bool,
+}
+
+/// Anything other than the two Japanese PP-OCRv6 tiers is Windows OCR.
+pub fn normalize_ocr_engine(engine: &str) -> String {
+    match engine {
+        "ppocr-small" | "ppocr-medium" => engine.to_string(),
+        _ => "windows".into(),
+    }
 }
 
 fn default_true() -> bool {
@@ -238,13 +246,6 @@ impl Default for Settings {
             ocr_engine: "windows".into(),
             ocr_paused: false,
         }
-    }
-}
-
-pub fn normalize_ocr_engine(raw: &str) -> String {
-    match raw.trim() {
-        "ppocr-small" | "ppocr-medium" => raw.trim().to_string(),
-        _ => "windows".into(),
     }
 }
 
@@ -743,10 +744,7 @@ fn max_bracket_cite(text: &str) -> i64 {
                 j += 1;
             }
             if j > start && j < b.len() && b[j] == b']' && b.get(j + 1) != Some(&b'(') {
-                if let Ok(n) = std::str::from_utf8(&b[start..j])
-                    .unwrap_or("")
-                    .parse::<i64>()
-                {
+                if let Ok(n) = std::str::from_utf8(&b[start..j]).unwrap_or("").parse::<i64>() {
                     if n > high && n <= LLM_CITE_SCAN_MAX {
                         high = n;
                     }
@@ -760,10 +758,7 @@ fn max_bracket_cite(text: &str) -> i64 {
     high
 }
 
-fn alloc_llm_cite_no_locked(
-    conn: &rusqlite::Connection,
-    thread_id: &str,
-) -> Result<i64, rusqlite::Error> {
+fn alloc_llm_cite_no_locked(conn: &rusqlite::Connection, thread_id: &str) -> Result<i64, rusqlite::Error> {
     // One statement, so a cite written by an older build (counter still 0) is not reused.
     // A poisoned counter above `LLM_CITE_COUNTER_ABSURD` is ignored; a real counter past
     // the text-scan cap is not.
@@ -889,8 +884,7 @@ fn seed_cite_ledgers(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error>
             let rows = stmt.query_map([&thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        let mut shared_image: std::collections::HashMap<String, i64> =
-            std::collections::HashMap::new();
+        let mut shared_image: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         for (id, path, kind) in zeros {
             let n = if kind.eq_ignore_ascii_case("image") {
                 let key = path.to_lowercase();
@@ -1565,27 +1559,33 @@ impl Db {
         }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS ocr_jobs (
-              path TEXT PRIMARY KEY,
-              folder_id INTEGER NOT NULL,
-              status TEXT NOT NULL DEFAULT 'pending',
-              reason TEXT NOT NULL DEFAULT '',
-              updated_at TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS ocr_pages (
-              path TEXT NOT NULL,
-              page INTEGER NOT NULL,
-              content_hash TEXT NOT NULL DEFAULT '',
-              engine TEXT NOT NULL DEFAULT '',
-              ocr_text TEXT NOT NULL DEFAULT '',
-              corrected_text TEXT,
-              boxes_json TEXT NOT NULL DEFAULT '',
-              reading_order TEXT NOT NULL DEFAULT '',
-              status TEXT NOT NULL DEFAULT 'pending',
-              skip_reason TEXT NOT NULL DEFAULT '',
-              updated_at TEXT NOT NULL DEFAULT '',
-              PRIMARY KEY (path, page)
-            );",
+                path TEXT PRIMARY KEY,
+                folder_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                claim_token INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS ocr_pages (
+                path TEXT NOT NULL,
+                page INTEGER NOT NULL,
+                content_hash TEXT NOT NULL DEFAULT '',
+                engine TEXT NOT NULL DEFAULT '',
+                ocr_text TEXT NOT NULL DEFAULT '',
+                corrected_text TEXT,
+                boxes_json TEXT NOT NULL DEFAULT '',
+                reading_order TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                skip_reason TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (path, page)
+             );",
         )?;
+        // Databases created before claim_token existed.
+        let _ = conn.execute(
+            "ALTER TABLE ocr_jobs ADD COLUMN claim_token INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: parking_lot::Mutex::new(conn),
         })
@@ -1664,9 +1664,12 @@ impl Db {
                         s.calendar_sync_interval_secs = row.1.parse().unwrap_or(3600)
                     }
                     "calendar_last_sync_at" => s.calendar_last_sync_at = row.1,
-                    "calendar_truncated" => s.calendar_truncated = row.1 == "1" || row.1 == "true",
+                    "calendar_truncated" => {
+                        s.calendar_truncated = row.1 == "1" || row.1 == "true"
+                    }
                     "calendar_ical_feeds" => {
-                        s.calendar_ical_feeds = serde_json::from_str(&row.1).unwrap_or_default()
+                        s.calendar_ical_feeds =
+                            serde_json::from_str(&row.1).unwrap_or_default()
                     }
                     "llm_base_url" => {
                         s.llm_base_url = if row.1.trim().is_empty() {
@@ -1975,6 +1978,11 @@ impl Db {
             .query_row("SELECT path FROM folders WHERE id=?1", [id], |r| r.get(0))
             .ok();
         // Explicitly remove file rows (CASCADE may be off on older sessions)
+        conn.execute(
+            "DELETE FROM ocr_pages WHERE path IN (SELECT path FROM files WHERE folder_id=?1)",
+            [id],
+        )?;
+        conn.execute("DELETE FROM ocr_jobs WHERE folder_id=?1", [id])?;
         conn.execute("DELETE FROM files WHERE folder_id=?1", [id])?;
         conn.execute("DELETE FROM folders WHERE id=?1", [id])?;
         drop(conn);
@@ -2574,10 +2582,11 @@ impl Db {
 
     pub fn get_setting_value(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
         let conn = self.conn.lock();
-        let value: Result<String, _> =
-            conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
-                row.get(0)
-            });
+        let value: Result<String, _> = conn.query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            [key],
+            |row| row.get(0),
+        );
         match value {
             Ok(value) => Ok(Some(value)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -2741,196 +2750,6 @@ impl Db {
         Ok(None)
     }
 
-    pub fn enqueue_ocr_job(&self, path: &str, folder_id: i64) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock();
-        let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO ocr_jobs(path, folder_id, status, reason, updated_at)
-             VALUES(?1, ?2, 'pending', '', ?3)
-             ON CONFLICT(path) DO UPDATE SET
-               folder_id=excluded.folder_id,
-               status='pending',
-               reason='',
-               updated_at=excluded.updated_at",
-            rusqlite::params![path, folder_id, now],
-        )?;
-        Ok(())
-    }
-
-    /// Drop a previous correction and page text so a changed file is read again.
-    pub fn discard_ocr_for_rescan(&self, path: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
-        Ok(())
-    }
-
-    pub fn clear_ocr_path(&self, path: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
-        conn.execute("DELETE FROM ocr_jobs WHERE path=?1", [path])?;
-        Ok(())
-    }
-
-    pub fn ocr_job_status(&self, path: &str) -> Result<Option<String>, rusqlite::Error> {
-        let conn = self.conn.lock();
-        let value: Result<String, _> =
-            conn.query_row("SELECT status FROM ocr_jobs WHERE path=?1", [path], |row| {
-                row.get(0)
-            });
-        match value {
-            Ok(status) => Ok(Some(status)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
-    /// `(finished, total)` across the OCR queue. Finished includes skipped and error.
-    pub fn ocr_progress_counts(&self) -> Result<(u32, u32), rusqlite::Error> {
-        let conn = self.conn.lock();
-        let (done, total): (i64, i64) = conn.query_row(
-            "SELECT
-               COALESCE(SUM(CASE WHEN status IN ('done','skipped','error') THEN 1 ELSE 0 END), 0),
-               COUNT(*)
-             FROM ocr_jobs",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok((done.max(0) as u32, total.max(0) as u32))
-    }
-
-    pub fn claim_next_ocr_job(&self) -> Result<Option<String>, rusqlite::Error> {
-        let conn = self.conn.lock();
-        let path: Result<String, _> = conn.query_row(
-            "SELECT path FROM ocr_jobs WHERE status='pending' ORDER BY updated_at LIMIT 1",
-            [],
-            |row| row.get(0),
-        );
-        let path = match path {
-            Ok(path) => path,
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE ocr_jobs SET status='running', updated_at=?2 WHERE path=?1 AND status='pending'",
-            rusqlite::params![path, now],
-        )?;
-        Ok(Some(path))
-    }
-
-    pub fn finish_ocr_job(
-        &self,
-        path: &str,
-        status: &str,
-        reason: &str,
-    ) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock();
-        let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE ocr_jobs SET status=?2, reason=?3, updated_at=?4 WHERE path=?1",
-            rusqlite::params![path, status, reason, now],
-        )?;
-        Ok(())
-    }
-
-    /// Engine changes re-read completed and failed scans. Size skips stay skipped.
-    /// Corrections from the previous engine are removed.
-    pub fn requeue_ocr_jobs(&self) -> Result<u32, rusqlite::Error> {
-        let conn = self.conn.lock();
-        let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE ocr_pages SET corrected_text=NULL
-             WHERE path IN (SELECT path FROM ocr_jobs WHERE status IN ('done','error','running'))",
-            [],
-        )?;
-        let n = conn.execute(
-            "UPDATE ocr_jobs SET status='pending', reason='', updated_at=?1
-             WHERE status IN ('done','error','running')",
-            [now],
-        )?;
-        Ok(n as u32)
-    }
-
-    pub fn replace_ocr_pages(
-        &self,
-        path: &str,
-        content_hash: &str,
-        engine: &str,
-        pages: &[OcrPageRecord],
-    ) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock();
-        let now = chrono::Utc::now().to_rfc3339();
-        let tx = conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
-        for page in pages {
-            tx.execute(
-                "INSERT INTO ocr_pages(
-                   path, page, content_hash, engine, ocr_text, corrected_text,
-                   boxes_json, reading_order, status, skip_reason, updated_at
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                rusqlite::params![
-                    path,
-                    page.page,
-                    content_hash,
-                    engine,
-                    page.ocr_text,
-                    page.corrected_text,
-                    page.boxes_json,
-                    page.reading_order,
-                    page.status,
-                    page.skip_reason,
-                    now,
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn list_ocr_pages(&self, path: &str) -> Result<Vec<OcrPageRecord>, rusqlite::Error> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT page, content_hash, engine, ocr_text, corrected_text, boxes_json,
-                    reading_order, status, skip_reason
-             FROM ocr_pages WHERE path=?1 ORDER BY page",
-        )?;
-        let rows = stmt.query_map([path], ocr_page_from_row)?;
-        rows.collect()
-    }
-
-    pub fn ocr_page(
-        &self,
-        path: &str,
-        page: u32,
-    ) -> Result<Option<OcrPageRecord>, rusqlite::Error> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT page, content_hash, engine, ocr_text, corrected_text, boxes_json,
-                    reading_order, status, skip_reason
-             FROM ocr_pages WHERE path=?1 AND page=?2",
-        )?;
-        let mut rows = stmt.query_map(rusqlite::params![path, page], ocr_page_from_row)?;
-        if let Some(row) = rows.next() {
-            return Ok(Some(row?));
-        }
-        Ok(None)
-    }
-
-    pub fn set_ocr_correction(
-        &self,
-        path: &str,
-        page: u32,
-        text: Option<&str>,
-    ) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock();
-        let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE ocr_pages SET corrected_text=?3, updated_at=?4 WHERE path=?1 AND page=?2",
-            rusqlite::params![path, page, text, now],
-        )?;
-        Ok(())
-    }
-
     /// Count one extract timeout or crash. Size, mtime, hash, and status stay put,
     /// and the search document is not touched.
     pub fn bump_fail_count(&self, path: &str) -> Result<(), rusqlite::Error> {
@@ -2964,20 +2783,397 @@ impl Db {
 
     pub fn mark_file_deleted(&self, path: &str) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
+        conn.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
+        conn.execute("DELETE FROM ocr_jobs WHERE path=?1", [path])?;
         conn.execute("DELETE FROM files WHERE path=?1", [path])?;
         Ok(())
     }
 
     pub fn clear_all_files(&self) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
+        conn.execute("DELETE FROM ocr_pages", [])?;
+        conn.execute("DELETE FROM ocr_jobs", [])?;
         conn.execute("DELETE FROM files", [])?;
         Ok(())
     }
 
     pub fn clear_files_by_folder(&self, folder_id: i64) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM ocr_pages WHERE path IN (SELECT path FROM files WHERE folder_id=?1)",
+            [folder_id],
+        )?;
+        conn.execute("DELETE FROM ocr_jobs WHERE folder_id=?1", [folder_id])?;
         conn.execute("DELETE FROM files WHERE folder_id=?1", [folder_id])?;
         Ok(())
+    }
+
+    /// Move OCR rows when a folder is rebound. AI補正 stays with the page.
+    pub fn remap_ocr_paths_prefix(
+        &self,
+        folder_id: i64,
+        from_prefix: &str,
+        to_prefix: &str,
+    ) -> Result<u32, rusqlite::Error> {
+        let from = crate::pathutil::simplify_windows_path(from_prefix);
+        let to = crate::pathutil::simplify_windows_path(to_prefix);
+        if from.is_empty() || to.is_empty() || from.eq_ignore_ascii_case(&to) {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        let paths: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT path FROM ocr_jobs WHERE folder_id=?1")?;
+            let rows = stmt.query_map([folder_id], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut pairs = Vec::new();
+        for path in paths {
+            let new_path = crate::pathutil::rewrite_prefix(&path, &from, &to);
+            if new_path != path {
+                pairs.push((path, new_path));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.unchecked_transaction()?;
+        const TEMP_MARK: &str = "\u{0001}argos_ocr_remap\u{0001}";
+        for (old, _) in &pairs {
+            let temp = format!("{TEMP_MARK}{old}");
+            tx.execute(
+                "UPDATE ocr_jobs SET path=?1 WHERE path=?2",
+                rusqlite::params![temp, old],
+            )?;
+            tx.execute(
+                "UPDATE ocr_pages SET path=?1 WHERE path=?2",
+                rusqlite::params![temp, old],
+            )?;
+        }
+        for (old, new_path) in &pairs {
+            let temp = format!("{TEMP_MARK}{old}");
+            tx.execute(
+                "UPDATE ocr_jobs SET path=?1 WHERE path=?2",
+                rusqlite::params![new_path, temp],
+            )?;
+            tx.execute(
+                "UPDATE ocr_pages SET path=?1 WHERE path=?2",
+                rusqlite::params![new_path, temp],
+            )?;
+        }
+        tx.commit()?;
+        Ok(pairs.len() as u32)
+    }
+
+    pub fn enqueue_ocr_job(&self, path: &str, folder_id: i64) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO ocr_jobs(path, folder_id, status, reason, claim_token, updated_at)
+             VALUES(?1, ?2, 'pending', '', 0, ?3)
+             ON CONFLICT(path) DO UPDATE SET
+               folder_id=excluded.folder_id,
+               status='pending',
+               reason='',
+               claim_token=ocr_jobs.claim_token+1,
+               updated_at=excluded.updated_at",
+            rusqlite::params![path, folder_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Jobs left `running` by a quit or crash are claimable again.
+    /// The claim token moves so a late finish cannot mark them done.
+    pub fn reset_running_ocr_jobs(&self) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs
+             SET status='pending', claim_token=claim_token+1, updated_at=?1
+             WHERE status='running'",
+            [now],
+        )?;
+        Ok(n as u32)
+    }
+
+    pub fn claim_next_ocr_job(&self) -> Result<Option<OcrClaim>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let path: Result<String, _> = conn.query_row(
+            "SELECT path FROM ocr_jobs WHERE status='pending' ORDER BY updated_at LIMIT 1",
+            [],
+            |row| row.get(0),
+        );
+        let path = match path {
+            Ok(path) => path,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs
+             SET status='running', claim_token=claim_token+1, updated_at=?1
+             WHERE path=?2 AND status='pending'",
+            rusqlite::params![now, path],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let token: i64 = conn.query_row(
+            "SELECT claim_token FROM ocr_jobs WHERE path=?1",
+            [&path],
+            |row| row.get(0),
+        )?;
+        Ok(Some(OcrClaim { path, token }))
+    }
+
+    pub fn claim_still_running(&self, path: &str, token: i64) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ocr_jobs WHERE path=?1 AND status='running' AND claim_token=?2",
+            rusqlite::params![path, token],
+            |row| row.get(0),
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Finish only the claim that is still running. A newer enqueue wins.
+    pub fn finish_ocr_job(
+        &self,
+        path: &str,
+        token: i64,
+        status: &str,
+        reason: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs
+             SET status=?1, reason=?2, updated_at=?3
+             WHERE path=?4 AND status='running' AND claim_token=?5",
+            rusqlite::params![status, reason, now, path, token],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Put this claim back to pending without bumping the token.
+    /// A concurrent enqueue has already bumped it, so this matches nothing.
+    pub fn release_ocr_claim(&self, path: &str, token: i64) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs SET status='pending', updated_at=?1
+             WHERE path=?2 AND status='running' AND claim_token=?3",
+            rusqlite::params![now, path, token],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn ocr_job_status(&self, path: &str) -> Result<Option<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let status: Result<String, _> = conn.query_row(
+            "SELECT status FROM ocr_jobs WHERE path=?1",
+            [path],
+            |row| row.get(0),
+        );
+        match status {
+            Ok(status) => Ok(Some(status)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// `(finished, total)` where finished is done, skipped, or error.
+    pub fn ocr_progress_counts(&self) -> Result<(u32, u32), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM ocr_jobs", [], |row| row.get(0))?;
+        let done: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ocr_jobs WHERE status IN ('done', 'skipped', 'error')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((done as u32, total as u32))
+    }
+
+    pub fn ocr_pending_count(&self) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ocr_jobs WHERE status='pending'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(n as u32)
+    }
+
+    /// Re-OCR after an engine change. AI補正 on unchanged bytes is kept.
+    pub fn requeue_ocr_jobs(&self) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs
+             SET status='pending', reason='', claim_token=claim_token+1, updated_at=?1
+             WHERE status IN ('done', 'error', 'running')",
+            [now],
+        )?;
+        Ok(n as u32)
+    }
+
+    pub fn discard_ocr_for_rescan(&self, path: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
+        Ok(())
+    }
+
+    pub fn clear_ocr_path(&self, path: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
+        conn.execute("DELETE FROM ocr_jobs WHERE path=?1", [path])?;
+        Ok(())
+    }
+
+    pub fn ocr_content_hash(&self, path: &str) -> Result<Option<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let hash: Result<String, _> = conn.query_row(
+            "SELECT content_hash FROM ocr_pages
+             WHERE path=?1 AND content_hash != ''
+             ORDER BY page LIMIT 1",
+            [path],
+            |row| row.get(0),
+        );
+        match hash {
+            Ok(hash) => Ok(Some(hash)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Update size and mtime only. OCR pages and the search document stay.
+    pub fn touch_file_seen(&self, path: &str, size: i64, mtime: i64) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE files SET size=?1, mtime=?2 WHERE path=?3",
+            rusqlite::params![size, mtime, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_ocr_pages(
+        &self,
+        path: &str,
+        file_hash: &str,
+        engine: &str,
+        pages: &[OcrPageRecord],
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        write_ocr_pages(&conn, path, file_hash, engine, pages, true)?;
+        Ok(())
+    }
+
+    /// Replace pages only while this claim is still the running one.
+    /// A matching content hash keeps that page's AI補正.
+    pub fn replace_ocr_pages_if_claimed(
+        &self,
+        path: &str,
+        token: i64,
+        file_hash: &str,
+        engine: &str,
+        pages: &[OcrPageRecord],
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let running: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ocr_jobs
+             WHERE path=?1 AND status='running' AND claim_token=?2",
+            rusqlite::params![path, token],
+            |row| row.get(0),
+        )?;
+        if running != 1 {
+            return Ok(false);
+        }
+        write_ocr_pages(&conn, path, file_hash, engine, pages, true)?;
+        Ok(true)
+    }
+
+    pub fn list_ocr_pages(&self, path: &str) -> Result<Vec<OcrPageRecord>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT page, content_hash, engine, ocr_text, corrected_text, boxes_json,
+                    reading_order, status, skip_reason
+             FROM ocr_pages WHERE path=?1 ORDER BY page",
+        )?;
+        let rows = stmt.query_map([path], ocr_page_from_row)?;
+        rows.collect()
+    }
+
+    pub fn ocr_page(&self, path: &str, page: u32) -> Result<Option<OcrPageRecord>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT page, content_hash, engine, ocr_text, corrected_text, boxes_json,
+                    reading_order, status, skip_reason
+             FROM ocr_pages WHERE path=?1 AND page=?2",
+        )?;
+        let mut rows = stmt.query_map(rusqlite::params![path, page], ocr_page_from_row)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_ocr_correction(
+        &self,
+        path: &str,
+        page: u32,
+        text: Option<&str>,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE ocr_pages SET corrected_text=?1, updated_at=?2 WHERE path=?3 AND page=?4",
+            rusqlite::params![text, now, path, page],
+        )?;
+        Ok(())
+    }
+
+    /// One-time enqueue of scans that were indexed before OCR existed.
+    /// A job that already exists is left alone, including a finished one.
+    pub fn backfill_scan_ocr_jobs(&self) -> Result<u32, rusqlite::Error> {
+        if self.get_setting_value("ocr_backfill_v1_done")? == Some("1".into()) {
+            return Ok(0);
+        }
+        let rows = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT folder_id, path, lower(COALESCE(ext, '')), COALESCE(content_hash, '')
+                 FROM files
+                 WHERE status='ok'
+                   AND lower(COALESCE(ext, '')) IN ('pdf', 'jpg', 'jpeg', 'png')
+                   AND NOT EXISTS (SELECT 1 FROM ocr_jobs j WHERE j.path = files.path)",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut added = 0u32;
+        {
+            let conn = self.conn.lock();
+            for (folder_id, path, ext, hash) in rows {
+                if ext == "pdf" && !hash.is_empty() {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT INTO ocr_jobs(path, folder_id, status, reason, claim_token, updated_at)
+                     VALUES(?1, ?2, 'pending', '', 0, ?3)",
+                    rusqlite::params![path, folder_id, now],
+                )?;
+                added += 1;
+            }
+        }
+        self.set_setting_value("ocr_backfill_v1_done", "1")?;
+        Ok(added)
     }
 
     // --- Outlook mail metadata (not tied to FS folders) ---
@@ -3267,8 +3463,7 @@ impl Db {
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.flatten().collect()
         };
-        let had_any: i64 =
-            conn.query_row("SELECT COUNT(*) FROM calendar_folders", [], |r| r.get(0))?;
+        let had_any: i64 = conn.query_row("SELECT COUNT(*) FROM calendar_folders", [], |r| r.get(0))?;
         conn.execute("DELETE FROM calendar_folders", [])?;
         for f in folders {
             let mut is_selected = selected.contains(&(f.store_id.clone(), f.entry_id.clone()));
@@ -3316,9 +3511,7 @@ impl Db {
         Ok(rows.flatten().collect())
     }
 
-    pub fn list_selected_calendar_folders(
-        &self,
-    ) -> Result<Vec<CalendarFolderRow>, rusqlite::Error> {
+    pub fn list_selected_calendar_folders(&self) -> Result<Vec<CalendarFolderRow>, rusqlite::Error> {
         Ok(self
             .list_calendar_folders()?
             .into_iter()
@@ -3410,7 +3603,10 @@ impl Db {
     ) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         if keep_folder_ids.is_empty() {
-            conn.execute("DELETE FROM calendar_events WHERE store_id != 'ical'", [])?;
+            conn.execute(
+                "DELETE FROM calendar_events WHERE store_id != 'ical'",
+                [],
+            )?;
             return Ok(());
         }
         let mut sql = String::from(
@@ -3798,9 +3994,15 @@ impl Db {
         title: Option<&str>,
         origin: &str,
     ) -> Result<NoteRow, String> {
-        self.save_note_content_at(id, memo, title, origin, chrono::Utc::now().timestamp())
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "ノートが見つかりません".to_string())
+        self.save_note_content_at(
+            id,
+            memo,
+            title,
+            origin,
+            chrono::Utc::now().timestamp(),
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "ノートが見つかりません".to_string())
     }
 
     fn save_note_content_at(
@@ -3911,7 +4113,10 @@ impl Db {
 
     pub fn clear_note_ai_notice(&self, id: &str) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
-        conn.execute("UPDATE notes SET ai_notice_pending=0 WHERE id=?1", [id])?;
+        conn.execute(
+            "UPDATE notes SET ai_notice_pending=0 WHERE id=?1",
+            [id],
+        )?;
         Ok(())
     }
 
@@ -3996,7 +4201,11 @@ impl Db {
 
     /// 変更後の出典バッジを版に残す。メモが変わって新しい版が既にあるときはその版を更新し、
     /// バッジだけ変えたときは新しい版を足す。
-    pub fn seal_ai_note_items(&self, note_id: &str, wrote_new_version: bool) -> Result<(), String> {
+    pub fn seal_ai_note_items(
+        &self,
+        note_id: &str,
+        wrote_new_version: bool,
+    ) -> Result<(), String> {
         let conn = self.conn.lock();
         if wrote_new_version {
             if let Some(latest) =
@@ -4011,8 +4220,15 @@ impl Db {
             return Err("ノートが見つかりません".into());
         };
         let now = chrono::Utc::now().timestamp();
-        insert_note_version_conn(&conn, note_id, &note.memo, &note.title, NOTE_ORIGIN_AI, now)
-            .map_err(|e| e.to_string())?;
+        insert_note_version_conn(
+            &conn,
+            note_id,
+            &note.memo,
+            &note.title,
+            NOTE_ORIGIN_AI,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
         conn.execute(
             "UPDATE notes SET ai_notice_pending=1, updated_at=?2 WHERE id=?1",
             rusqlite::params![note_id, now],
@@ -4095,11 +4311,7 @@ impl Db {
         })
     }
 
-    pub fn revert_note_to_version(
-        &self,
-        note_id: &str,
-        version_id: &str,
-    ) -> Result<NoteRow, String> {
+    pub fn revert_note_to_version(&self, note_id: &str, version_id: &str) -> Result<NoteRow, String> {
         let version = self
             .get_note_version(version_id)
             .map_err(|e| e.to_string())?
@@ -4209,7 +4421,8 @@ impl Db {
         let mut hits = Vec::new();
         let mut extra = false;
         for note in self.list_notes()? {
-            let Some(snippet) = crate::notes_search::match_snippet(&note.title, &note.memo, query)
+            let Some(snippet) =
+                crate::notes_search::match_snippet(&note.title, &note.memo, query)
             else {
                 continue;
             };
@@ -4272,7 +4485,11 @@ impl Db {
     }
 
     pub fn ack_note_review(&self, id: &str, _memo_len: u32) -> Result<NoteReview, String> {
-        if self.get_note(id).map_err(|e| e.to_string())?.is_none() {
+        if self
+            .get_note(id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
             return Err("ノートが見つかりません".into());
         }
         self.clear_note_ai_notice(id).map_err(|e| e.to_string())?;
@@ -5627,11 +5844,7 @@ impl Db {
 
     /// Move the thread counter up to at least `at_least` (a `[n]` kept in an answer).
     /// Numbers above the scan cap are ignored so a huge footnote cannot poison the counter.
-    pub fn raise_llm_cite_counter(
-        &self,
-        thread_id: &str,
-        at_least: i64,
-    ) -> Result<(), rusqlite::Error> {
+    pub fn raise_llm_cite_counter(&self, thread_id: &str, at_least: i64) -> Result<(), rusqlite::Error> {
         if at_least <= 0 || at_least > LLM_CITE_SCAN_MAX {
             return Ok(());
         }
@@ -6138,10 +6351,7 @@ impl Db {
              ORDER BY p.created_at ASC",
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params![thread_id, request_id],
-            Self::map_note_proposal,
-        )?;
+        let rows = stmt.query_map(rusqlite::params![thread_id, request_id], Self::map_note_proposal)?;
         Ok(rows.flatten().collect())
     }
 
@@ -6150,7 +6360,9 @@ impl Db {
         note_id: &str,
     ) -> Result<Vec<LlmNoteProposalRow>, rusqlite::Error> {
         let conn = self.conn.lock();
-        let sql = Self::proposal_select_sql("WHERE p.note_id=?1 ORDER BY p.created_at DESC");
+        let sql = Self::proposal_select_sql(
+            "WHERE p.note_id=?1 ORDER BY p.created_at DESC",
+        );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([note_id], Self::map_note_proposal)?;
         Ok(rows.flatten().collect())
@@ -6198,7 +6410,8 @@ impl Db {
         )
         .map_err(|e| e.to_string())?;
         drop(conn);
-        self.get_note_proposal(id).map_err(|e| e.to_string())
+        self.get_note_proposal(id)
+            .map_err(|e| e.to_string())
     }
 
     pub fn apply_note_proposal(&self, id: &str) -> Result<NoteRow, String> {
@@ -6257,8 +6470,9 @@ impl Db {
             .get_note(&row.note_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "ノートが見つかりません".to_string())?;
-        let next = undo_proposal_on_memo(&note.memo, &row)
-            .ok_or_else(|| "メモが人がさらに変えたため取り消せません。".to_string())?;
+        let next = undo_proposal_on_memo(&note.memo, &row).ok_or_else(|| {
+            "メモが人がさらに変えたため取り消せません。".to_string()
+        })?;
         self.update_note_memo(&note.id, &next)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "ノートが見つかりません".to_string())?;
@@ -6293,10 +6507,12 @@ fn apply_proposal_to_memo(memo: &str, row: &LlmNoteProposalRow) -> Result<String
         "replace" => {
             let secs = notes_md::split_sections(memo);
             match notes_md::find_section(&secs, &row.heading) {
-                Ok(s) if s.text == row.old_text => {
-                    notes_md::replace_section(memo, &row.heading, &row.new_text)
-                        .map_err(|_| "stale")
-                }
+                Ok(s) if s.text == row.old_text => notes_md::replace_section(
+                    memo,
+                    &row.heading,
+                    &row.new_text,
+                )
+                .map_err(|_| "stale"),
                 _ => Err("stale"),
             }
         }
@@ -6320,10 +6536,12 @@ fn apply_proposal_to_memo(memo: &str, row: &LlmNoteProposalRow) -> Result<String
             } else {
                 let secs = notes_md::split_sections(memo);
                 match notes_md::find_section(&secs, &row.heading) {
-                    Ok(s) if s.text == row.old_text => {
-                        notes_md::append_chunk(memo, Some(row.heading.as_str()), &row.chunk)
-                            .map_err(|_| "stale")
-                    }
+                    Ok(s) if s.text == row.old_text => notes_md::append_chunk(
+                        memo,
+                        Some(row.heading.as_str()),
+                        &row.chunk,
+                    )
+                    .map_err(|_| "stale"),
                     _ => Err("stale"),
                 }
             }
@@ -6360,10 +6578,7 @@ fn undo_proposal_on_memo(memo: &str, row: &LlmNoteProposalRow) -> Option<String>
             let piece = if memo.ends_with(&row.new_text) {
                 row.new_text.clone()
             } else {
-                let formatted = notes_md::format_insert_section(
-                    &row.heading,
-                    insert_body_from_new_text(&row.heading, &row.new_text),
-                );
+                let formatted = notes_md::format_insert_section(&row.heading, insert_body_from_new_text(&row.heading, &row.new_text));
                 if memo.ends_with(&formatted) {
                     formatted
                 } else {
@@ -6684,10 +6899,7 @@ fn version_item_identity(
     rows.collect()
 }
 
-fn version_saved_items(
-    conn: &rusqlite::Connection,
-    version_id: &str,
-) -> Result<bool, rusqlite::Error> {
+fn version_saved_items(conn: &rusqlite::Connection, version_id: &str) -> Result<bool, rusqlite::Error> {
     let saved: i64 = conn.query_row(
         "SELECT items_saved FROM note_versions WHERE id=?1",
         [version_id],
@@ -6746,9 +6958,15 @@ fn import_legacy_note_reviews(conn: &rusqlite::Connection) -> Result<(), rusqlit
                 updated_at.saturating_sub(1),
             )?;
             insert_note_version_conn(conn, &id, &memo, &title, NOTE_ORIGIN_AI, updated_at)?;
-            conn.execute("UPDATE notes SET ai_notice_pending=1 WHERE id=?1", [&id])?;
+            conn.execute(
+                "UPDATE notes SET ai_notice_pending=1 WHERE id=?1",
+                [&id],
+            )?;
         }
-        conn.execute("UPDATE notes SET llm_review_base=NULL WHERE id=?1", [&id])?;
+        conn.execute(
+            "UPDATE notes SET llm_review_base=NULL WHERE id=?1",
+            [&id],
+        )?;
     }
     Ok(())
 }
@@ -6768,8 +6986,7 @@ pub struct NoteItemRow {
 }
 
 pub(crate) fn note_item_label(item: &NoteItemRow) -> String {
-    let parsed: serde_json::Value =
-        serde_json::from_str(&item.item_json).unwrap_or(serde_json::Value::Null);
+    let parsed: serde_json::Value = serde_json::from_str(&item.item_json).unwrap_or(serde_json::Value::Null);
     let title = parsed
         .get("title")
         .and_then(|v| v.as_str())
@@ -6845,10 +7062,15 @@ pub struct OcrPageRecord {
     pub skip_reason: String,
 }
 
-fn ocr_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OcrPageRecord> {
-    let page: i64 = row.get(0)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrClaim {
+    pub path: String,
+    pub token: i64,
+}
+
+fn ocr_page_from_row(row: &rusqlite::Row<'_>) -> Result<OcrPageRecord, rusqlite::Error> {
     Ok(OcrPageRecord {
-        page: page.max(0) as u32,
+        page: row.get(0)?,
         content_hash: row.get(1)?,
         engine: row.get(2)?,
         ocr_text: row.get(3)?,
@@ -6858,6 +7080,57 @@ fn ocr_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OcrPageRecord>
         status: row.get(7)?,
         skip_reason: row.get(8)?,
     })
+}
+
+fn write_ocr_pages(
+    conn: &rusqlite::Connection,
+    path: &str,
+    file_hash: &str,
+    engine: &str,
+    pages: &[OcrPageRecord],
+    keep_matching_correction: bool,
+) -> Result<(), rusqlite::Error> {
+    let old: Vec<(u32, String, Option<String>)> = if keep_matching_correction {
+        let mut stmt =
+            conn.prepare("SELECT page, content_hash, corrected_text FROM ocr_pages WHERE path=?1")?;
+        let rows = stmt.query_map([path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
+    let now = chrono::Utc::now().to_rfc3339();
+    for page in pages {
+        let corrected = old.iter().find_map(|(number, hash, text)| {
+            if *number == page.page && hash == file_hash {
+                text.clone()
+            } else {
+                None
+            }
+        });
+        tx.execute(
+            "INSERT INTO ocr_pages(
+                path, page, content_hash, engine, ocr_text, corrected_text,
+                boxes_json, reading_order, status, skip_reason, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                path,
+                page.page,
+                file_hash,
+                engine,
+                page.ocr_text,
+                corrected,
+                page.boxes_json,
+                page.reading_order,
+                page.status,
+                page.skip_reason,
+                now,
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -7422,9 +7695,7 @@ mod note_version_tests {
             )
             .unwrap();
         let rows = stmt
-            .query_map([id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
+            .query_map([id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
             .unwrap();
         rows.map(|r| r.unwrap()).collect()
     }
@@ -7436,12 +7707,7 @@ mod note_version_tests {
         assert!(note.memo.is_empty());
         let review = db.get_note_review(&note.id).unwrap().unwrap();
         assert!(!review.has_review);
-        assert!(db
-            .list_note_history(&note.id)
-            .unwrap()
-            .unwrap()
-            .versions
-            .is_empty());
+        assert!(db.list_note_history(&note.id).unwrap().unwrap().versions.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7450,24 +7716,21 @@ mod note_version_tests {
         let (dir, db) = temp_db();
         let note = db.create_note("事件A").unwrap();
         db.update_note_memo(&note.id, "元の本文\n").unwrap();
-        db.apply_llm_note_write(&note.id, "一回目\n", None).unwrap();
+        db.apply_llm_note_write(&note.id, "一回目\n", None)
+            .unwrap();
         let note = db.get_note(&note.id).unwrap().unwrap();
         assert_eq!(note.memo, "一回目\n");
         assert!(db.get_note_review(&note.id).unwrap().unwrap().has_review);
         let history = db.list_note_history(&note.id).unwrap().unwrap();
         assert!(history.ai_updated_at.is_some());
         assert_eq!(history.versions.last().unwrap().source, NOTE_ORIGIN_AI);
-        db.apply_llm_note_write(&note.id, "二回目\n", None).unwrap();
+        db.apply_llm_note_write(&note.id, "二回目\n", None)
+            .unwrap();
         let stored = version_memos(&db, &note.id);
         assert_eq!(stored.last().unwrap().1, "二回目\n");
         assert!(stored.iter().any(|(_, memo)| memo == "元の本文\n"));
         assert!(stored.iter().any(|(_, memo)| memo == "一回目\n"));
-        assert!(!db
-            .get_note(&note.id)
-            .unwrap()
-            .unwrap()
-            .memo
-            .contains("一回目"));
+        assert!(!db.get_note(&note.id).unwrap().unwrap().memo.contains("一回目"));
         let first = db.list_note_history(&note.id).unwrap().unwrap();
         let first_id = first
             .versions
@@ -7516,7 +7779,8 @@ mod note_version_tests {
         let (dir, db) = temp_db();
         let note = db.create_note("n").unwrap();
         db.update_note_memo(&note.id, "before\n").unwrap();
-        db.apply_llm_note_write(&note.id, "after\n", None).unwrap();
+        db.apply_llm_note_write(&note.id, "after\n", None)
+            .unwrap();
         db.ack_note_review(&note.id, 0).unwrap();
         assert!(!db.get_note_review(&note.id).unwrap().unwrap().has_review);
         let history = db.list_note_history(&note.id).unwrap().unwrap();
@@ -7582,9 +7846,7 @@ mod note_version_tests {
                 )
                 .unwrap();
             let hit: (String, String) = stmt
-                .query_row([&note.id, &badge.item.id], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
+                .query_row([&note.id, &badge.item.id], |row| Ok((row.get(0)?, row.get(1)?)))
                 .unwrap();
             hit
         };
@@ -7604,7 +7866,8 @@ mod note_version_tests {
         let note = db.create_note("n").unwrap();
         db.update_note_memo(&note.id, "同じ\n").unwrap();
         let before = version_memos(&db, &note.id).len();
-        db.apply_llm_note_write(&note.id, "同じ\n", None).unwrap();
+        db.apply_llm_note_write(&note.id, "同じ\n", None)
+            .unwrap();
         assert_eq!(version_memos(&db, &note.id).len(), before);
         assert!(!db.get_note_review(&note.id).unwrap().unwrap().has_review);
         let _ = std::fs::remove_dir_all(&dir);
@@ -7614,7 +7877,9 @@ mod note_version_tests {
     fn empty_memo_is_rejected() {
         let (dir, db) = temp_db();
         let note = db.create_note("n").unwrap();
-        let err = db.apply_llm_note_write(&note.id, "  \n", None).unwrap_err();
+        let err = db
+            .apply_llm_note_write(&note.id, "  \n", None)
+            .unwrap_err();
         assert!(err.contains("空"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7631,10 +7896,7 @@ mod note_version_tests {
         assert_eq!(note.memo, rewritten);
         let history = db.list_note_history(&note.id).unwrap().unwrap();
         assert_eq!(history.versions.last().unwrap().source, NOTE_ORIGIN_AI);
-        assert!(history
-            .versions
-            .iter()
-            .any(|v| v.memo_len == long.chars().count() as u32));
+        assert!(history.versions.iter().any(|v| v.memo_len == long.chars().count() as u32));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7703,7 +7965,10 @@ mod note_version_tests {
         assert!(db
             .keep_unsaved_note_memo(&note.id, "保存済み\n下書き")
             .unwrap());
-        assert_eq!(db.get_note(&note.id).unwrap().unwrap().memo, "AIの本文\n");
+        assert_eq!(
+            db.get_note(&note.id).unwrap().unwrap().memo,
+            "AIの本文\n"
+        );
         let stored = version_memos(&db, &note.id);
         let draft_at = stored
             .iter()
@@ -7739,7 +8004,10 @@ mod note_version_tests {
         assert!(db
             .keep_unsaved_note_memo(&note.id, "保存済み\n下書き")
             .unwrap());
-        assert_eq!(db.get_note(&note.id).unwrap().unwrap().memo, "AIの本文\n");
+        assert_eq!(
+            db.get_note(&note.id).unwrap().unwrap().memo,
+            "AIの本文\n"
+        );
         let stored = version_memos(&db, &note.id);
         let draft_at = stored
             .iter()
@@ -7872,7 +8140,16 @@ mod folder_index_status_tests {
             "",
         )
         .unwrap();
-        db.insert_llm_message_full("t1", "tool", "検索結果", "", "", "c1", "search_index", "")
+        db.insert_llm_message_full(
+            "t1",
+            "tool",
+            "検索結果",
+            "",
+            "",
+            "c1",
+            "search_index",
+            "",
+        )
             .unwrap();
         let messages = db.list_llm_messages("t1").unwrap();
         assert_eq!(messages[1].reasoning, "思考");
@@ -8079,10 +8356,7 @@ mod folder_index_status_tests {
             format!("{LEGACY_PRE_LEAD_LLM_SYSTEM_PROMPT}\n{LLM_LONG_ANSWER_SENTENCE}")
         );
         assert_eq!(
-            migrated
-                .llm_system_prompt
-                .matches(LLM_LONG_ANSWER_SENTENCE)
-                .count(),
+            migrated.llm_system_prompt.matches(LLM_LONG_ANSWER_SENTENCE).count(),
             1
         );
         assert!(!LEGACY_PRE_LEAD_LLM_SYSTEM_PROMPT.contains(LLM_LONG_ANSWER_SENTENCE));
@@ -8093,10 +8367,7 @@ mod folder_index_status_tests {
         assert!(!custom.llm_system_prompt.contains(LLM_LONG_ANSWER_SENTENCE));
 
         put_settings(&db, &[("llm_system_prompt", "")]);
-        assert_eq!(
-            db.load_settings().llm_system_prompt,
-            DEFAULT_LLM_SYSTEM_PROMPT
-        );
+        assert_eq!(db.load_settings().llm_system_prompt, DEFAULT_LLM_SYSTEM_PROMPT);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8222,10 +8493,7 @@ mod folder_index_status_tests {
         let messages = db.list_llm_messages("t1").unwrap();
         let ids: Vec<&str> = messages.iter().map(|message| message.id.as_str()).collect();
         assert_eq!(ids, ["u1", "n1", "n2", "n3", "q1", "a1"]);
-        let kinds: Vec<&str> = messages
-            .iter()
-            .map(|message| message.kind.as_str())
-            .collect();
+        let kinds: Vec<&str> = messages.iter().map(|message| message.kind.as_str()).collect();
         assert_eq!(kinds, ["", "notice", "notice", "notice", "", ""]);
         let echoed = db
             .insert_llm_message(
@@ -8355,16 +8623,8 @@ mod folder_index_status_tests {
         };
         assert_eq!(by_id("s1"), 1);
         assert_eq!(by_id("img1"), 4);
-        assert_eq!(
-            by_id("img2"),
-            4,
-            "an image page shares its sibling's number"
-        );
-        assert_eq!(
-            by_id("s0"),
-            181,
-            "an unnumbered row is numbered above the stored text"
-        );
+        assert_eq!(by_id("img2"), 4, "an image page shares its sibling's number");
+        assert_eq!(by_id("s0"), 181, "an unnumbered row is numbered above the stored text");
         let tool = db
             .list_llm_messages("t1")
             .unwrap()
@@ -8417,10 +8677,7 @@ mod folder_index_status_tests {
         let (row, _) = db
             .insert_llm_source(&thread.id, "attach", "memo.txt", "memo", "p", "本文", "")
             .unwrap();
-        assert_eq!(
-            row.cite_no, 5,
-            "an older build's [4] must not be handed out again"
-        );
+        assert_eq!(row.cite_no, 5, "an older build's [4] must not be handed out again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8682,12 +8939,7 @@ mod last_used_chat_tests {
             .unwrap();
         }
         let db = Db::open(&path).unwrap();
-        assert!(
-            db.get_llm_thread("old-off")
-                .unwrap()
-                .unwrap()
-                .search_enabled
-        );
+        assert!(db.get_llm_thread("old-off").unwrap().unwrap().search_enabled);
         assert!(
             db.get_llm_thread("old-default")
                 .unwrap()
@@ -8696,46 +8948,20 @@ mod last_used_chat_tests {
         );
         let created = db.create_llm_thread("新しい", true).unwrap();
         assert!(created.search_enabled);
-        assert!(
-            db.get_llm_thread(&created.id)
-                .unwrap()
-                .unwrap()
-                .search_enabled
-        );
+        assert!(db.get_llm_thread(&created.id).unwrap().unwrap().search_enabled);
         let off = db
             .set_llm_thread_search(&created.id, false)
             .unwrap()
             .unwrap();
         assert!(!off.search_enabled);
-        assert!(db
-            .set_llm_thread_search("missing", false)
-            .unwrap()
-            .is_none());
+        assert!(db.set_llm_thread_search("missing", false).unwrap().is_none());
         drop(db);
         let db = Db::open(&path).unwrap();
-        assert!(
-            !db.get_llm_thread(&created.id)
-                .unwrap()
-                .unwrap()
-                .search_enabled
-        );
-        assert!(
-            db.get_llm_thread("old-off")
-                .unwrap()
-                .unwrap()
-                .search_enabled
-        );
-        let on = db
-            .set_llm_thread_search(&created.id, true)
-            .unwrap()
-            .unwrap();
+        assert!(!db.get_llm_thread(&created.id).unwrap().unwrap().search_enabled);
+        assert!(db.get_llm_thread("old-off").unwrap().unwrap().search_enabled);
+        let on = db.set_llm_thread_search(&created.id, true).unwrap().unwrap();
         assert!(on.search_enabled);
-        assert!(
-            db.get_llm_thread(&created.id)
-                .unwrap()
-                .unwrap()
-                .search_enabled
-        );
+        assert!(db.get_llm_thread(&created.id).unwrap().unwrap().search_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -24,7 +24,8 @@ pub use api::{
 pub use correct::{citation_suffix, AI_MARK};
 pub use publish::save_page_correction;
 pub use runtime::{
-    assess_runtime, check_runtime, RuntimeReport, EXPECTED_ORT_PREFIX, EXPECTED_ORT_VERSION,
+    assess_runtime, check_runtime, check_runtime_cached, RuntimeReport, EXPECTED_ORT_PREFIX,
+    EXPECTED_ORT_VERSION,
 };
 pub use storage::{
     default_ocr_dir, is_inside, model_dir, ocr_dir_from_local_data_dir, runtime_dir,

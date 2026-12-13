@@ -1,11 +1,11 @@
 //! One-file-at-a-time OCR after ordinary indexing has finished.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::db::{Db, OcrPageRecord, Settings};
+use crate::db::{Db, OcrClaim, OcrPageRecord, Settings};
 use crate::state::AppState;
 
 use super::download::Tier;
@@ -15,7 +15,7 @@ use super::skip::skip_reason;
 use super::windows_ocr::{self, RecognizedPage};
 use super::{is_pdf, is_scan_image};
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OcrProgress {
     pub current: u32,
@@ -25,60 +25,142 @@ pub struct OcrProgress {
     pub path: String,
 }
 
+struct ActiveClaim {
+    path: String,
+    token: i64,
+}
+
+fn hold_slot() -> &'static parking_lot::Mutex<Option<String>> {
+    static HOLD: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+    &HOLD
+}
+
+pub fn engine_hold_message() -> Option<String> {
+    hold_slot().lock().clone()
+}
+
+pub fn set_engine_hold(message: impl Into<String>) {
+    *hold_slot().lock() = Some(message.into());
+}
+
+pub fn clear_engine_hold() {
+    *hold_slot().lock() = None;
+}
+
+fn active_claim() -> &'static parking_lot::Mutex<Option<ActiveClaim>> {
+    static ACTIVE: parking_lot::Mutex<Option<ActiveClaim>> = parking_lot::Mutex::new(None);
+    &ACTIVE
+}
+
+fn shown_progress() -> &'static parking_lot::Mutex<Option<OcrProgress>> {
+    static SHOWN: parking_lot::Mutex<Option<OcrProgress>> = parking_lot::Mutex::new(None);
+    &SHOWN
+}
+
 pub fn spawn(app: AppHandle) {
+    {
+        let state = app.state::<std::sync::Arc<AppState>>();
+        if let Err(err) = state.db.reset_running_ocr_jobs() {
+            eprintln!("argos: ocr reset running jobs: {err}");
+        }
+    }
     let _ = std::thread::Builder::new()
         .name("argos-ocr".into())
-        .spawn(move || loop {
-            if let Err(err) = tick(&app) {
-                eprintln!("argos: ocr: {err}");
+        .spawn(move || {
+            if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let state = app.state::<std::sync::Arc<AppState>>();
+                if let Err(err) = state.db.backfill_scan_ocr_jobs() {
+                    eprintln!("argos: ocr backfill: {err}");
+                }
+            })) {
+                eprintln!("argos: ocr backfill panicked: {err:?}");
             }
-            std::thread::sleep(Duration::from_millis(700));
+            loop {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(&app)));
+                let wait = match caught {
+                    Ok(wait) => wait,
+                    Err(_) => {
+                        eprintln!("argos: ocr tick panicked");
+                        if let Some(claim) = active_claim().lock().take() {
+                            let state = app.state::<std::sync::Arc<AppState>>();
+                            let _ = state.db.finish_ocr_job(
+                                &claim.path,
+                                claim.token,
+                                "error",
+                                "OCRが中断しました。",
+                            );
+                        }
+                        2_000
+                    }
+                };
+                std::thread::sleep(Duration::from_millis(wait));
+            }
         });
 }
 
-fn tick(app: &AppHandle) -> Result<(), String> {
+fn tick(app: &AppHandle) -> u64 {
     let state = app.state::<std::sync::Arc<AppState>>();
     let settings = state.settings.read().clone();
-    let (current, total) = state
-        .db
-        .ocr_progress_counts()
-        .map_err(|err| err.to_string())?;
-    if settings.ocr_paused || state.indexer.is_reindex_busy() {
-        emit(app, current, total, settings.ocr_paused, false, "");
-        return Ok(());
+    let (current, total) = state.db.ocr_progress_counts().unwrap_or((0, 0));
+    if settings.ocr_paused {
+        emit_if_changed(app, current, total, true, false, "");
+        return 2_000;
     }
-    if !engine_ready(&settings)? {
-        emit(app, current, total, false, false, "");
-        return Ok(());
+    if state.indexer.is_reindex_busy() {
+        return 2_000;
     }
-    let Some(path) = state
+    let pending = state.db.ocr_pending_count().unwrap_or(0);
+    if pending == 0 {
+        emit_if_changed(app, current, total, false, false, "");
+        return 2_000;
+    }
+    if let Some(message) = engine_blocked(&settings) {
+        set_engine_hold(message);
+        emit_if_changed(app, current, total, false, false, "");
+        return 2_000;
+    }
+    clear_engine_hold();
+    let Some(claim) = state
         .db
         .claim_next_ocr_job()
-        .map_err(|err| err.to_string())?
+        .ok()
+        .flatten()
     else {
-        emit(app, current, total, false, false, "");
-        return Ok(());
+        return 2_000;
     };
-    let (current, total) = state
-        .db
-        .ocr_progress_counts()
-        .map_err(|err| err.to_string())?;
-    emit(app, current, total, false, true, &path);
-    let outcome = process_job(&state.db, &state.backend, &state.indexer, &settings, &path);
-    let (status, reason) = match outcome {
-        Ok(JobEnd::Done) => ("done", String::new()),
-        Ok(JobEnd::Skipped(reason)) => ("skipped", reason),
-        Err(err) => ("error", err),
-    };
-    state
-        .db
-        .finish_ocr_job(&path, status, &reason)
-        .map_err(|err| err.to_string())?;
-    let (current, total) = state
-        .db
-        .ocr_progress_counts()
-        .map_err(|err| err.to_string())?;
-    emit(
+    *active_claim().lock() = Some(ActiveClaim {
+        path: claim.path.clone(),
+        token: claim.token,
+    });
+    let (current, total) = state.db.ocr_progress_counts().unwrap_or((current, total));
+    emit_if_changed(app, current, total, false, true, &claim.path);
+    let outcome = process_job(&state, &settings, &claim);
+    *active_claim().lock() = None;
+    match outcome {
+        Ok(JobEnd::Done) => {
+            let _ = state.db.finish_ocr_job(&claim.path, claim.token, "done", "");
+            let _ = app.emit("folders-updated", ());
+        }
+        Ok(JobEnd::Skipped(reason)) => {
+            let _ = state
+                .db
+                .finish_ocr_job(&claim.path, claim.token, "skipped", &reason);
+            let _ = app.emit("folders-updated", ());
+        }
+        Ok(JobEnd::Released) => {}
+        Err(err) if is_engine_fault(&err) => {
+            set_engine_hold(err);
+            let _ = state.db.release_ocr_claim(&claim.path, claim.token);
+        }
+        Err(err) => {
+            let _ = state
+                .db
+                .finish_ocr_job(&claim.path, claim.token, "error", &err);
+            let _ = app.emit("folders-updated", ());
+        }
+    }
+    let (current, total) = state.db.ocr_progress_counts().unwrap_or((0, 0));
+    emit_if_changed(
         app,
         current,
         total,
@@ -86,50 +168,96 @@ fn tick(app: &AppHandle) -> Result<(), String> {
         false,
         "",
     );
-    let _ = app.emit("folders-updated", ());
-    Ok(())
+    400
+}
+
+fn engine_blocked(settings: &Settings) -> Option<String> {
+    match settings.ocr_engine.as_str() {
+        "windows" => windows_ocr::japanese_ocr_ready_cached().err(),
+        "ppocr-small" | "ppocr-medium" => {
+            let dir = match super::default_ocr_dir() {
+                Ok(dir) => dir,
+                Err(err) => return Some(err),
+            };
+            let tier = Tier::parse(&settings.ocr_engine)?;
+            if super::download::tier_ready(&dir, tier) && super::download::runtime_ready(&dir) {
+                None
+            } else if !super::download::runtime_ready(&dir) {
+                Some(
+                    "ONNX Runtime のファイルが揃っていないか、中身が想定と違います。設定から入れ直してください。高精度OCRは使いません。"
+                        .into(),
+                )
+            } else {
+                Some("高精度OCRのモデルがまだありません。設定から入手できます。".into())
+            }
+        }
+        _ => Some("OCR エンジンが不正です。".into()),
+    }
+}
+
+fn is_engine_fault(message: &str) -> bool {
+    message.contains("高精度OCR")
+        || message.contains("ONNX Runtime")
+        || message.contains("光学式文字認識")
+        || message.contains("Windows の標準 OCR")
+        || message.contains("文字認識を確認できません")
 }
 
 enum JobEnd {
     Done,
     Skipped(String),
-}
-
-fn engine_ready(settings: &Settings) -> Result<bool, String> {
-    match settings.ocr_engine.as_str() {
-        "windows" => Ok(windows_ocr::japanese_ocr_ready().is_ok()),
-        "ppocr-small" | "ppocr-medium" => {
-            let dir = super::default_ocr_dir();
-            let tier = Tier::parse(&settings.ocr_engine).ok_or("OCR エンジンが不正です。")?;
-            Ok(super::download::tier_ready(&dir, tier) && super::download::runtime_ready(&dir))
-        }
-        _ => Ok(false),
-    }
+    Released,
 }
 
 fn process_job(
-    db: &Db,
-    backend: &crate::search::tantivy_backend::TantivyBackend,
-    indexer: &crate::indexer::Indexer,
+    state: &AppState,
     settings: &Settings,
-    store_path: &str,
+    claim: &OcrClaim,
 ) -> Result<JobEnd, String> {
+    let db = &state.db;
+    let store_path = claim.path.as_str();
     let fs_path = Path::new(store_path);
     if !fs_path.is_file() {
         return Err("ファイルが見つからないため OCR できません。".into());
+    }
+    if db
+        .find_indexed_file(store_path)
+        .map_err(|err| err.to_string())?
+        .is_none()
+    {
+        return Ok(JobEnd::Skipped("索引から外れたため読み飛ばしました。".into()));
     }
     let bytes = std::fs::read(fs_path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
     let hash = crate::extractor::content_hash(&bytes);
     let pages = if is_scan_image(fs_path) {
         vec![recognize_bytes(&bytes, 1, settings)?]
     } else if is_pdf(fs_path) {
-        recognize_pdf(fs_path, settings)?
+        let snapshot = write_snapshot(&bytes, "pdf")?;
+        match recognize_pdf(state, settings, claim, snapshot.path())? {
+            PdfRead::Released => return Ok(JobEnd::Released),
+            PdfRead::Pages(pages) => pages,
+        }
     } else {
         return Err("この形式は OCR の対象ではありません。".into());
     };
+    if !still_ours(db, claim)? {
+        return Ok(JobEnd::Released);
+    }
+    let again = std::fs::read(fs_path).map_err(|err| format!("ファイルを読めません（{err}）。"))?;
+    if crate::extractor::content_hash(&again) != hash {
+        let _ = db.release_ocr_claim(store_path, claim.token);
+        return Ok(JobEnd::Released);
+    }
     if pages.is_empty() {
         return Ok(JobEnd::Skipped("ページがありません。".into()));
     }
+    let saved = db
+        .replace_ocr_pages_if_claimed(store_path, claim.token, &hash, &settings.ocr_engine, &pages)
+        .map_err(|err| err.to_string())?;
+    if !saved {
+        return Ok(JobEnd::Released);
+    }
+    republish_path(db, &state.indexer, fs_path, store_path)?;
     if pages.iter().all(|page| page.status == "skipped") {
         let reason = pages
             .iter()
@@ -137,31 +265,75 @@ fn process_job(
             .filter(|reason| !reason.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        db.replace_ocr_pages(store_path, &hash, &settings.ocr_engine, &pages)
-            .map_err(|err| err.to_string())?;
         return Ok(JobEnd::Skipped(if reason.is_empty() {
             "読み飛ばしました。".into()
         } else {
             reason
         }));
     }
-    db.replace_ocr_pages(store_path, &hash, &settings.ocr_engine, &pages)
-        .map_err(|err| err.to_string())?;
-    while indexer.is_reindex_busy() {
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    republish_path(db, backend, fs_path, store_path)?;
     Ok(JobEnd::Done)
 }
 
-fn recognize_pdf(path: &Path, settings: &Settings) -> Result<Vec<OcrPageRecord>, String> {
-    let info = crate::llm::pdf_win::pdf_preview_info(path)?;
+fn still_ours(db: &Db, claim: &OcrClaim) -> Result<bool, String> {
+    db.claim_still_running(&claim.path, claim.token)
+        .map_err(|err| err.to_string())
+}
+
+enum PdfRead {
+    Pages(Vec<OcrPageRecord>),
+    Released,
+}
+
+fn recognize_pdf(
+    state: &AppState,
+    settings: &Settings,
+    claim: &OcrClaim,
+    snapshot: &Path,
+) -> Result<PdfRead, String> {
+    let info = crate::llm::pdf_win::pdf_preview_info(snapshot)?;
     let mut pages = Vec::new();
     for index in 0..info.page_count {
-        let jpeg = crate::llm::pdf_win::pdf_preview_page(path, index, 1600)?;
+        if state.settings.read().ocr_paused {
+            let _ = state.db.release_ocr_claim(&claim.path, claim.token);
+            return Ok(PdfRead::Released);
+        }
+        if !still_ours(&state.db, claim)? {
+            return Ok(PdfRead::Released);
+        }
+        let jpeg = crate::llm::pdf_win::pdf_preview_page(snapshot, index, 1600)?;
         pages.push(recognize_bytes(&jpeg, index + 1, settings)?);
     }
-    Ok(pages)
+    Ok(PdfRead::Pages(pages))
+}
+
+struct Snapshot {
+    path: PathBuf,
+}
+
+impl Snapshot {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_snapshot(bytes: &[u8], ext: &str) -> Result<Snapshot, String> {
+    let path = std::env::temp_dir().join(format!(
+        "argos-ocr-{}-{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0),
+        ext
+    ));
+    std::fs::write(&path, bytes).map_err(|err| format!("作業用のコピーを作れません（{err}）。"))?;
+    Ok(Snapshot { path })
 }
 
 fn recognize_bytes(bytes: &[u8], page: u32, settings: &Settings) -> Result<OcrPageRecord, String> {
@@ -171,8 +343,14 @@ fn recognize_bytes(bytes: &[u8], page: u32, settings: &Settings) -> Result<OcrPa
         }
     }
     let recognized = match settings.ocr_engine.as_str() {
-        "ppocr-small" => super::ppocr::recognize(&super::default_ocr_dir(), Tier::Small, bytes)?,
-        "ppocr-medium" => super::ppocr::recognize(&super::default_ocr_dir(), Tier::Medium, bytes)?,
+        "ppocr-small" => {
+            let dir = super::default_ocr_dir()?;
+            super::ppocr::recognize(&dir, Tier::Small, bytes)?
+        }
+        "ppocr-medium" => {
+            let dir = super::default_ocr_dir()?;
+            super::ppocr::recognize(&dir, Tier::Medium, bytes)?
+        }
         _ => windows_ocr::recognize_image(bytes)?,
     };
     Ok(record(page, recognized))
@@ -192,15 +370,26 @@ fn record(page: u32, recognized: RecognizedPage) -> OcrPageRecord {
     }
 }
 
-fn emit(app: &AppHandle, current: u32, total: u32, paused: bool, running: bool, path: &str) {
-    let _ = app.emit(
-        "ocr-progress",
-        OcrProgress {
-            current,
-            total,
-            paused,
-            running,
-            path: path.to_string(),
-        },
-    );
+fn emit_if_changed(
+    app: &AppHandle,
+    current: u32,
+    total: u32,
+    paused: bool,
+    running: bool,
+    path: &str,
+) {
+    let next = OcrProgress {
+        current,
+        total,
+        paused,
+        running,
+        path: path.to_string(),
+    };
+    let mut shown = shown_progress().lock();
+    if shown.as_ref() == Some(&next) {
+        return;
+    }
+    *shown = Some(next.clone());
+    drop(shown);
+    let _ = app.emit("ocr-progress", next);
 }

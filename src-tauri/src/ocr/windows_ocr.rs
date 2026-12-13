@@ -63,6 +63,39 @@ pub fn japanese_ocr_ready() -> Result<(), String> {
     Err("Windows の標準 OCR は Windows でのみ使えます。".into())
 }
 
+struct JapaneseOcrCache {
+    at: std::time::Instant,
+    result: Result<(), String>,
+}
+
+fn japanese_ocr_cache() -> &'static parking_lot::Mutex<Option<JapaneseOcrCache>> {
+    static CACHE: parking_lot::Mutex<Option<JapaneseOcrCache>> = parking_lot::Mutex::new(None);
+    &CACHE
+}
+
+/// Status polls and the OCR loop share one result so a paused queue does not
+/// call into WinRT on every tick.
+pub fn japanese_ocr_ready_cached() -> Result<(), String> {
+    {
+        let cache = japanese_ocr_cache().lock();
+        if let Some(hit) = cache.as_ref() {
+            if hit.at.elapsed() < std::time::Duration::from_secs(30) {
+                return hit.result.clone();
+            }
+        }
+    }
+    let result = japanese_ocr_ready();
+    *japanese_ocr_cache().lock() = Some(JapaneseOcrCache {
+        at: std::time::Instant::now(),
+        result: result.clone(),
+    });
+    result
+}
+
+pub fn clear_japanese_ocr_cache() {
+    *japanese_ocr_cache().lock() = None;
+}
+
 #[cfg(windows)]
 pub fn recognize_image(bytes: &[u8]) -> Result<RecognizedPage, String> {
     use std::io::Cursor;
@@ -74,7 +107,7 @@ pub fn recognize_image(bytes: &[u8]) -> Result<RecognizedPage, String> {
     use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
     ensure_mta();
-    japanese_ocr_ready()?;
+    japanese_ocr_ready_cached()?;
     let image = rgb_from_bytes(bytes)?;
     if let Some(reason) = skip_reason(image.width(), image.height()) {
         return Ok(skipped(reason));

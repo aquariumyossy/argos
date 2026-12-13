@@ -28,6 +28,7 @@ export function PdfPages({
   scrollNonce = 0,
   quiet = false,
   onReady,
+  marks = [],
 }: {
   path: string;
   scrollRef: RefObject<HTMLDivElement | null>;
@@ -39,6 +40,7 @@ export function PdfPages({
   /** Hide the stack, including the loading line, until the parent reveals it. */
   quiet?: boolean;
   onReady?: () => void;
+  marks?: { page: number; aiCorrected: boolean; skipReason: string }[];
 }) {
   const [pages, setPages] = useState<PageSize[] | null>(null);
   const [urls, setUrls] = useState<(string | null)[]>([]);
@@ -52,20 +54,6 @@ export function PdfPages({
   urlsRef.current = urls;
 
   const [errors, setErrors] = useState<(string | null)[]>([]);
-  const [marks, setMarks] = useState<{ page: number; aiCorrected: boolean; skipReason: string }[]>([]);
-  useEffect(() => {
-    let cancelled = false;
-    void invoke<{ page: number; aiCorrected: boolean; skipReason: string }[]>("ocr_page_marks", { path })
-      .then((rows) => {
-        if (!cancelled) setMarks(Array.isArray(rows) ? rows : []);
-      })
-      .catch(() => {
-        if (!cancelled) setMarks([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [path]);
   const inflight = useRef<Map<number, number>>(new Map());
   const docGen = useRef(0);
 
