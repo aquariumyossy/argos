@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Offline checks for release notes assembly and the release decision.
 
-The v1.34.0 fixture is the GitHub release body. Assembled notes must match it
-except for trivial whitespace; this test requires an exact match.
+The fixture is the current template filled with the v1.34.0 changelog and the
+recorded asset hashes. Assembled notes must match it exactly.
 """
 
 from __future__ import annotations
