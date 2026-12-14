@@ -163,12 +163,14 @@ fn tick(app: &AppHandle) -> u64 {
         Ok(JobEnd::Done) => {
             clear_engine_hold();
             let _ = state.db.finish_ocr_job(&claim.path, claim.token, "done", "");
+            emit_file_finished(app, &claim.path);
         }
         Ok(JobEnd::Skipped(reason)) => {
             clear_engine_hold();
             let _ = state
                 .db
                 .finish_ocr_job(&claim.path, claim.token, "skipped", &reason);
+            emit_file_finished(app, &claim.path);
         }
         Ok(JobEnd::Released) => {}
         Err(err) if is_engine_fault(&err) => {
@@ -179,6 +181,7 @@ fn tick(app: &AppHandle) -> u64 {
             let _ = state
                 .db
                 .finish_ocr_job(&claim.path, claim.token, "error", &err);
+            emit_file_finished(app, &claim.path);
         }
     }
     let paused = state.settings.read().ocr_paused;
@@ -550,6 +553,8 @@ fn record(page: u32, recognized: RecognizedPage) -> OcrPageRecord {
 /// Count changes are at most once a second while a batch is still running.
 /// Pause, resume, and the moment the batch stops are sent immediately.
 /// Identical snapshots, including a path-only change, are not sent.
+/// A file that just finished is announced separately, so an open preview can
+/// reload that path while the next job is still running.
 pub(crate) fn progress_emit_allowed(
     previous: Option<&OcrProgress>,
     next: &OcrProgress,
@@ -568,6 +573,31 @@ pub(crate) fn progress_emit_allowed(
         Some(elapsed) if elapsed < 1_000 => false,
         _ => true,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OcrFileFinished {
+    pub path: String,
+}
+
+/// One notice per finished file. Empty paths are not announced. This does not
+/// go through the progress throttle.
+pub(crate) fn finished_file_event(path: &str) -> Option<OcrFileFinished> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    Some(OcrFileFinished {
+        path: path.to_string(),
+    })
+}
+
+fn emit_file_finished(app: &AppHandle, path: &str) {
+    let Some(event) = finished_file_event(path) else {
+        return;
+    };
+    let _ = app.emit("ocr-file-finished", event);
 }
 
 fn emit_if_changed(
@@ -647,6 +677,34 @@ mod tests {
             Some(0)
         ));
         assert!(super::progress_emit_allowed(None, &base, Some(0)));
+    }
+
+    #[test]
+    fn a_finished_file_is_announced_while_the_next_job_is_throttled() {
+        let before = super::OcrProgress {
+            current: 4,
+            total: 2769,
+            paused: false,
+            running: true,
+            path: "C:/docs/終わった.pdf".into(),
+        };
+        let trailing = super::OcrProgress {
+            current: 5,
+            total: 2769,
+            paused: false,
+            running: true,
+            path: String::new(),
+        };
+        assert!(!super::progress_emit_allowed(
+            Some(&before),
+            &trailing,
+            Some(0)
+        ));
+        assert_eq!(
+            super::finished_file_event("C:/docs/終わった.pdf").map(|event| event.path),
+            Some("C:/docs/終わった.pdf".into())
+        );
+        assert!(super::finished_file_event("  ").is_none());
     }
 
     #[test]

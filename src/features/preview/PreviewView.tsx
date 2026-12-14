@@ -217,7 +217,8 @@ export default function PreviewView({
         });
     };
     load();
-    let unlisten: (() => void) | undefined;
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenFinished: (() => void) | undefined;
     void listen<{ path?: string }>("ocr-progress", (event) => {
       if (cancelled) return;
       const eventPath = event.payload?.path ?? "";
@@ -225,11 +226,20 @@ export default function PreviewView({
       load();
     }).then((fn) => {
       if (cancelled) fn();
-      else unlisten = fn;
+      else unlistenProgress = fn;
+    });
+    void listen<{ path?: string }>("ocr-file-finished", (event) => {
+      if (cancelled) return;
+      if ((event.payload?.path ?? "") !== path) return;
+      load();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenFinished = fn;
     });
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlistenProgress?.();
+      unlistenFinished?.();
     };
   }, [target?.path]);
   const previewScrollRef = useRef<HTMLDivElement>(null);
