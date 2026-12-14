@@ -124,19 +124,25 @@ fn stage_confirm(
     value: &str,
 ) -> Result<String, String> {
     let pending = preview_confirm(key, value)?;
-    state
-        .db
-        .supersede_setting_confirms(thread_id, pending.key)
-        .map_err(|err| err.to_string())?;
     let id = uuid::Uuid::new_v4().to_string();
     let notice = format!("{}\n{SETTING_MARKER}\t{id}", pending.notice_line);
     let message = state
         .db
         .insert_llm_notice(thread_id, &notice)
         .map_err(|err| err.to_string())?;
+    if let Err(err) = state.db.insert_setting_confirm(
+        &id,
+        thread_id,
+        &message.id,
+        pending.key,
+        &pending.value,
+    ) {
+        let _ = state.db.delete_llm_message(&message.id);
+        return Err(err.to_string());
+    }
     state
         .db
-        .insert_setting_confirm(&id, thread_id, &message.id, pending.key, &pending.value)
+        .supersede_setting_confirms(thread_id, pending.key, &id)
         .map_err(|err| err.to_string())?;
     Ok(pending.tool_line)
 }

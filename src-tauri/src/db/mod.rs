@@ -3420,20 +3420,23 @@ impl Db {
         Ok(())
     }
 
-    /// Drop older proposals for this thread and key. Their notices lose the button.
+    /// Drop older proposals for this thread and key. `keep_id` stays. Their notices lose the button.
     pub fn supersede_setting_confirms(
         &self,
         thread_id: &str,
         setting_key: &str,
+        keep_id: &str,
     ) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         let rows: Vec<(String, String)> = {
             let mut stmt = conn.prepare(
-                "SELECT id, message_id FROM llm_setting_confirms WHERE thread_id=?1 AND setting_key=?2",
+                "SELECT id, message_id FROM llm_setting_confirms
+                 WHERE thread_id=?1 AND setting_key=?2 AND id<>?3",
             )?;
-            let mapped = stmt.query_map(rusqlite::params![thread_id, setting_key], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
+            let mapped = stmt.query_map(
+                rusqlite::params![thread_id, setting_key, keep_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
         for (id, message_id) in rows {
@@ -8898,7 +8901,7 @@ mod folder_index_status_tests {
             .unwrap();
         db.insert_setting_confirm("old", &thread.id, &first.id, "author", "甲")
             .unwrap();
-        db.supersede_setting_confirms(&thread.id, "author").unwrap();
+        db.supersede_setting_confirms(&thread.id, "author", "").unwrap();
         assert!(db.get_setting_confirm("old").unwrap().is_none());
         let messages = db.list_llm_messages(&thread.id).unwrap();
         assert!(!messages[0].content.contains("[[argos-setting]]"));

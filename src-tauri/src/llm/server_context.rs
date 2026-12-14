@@ -119,7 +119,7 @@ pub fn context_from_ollama_ps(body: &str, model: &str) -> Option<u32> {
     for item in models {
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let id = item.get("model").and_then(|v| v.as_str()).unwrap_or("");
-        if model_names_match(model, name) || model_names_match(model, id) {
+        if ollama_names_match(model, name) || ollama_names_match(model, id) {
             if let Some(tokens) =
                 json_u32(item.get("context_length")).or_else(|| json_u32(item.get("num_ctx")))
             {
@@ -297,7 +297,7 @@ pub fn ollama_ps_state(body: &str, model: &str) -> OllamaPs {
     for item in models {
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let id = item.get("model").and_then(|v| v.as_str()).unwrap_or("");
-        if !model_names_match(model, name) && !model_names_match(model, id) {
+        if !ollama_names_match(model, name) && !ollama_names_match(model, id) {
             continue;
         }
         saw = true;
@@ -342,17 +342,7 @@ async fn ollama_context(
         api_key,
     );
     let fetched = match req.send().await {
-        Ok(resp) => {
-            if !resp.status().is_success() {
-                Fetch::Http
-            } else {
-                match resp.text().await {
-                    Ok(body) if body.len() <= 1_000_000 => Fetch::Body(body),
-                    Ok(_) => Fetch::Http,
-                    Err(_) => Fetch::Down,
-                }
-            }
-        }
+        Ok(resp) => response_fetch(resp.status(), resp.text().await),
         Err(_) => Fetch::Down,
     };
     let Some(body) = note_fetch(acc, fetched) else {
@@ -382,13 +372,26 @@ async fn fetch(client: &reqwest::Client, url: &str, api_key: &str) -> Fetch {
         Ok(resp) => resp,
         Err(_) => return Fetch::Down,
     };
-    if !resp.status().is_success() {
-        return Fetch::Http;
+    response_fetch(resp.status(), resp.text().await)
+}
+
+/// 404/405/501 mean this path is not the server's API. Other failures are retried.
+fn unsupported_probe_status(code: u16) -> bool {
+    matches!(code, 404 | 405 | 501)
+}
+
+fn response_fetch(status: reqwest::StatusCode, body: Result<String, reqwest::Error>) -> Fetch {
+    if status.is_success() {
+        return match body {
+            Ok(text) if text.len() <= 1_000_000 => Fetch::Body(text),
+            Ok(_) => Fetch::Http,
+            Err(_) => Fetch::Down,
+        };
     }
-    match resp.text().await {
-        Ok(body) if body.len() <= 1_000_000 => Fetch::Body(body),
-        Ok(_) => Fetch::Http,
-        Err(_) => Fetch::Down,
+    if unsupported_probe_status(status.as_u16()) {
+        Fetch::Http
+    } else {
+        Fetch::Down
     }
 }
 
@@ -446,6 +449,20 @@ fn model_names_match(requested: &str, candidate: &str) -> bool {
     let requested = requested.trim();
     let candidate = candidate.trim();
     !requested.is_empty() && requested.eq_ignore_ascii_case(candidate)
+}
+
+/// Ollama treats a name with no tag as `name:latest`.
+fn ollama_names_match(requested: &str, candidate: &str) -> bool {
+    model_names_match(&ollama_tagged(requested), &ollama_tagged(candidate))
+}
+
+fn ollama_tagged(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() || name.contains(':') {
+        name.to_string()
+    } else {
+        format!("{name}:latest")
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +544,19 @@ mod tests {
         assert_eq!(context_from_ollama_ps(ps, "qwen3.6:27b"), Some(8192));
         assert_eq!(context_from_ollama_ps(ps, "qwen3.6"), None);
         assert_eq!(context_from_ollama_ps(ps, "qwen3.6:latest"), None);
+        let latest = r#"{"models":[{"name":"qwen3:latest","context_length":4096}]}"#;
+        assert_eq!(context_from_ollama_ps(latest, "qwen3"), Some(4096));
+        assert_eq!(context_from_ollama_ps(latest, "qwen3:latest"), Some(4096));
+        assert_eq!(context_from_ollama_ps(latest, "qwen3:27b"), None);
+        assert!(unsupported_probe_status(404));
+        assert!(unsupported_probe_status(405));
+        assert!(unsupported_probe_status(501));
+        assert!(!unsupported_probe_status(503));
+        assert!(!unsupported_probe_status(302));
+        assert!(!unsupported_probe_status(401));
+        assert!(!unsupported_probe_status(403));
+        assert!(!unsupported_probe_status(408));
+        assert!(!unsupported_probe_status(429));
         assert_eq!(context_from_ollama_ps(ps, "other"), None);
         assert_eq!(
             ollama_ps_state(r#"{"models":[]}"#, "qwen3.6:27b"),

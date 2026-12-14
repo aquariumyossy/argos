@@ -833,6 +833,14 @@ pub async fn summarize_chat_to_note(
         "summary",
         Arc::clone(&cancel),
     ) {
+        let ocr_busy = state
+            .llm_job
+            .read()
+            .as_ref()
+            .is_some_and(|job| job.kind == "ocr");
+        if ocr_busy {
+            return Err("文字認識の処理中です。終わるまで待ってください。".into());
+        }
         return Err("生成中です。停止してから送信してください。".into());
     }
     let note = {
@@ -846,6 +854,7 @@ pub async fn summarize_chat_to_note(
         )
         .await
     };
+    kick_pending_ocr(&app, Arc::clone(state.inner()));
     let note = match note {
         Ok(note) => note,
         Err(err) if llm::is_cancelled_error(&err) => return Err("要約を中断しました。".into()),
@@ -1177,6 +1186,11 @@ fn start_context_probe<R: Runtime + 'static>(
         return;
     }
     let flight = format!("{}\n{model}", crate::db::endpoint_key(&url));
+    if let Some(failed_at) = probe_failed_at(&flight) {
+        if probe_is_cooling_down(Some(failed_at), std::time::Instant::now(), PROBE_RETRY_GAP) {
+            return;
+        }
+    }
     {
         let mut guard = context_probes().lock().unwrap_or_else(|err| err.into_inner());
         if !guard.insert(flight.clone()) {
@@ -1185,14 +1199,81 @@ fn start_context_probe<R: Runtime + 'static>(
     }
     let app = app.clone();
     let state = Arc::clone(state);
+    let failed_key = flight.clone();
     tokio::spawn(async move {
         let _flight = ProbeFlight(flight);
         let probe = llm::server_context::probe_context(&url, &api_key, &model).await;
-        if !matches!(probe, llm::server_context::ContextProbe::Retry) {
-            let _ = apply_context_probe(&state, &url, &model, probe);
-            let _ = app.emit("settings-updated", ());
+        if matches!(probe, llm::server_context::ContextProbe::Retry) {
+            note_probe_failure(&failed_key);
+            return;
         }
+        clear_probe_failure(&failed_key);
+        let _ = apply_context_probe(&state, &url, &model, probe);
+        let _ = app.emit("settings-updated", ());
     });
+}
+
+const PROBE_RETRY_GAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn probe_is_cooling_down(
+    last_failure: Option<std::time::Instant>,
+    now: std::time::Instant,
+    gap: std::time::Duration,
+) -> bool {
+    last_failure.is_some_and(|at| now.saturating_duration_since(at) < gap)
+}
+
+fn probe_failures() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>
+{
+    static FAILURES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn probe_failed_at(key: &str) -> Option<std::time::Instant> {
+    probe_failures()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(key)
+        .copied()
+}
+
+fn note_probe_failure(key: &str) {
+    probe_failures()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(key.to_string(), std::time::Instant::now());
+}
+
+fn clear_probe_failure(key: &str) {
+    probe_failures()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(key);
+}
+
+#[cfg(test)]
+mod probe_gap_tests {
+    use super::probe_is_cooling_down;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_failed_probe_is_not_repeated_for_a_minute() {
+        let start = Instant::now();
+        let gap = Duration::from_secs(60);
+        assert!(!probe_is_cooling_down(None, start, gap));
+        assert!(probe_is_cooling_down(
+            Some(start),
+            start + Duration::from_secs(59),
+            gap
+        ));
+        assert!(!probe_is_cooling_down(
+            Some(start),
+            start + Duration::from_secs(60),
+            gap
+        ));
+    }
 }
 
 struct ProbeFlight(String);

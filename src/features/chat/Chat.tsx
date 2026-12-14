@@ -1596,8 +1596,14 @@ export default function Chat() {
         result.note.id,
       );
     } catch (e) {
-      setChatNotice("");
-      setError(formatInvokeError(e));
+      const message = formatInvokeError(e);
+      if (message.includes("要約を中断しました")) {
+        setError("");
+        setChatNotice("要約を中断しました。");
+      } else {
+        setChatNotice("");
+        setError(message);
+      }
     } finally {
       setSummarizing(false);
     }

@@ -145,7 +145,6 @@ fn looks_like_mail(text: &str) -> bool {
 
 fn asks_own_schedule(user_text: &str) -> bool {
     const NEEDLES: &[&str] = &[
-        "予定表",
         "今日の予定",
         "明日の予定",
         "今週の予定",
@@ -292,6 +291,7 @@ mod tests {
     fn a_hearing_schedule_is_not_the_users_calendar() {
         assert!(!asks_own_schedule("審理スケジュールを確認して"));
         assert!(!asks_own_schedule("カレンダー条項を読んで"));
+        assert!(!asks_own_schedule("予定表を作って"));
         assert!(asks_own_schedule("今日の予定を教えて"));
         assert!(asks_own_schedule("私のスケジュールは"));
         let mut input = base();
