@@ -373,6 +373,21 @@ pub fn effective_context_tokens(settings: &Settings) -> u32 {
     }
 }
 
+/// Drop the confirm marker so an older proposal no longer shows 変更する.
+pub fn invalidate_setting_notice(content: &str) -> String {
+    let kept: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("[[argos-setting]]"))
+        .collect();
+    let mut text = kept.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str("（あとの提案に置き換わりました）");
+    text
+}
+
 /// What the settings window and the chat meter show. The stored cap stays in the database.
 pub fn settings_for_client(settings: &Settings) -> Settings {
     let mut shown = settings.clone();
@@ -3402,6 +3417,40 @@ impl Db {
     pub fn delete_setting_confirm(&self, id: &str) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM llm_setting_confirms WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    /// Drop older proposals for this thread and key. Their notices lose the button.
+    pub fn supersede_setting_confirms(
+        &self,
+        thread_id: &str,
+        setting_key: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, message_id FROM llm_setting_confirms WHERE thread_id=?1 AND setting_key=?2",
+            )?;
+            let mapped = stmt.query_map(rusqlite::params![thread_id, setting_key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        for (id, message_id) in rows {
+            let content: String = conn
+                .query_row(
+                    "SELECT content FROM llm_messages WHERE id=?1",
+                    [&message_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or_default();
+            let replaced = invalidate_setting_notice(&content);
+            conn.execute(
+                "UPDATE llm_messages SET content=?1 WHERE id=?2",
+                rusqlite::params![replaced, message_id],
+            )?;
+            conn.execute("DELETE FROM llm_setting_confirms WHERE id=?1", [&id])?;
+        }
         Ok(())
     }
 
@@ -8832,6 +8881,40 @@ mod folder_index_status_tests {
         retain_endpoint_contexts(&mut settings);
         assert!(reported_context(&settings, &settings.llm_base_url, "other").is_none());
         assert_eq!(effective_context_tokens(&settings), 20_000);
+    }
+
+    #[test]
+    fn a_new_setting_proposal_replaces_the_older_one_for_the_same_key() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let db = Db::open(&path).unwrap();
+        let thread = db.create_llm_thread("会話", true).unwrap();
+        let first = db
+            .insert_llm_notice(
+                &thread.id,
+                "変更履歴の作成者を甲に変更します。\n[[argos-setting]]\told",
+            )
+            .unwrap();
+        db.insert_setting_confirm("old", &thread.id, &first.id, "author", "甲")
+            .unwrap();
+        db.supersede_setting_confirms(&thread.id, "author").unwrap();
+        assert!(db.get_setting_confirm("old").unwrap().is_none());
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(!messages[0].content.contains("[[argos-setting]]"));
+        assert!(messages[0].content.contains("置き換わりました"));
+        let second = db
+            .insert_llm_notice(
+                &thread.id,
+                "変更履歴の作成者を乙に変更します。\n[[argos-setting]]\tnew",
+            )
+            .unwrap();
+        db.insert_setting_confirm("new", &thread.id, &second.id, "author", "乙")
+            .unwrap();
+        assert_eq!(
+            db.get_setting_confirm("new").unwrap().unwrap().setting_value,
+            "乙"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

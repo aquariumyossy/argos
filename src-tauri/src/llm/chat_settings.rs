@@ -124,6 +124,10 @@ fn stage_confirm(
     value: &str,
 ) -> Result<String, String> {
     let pending = preview_confirm(key, value)?;
+    state
+        .db
+        .supersede_setting_confirms(thread_id, pending.key)
+        .map_err(|err| err.to_string())?;
     let id = uuid::Uuid::new_v4().to_string();
     let notice = format!("{}\n{SETTING_MARKER}\t{id}", pending.notice_line);
     let message = state
@@ -137,11 +141,19 @@ fn stage_confirm(
     Ok(pending.tool_line)
 }
 
-/// A missing value is an error. Bool and number values are accepted as text.
-pub fn json_setting_value(value: Option<&serde_json::Value>) -> Result<String, String> {
+/// A missing value is an error. Bool and number values are accepted for switches.
+/// Author and SearXNG reject a JSON boolean instead of treating it as on/off.
+pub fn json_setting_value(key: &str, value: Option<&serde_json::Value>) -> Result<String, String> {
+    let text_only = matches!(
+        classify(key),
+        Ok(ChatSetting::Author | ChatSetting::Searxng)
+    );
     match value {
         None | Some(serde_json::Value::Null) => Err("値を指定してください。".into()),
         Some(serde_json::Value::String(text)) => Ok(text.clone()),
+        Some(serde_json::Value::Bool(_)) if text_only => {
+            Err("値は文字列で指定してください。".into())
+        }
         Some(serde_json::Value::Bool(true)) => Ok("on".into()),
         Some(serde_json::Value::Bool(false)) => Ok("off".into()),
         Some(serde_json::Value::Number(number)) => Ok(number.to_string()),
@@ -309,24 +321,26 @@ mod tests {
 
     #[test]
     fn missing_or_non_string_value_is_an_error_except_bool_and_number() {
-        assert!(json_setting_value(None).is_err());
-        assert!(json_setting_value(Some(&serde_json::Value::Null)).is_err());
-        assert!(json_setting_value(Some(&serde_json::json!({"a": 1}))).is_err());
+        assert!(json_setting_value("office_self_check", None).is_err());
+        assert!(json_setting_value("office_self_check", Some(&serde_json::Value::Null)).is_err());
+        assert!(json_setting_value("office_self_check", Some(&serde_json::json!({"a": 1}))).is_err());
         assert_eq!(
-            json_setting_value(Some(&serde_json::json!(true))).unwrap(),
+            json_setting_value("office_self_check", Some(&serde_json::json!(true))).unwrap(),
             "on"
         );
         assert_eq!(
-            json_setting_value(Some(&serde_json::json!(false))).unwrap(),
+            json_setting_value("llm_auto_switch", Some(&serde_json::json!(false))).unwrap(),
             "off"
         );
         assert_eq!(
-            json_setting_value(Some(&serde_json::json!(0))).unwrap(),
+            json_setting_value("office_self_check", Some(&serde_json::json!(0))).unwrap(),
             "0"
         );
         assert_eq!(
-            json_setting_value(Some(&serde_json::json!("利用者"))).unwrap(),
+            json_setting_value("revision_author", Some(&serde_json::json!("利用者"))).unwrap(),
             "利用者"
         );
+        assert!(json_setting_value("revision_author", Some(&serde_json::json!(true))).is_err());
+        assert!(json_setting_value("searxng_url", Some(&serde_json::json!(false))).is_err());
     }
 }

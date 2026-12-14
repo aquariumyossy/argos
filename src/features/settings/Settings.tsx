@@ -20,6 +20,10 @@ import {
   clampSettingsData,
   type SettingsNumberKey,
 } from "./settingsNumber";
+import {
+  mergeUntouchedChatFields,
+  type ChatEditableField,
+} from "./chatFields";
 import "./settings.css";
 
 type CalendarIcalFeed = {
@@ -714,6 +718,7 @@ export default function Settings() {
   );
   const [mailIndexedCount, setMailIndexedCount] = useState(0);
   const settingsRef = useRef<SettingsData | null>(null);
+  const dirtyChatFields = useRef(new Set<ChatEditableField>());
   const numberDraftsRef = useRef<Partial<Record<SettingsNumberKey, string>>>({});
   const [numberEpoch, setNumberEpoch] = useState(0);
   const bootstrappingRef = useRef(false);
@@ -780,6 +785,7 @@ export default function Settings() {
       ? await invokeGetSettingsWithRetry()
       : await invoke<SettingsData>("get_settings");
     const s = normalizeSettings(raw);
+    dirtyChatFields.current.clear();
     setSettings(s);
     settingsRef.current = s;
     setLoadError(null);
@@ -866,6 +872,36 @@ export default function Settings() {
       cancelled = true;
       unlistenFocus?.();
       unlistenReady?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen("settings-updated", () => {
+      void invoke<SettingsData>("get_settings")
+        .then((raw) => {
+          const fresh = normalizeSettings(raw);
+          setSettings((current) => {
+            if (!current) {
+              settingsRef.current = fresh;
+              return fresh;
+            }
+            const next = mergeUntouchedChatFields(current, fresh, dirtyChatFields.current);
+            settingsRef.current = next;
+            return next;
+          });
+        })
+        .catch(() => {
+          /* keep the form */
+        });
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
     };
   }, []);
 
@@ -1243,6 +1279,7 @@ export default function Settings() {
     try {
       const saved = await invoke<SettingsData>("update_settings", { settings: next });
       const normalized = normalizeSettings(saved);
+      dirtyChatFields.current.clear();
       settingsRef.current = normalized;
       setSettings(normalized);
       setMessage("設定を保存しました（ショートカット変更はすぐに反映されます）");
@@ -2920,12 +2957,13 @@ export default function Settings() {
                 <span className="field-leader" aria-hidden="true" />
                 <input
                   value={settings.officeRevisionAuthor}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    dirtyChatFields.current.add("officeRevisionAuthor");
                     setSettings({
                       ...settings,
                       officeRevisionAuthor: e.target.value,
-                    })
-                  }
+                    });
+                  }}
                   placeholder={windowsUser || "利用者"}
                   aria-label="変更履歴の作成者"
                 />
@@ -2963,12 +3001,13 @@ export default function Settings() {
                 <select
                   aria-label="接続先の自動切り替え"
                   value={settings.llmAutoSwitch ? "on" : "off"}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    dirtyChatFields.current.add("llmAutoSwitch");
                     setSettings({
                       ...settings,
                       llmAutoSwitch: e.target.value === "on",
-                    })
-                  }
+                    });
+                  }}
                 >
                   <option value="off">オフ</option>
                   <option value="on">オン</option>
@@ -3063,12 +3102,13 @@ export default function Settings() {
                 <select
                   aria-label="仕上がりの画像セルフチェック（Word/Excel）"
                   value={settings.officeSelfCheck ? "on" : "off"}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    dirtyChatFields.current.add("officeSelfCheck");
                     setSettings({
                       ...settings,
                       officeSelfCheck: e.target.value === "off" ? false : true,
-                    })
-                  }
+                    });
+                  }}
                 >
                   <option value="on">オン</option>
                   <option value="off">オフ</option>
@@ -3081,9 +3121,10 @@ export default function Settings() {
                 <input
                   aria-label="SearXNG URL"
                   value={settings.searxngUrl}
-                  onChange={(e) =>
-                    setSettings({ ...settings, searxngUrl: e.target.value })
-                  }
+                  onChange={(e) => {
+                    dirtyChatFields.current.add("searxngUrl");
+                    setSettings({ ...settings, searxngUrl: e.target.value });
+                  }}
                   placeholder="http://192.168.0.1:8080"
                   autoComplete="off"
                 />

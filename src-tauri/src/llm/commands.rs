@@ -825,13 +825,32 @@ pub async fn summarize_chat_to_note(
     note_id: String,
     through_message_id: Option<String>,
 ) -> Result<SummarizeNoteResult, String> {
-    let note = crate::llm::note_summary::summarize_into_note(
-        state.inner(),
-        &thread_id,
-        &note_id,
-        through_message_id.as_deref(),
-    )
-    .await?;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let request_id = uuid::Uuid::new_v4().to_string();
+    if !state.start_llm(
+        request_id.clone(),
+        thread_id.clone(),
+        "summary",
+        Arc::clone(&cancel),
+    ) {
+        return Err("生成中です。停止してから送信してください。".into());
+    }
+    let note = {
+        let _busy = LlmBusyGuard::new(Arc::clone(state.inner()), request_id);
+        crate::llm::note_summary::summarize_into_note(
+            state.inner(),
+            &thread_id,
+            &note_id,
+            through_message_id.as_deref(),
+            cancel,
+        )
+        .await
+    };
+    let note = match note {
+        Ok(note) => note,
+        Err(err) if llm::is_cancelled_error(&err) => return Err("要約を中断しました。".into()),
+        Err(err) => return Err(err),
+    };
     after_llm_note_write(&app, state.inner(), &thread_id, &note.id);
     Ok(SummarizeNoteResult { note })
 }
@@ -1092,16 +1111,39 @@ async fn remember_model_context(
         .iter()
         .find(|item| item.id == model)
         .and_then(|item| item.context_tokens);
-    let reported = if let Some(tokens) = from_list {
-        Some(crate::db::cap_reported_context(tokens))
+    let probe = if let Some(tokens) = from_list {
+        llm::server_context::ContextProbe::Found(tokens)
     } else {
         llm::server_context::probe_after_model_list(&probed.llm_base_url, &probed.llm_api_key, model)
             .await
-            .map(crate::db::cap_reported_context)
     };
-    store_endpoint_context(state, &probed.llm_base_url, model, reported);
-    let _ = app.emit("settings-updated", ());
+    let reported = apply_context_probe(state, &probed.llm_base_url, model, probe);
+    if !matches!(probe, llm::server_context::ContextProbe::Retry) {
+        let _ = app.emit("settings-updated", ());
+    }
     reported
+}
+
+/// Store a length, or remember that the server answered without one.
+/// A timeout, a network error, or an unloaded model leaves the endpoint unchecked.
+fn apply_context_probe(
+    state: &AppState,
+    url: &str,
+    model: &str,
+    probe: llm::server_context::ContextProbe,
+) -> Option<u32> {
+    match probe {
+        llm::server_context::ContextProbe::Found(tokens) => {
+            let tokens = crate::db::cap_reported_context(tokens);
+            store_endpoint_context(state, url, model, Some(tokens));
+            Some(tokens)
+        }
+        llm::server_context::ContextProbe::NoLength => {
+            store_endpoint_context(state, url, model, None);
+            None
+        }
+        llm::server_context::ContextProbe::Retry => None,
+    }
 }
 
 fn store_endpoint_context(state: &AppState, url: &str, model: &str, tokens: Option<u32>) {
@@ -1145,10 +1187,11 @@ fn start_context_probe<R: Runtime + 'static>(
     let state = Arc::clone(state);
     tokio::spawn(async move {
         let _flight = ProbeFlight(flight);
-        let found = llm::server_context::probe_context(&url, &api_key, &model).await;
-        let tokens = found.map(crate::db::cap_reported_context);
-        store_endpoint_context(&state, &url, &model, tokens);
-        let _ = app.emit("settings-updated", ());
+        let probe = llm::server_context::probe_context(&url, &api_key, &model).await;
+        if !matches!(probe, llm::server_context::ContextProbe::Retry) {
+            let _ = apply_context_probe(&state, &url, &model, probe);
+            let _ = app.emit("settings-updated", ());
+        }
     });
 }
 
@@ -2312,6 +2355,9 @@ async fn llm_send_inner<R: Runtime>(
                     let mut page_turns: Vec<crate::llm::office_check::QueuedPages> = Vec::new();
                     let mut office_saved = false;
                     for tc in out.tool_calls {
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            cancel_tools = true;
+                        }
                         if cancel_tools {
                             let content =
                                 fit_tool_text("中断しました。".into(), tool_budget, tool_used);
@@ -8490,6 +8536,7 @@ mod tests {
             &thread.id,
             &note.id,
             Some(&answer.id),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
         .await
         .unwrap();

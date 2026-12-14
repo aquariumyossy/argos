@@ -3047,7 +3047,7 @@ export default function Chat() {
               }}
             />
             <div className="chat-composer-actions">
-              {ocrBusy || onGeneratingThread ? (
+              {ocrBusy || onGeneratingThread || summarizing ? (
                 <button type="button" className="chat-btn" onClick={() => void stop()}>
                   停止
                 </button>

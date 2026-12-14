@@ -153,9 +153,13 @@ fn client_for(timeout_ms: u32) -> Result<reqwest::Client, String> {
 
 /// Streaming chat: no overall timeout and no idle timeout. Stop cancels the read.
 fn client_for_stream() -> Result<reqwest::Client, String> {
+    // Keepalive turns a dead LAN host into a socket error. It is not an answer timeout.
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(15))
+        .tcp_keepalive_interval(Duration::from_secs(5))
+        .tcp_keepalive_retries(3)
         .build()
         .map_err(|e| map_reqwest_error(&e))
 }
@@ -2562,6 +2566,11 @@ mod tests {
         assert!(!raw.contains("data:image"), "{raw}");
         assert!(raw.contains("続柄は記載のとおり"), "{raw}");
         assert_eq!(msg["role"], "tool");
+    }
+
+    #[test]
+    fn streaming_client_builds_with_tcp_keepalive() {
+        client_for_stream().expect("keepalive client");
     }
 
     #[test]

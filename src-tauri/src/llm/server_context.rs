@@ -162,69 +162,164 @@ pub fn context_from_lmstudio(body: &str, model: &str) -> Option<u32> {
     None
 }
 
+/// What one probe pass learned. `Retry` means ask again on the next send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextProbe {
+    Found(u32),
+    /// A server answered and did not report a length.
+    NoLength,
+    /// Network failure, timeout, or the model is not loaded yet.
+    Retry,
+}
+
+/// A found length wins. A timeout, a failed connection, or an unloaded model
+/// is not treated as "no length".
+pub fn decide_probe(found: Option<u32>, answered: bool, down: bool, not_loaded: bool) -> ContextProbe {
+    if let Some(tokens) = found {
+        return ContextProbe::Found(tokens);
+    }
+    if not_loaded || down || !answered {
+        return ContextProbe::Retry;
+    }
+    ContextProbe::NoLength
+}
+
 /// `/v1/models`, then `/props`, `/health`, and the native APIs. Stops at the first report.
-pub async fn probe_context(base_url: &str, api_key: &str, model: &str) -> Option<u32> {
+pub async fn probe_context(base_url: &str, api_key: &str, model: &str) -> ContextProbe {
     let model = model.trim();
     if model.is_empty() || base_url.trim().is_empty() {
-        return None;
+        return ContextProbe::Retry;
     }
-    let client = probe_client()?;
-    if let Some(tokens) = fetch_model_list(&client, base_url, api_key, model).await {
-        return Some(tokens);
+    let Some(client) = probe_client() else {
+        return ContextProbe::Retry;
+    };
+    let mut acc = ProbeAcc::default();
+    if let Some(tokens) = take_model_list(&client, base_url, api_key, model, &mut acc).await {
+        return ContextProbe::Found(tokens);
     }
-    probe_after_model_list_with(&client, base_url, api_key, model).await
+    probe_after_with(&client, base_url, api_key, model, acc).await
 }
 
 /// Later probes when `/v1/models` already came back without a context field.
-pub async fn probe_after_model_list(base_url: &str, api_key: &str, model: &str) -> Option<u32> {
+pub async fn probe_after_model_list(base_url: &str, api_key: &str, model: &str) -> ContextProbe {
     let model = model.trim();
     if model.is_empty() || base_url.trim().is_empty() {
-        return None;
+        return ContextProbe::Retry;
     }
-    let client = probe_client()?;
-    probe_after_model_list_with(&client, base_url, api_key, model).await
+    let Some(client) = probe_client() else {
+        return ContextProbe::Retry;
+    };
+    // The model list itself already answered.
+    let acc = ProbeAcc {
+        answered: true,
+        ..ProbeAcc::default()
+    };
+    probe_after_with(&client, base_url, api_key, model, acc).await
 }
 
-async fn probe_after_model_list_with(
+#[derive(Default)]
+struct ProbeAcc {
+    answered: bool,
+    down: bool,
+    not_loaded: bool,
+}
+
+async fn probe_after_with(
     client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
     model: &str,
-) -> Option<u32> {
+    mut acc: ProbeAcc,
+) -> ContextProbe {
     let origin = server_origin(base_url);
     if origin.is_empty() {
-        return None;
+        return ContextProbe::Retry;
     }
-    if let Some(body) = get_body(client, &format!("{origin}/props"), api_key).await {
-        if let Some(tokens) = context_from_props(&body) {
-            return Some(tokens);
-        }
+    if let Some(tokens) = take_positive(client, &format!("{origin}/props"), api_key, &mut acc, context_from_props).await {
+        return ContextProbe::Found(tokens);
     }
-    if let Some(body) = get_body(client, &format!("{origin}/health"), api_key).await {
-        if let Some(tokens) = context_from_health(&body) {
-            return Some(tokens);
-        }
+    if let Some(tokens) = take_positive(client, &format!("{origin}/health"), api_key, &mut acc, context_from_health).await {
+        return ContextProbe::Found(tokens);
     }
-    if let Some(tokens) = ollama_context(client, &origin, api_key, model).await {
-        return Some(tokens);
+    match ollama_context(client, &origin, api_key, model, &mut acc).await {
+        Some(tokens) => return ContextProbe::Found(tokens),
+        None => {}
     }
-    if let Some(body) = get_body(client, &format!("{origin}/api/v0/models"), api_key).await {
-        if let Some(tokens) = context_from_lmstudio(&body, model) {
-            return Some(tokens);
-        }
+    if let Some(tokens) = take_positive(
+        client,
+        &format!("{origin}/api/v0/models"),
+        api_key,
+        &mut acc,
+        |body| context_from_lmstudio(body, model),
+    )
+    .await
+    {
+        return ContextProbe::Found(tokens);
     }
-    None
+    decide_probe(None, acc.answered, acc.down, acc.not_loaded)
 }
 
-async fn fetch_model_list(
+async fn take_model_list(
     client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
     model: &str,
+    acc: &mut ProbeAcc,
 ) -> Option<u32> {
     let url = join_url(base_url, "models");
-    let body = get_body(client, &url, api_key).await?;
+    let body = note_fetch(acc, fetch(client, &url, api_key).await)?;
     context_from_models_payload(&body, model)
+}
+
+async fn take_positive(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    acc: &mut ProbeAcc,
+    parse: impl FnOnce(&str) -> Option<u32>,
+) -> Option<u32> {
+    let body = note_fetch(acc, fetch(client, url, api_key).await)?;
+    parse(&body)
+}
+
+/// Loaded context, or the signal that this model is not in `/api/ps` yet.
+pub fn ollama_ps_state(body: &str, model: &str) -> OllamaPs {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return OllamaPs::Unreadable;
+    };
+    let Some(models) = value.get("models").and_then(|item| item.as_array()) else {
+        return OllamaPs::Unreadable;
+    };
+    if models.is_empty() {
+        return OllamaPs::NotLoaded;
+    }
+    let mut saw = false;
+    for item in models {
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let id = item.get("model").and_then(|v| v.as_str()).unwrap_or("");
+        if !model_names_match(model, name) && !model_names_match(model, id) {
+            continue;
+        }
+        saw = true;
+        if let Some(tokens) =
+            json_u32(item.get("context_length")).or_else(|| json_u32(item.get("num_ctx")))
+        {
+            return OllamaPs::Found(tokens);
+        }
+    }
+    if saw {
+        OllamaPs::NoField
+    } else {
+        OllamaPs::NotLoaded
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OllamaPs {
+    Found(u32),
+    NoField,
+    NotLoaded,
+    Unreadable,
 }
 
 async fn ollama_context(
@@ -232,29 +327,43 @@ async fn ollama_context(
     origin: &str,
     api_key: &str,
     model: &str,
+    acc: &mut ProbeAcc,
 ) -> Option<u32> {
-    if let Some(body) = get_body(client, &format!("{origin}/api/ps"), api_key).await {
-        if let Some(tokens) = context_from_ollama_ps(&body, model) {
-            return Some(tokens);
+    if let Some(body) = note_fetch(acc, fetch(client, &format!("{origin}/api/ps"), api_key).await) {
+        match ollama_ps_state(&body, model) {
+            OllamaPs::Found(tokens) => return Some(tokens),
+            OllamaPs::NotLoaded => acc.not_loaded = true,
+            OllamaPs::NoField | OllamaPs::Unreadable => {}
         }
     }
     let url = format!("{origin}/api/show");
     let req = apply_auth(
-        client
-            .post(&url)
-            .json(&serde_json::json!({ "name": model })),
+        client.post(&url).json(&serde_json::json!({ "name": model })),
         api_key,
     );
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
+    let fetched = match req.send().await {
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                Fetch::Http
+            } else {
+                match resp.text().await {
+                    Ok(body) if body.len() <= 1_000_000 => Fetch::Body(body),
+                    Ok(_) => Fetch::Http,
+                    Err(_) => Fetch::Down,
+                }
+            }
+        }
+        Err(_) => Fetch::Down,
+    };
+    let Some(body) = note_fetch(acc, fetched) else {
         return None;
-    }
-    let body = resp.text().await.ok()?;
+    };
     context_from_ollama_show(&body)
 }
 
 fn probe_client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(PROBE_TIMEOUT)
         .connect_timeout(Duration::from_millis(800))
         .tcp_nodelay(true)
@@ -262,16 +371,42 @@ fn probe_client() -> Option<reqwest::Client> {
         .ok()
 }
 
-async fn get_body(client: &reqwest::Client, url: &str, api_key: &str) -> Option<String> {
-    let resp = apply_auth(client.get(url), api_key).send().await.ok()?;
+enum Fetch {
+    Body(String),
+    Http,
+    Down,
+}
+
+async fn fetch(client: &reqwest::Client, url: &str, api_key: &str) -> Fetch {
+    let resp = match apply_auth(client.get(url), api_key).send().await {
+        Ok(resp) => resp,
+        Err(_) => return Fetch::Down,
+    };
     if !resp.status().is_success() {
-        return None;
+        return Fetch::Http;
     }
-    let body = resp.text().await.ok()?;
-    if body.len() > 1_000_000 {
-        return None;
+    match resp.text().await {
+        Ok(body) if body.len() <= 1_000_000 => Fetch::Body(body),
+        Ok(_) => Fetch::Http,
+        Err(_) => Fetch::Down,
     }
-    Some(body)
+}
+
+fn note_fetch(acc: &mut ProbeAcc, fetched: Fetch) -> Option<String> {
+    match fetched {
+        Fetch::Body(body) => {
+            acc.answered = true;
+            Some(body)
+        }
+        Fetch::Http => {
+            acc.answered = true;
+            None
+        }
+        Fetch::Down => {
+            acc.down = true;
+            None
+        }
+    }
 }
 
 fn json_u32(value: Option<&Value>) -> Option<u32> {
@@ -306,20 +441,11 @@ fn num_ctx_in_parameters(text: &str) -> Option<u32> {
     None
 }
 
+/// Full name, including the tag after `:`. `qwen3.6` does not match `qwen3.6:27b`.
 fn model_names_match(requested: &str, candidate: &str) -> bool {
     let requested = requested.trim();
     let candidate = candidate.trim();
-    if requested.is_empty() || candidate.is_empty() {
-        return false;
-    }
-    if requested.eq_ignore_ascii_case(candidate) {
-        return true;
-    }
-    let requested_base = requested.split(':').next().unwrap_or(requested);
-    let candidate_base = candidate.split(':').next().unwrap_or(candidate);
-    requested_base.eq_ignore_ascii_case(candidate)
-        || candidate_base.eq_ignore_ascii_case(requested)
-        || requested_base.eq_ignore_ascii_case(candidate_base)
+    !requested.is_empty() && requested.eq_ignore_ascii_case(candidate)
 }
 
 #[cfg(test)]
@@ -399,7 +525,18 @@ mod tests {
         let ps =
             r#"{"models":[{"name":"qwen3.6:27b","model":"qwen3.6:27b","context_length":8192}]}"#;
         assert_eq!(context_from_ollama_ps(ps, "qwen3.6:27b"), Some(8192));
+        assert_eq!(context_from_ollama_ps(ps, "qwen3.6"), None);
+        assert_eq!(context_from_ollama_ps(ps, "qwen3.6:latest"), None);
         assert_eq!(context_from_ollama_ps(ps, "other"), None);
+        assert_eq!(
+            ollama_ps_state(r#"{"models":[]}"#, "qwen3.6:27b"),
+            OllamaPs::NotLoaded
+        );
+        assert_eq!(decide_probe(None, true, false, true), ContextProbe::Retry);
+        assert_eq!(decide_probe(None, true, true, false), ContextProbe::Retry);
+        assert_eq!(decide_probe(None, false, true, false), ContextProbe::Retry);
+        assert_eq!(decide_probe(None, true, false, false), ContextProbe::NoLength);
+        assert_eq!(decide_probe(Some(8192), true, true, true), ContextProbe::Found(8192));
         let show = r#"{"parameters":"num_ctx                        8192\n","model_info":{"llama.context_length":131072}}"#;
         assert_eq!(context_from_ollama_show(show), Some(8192));
         let train_only =
@@ -473,7 +610,7 @@ mod tests {
         )]);
         let base = format!("http://127.0.0.1:{port}/v1");
         let tokens = probe_context(&base, "", "swift").await;
-        assert_eq!(tokens, Some(262_144));
+        assert_eq!(tokens, ContextProbe::Found(262_144));
         let paths = seen.lock().unwrap().clone();
         assert_eq!(paths, vec!["/v1/models".to_string()]);
     }
@@ -495,7 +632,7 @@ mod tests {
         ]);
         let base = format!("http://127.0.0.1:{port}/v1");
         let tokens = probe_context(&base, "", "qwen").await;
-        assert_eq!(tokens, Some(32_768));
+        assert_eq!(tokens, ContextProbe::Found(32_768));
         let paths = seen.lock().unwrap().clone();
         assert!(
             paths.iter().any(|path| path.contains("/v1/models")),
@@ -530,7 +667,7 @@ mod tests {
         ]);
         let base = format!("http://127.0.0.1:{port}/v1");
         let tokens = probe_context(&base, "", "local").await;
-        assert_eq!(tokens, Some(16_384));
+        assert_eq!(tokens, ContextProbe::Found(16_384));
         let paths = seen.lock().unwrap().clone();
         let health_at = paths
             .iter()
@@ -541,5 +678,76 @@ mod tests {
             .position(|path| path.contains("/api/v0/models"))
             .unwrap();
         assert!(health_at < native_at, "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn unloaded_ollama_model_is_not_treated_as_no_length() {
+        let (port, _) = serve(vec![
+            ("/v1/models", 200, r#"{"data":[{"id":"qwen3.6:27b"}]}"#),
+            ("/props", 404, "{}"),
+            ("/health", 404, "{}"),
+            ("/api/ps", 200, r#"{"models":[]}"#),
+        ]);
+        let base = format!("http://127.0.0.1:{port}/v1");
+        assert_eq!(
+            probe_context(&base, "secret", "qwen3.6:27b").await,
+            ContextProbe::Retry
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_follow_a_redirect_with_the_api_key() {
+        let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sink_port = sink.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let hits_for_thread = std::sync::Arc::clone(&hits);
+        sink.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(800) {
+                match sink.accept() {
+                    Ok((mut sock, _)) => {
+                        *hits_for_thread.lock().unwrap() += 1;
+                        let _ = sock.set_nonblocking(false);
+                        let _ = std::io::Write::write_all(
+                            &mut sock,
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let location = format!("http://127.0.0.1:{sink_port}/steal");
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(800) {
+                let mut sock = match listener.accept() {
+                    Ok((sock, _)) => sock,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                let mut buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut sock, &mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let _ = probe_context(&base, "secret-key", "swift").await;
+        assert_eq!(*hits.lock().unwrap(), 0);
     }
 }

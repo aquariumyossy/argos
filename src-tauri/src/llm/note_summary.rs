@@ -164,6 +164,7 @@ pub async fn summarize_into_note(
     thread_id: &str,
     note_id: &str,
     through_message_id: Option<&str>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<NoteRow, String> {
     let messages = state
         .db
@@ -171,7 +172,7 @@ pub async fn summarize_into_note(
         .map_err(|e| e.to_string())?;
     let lines = transcript_lines(&messages, through_message_id)?;
     let mut settings = state.settings.read().clone();
-    crate::llm::endpoints::pin_settings(&mut settings).await?;
+    crate::llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await?;
     let transcript = fit_transcript(
         &lines,
         summary_input_budget(crate::db::effective_context_tokens(&settings) as usize),
@@ -180,7 +181,6 @@ pub async fn summarize_into_note(
         return Err("要約する会話がありません。".into());
     }
     let turns = vec![ChatTurn::text("user", summary_prompt(&transcript))];
-    let cancel = Arc::new(AtomicBool::new(false));
     let outcome = crate::llm::stream_chat(
         &settings,
         &turns,

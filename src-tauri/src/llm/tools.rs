@@ -4150,7 +4150,7 @@ fn execute_tool_inner(
         TOOL_READ_USAGE => Ok(ToolExec::text(crate::llm::usage::usage_reference())),
         TOOL_UPDATE_SETTING => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            let value = match crate::llm::chat_settings::json_setting_value(args.get("value")) {
+            let value = match crate::llm::chat_settings::json_setting_value(key, args.get("value")) {
                 Ok(value) => value,
                 Err(err) => return Ok(ToolExec::text(err)),
             };
