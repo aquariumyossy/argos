@@ -193,7 +193,7 @@ def test_tag_without_a_proper_release_fails() -> None:
         draft["isDraft"] = True
         expect_fail(
             lambda: release_tooling.decide(root, "", True, draft),
-            ["draft", "will not delete"],
+            ["Delete that draft", "will not delete"],
         )
         wrong = published_release("2.0.0")
         wrong["assets"] = wrong["assets"][:1]
@@ -526,7 +526,8 @@ def test_tooling_does_not_tag_or_publish() -> None:
     assert "github.token" in workflow
     assert "contents: read" in workflow
     assert "contents: write" in workflow
-    assert "actions: write" in workflow
+    assert "actions: write" not in workflow
+    assert "actions: read" not in workflow
     assert "id-token" not in workflow
     assert "TAURI_SIGNING" not in workflow
     assert "|| true" not in workflow
@@ -534,7 +535,12 @@ def test_tooling_does_not_tag_or_publish() -> None:
     assert "draft:true" in workflow
     assert "package-release.ps1" in workflow
     assert "npm test" in workflow
+    assert "npm run build" in workflow
     assert "cargo test --locked" in workflow
+    assert "gh release upload" in workflow
+    assert workflow.index("npm test") < workflow.index("npm run build") < workflow.index(
+        "cargo test --locked"
+    )
     assert "PYTHONUTF8" in workflow
     assert "dry_run" in workflow
     assert "pull_request:" in workflow

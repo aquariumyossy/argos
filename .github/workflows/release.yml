@@ -1,11 +1,11 @@
 # Publish an unsigned Windows release when main has a new version.
 # windows.yml is unchanged. This workflow does not bump the version and does not commit.
 #
-# The default token can only read contents. The Windows build job keeps that
-# read token, plus actions: write so it can upload artifacts. npm and Cargo
-# therefore never run with a token that can push or publish.
-# contents: write is granted only to the publish job, and GH_TOKEN is passed
-# only to the final tag-and-publish step. Checkouts use persist-credentials: false.
+# The default token is contents: read. npm and Cargo run only in the build job,
+# which keeps that read token. A short pre-check uses contents: write so it can
+# see a leftover draft before the Windows build; it does not run npm or Cargo.
+# The publish job also has contents: write, and GH_TOKEN is passed only to the
+# final tag-and-publish step. Every checkout uses persist-credentials: false.
 name: Release
 
 on:
@@ -88,17 +88,51 @@ jobs:
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: python scripts/release_tooling.py plan --github-output "$GITHUB_OUTPUT"
 
+  drafts:
+    name: Check for a leftover draft
+    needs: prepare
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.action == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Fail if a draft release already exists
+        id: plan
+        env:
+          PYTHONUTF8: "1"
+          GH_TOKEN: ${{ github.token }}
+          EXPECT_VERSION: ${{ needs.prepare.outputs.version }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+          DRY_RUN: "false"
+        run: python scripts/release_tooling.py plan --github-output "$GITHUB_OUTPUT"
+
   build:
     name: Build and verify
-    needs: prepare
+    needs: [prepare, drafts]
     if: >-
+      always() &&
       needs.prepare.result == 'success' &&
-      (needs.prepare.outputs.action == 'release' || needs.prepare.outputs.action == 'dry_run')
+      (needs.prepare.outputs.action == 'dry_run' ||
+       (needs.prepare.outputs.action == 'release' &&
+        needs.drafts.result == 'success' &&
+        needs.drafts.outputs.action == 'release'))
     runs-on: windows-latest
     timeout-minutes: 180
     permissions:
       contents: read
-      actions: write
     env:
       CARGO_TERM_COLOR: always
       PYTHONUTF8: "1"
@@ -135,6 +169,9 @@ jobs:
 
       - name: Test
         run: npm test
+
+      - name: Build frontend
+        run: npm run build
 
       - name: Cargo test
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -190,7 +227,6 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
-      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -242,14 +278,29 @@ jobs:
               exit "$status"
             fi
             cleanup_failed=0
+            release_is_draft=""
             if [ -n "$created_release_id" ]; then
-              echo "Deleting draft release ${created_release_id} created by this run." >&2
-              if ! gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/releases/${created_release_id}"; then
-                echo "ERROR: failed to delete draft release ${created_release_id} created by this run." >&2
+              if ! draft_state=$(gh api "repos/{owner}/{repo}/releases/${created_release_id}" --jq ".draft" | tr -d '\r'); then
+                echo "ERROR: could not re-read draft state for release ${created_release_id}. Not deleting it." >&2
+                cleanup_failed=1
+                release_is_draft="unknown"
+              else
+                release_is_draft=$draft_state
+              fi
+              if [ "$release_is_draft" = "true" ]; then
+                echo "Deleting draft release ${created_release_id} created by this run." >&2
+                if ! gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/releases/${created_release_id}"; then
+                  echo "ERROR: failed to delete draft release ${created_release_id} created by this run." >&2
+                  cleanup_failed=1
+                fi
+              elif [ "$release_is_draft" = "false" ]; then
+                echo "Release ${created_release_id} is published. Not deleting it." >&2
+              elif [ "$release_is_draft" != "unknown" ]; then
+                echo "ERROR: unexpected draft state '${release_is_draft}' for release ${created_release_id}. Not deleting it." >&2
                 cleanup_failed=1
               fi
             fi
-            if [ "$created_tag" = "1" ]; then
+            if [ "$created_tag" = "1" ] && [ "$release_is_draft" = "true" ]; then
               echo "Deleting tag ${TAG} pushed by this run." >&2
               if ! gh auth setup-git; then
                 echo "ERROR: gh auth setup-git failed while deleting tag ${TAG}." >&2
@@ -258,6 +309,8 @@ jobs:
                 echo "ERROR: failed to delete tag ${TAG} pushed by this run." >&2
                 cleanup_failed=1
               fi
+            elif [ "$created_tag" = "1" ]; then
+              echo "Not deleting tag ${TAG}. The release is not a confirmed draft." >&2
             fi
             if [ "$cleanup_failed" = "1" ]; then
               echo "ERROR: cleanup failed. A draft or tag created by this run may still exist." >&2
@@ -307,16 +360,7 @@ jobs:
             exit 1
           fi
 
-          upload_asset() {
-            asset_name=$(basename "$1")
-            gh api --method POST \
-              -H "Accept: application/vnd.github+json" \
-              -H "Content-Type: application/octet-stream" \
-              "repos/{owner}/{repo}/releases/${created_release_id}/assets?name=${asset_name}" \
-              --input "$1"
-          }
-          upload_asset "$SETUP"
-          upload_asset "$ZIP"
+          gh release upload "$TAG" "$SETUP" "$ZIP" --repo "$GITHUB_REPOSITORY"
 
           view_file=$(mktemp)
           gh api "repos/{owner}/{repo}/releases/${created_release_id}" \

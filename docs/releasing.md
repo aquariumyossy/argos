@@ -31,7 +31,7 @@ Windows では `py -3 scripts/release_tooling.py check` です。一致しない
 
 ## main にマージしたあと
 
-Release ワークフローが main への push で動きます。先に `npm test` と `cargo test --locked` を実行し、そのあと `scripts/package-release.ps1` でビルドします。
+Release ワークフローが main への push で動きます。Windows のビルドの前に、書き込みトークンで下書き Release が残っていないかだけを確認します。残っていればそこで失敗します。その下書きは自動では消さないので、GitHub の Releases 画面から削除してからやり直します。ビルドでは `npm test`、`npm run build`、`cargo test --locked` の順に実行し、そのあと `scripts/package-release.ps1` を動かします。`npm run build` は `src-tauri/tauri.conf.json` の `frontendDist`（`../dist`）を作るために必要です。
 
 - 6 ファイルが一致しない → 失敗します。公開しません。
 - タグ `vX.Y.Z` があり、下書きではない Release に `Argos-Setup-vX.Y.Z.exe` と `Argos-vX.Y.Z-windows-x64.zip` の 2 つだけが、どちらも空でない状態で載っている → 成功のまま何もしません。いまの `1.34.0` はこの状態なので、この手順を入れた PR をマージしても Release は出ません。
@@ -57,7 +57,7 @@ Actions の Release で **Run workflow** します。
 
 main 以外では失敗します。タグと、2 つの資産を持つ公開済み Release が既にあるときは失敗せず、何も公開しません。タグだけ残っているなど公開が完了していないときは失敗し、その既存のタグや Release は自動では消しません。
 
-この実行が作った下書きや、この実行が push したタグは、公開前に失敗したとき削除を試みます。削除に失敗したときはログに ERROR と出ます。消えたことは保証しません。公開まで終わった Release は、その後の確認が一時的に失敗しても消しません。
+この実行が作った下書きは、公開の API が失敗したあとでも、まだ下書きであると読み直せたときだけ削除を試みます。読み直せないとき、または既に公開されているときは消しません。この実行が push したタグも、その下書きを消すときだけ削除を試みます。削除に失敗したときはログに ERROR と出ます。消えたことは保証しません。公開まで終わった Release は、その後の確認が一時的に失敗しても消しません。
 
 ## 手元でパッケージだけ作る
 

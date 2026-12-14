@@ -455,7 +455,11 @@ def release_gap(version: str, release: dict | None) -> str | None:
         return "No GitHub Release exists for this version."
     draft = release.get("isDraft")
     if draft is True:
-        return "The GitHub Release is still a draft."
+        return (
+            "The GitHub Release is still a draft. "
+            "Delete that draft on the GitHub releases page, then re-run. "
+            "This workflow does not delete a draft it did not create."
+        )
     if draft is not False:
         return "The GitHub Release response has no isDraft flag."
     assets = release.get("assets")
