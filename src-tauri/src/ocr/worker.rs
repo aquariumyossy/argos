@@ -70,8 +70,8 @@ fn active_claim() -> &'static parking_lot::Mutex<Option<ActiveClaim>> {
     &ACTIVE
 }
 
-fn shown_progress() -> &'static parking_lot::Mutex<Option<OcrProgress>> {
-    static SHOWN: parking_lot::Mutex<Option<OcrProgress>> = parking_lot::Mutex::new(None);
+fn shown_progress() -> &'static parking_lot::Mutex<Option<ShownProgress>> {
+    static SHOWN: parking_lot::Mutex<Option<ShownProgress>> = parking_lot::Mutex::new(None);
     &SHOWN
 }
 
@@ -163,14 +163,12 @@ fn tick(app: &AppHandle) -> u64 {
         Ok(JobEnd::Done) => {
             clear_engine_hold();
             let _ = state.db.finish_ocr_job(&claim.path, claim.token, "done", "");
-            let _ = app.emit("folders-updated", ());
         }
         Ok(JobEnd::Skipped(reason)) => {
             clear_engine_hold();
             let _ = state
                 .db
                 .finish_ocr_job(&claim.path, claim.token, "skipped", &reason);
-            let _ = app.emit("folders-updated", ());
         }
         Ok(JobEnd::Released) => {}
         Err(err) if is_engine_fault(&err) => {
@@ -181,18 +179,12 @@ fn tick(app: &AppHandle) -> u64 {
             let _ = state
                 .db
                 .finish_ocr_job(&claim.path, claim.token, "error", &err);
-            let _ = app.emit("folders-updated", ());
         }
     }
+    let paused = state.settings.read().ocr_paused;
     let (current, total) = state.db.ocr_progress_counts().unwrap_or((0, 0));
-    emit_if_changed(
-        app,
-        current,
-        total,
-        state.settings.read().ocr_paused,
-        false,
-        "",
-    );
+    let still_running = !paused && state.db.ocr_pending_count().unwrap_or(0) > 0;
+    emit_if_changed(app, current, total, paused, still_running, "");
     400
 }
 
@@ -555,6 +547,29 @@ fn record(page: u32, recognized: RecognizedPage) -> OcrPageRecord {
     }
 }
 
+/// Count changes are at most once a second while a batch is still running.
+/// Pause, resume, and the moment the batch stops are sent immediately.
+/// Identical snapshots, including a path-only change, are not sent.
+pub(crate) fn progress_emit_allowed(
+    previous: Option<&OcrProgress>,
+    next: &OcrProgress,
+    since_last_ms: Option<u64>,
+) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    if previous.paused != next.paused || previous.running != next.running {
+        return true;
+    }
+    if previous.current == next.current && previous.total == next.total {
+        return false;
+    }
+    match since_last_ms {
+        Some(elapsed) if elapsed < 1_000 => false,
+        _ => true,
+    }
+}
+
 fn emit_if_changed(
     app: &AppHandle,
     current: u32,
@@ -571,17 +586,68 @@ fn emit_if_changed(
         path: path.to_string(),
     };
     let mut shown = shown_progress().lock();
-    if shown.as_ref() == Some(&next) {
+    let previous = shown.as_ref().map(|slot| &slot.progress);
+    let since_last_ms = shown.as_ref().map(|slot| slot.at.elapsed().as_millis() as u64);
+    if !progress_emit_allowed(previous, &next, since_last_ms) {
         return;
     }
-    *shown = Some(next.clone());
+    *shown = Some(ShownProgress {
+        progress: next.clone(),
+        at: std::time::Instant::now(),
+    });
     drop(shown);
     let _ = app.emit("ocr-progress", next);
+}
+
+struct ShownProgress {
+    progress: OcrProgress,
+    at: std::time::Instant,
 }
 
 #[cfg(test)]
 mod tests {
     use super::{cleanup_stale_snapshots, fault_still_blocking, snapshot_pid};
+
+    #[test]
+    fn progress_events_are_not_emitted_for_every_file() {
+        let base = super::OcrProgress {
+            current: 4,
+            total: 2769,
+            paused: false,
+            running: true,
+            path: "a.pdf".into(),
+        };
+        let next = super::OcrProgress {
+            current: 5,
+            total: 2769,
+            paused: false,
+            running: true,
+            path: "b.pdf".into(),
+        };
+        assert!(!super::progress_emit_allowed(Some(&base), &next, Some(0)));
+        assert!(!super::progress_emit_allowed(Some(&base), &next, Some(999)));
+        assert!(super::progress_emit_allowed(Some(&base), &next, Some(1_000)));
+        let paused = super::OcrProgress {
+            paused: true,
+            running: false,
+            path: String::new(),
+            ..base.clone()
+        };
+        assert!(super::progress_emit_allowed(Some(&next), &paused, Some(0)));
+        let same = next.clone();
+        assert!(!super::progress_emit_allowed(Some(&next), &same, Some(5_000)));
+        let stopped = super::OcrProgress {
+            running: false,
+            path: String::new(),
+            ..next.clone()
+        };
+        assert!(super::progress_emit_allowed(
+            Some(&next),
+            &stopped,
+            Some(0)
+        ));
+        assert!(super::progress_emit_allowed(None, &base, Some(0)));
+    }
 
     #[test]
     fn an_engine_fault_waits_and_keeps_the_message_until_the_engine_changes() {

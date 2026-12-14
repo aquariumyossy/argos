@@ -217,16 +217,19 @@ export default function PreviewView({
         });
     };
     load();
-    let unlisten: { current?: () => void } = {};
-    void listen("ocr-progress", () => {
-      if (!cancelled) load();
+    let unlisten: (() => void) | undefined;
+    void listen<{ path?: string }>("ocr-progress", (event) => {
+      if (cancelled) return;
+      const eventPath = event.payload?.path ?? "";
+      if (eventPath && eventPath !== path) return;
+      load();
     }).then((fn) => {
       if (cancelled) fn();
-      else unlisten.current = fn;
+      else unlisten = fn;
     });
     return () => {
       cancelled = true;
-      unlisten.current?.();
+      unlisten?.();
     };
   }, [target?.path]);
   const previewScrollRef = useRef<HTMLDivElement>(null);

@@ -150,7 +150,22 @@ fn download_now(app: AppHandle, state: &AppState, tier: String) -> Result<(), St
                     return;
                 }
             };
+            let mut last_notice = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
             let result = download::download_tier(&dir, tier, |fraction, message| {
+                let text = format!("{message}（{:.0}%）", fraction * 100.0);
+                {
+                    let mut download = download_state().lock();
+                    download.message = text;
+                }
+                let now = std::time::Instant::now();
+                if fraction < 1.0
+                    && now.duration_since(last_notice) < std::time::Duration::from_millis(500)
+                {
+                    return;
+                }
+                last_notice = now;
                 let _ = app_for_thread.emit(
                     "ocr-download",
                     serde_json::json!({ "fraction": fraction, "message": message }),

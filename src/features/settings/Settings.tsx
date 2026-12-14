@@ -197,6 +197,10 @@ type OcrStatusPayload = {
   holdMessage?: string;
 };
 
+function textLine(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
 function OcrSettings({
   onSynced,
 }: {
@@ -205,34 +209,41 @@ function OcrSettings({
   const [status, setStatus] = useState<OcrStatusPayload | null>(null);
   const [busy, setBusy] = useState("");
 
+  const onSyncedRef = useRef(onSynced);
+  onSyncedRef.current = onSynced;
+
   const refresh = useCallback(async () => {
     try {
       const next = await invoke<OcrStatusPayload>("ocr_status");
       setStatus(next);
-      onSynced(next.engine, next.paused);
+      onSyncedRef.current(next.engine, next.paused);
     } catch (err) {
-      setBusy(String(err));
+      setBusy(formatInvokeError(err));
     }
-  }, [onSynced]);
+  }, []);
 
   useEffect(() => {
-    void refresh();
+    let disposed = false;
     let unlistenProgress: (() => void) | undefined;
     let unlistenDownload: (() => void) | undefined;
+    void refresh();
     void listen("ocr-progress", () => {
       void refresh();
     }).then((fn) => {
-      unlistenProgress = fn;
+      if (disposed) fn();
+      else unlistenProgress = fn;
     });
     void listen("ocr-download", () => {
       void refresh();
     }).then((fn) => {
-      unlistenDownload = fn;
+      if (disposed) fn();
+      else unlistenDownload = fn;
     });
     const timer = window.setInterval(() => {
       void refresh();
     }, 2000);
     return () => {
+      disposed = true;
       unlistenProgress?.();
       unlistenDownload?.();
       window.clearInterval(timer);
@@ -245,7 +256,7 @@ function OcrSettings({
       await invoke(command, args);
       await refresh();
     } catch (err) {
-      setBusy(String(err));
+      setBusy(formatInvokeError(err));
       await refresh();
     }
   }
@@ -326,10 +337,16 @@ function OcrSettings({
           ランタイムを確認
         </button>
       </div>
-      {status?.holdMessage ? <p className="msg">{status.holdMessage}</p> : null}
-      {status?.runtimeMessage ? <p className="field-hint">{status.runtimeMessage}</p> : null}
-      {status?.runtimePath ? <p className="field-hint">{status.runtimePath}</p> : null}
-      {status?.downloadMessage ? <p className="msg">{status.downloadMessage}</p> : null}
+      {textLine(status?.holdMessage) ? <p className="msg">{textLine(status?.holdMessage)}</p> : null}
+      {textLine(status?.runtimeMessage) ? (
+        <p className="field-hint">{textLine(status?.runtimeMessage)}</p>
+      ) : null}
+      {textLine(status?.runtimePath) ? (
+        <p className="field-hint">{textLine(status?.runtimePath)}</p>
+      ) : null}
+      {textLine(status?.downloadMessage) ? (
+        <p className="msg">{textLine(status?.downloadMessage)}</p>
+      ) : null}
       {busy ? <p className="msg">{busy}</p> : null}
     </section>
   );
@@ -421,16 +438,19 @@ function sleep(ms: number) {
 }
 
 function formatInvokeError(e: unknown): string {
-  if (e instanceof Error) return e.message;
+  if (e instanceof Error) return e.message || "操作に失敗しました。";
   if (typeof e === "string") return e;
   if (e && typeof e === "object" && "message" in e) {
-    return String((e as { message: unknown }).message);
+    const message = (e as { message: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message;
   }
   try {
-    return JSON.stringify(e);
+    const json = JSON.stringify(e);
+    if (json && json !== "{}" && json !== "null") return json;
   } catch {
-    return String(e);
+    /* 循環参照などは下の文言にする */
   }
+  return "操作に失敗しました。";
 }
 
 const SIDEBAR_MIN = 160;
