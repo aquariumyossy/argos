@@ -401,7 +401,8 @@ fn context_tokens_from_model(item: &Value) -> Option<u32> {
 
 /// Remember a server-reported context on this endpoint. A saved user cap stays put.
 pub fn store_reported_context(settings: &mut crate::db::Settings, models: &[LlmModelInfo]) {
-    let active = settings.llm_model.trim();
+    let active = settings.llm_model.trim().to_string();
+    let url = settings.llm_base_url.clone();
     if active.is_empty() {
         return;
     }
@@ -414,8 +415,8 @@ pub fn store_reported_context(settings: &mut crate::db::Settings, models: &[LlmM
     };
     crate::db::upsert_endpoint_context(
         settings,
-        &settings.llm_base_url,
-        active,
+        &url,
+        &active,
         Some(crate::db::cap_reported_context(tokens)),
     );
     settings.llm_context_from_server = true;

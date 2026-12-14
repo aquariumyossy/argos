@@ -8872,9 +8872,10 @@ mod folder_index_status_tests {
         }];
         settings.llm_max_context_tokens = 20_000;
         settings.llm_context_user_set = true;
-        upsert_endpoint_context(&mut settings, &settings.llm_base_url, "local", Some(8_192));
+        let url = settings.llm_base_url.clone();
+        upsert_endpoint_context(&mut settings, &url, "local", Some(8_192));
         assert_eq!(effective_context_tokens(&settings), 8_192);
-        upsert_endpoint_context(&mut settings, &settings.llm_base_url, "local", Some(262_144));
+        upsert_endpoint_context(&mut settings, &url, "local", Some(262_144));
         assert_eq!(effective_context_tokens(&settings), 20_000);
         settings.llm_model = "other".into();
         settings.llm_endpoints[0].model = "other".into();

@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn author_and_searxng_wait_for_the_button() {
-        let mut settings = sample();
+        let settings = sample();
         let author = preview_confirm("revision_author", "利用者").unwrap();
         assert_eq!(author.key, "author");
         assert_eq!(author.value, "利用者");
