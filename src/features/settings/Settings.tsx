@@ -1641,6 +1641,15 @@ export default function Settings() {
     const endpoints = settings.llmEndpoints.filter((_, i) => i !== index);
     setSettings(withEndpoints(settings, endpoints));
     setLlmFocus((current) => Math.min(current, endpoints.length - 1));
+    setLlmModelsByRow((prev) => {
+      const next: Record<number, string[]> = {};
+      for (const [key, models] of Object.entries(prev)) {
+        const row = Number(key);
+        if (!Number.isInteger(row) || row === index) continue;
+        next[row > index ? row - 1 : row] = models;
+      }
+      return next;
+    });
   }
 
   function applyLlmPreset(url: string) {
@@ -1660,25 +1669,25 @@ export default function Settings() {
         await invoke<SettingsData>("update_settings", { settings }),
       );
       setSettings(saved);
-      const tested = saved.llmEndpoints[index] ?? row;
       const result = await invoke<{
         message: string;
         loopback: boolean;
         models: { id: string }[];
       }>("llm_test_connection", {
         endpoint: {
-          url: tested.url,
-          apiKey: tested.apiKey,
-          model: tested.model,
+          url: row.url,
+          apiKey: row.apiKey,
+          model: row.model,
         },
       });
       const ids = result.models.map((m) => m.id);
       setLlmModelsByRow((prev) => ({ ...prev, [index]: ids }));
-      if (!tested.model.trim() && ids.length > 0) {
-        const endpoints = saved.llmEndpoints.map((ep, i) =>
+      if (!row.model.trim() && ids.length > 0) {
+        const base = saved.llmEndpoints[index] ? saved : settings;
+        const endpoints = base.llmEndpoints.map((ep, i) =>
           i === index ? { ...ep, model: ids[0] } : ep,
         );
-        const next = withEndpoints(saved, endpoints);
+        const next = withEndpoints(base, endpoints);
         setSettings(next);
         await invoke("update_settings", { settings: next });
       }

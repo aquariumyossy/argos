@@ -141,4 +141,51 @@ describe("local LLM endpoints", () => {
     expect(saved.settings.llmBaseUrl).toBe("http://127.0.0.1:11434/v1");
     expect(saved.settings.llmModel).toBe("local");
   });
+
+  it("tests the row being edited even when a save would drop an empty row", async () => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: { settings?: typeof baseSettings & {
+      llmEndpoints?: { url: string; apiKey: string; model: string }[];
+      endpoint?: { url: string };
+    }; endpoint?: { url: string } }) => {
+      if (cmd === "get_settings") {
+        return {
+          ...baseSettings,
+          calendarIcalFeeds: [],
+          llmEndpoints: [
+            { url: "", apiKey: "", model: "" },
+            { url: "http://127.0.0.1:8080/v1", apiKey: "", model: "other" },
+          ],
+          llmAutoSwitch: false,
+        };
+      }
+      if (cmd === "update_settings") {
+        const endpoints = (args?.settings?.llmEndpoints ?? []).filter((ep) => ep.url.trim());
+        return { ...args?.settings, calendarIcalFeeds: [], llmEndpoints: endpoints };
+      }
+      if (cmd === "llm_test_connection") {
+        return { message: "接続できました。", loopback: true, models: [] };
+      }
+      if (
+        cmd === "list_folders" ||
+        cmd === "list_exclude_paths" ||
+        cmd === "list_search_words" ||
+        cmd === "mail_list_folders" ||
+        cmd === "calendar_list_folders"
+      ) {
+        return [];
+      }
+      if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
+      if (cmd === "get_lan_ip_hint") return null;
+      return null;
+    });
+
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    fireEvent.click(await screen.findByRole("button", { name: "接続先 2 の接続テスト" }));
+    await screen.findByText("接続できました。");
+    const calls = mockInvoke.mock.calls.filter((call) => call[0] === "llm_test_connection");
+    expect(calls[0]?.[1]).toMatchObject({
+      endpoint: { url: "http://127.0.0.1:8080/v1", model: "other" },
+    });
+  });
 });

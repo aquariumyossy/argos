@@ -635,6 +635,28 @@ fn send_error(
     }
 }
 
+fn send_cancelled(
+    thread: LlmThreadRow,
+    user_message: LlmMessageRow,
+    base: &str,
+    warning: Option<String>,
+) -> LlmSendResult {
+    let (state, tokens) = budget_fields(base);
+    LlmSendResult {
+        thread,
+        user_message,
+        assistant_message: None,
+        cancelled: true,
+        error: None,
+        truncated: false,
+        context_tokens: 0,
+        thinking_budget_state: state,
+        thinking_budget_tokens: tokens,
+        warning,
+        note_writes: Vec::new(),
+    }
+}
+
 /// A non-tool source already rendered in this request is not sent again.
 fn source_already_in_request(turns: &[ChatTurn], source: &LlmSourceRow) -> bool {
     if source.cite_no > 0 {
@@ -1015,8 +1037,12 @@ pub struct ThinkingBudgetStatus {
 #[tauri::command]
 pub async fn llm_thinking_budget(
     state: State<'_, Arc<AppState>>,
+    thread_id: Option<String>,
 ) -> Result<ThinkingBudgetStatus, String> {
-    let settings = state.settings.read().clone();
+    let mut settings = state.settings.read().clone();
+    if let Some(thread_id) = thread_id.as_deref() {
+        llm::endpoints::apply_remembered_thread(&mut settings, thread_id);
+    }
     let _ = llm::refresh_thinking_budget(&settings, None).await;
     let (state_name, tokens) = budget_fields(&settings.llm_base_url);
     Ok(ThinkingBudgetStatus {
@@ -1301,6 +1327,24 @@ async fn llm_send_inner<R: Runtime>(
             .rename_llm_thread(&thread.id, &title_from_content(&content));
     }
 
+    // Own the busy flag before the user row is stored. A second send in the
+    // probe window then fails here instead of inserting another row.
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
+    if !state.start_llm(
+        request_id.clone(),
+        thread.id.clone(),
+        "send",
+        cancel.clone(),
+    ) {
+        return Err("生成中です。停止してから送信してください。".into());
+    }
+    let state_arc = Arc::clone(state);
+    let mut busy: Option<LlmBusyGuard> = Some(LlmBusyGuard::new(
+        state_arc.clone(),
+        request_id.clone(),
+    ));
+
     let user_message = state
         .db
         .insert_llm_message(&thread.id, "user", &content)
@@ -1332,22 +1376,38 @@ async fn llm_send_inner<R: Runtime>(
         .list_llm_sources(&thread.id)
         .map_err(|e| e.to_string())?;
     let mut settings = state.settings.read().clone();
-    if let Err(message) = llm::endpoints::pin_settings(&mut settings).await {
-        let _ = app.emit(
-            "llm-chat-error",
-            LlmChatError {
-                request_id: uuid::Uuid::new_v4().to_string(),
-                thread_id: thread.id.clone(),
-                message: message.clone(),
-            },
-        );
-        kick_pending_ocr(app, Arc::clone(state));
-        return Ok(send_error(
-            thread,
-            user_message,
-            &settings.llm_base_url,
-            &message,
-        ));
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(send_cancelled(thread, user_message, &settings.llm_base_url, warning));
+    }
+    match llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await {
+        Ok(()) => {
+            llm::endpoints::remember_thread_endpoint(&thread.id, &settings.llm_base_url);
+        }
+        Err(message) if llm::is_cancelled_error(&message) => {
+            return Ok(send_cancelled(
+                thread,
+                user_message,
+                &settings.llm_base_url,
+                warning,
+            ));
+        }
+        Err(message) => {
+            let _ = app.emit(
+                "llm-chat-error",
+                LlmChatError {
+                    request_id: request_id.clone(),
+                    thread_id: thread.id.clone(),
+                    message: message.clone(),
+                },
+            );
+            kick_pending_ocr(app, Arc::clone(state));
+            return Ok(send_error(
+                thread,
+                user_message,
+                &settings.llm_base_url,
+                &message,
+            ));
+        }
     }
     let thread_scope = Some(thread.path_prefix.trim().to_string()).filter(|s| !s.is_empty());
     let paste_line = paste.system_line();
@@ -1378,10 +1438,6 @@ async fn llm_send_inner<R: Runtime>(
     let schema_tokens = plan.schema_tokens;
     // Messages plus the tool allowance leave the reply reserve untouched.
     let inject_budget = split.messages.saturating_add(split.tool_allowance).max(1);
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let state_arc = Arc::clone(state);
-    let mut busy: Option<LlmBusyGuard> = None;
     // Summary keys off replayed turns and the tool schema, against 80% of the
     // meter denominator. The system prompt is on the meter only, so a longer
     // instruction does not by itself fold the thread.
@@ -1406,15 +1462,19 @@ async fn llm_send_inner<R: Runtime>(
                 break;
             };
             if !announced {
-                if !state.start_llm(
-                    request_id.clone(),
-                    thread.id.clone(),
-                    "send",
-                    cancel.clone(),
-                ) {
+                if busy.is_none()
+                    && !state.start_llm(
+                        request_id.clone(),
+                        thread.id.clone(),
+                        "send",
+                        cancel.clone(),
+                    )
+                {
                     return Err("生成中です。停止してから送信してください。".into());
                 }
-                busy = Some(LlmBusyGuard::new(state_arc.clone(), request_id.clone()));
+                if busy.is_none() {
+                    busy = Some(LlmBusyGuard::new(state_arc.clone(), request_id.clone()));
+                }
                 let _ = app.emit(
                     "llm-chat-delta",
                     LlmChatDelta {
@@ -2950,16 +3010,20 @@ async fn run_ocr_for_thread<R: Runtime>(
     emit_ocr_status(app, &thread_id, true);
     let mut guard = LlmBusyGuard::new(state.clone(), request_id.clone());
     let mut settings = state.settings.read().clone();
-    if let Err(message) = llm::endpoints::pin_settings(&mut settings).await {
-        let _ = state.db.fail_pending_ocr(&thread_id);
-        let _ = app.emit(
-            "llm-chat-error",
-            LlmChatError {
-                request_id: request_id.clone(),
-                thread_id: thread_id.clone(),
-                message,
-            },
-        );
+    if let Err(message) =
+        llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await
+    {
+        if !llm::is_cancelled_error(&message) {
+            let _ = state.db.fail_pending_ocr(&thread_id);
+            let _ = app.emit(
+                "llm-chat-error",
+                LlmChatError {
+                    request_id: request_id.clone(),
+                    thread_id: thread_id.clone(),
+                    message,
+                },
+            );
+        }
         guard.finish();
         emit_ocr_status(app, &thread_id, false);
         emit_sources_updated(app, &thread_id);
@@ -4037,7 +4101,7 @@ async fn finish_attach(
         .map_err(|err| format!("チャットを開けません（{err}）。"))?;
     emit_sources_updated(app, &thread.id);
     let settings = state.settings.read().clone();
-    let remote_ocr = wants_ocr && !llm::is_loopback_url(&settings.llm_base_url);
+    let remote_ocr = wants_ocr && llm::endpoints::may_send_off_machine(&settings);
     let ocr_started = wants_ocr && !state.is_llm_busy();
     if ocr_started {
         kick_pending_ocr(app, Arc::clone(state));
