@@ -154,6 +154,10 @@
 }
 
 .settings-main h2 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   margin: 0 0 10px;
   font-size: 16px;
 }
@@ -292,16 +296,36 @@
 .help-tip {
   position: relative;
   display: inline-flex;
+  align-items: center;
   flex: none;
+  vertical-align: middle;
 }
 
-.help-tip-btn {
-  width: 1.4em;
-  height: 1.4em;
+/* Beats `.settings-main button` and `#panel-folders button`, which otherwise
+   apply padding that collapses this control and lets 「？」 spill out. */
+.settings-main button.help-tip-btn,
+#panel-folders button.help-tip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  margin: 0;
   padding: 0;
-  border-radius: 999px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
   line-height: 1;
-  font-size: 12px;
+  letter-spacing: 0;
+  text-align: center;
+  vertical-align: middle;
 }
 
 .help-tip-bubble {
