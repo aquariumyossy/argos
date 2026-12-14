@@ -2722,9 +2722,11 @@ fn tracked(items: &[(&str, &str, &str)], author: &str) -> EditRequest {
         })).collect::<Vec<_>>(),
     }))
     .unwrap();
-    if !author.is_empty() {
-        req.revision_author = author.into();
-    }
+    req.revision_author = if author.trim().is_empty() {
+        "Argos".into()
+    } else {
+        author.into()
+    };
     req.revision_date = "2026-11-16T00:00:00Z".into();
     req
 }
@@ -2772,11 +2774,7 @@ fn tracked_replacement_records_deletion_and_insertion() {
     let document = read_entry(&edited.path, "word/document.xml");
     assert!(document.contains("<w:del "), "{document}");
     assert!(document.contains("<w:ins "), "{document}");
-    let author = super::office_revision_author("");
-    assert!(
-        document.contains(&format!("w:author=\"{author}\"")),
-        "{document}"
-    );
+    assert!(document.contains("w:author=\"Argos\""), "{document}");
     assert!(
         document.contains("w:date=\"2026-11-16T00:00:00Z\""),
         "{document}"
@@ -2798,7 +2796,7 @@ fn tracked_replacement_records_deletion_and_insertion() {
     assert!(
         edited
             .report
-            .contains(&format!("変更履歴: 作成者「{author}」で記録しました。")),
+            .contains("変更履歴: 作成者「Argos」で記録しました。"),
         "{}",
         edited.report
     );

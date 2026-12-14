@@ -2493,6 +2493,13 @@ async fn llm_send_inner<R: Runtime>(
                             saved_file.is_some(),
                             send_started.elapsed(),
                         );
+                        if tc.name == tools::TOOL_READ_NOTE {
+                            if let Some(read) = this_send_reads.last_mut() {
+                                if read.tool_call_id == tc.id {
+                                    read.content_chars = content.chars().count();
+                                }
+                            }
+                        }
                         if tc.name == tools::TOOL_LAW {
                             verified_cites
                                 .extend(crate::statute::verified_from_delivered(&content));

@@ -385,6 +385,7 @@ fn parse_models_json(text: &str) -> Result<Vec<LlmModelInfo>, String> {
     if models.is_empty() && v.get("data").is_none() && v.get("models").is_none() && !v.is_array() {
         return Err("モデル一覧の形式を解釈できませんでした。".into());
     }
+    models.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(models)
 }
 
@@ -2567,15 +2568,15 @@ mod tests {
     }
 
     #[test]
-    fn model_list_keeps_server_order_and_reads_context() {
+    fn model_list_keeps_sorted_ids_and_reads_context() {
         let models = parse_models_json(
             r#"{"data":[{"id":"second","context_length":8192},{"id":"first","max_model_len":"131072"}]}"#,
         )
         .unwrap();
-        assert_eq!(models[0].id, "second");
-        assert_eq!(models[0].context_tokens, Some(8192));
-        assert_eq!(models[1].id, "first");
-        assert_eq!(models[1].context_tokens, Some(131_072));
+        assert_eq!(models[0].id, "first");
+        assert_eq!(models[0].context_tokens, Some(131_072));
+        assert_eq!(models[1].id, "second");
+        assert_eq!(models[1].context_tokens, Some(8192));
         let mut settings = crate::db::Settings::default();
         settings.llm_model = "first".into();
         store_reported_context(&mut settings, &models);
