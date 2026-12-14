@@ -497,9 +497,13 @@ pub fn remembered_thread_endpoint(thread_id: &str) -> Option<String> {
         .and_then(|map| map.get(thread_id).cloned())
 }
 
-/// Point `settings` at the endpoint that last answered in this thread, when one
-/// was remembered. Otherwise the first endpoint stays.
+/// Point `settings` at the endpoint that last answered in this thread, when
+/// automatic switching is on and that URL is still registered. Otherwise the
+/// first endpoint stays, including its key and model.
 pub fn apply_remembered_thread(settings: &mut Settings, thread_id: &str) {
+    if !settings.llm_auto_switch {
+        return;
+    }
     let Some(base) = remembered_thread_endpoint(thread_id) else {
         return;
     };
@@ -508,8 +512,6 @@ pub fn apply_remembered_thread(settings: &mut Settings, thread_id: &str) {
         .find(|endpoint| endpoint.url == base)
     {
         apply_endpoint(settings, &endpoint);
-    } else {
-        settings.llm_base_url = base;
     }
 }
 
@@ -1061,11 +1063,59 @@ llamacpp:requests_processing{slot=\"1\"} 1
             endpoint("http://127.0.0.1:1/v1", "first"),
             endpoint("http://127.0.0.1:2/v1", "second"),
         ];
+        settings.llm_auto_switch = true;
         settings.llm_base_url = settings.llm_endpoints[0].url.clone();
         settings.llm_model = "first".into();
         remember_thread_endpoint(&thread, "http://127.0.0.1:2/v1");
         apply_remembered_thread(&mut settings, &thread);
         assert_eq!(settings.llm_base_url, "http://127.0.0.1:2/v1");
         assert_eq!(settings.llm_model, "second");
+    }
+
+    #[test]
+    fn a_remembered_url_that_left_the_list_keeps_the_first_endpoint() {
+        let thread = format!(
+            "gone-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = true;
+        let mut first = endpoint("http://127.0.0.1:1/v1", "first");
+        first.api_key = "kept".into();
+        settings.llm_endpoints = vec![first];
+        settings.llm_base_url = "http://127.0.0.1:1/v1".into();
+        settings.llm_api_key = "kept".into();
+        settings.llm_model = "first".into();
+        remember_thread_endpoint(&thread, "http://127.0.0.1:9/v1");
+        apply_remembered_thread(&mut settings, &thread);
+        assert_eq!(settings.llm_base_url, "http://127.0.0.1:1/v1");
+        assert_eq!(settings.llm_api_key, "kept");
+        assert_eq!(settings.llm_model, "first");
+    }
+
+    #[test]
+    fn auto_switch_off_ignores_the_remembered_endpoint() {
+        let thread = format!(
+            "off-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = false;
+        settings.llm_endpoints = vec![
+            endpoint("http://127.0.0.1:1/v1", "first"),
+            endpoint("http://127.0.0.1:2/v1", "second"),
+        ];
+        settings.llm_base_url = "http://127.0.0.1:1/v1".into();
+        settings.llm_model = "first".into();
+        remember_thread_endpoint(&thread, "http://127.0.0.1:2/v1");
+        apply_remembered_thread(&mut settings, &thread);
+        assert_eq!(settings.llm_base_url, "http://127.0.0.1:1/v1");
+        assert_eq!(settings.llm_model, "first");
     }
 }

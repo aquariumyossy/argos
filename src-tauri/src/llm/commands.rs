@@ -1400,6 +1400,7 @@ async fn llm_send_inner<R: Runtime>(
                     message: message.clone(),
                 },
             );
+            busy.take().map(|mut guard| guard.finish());
             kick_pending_ocr(app, Arc::clone(state));
             return Ok(send_error(
                 thread,
