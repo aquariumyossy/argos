@@ -69,7 +69,16 @@ try {
     Write-Host "=== Argos v$Version package ==="
     Write-Host "Building (first run may take a long time)..."
 
-    npm run tauri -- build
+    # GitHub Actions sets GITHUB_ACTIONS=true. CI builds stay unsigned and NSIS-only
+    # (windows-latest is x64; no 32-bit target). Local packaging is unchanged.
+    # tauri still rewrites Cargo.toml for the duration of the build; the finally
+    # block below restores the original bytes. Do not commit that side effect.
+    if ($env:GITHUB_ACTIONS -eq "true") {
+        Write-Host "GitHub Actions: tauri build --ci --no-sign --bundles nsis"
+        npm run tauri -- build --ci --no-sign --bundles nsis
+    } else {
+        npm run tauri -- build
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "tauri build failed (exit $LASTEXITCODE)"
     }

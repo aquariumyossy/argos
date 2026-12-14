@@ -152,7 +152,11 @@ npm run tauri dev
 
 初回ビルドは Lindera IPADIC 埋め込みのため時間がかかることがあります。
 
-### 配布パッケージの作成
+### リリース
+
+GitHub Release は、バージョンを上げた PR を main にマージすると GitHub Actions が作ります。手元でインストーラをアップロードしません。手順は [docs/releasing.md](docs/releasing.md) です。
+
+中身を手元で確認するときだけ:
 
 ```bash
 npm run package
@@ -162,8 +166,6 @@ npm run package
 
 - `release/Argos-v*/Argos-Setup-v*.exe`
 - `release/Argos-v*-windows-x64.zip`
-
-Release 説明文のひな形: [`scripts/release-notes.template.md`](scripts/release-notes.template.md)
 
 ### 技術
 
