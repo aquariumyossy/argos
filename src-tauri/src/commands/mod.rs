@@ -210,6 +210,7 @@ pub fn update_settings(
     if settings.llm_base_url.is_empty() {
         settings.llm_base_url = crate::db::DEFAULT_LLM_BASE_URL.into();
     }
+    crate::llm::endpoints::sync_settings_endpoints(&mut settings);
     settings.llm_timeout_ms = settings.llm_timeout_ms.clamp(5_000, 600_000);
     settings.llm_max_context_tokens =
         crate::db::clamp_context_tokens(settings.llm_max_context_tokens);

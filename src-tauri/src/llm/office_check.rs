@@ -887,6 +887,8 @@ pub async fn pages_for_saved<F>(
     state: &AppState,
     target: &OfficeTarget,
     self_check: bool,
+    llm_base_url: &str,
+    llm_model: &str,
     vision_blocked_this_send: bool,
     later: LaterImageSkip,
     later_reason: &str,
@@ -915,13 +917,9 @@ where
     if cancel.load(Ordering::SeqCst) {
         return PagePlan::cancelled();
     }
-    {
-        let settings = state.settings.read();
-        if vision_blocked_this_send
-            || vision_blocked_for(&settings.llm_base_url, &settings.llm_model)
-        {
-            return skipped(PageGate::NotVision);
-        }
+    // The URL and model are the endpoint pinned for this send, not a fresh read.
+    if vision_blocked_this_send || vision_blocked_for(llm_base_url, llm_model) {
+        return skipped(PageGate::NotVision);
     }
     if later != LaterImageSkip::None {
         return later_skip_plan(later, later_reason);
