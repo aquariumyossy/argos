@@ -27,6 +27,12 @@ type CalendarIcalFeed = {
   enabled: boolean;
 };
 
+type LlmEndpoint = {
+  url: string;
+  apiKey: string;
+  model: string;
+};
+
 type SettingsData = {
   shortcut: string;
   notesShortcut: string;
@@ -61,6 +67,8 @@ type SettingsData = {
   llmBaseUrl: string;
   llmApiKey: string;
   llmModel: string;
+  llmEndpoints: LlmEndpoint[];
+  llmAutoSwitch: boolean;
   llmTimeoutMs: number;
   llmMaxContextTokens: number;
   llmSystemPrompt: string;
@@ -162,6 +170,21 @@ function llmUrlLooksRemote(url: string): boolean {
   const u = url.trim();
   if (!u) return false;
   return !/127\.0\.0\.1|localhost|\[::1\]/i.test(u);
+}
+
+function withEndpoints(settings: SettingsData, endpoints: LlmEndpoint[]): SettingsData {
+  const list =
+    endpoints.length > 0
+      ? endpoints
+      : [{ url: settings.llmBaseUrl, apiKey: settings.llmApiKey, model: settings.llmModel }];
+  const first = list[0];
+  return {
+    ...settings,
+    llmEndpoints: list,
+    llmBaseUrl: first.url,
+    llmApiKey: first.apiKey,
+    llmModel: first.model,
+  };
 }
 
 function withLlmPreset(currentUrl: string, port: number): string {
@@ -570,6 +593,25 @@ function normalizeSettings(s: SettingsData): SettingsData {
   }
   if (typeof s.llmApiKey !== "string") s.llmApiKey = "";
   if (typeof s.llmModel !== "string") s.llmModel = "";
+  if (typeof s.llmAutoSwitch !== "boolean") s.llmAutoSwitch = false;
+  if (!Array.isArray(s.llmEndpoints)) s.llmEndpoints = [];
+  s.llmEndpoints = s.llmEndpoints.map((ep) => ({
+    url: typeof ep?.url === "string" ? ep.url : "",
+    apiKey: typeof ep?.apiKey === "string" ? ep.apiKey : "",
+    model: typeof ep?.model === "string" ? ep.model : "",
+  }));
+  if (!s.llmEndpoints.some((ep) => ep.url.trim())) {
+    s.llmEndpoints = [
+      { url: s.llmBaseUrl, apiKey: s.llmApiKey, model: s.llmModel },
+    ];
+  } else {
+    const first = s.llmEndpoints.find((ep) => ep.url.trim());
+    if (first) {
+      s.llmBaseUrl = first.url;
+      s.llmApiKey = first.apiKey;
+      s.llmModel = first.model;
+    }
+  }
   if (typeof s.llmTimeoutMs !== "number" || !Number.isFinite(s.llmTimeoutMs)) {
     s.llmTimeoutMs = 120000;
   }
@@ -667,9 +709,10 @@ export default function Settings() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [lanIp, setLanIp] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
-  const [testingLlm, setTestingLlm] = useState(false);
+  const [testingLlmRow, setTestingLlmRow] = useState<number | null>(null);
   const [testingSearxng, setTestingSearxng] = useState(false);
-  const [llmModels, setLlmModels] = useState<string[]>([]);
+  const [llmModelsByRow, setLlmModelsByRow] = useState<Record<number, string[]>>({});
+  const [llmFocus, setLlmFocus] = useState(0);
   const [mailFolders, setMailFolders] = useState<EmailFolderRow[]>([]);
   const [mailDetect, setMailDetect] = useState<string>("");
   const [mailBusy, setMailBusy] = useState(false);
@@ -1574,22 +1617,77 @@ export default function Settings() {
     }
   }
 
-  async function testLlm() {
+  function updateLlmEndpoint(index: number, patch: Partial<LlmEndpoint>) {
     if (!settings) return;
-    setTestingLlm(true);
-    setMessage("LLM 接続テスト中…");
+    const endpoints = settings.llmEndpoints.map((ep, i) =>
+      i === index ? { ...ep, ...patch } : ep,
+    );
+    setSettings(withEndpoints(settings, endpoints));
+    setLlmFocus(index);
+  }
+
+  function addLlmEndpoint() {
+    if (!settings) return;
+    const endpoints = [
+      ...settings.llmEndpoints,
+      { url: "", apiKey: "", model: "" },
+    ];
+    setSettings(withEndpoints(settings, endpoints));
+    setLlmFocus(endpoints.length - 1);
+  }
+
+  function removeLlmEndpoint(index: number) {
+    if (!settings || settings.llmEndpoints.length <= 1) return;
+    const endpoints = settings.llmEndpoints.filter((_, i) => i !== index);
+    setSettings(withEndpoints(settings, endpoints));
+    setLlmFocus((current) => Math.min(current, endpoints.length - 1));
+    setLlmModelsByRow((prev) => {
+      const next: Record<number, string[]> = {};
+      for (const [key, models] of Object.entries(prev)) {
+        const row = Number(key);
+        if (!Number.isInteger(row) || row === index) continue;
+        next[row > index ? row - 1 : row] = models;
+      }
+      return next;
+    });
+  }
+
+  function applyLlmPreset(url: string) {
+    if (!settings || settings.llmEndpoints.length === 0) return;
+    const index = Math.min(llmFocus, settings.llmEndpoints.length - 1);
+    updateLlmEndpoint(index, { url });
+  }
+
+  async function testLlm(index: number) {
+    if (!settings) return;
+    const row = settings.llmEndpoints[index];
+    if (!row) return;
+    setTestingLlmRow(index);
+    setMessage(`接続先 ${index + 1} をテスト中…`);
     try {
-      const saved = await invoke<SettingsData>("update_settings", { settings });
+      const saved = normalizeSettings(
+        await invoke<SettingsData>("update_settings", { settings }),
+      );
       setSettings(saved);
       const result = await invoke<{
         message: string;
         loopback: boolean;
         models: { id: string }[];
-      }>("llm_test_connection");
+      }>("llm_test_connection", {
+        endpoint: {
+          url: row.url,
+          apiKey: row.apiKey,
+          model: row.model,
+        },
+      });
       const ids = result.models.map((m) => m.id);
-      setLlmModels(ids);
-      if (!saved.llmModel.trim() && ids.length > 0) {
-        const next = { ...saved, llmModel: ids[0] };
+      setLlmModelsByRow((prev) => ({ ...prev, [index]: ids }));
+      if (!row.model.trim() && ids.length > 0) {
+        const base = saved.llmEndpoints[index] ? saved : settings;
+        const endpoints = base.llmEndpoints.map((ep, i) =>
+          i === index ? { ...ep, model: ids[0] } : ep,
+        );
+        const next = withEndpoints(base, endpoints);
         setSettings(next);
         await invoke("update_settings", { settings: next });
       }
@@ -1597,7 +1695,7 @@ export default function Settings() {
     } catch (e) {
       setMessage(`LLM 接続テスト失敗: ${formatInvokeError(e)}`);
     } finally {
-      setTestingLlm(false);
+      setTestingLlmRow(null);
     }
   }
 
@@ -3163,106 +3261,158 @@ export default function Settings() {
             <h2>ローカルLLM</h2>
             <p className="muted">
               OpenAI 互換の <code>/v1/chat/completions</code> に接続します。ホストとポートだけ書いた場合は保存時に{" "}
-              <code>/v1</code> を付けます。
+              <code>/v1</code> を付けます。接続先は複数登録できます。
             </p>
             <p className="muted">
               サーバ側のコンテキスト長（Ollama の <code>num_ctx</code> など）を 64k
               以上にしてください。
             </p>
-            {llmUrlLooksRemote(settings.llmBaseUrl) ? (
+            {settings.llmEndpoints.some((ep) => llmUrlLooksRemote(ep.url)) ? (
               <p className="msg">
                 URL がこの PC 以外を指しています。インデックスの本文が外部へ送られる可能性があります。
               </p>
             ) : null}
+            <div className="options-form">
+              <label>
+                <span className="field-label">接続先の自動切り替え</span>
+                <span className="field-leader" aria-hidden="true" />
+                <select
+                  value={settings.llmAutoSwitch ? "on" : "off"}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      llmAutoSwitch: e.target.value === "on",
+                    })
+                  }
+                >
+                  <option value="off">オフ</option>
+                  <option value="on">オン</option>
+                </select>
+              </label>
+              <p className="field-hint">
+                オフのときは、いつも先頭の接続先を使います。オンのときは、送る直前に各接続先が動いているかと、いま処理している件数だけを見て選びます。選んだ接続先は、その回答が終わるまで変えません。件数を返さない接続先は、件数の分かる接続先が動いていないときだけ使います。
+              </p>
+            </div>
             <div className="row" style={{ marginBottom: 12 }}>
               <button
                 type="button"
-                onClick={() =>
-                  setSettings({
-                    ...settings,
-                    llmBaseUrl: "http://127.0.0.1:11434/v1",
-                  })
-                }
+                onClick={() => applyLlmPreset("http://127.0.0.1:11434/v1")}
               >
                 Ollama
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  setSettings({
-                    ...settings,
-                    llmBaseUrl: "http://127.0.0.1:1234/v1",
-                  })
-                }
+                onClick={() => applyLlmPreset("http://127.0.0.1:1234/v1")}
               >
                 LM Studio
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  setSettings({
-                    ...settings,
-                    llmBaseUrl: "http://127.0.0.1:8080/v1",
-                  })
-                }
+                onClick={() => applyLlmPreset("http://127.0.0.1:8080/v1")}
               >
                 llama.cpp
               </button>
               <button
                 type="button"
                 onClick={() =>
-                  setSettings({
-                    ...settings,
-                    llmBaseUrl: withLlmPreset(settings.llmBaseUrl, 8000),
-                  })
+                  applyLlmPreset(
+                    withLlmPreset(
+                      settings.llmEndpoints[
+                        Math.min(llmFocus, settings.llmEndpoints.length - 1)
+                      ]?.url ?? settings.llmBaseUrl,
+                      8000,
+                    ),
+                  )
                 }
               >
                 MTPLX
               </button>
             </div>
+            <p className="field-hint">
+              上のボタンは、入力中の接続先の URL を置き換えます。
+            </p>
+            <div className="llm-endpoints">
+              {settings.llmEndpoints.map((ep, index) => {
+                const models = llmModelsByRow[index] ?? [];
+                return (
+                  <div className="llm-endpoint" key={`llm-endpoint-${index}`}>
+                    <div className="llm-endpoint-head">
+                      <span>接続先 {index + 1}</span>
+                      {settings.llmEndpoints.length > 1 ? (
+                        <button
+                          type="button"
+                          className="danger"
+                          onClick={() => removeLlmEndpoint(index)}
+                        >
+                          削除
+                        </button>
+                      ) : null}
+                    </div>
+                    <label>
+                      <span className="field-label">ベース URL</span>
+                      <input
+                        aria-label={`接続先 ${index + 1} のベース URL`}
+                        value={ep.url}
+                        onFocus={() => setLlmFocus(index)}
+                        onChange={(e) =>
+                          updateLlmEndpoint(index, { url: e.target.value })
+                        }
+                        placeholder="http://127.0.0.1:8000/v1"
+                      />
+                    </label>
+                    <label>
+                      <span className="field-label">API キー（任意）</span>
+                      <input
+                        aria-label={`接続先 ${index + 1} の API キー`}
+                        type="password"
+                        autoComplete="off"
+                        value={ep.apiKey}
+                        onFocus={() => setLlmFocus(index)}
+                        onChange={(e) =>
+                          updateLlmEndpoint(index, { apiKey: e.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      <span className="field-label">モデル</span>
+                      <input
+                        aria-label={`接続先 ${index + 1} のモデル`}
+                        list={`llm-model-list-${index}`}
+                        value={ep.model}
+                        onFocus={() => setLlmFocus(index)}
+                        onChange={(e) =>
+                          updateLlmEndpoint(index, { model: e.target.value })
+                        }
+                        placeholder="接続テストで一覧を取得"
+                      />
+                      {models.length > 0 ? (
+                        <datalist id={`llm-model-list-${index}`}>
+                          {models.map((id) => (
+                            <option key={id} value={id} />
+                          ))}
+                        </datalist>
+                      ) : null}
+                    </label>
+                    <div className="row">
+                      <button
+                        type="button"
+                        aria-label={`接続先 ${index + 1} の接続テスト`}
+                        disabled={testingLlmRow !== null}
+                        onClick={() => void testLlm(index)}
+                      >
+                        {testingLlmRow === index ? "テスト中…" : "接続テスト"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="row" style={{ marginBottom: 12 }}>
+              <button type="button" onClick={addLlmEndpoint}>
+                接続先を追加
+              </button>
+            </div>
             <div className="options-form">
-              <label>
-                <span className="field-label">ベース URL</span>
-                <span className="field-leader" aria-hidden="true" />
-                <input
-                  value={settings.llmBaseUrl}
-                  onChange={(e) =>
-                    setSettings({ ...settings, llmBaseUrl: e.target.value })
-                  }
-                  placeholder="http://127.0.0.1:8000/v1"
-                />
-              </label>
-              <label>
-                <span className="field-label">API キー（任意）</span>
-                <span className="field-leader" aria-hidden="true" />
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={settings.llmApiKey}
-                  onChange={(e) =>
-                    setSettings({ ...settings, llmApiKey: e.target.value })
-                  }
-                />
-              </label>
-              <label>
-                <span className="field-label">モデル</span>
-                <span className="field-leader" aria-hidden="true" />
-                <input
-                  list="llm-model-list"
-                  value={settings.llmModel}
-                  onChange={(e) =>
-                    setSettings({ ...settings, llmModel: e.target.value })
-                  }
-                  placeholder="接続テストで一覧を取得"
-                />
-                {llmModels.length > 0 ? (
-                  <datalist id="llm-model-list">
-                    {llmModels.map((id) => (
-                      <option key={id} value={id} />
-                    ))}
-                  </datalist>
-                ) : null}
-              </label>
               <label>
                 <span className="field-label">タイムアウト（ミリ秒）</span>
                 <span className="field-leader" aria-hidden="true" />
@@ -3406,13 +3556,6 @@ export default function Settings() {
               </label>
             </div>
             <div className="row" style={{ marginTop: 12 }}>
-              <button
-                type="button"
-                disabled={testingLlm}
-                onClick={() => void testLlm()}
-              >
-                {testingLlm ? "テスト中…" : "接続テスト"}
-              </button>
               <button
                 type="button"
                 disabled={testingSearxng}

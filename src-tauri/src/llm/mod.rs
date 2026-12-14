@@ -7,6 +7,7 @@ pub mod context;
 pub mod created_files;
 pub mod create_html;
 pub mod create_office;
+pub mod endpoints;
 pub mod fetch_url;
 pub mod files;
 pub mod grain;
@@ -105,7 +106,7 @@ fn is_loopback_host(host: &str) -> bool {
     false
 }
 
-fn join_url(base: &str, path: &str) -> String {
+pub(crate) fn join_url(base: &str, path: &str) -> String {
     let base = normalize_base_url(base);
     let path = path.trim_start_matches('/');
     format!("{base}/{path}")
@@ -128,7 +129,7 @@ fn map_reqwest_error(e: &reqwest::Error) -> String {
     http_error::transport_failure(&error_chain(e))
 }
 
-fn apply_auth(mut req: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
+pub(crate) fn apply_auth(mut req: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
     let key = api_key.trim();
     if !key.is_empty() {
         req = req.bearer_auth(key).header("X-API-Key", key);

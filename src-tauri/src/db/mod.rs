@@ -53,9 +53,16 @@ pub struct Settings {
     pub calendar_truncated: bool,
     pub calendar_ical_feeds: Vec<CalendarIcalFeed>,
     /// OpenAI-compatible base URL, e.g. http://127.0.0.1:11434/v1
+    /// Kept equal to the first `llm_endpoints` entry.
     pub llm_base_url: String,
     pub llm_api_key: String,
     pub llm_model: String,
+    /// Registered OpenAI-compatible endpoints. Stored as a JSON string.
+    /// Empty on an old database; load copies the single URL, key, and model
+    /// into the first entry.
+    pub llm_endpoints: Vec<LlmEndpoint>,
+    /// When false, every job uses the first endpoint and does not probe.
+    pub llm_auto_switch: bool,
     pub llm_timeout_ms: u32,
     /// Soft cap for one request, in tokens (not characters).
     pub llm_max_context_tokens: u32,
@@ -103,6 +110,53 @@ pub struct CalendarIcalFeed {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+/// One OpenAI-compatible server. `url` is the base that already includes `/v1`
+/// after save. `api_key` may be empty.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LlmEndpoint {
+    pub url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl Default for LlmEndpoint {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+        }
+    }
+}
+
+/// Old databases have only the three single fields. They become the first entry.
+/// A stored list replaces those fields so the first entry stays the one every
+/// reader of `llm_base_url` already uses.
+pub fn migrate_llm_endpoints(settings: &mut Settings, saw_list: bool) {
+    let has_url = settings
+        .llm_endpoints
+        .iter()
+        .any(|endpoint| !endpoint.url.trim().is_empty());
+    if !saw_list || !has_url {
+        settings.llm_endpoints = vec![LlmEndpoint {
+            url: settings.llm_base_url.clone(),
+            api_key: settings.llm_api_key.clone(),
+            model: settings.llm_model.clone(),
+        }];
+        return;
+    }
+    if let Some(first) = settings
+        .llm_endpoints
+        .iter()
+        .find(|endpoint| !endpoint.url.trim().is_empty())
+    {
+        settings.llm_base_url = first.url.clone();
+        settings.llm_api_key = first.api_key.clone();
+        settings.llm_model = first.model.clone();
+    }
 }
 
 pub const DEFAULT_LLM_BASE_URL: &str = "http://127.0.0.1:11434/v1";
@@ -232,6 +286,8 @@ impl Default for Settings {
             llm_base_url: DEFAULT_LLM_BASE_URL.into(),
             llm_api_key: String::new(),
             llm_model: String::new(),
+            llm_endpoints: Vec::new(),
+            llm_auto_switch: false,
             llm_timeout_ms: DEFAULT_LLM_TIMEOUT_MS,
             llm_max_context_tokens: DEFAULT_LLM_MAX_CONTEXT_TOKENS,
             llm_system_prompt: DEFAULT_LLM_SYSTEM_PROMPT.into(),
@@ -1600,6 +1656,7 @@ impl Db {
     pub fn load_settings(&self) -> Settings {
         let mut s = Settings::default();
         let mut saw_context_tokens = false;
+        let mut saw_llm_endpoints = false;
         let mut legacy_context_chars: Option<u32> = None;
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare("SELECT key, value FROM settings") {
@@ -1686,6 +1743,13 @@ impl Db {
                     }
                     "llm_api_key" => s.llm_api_key = row.1,
                     "llm_model" => s.llm_model = row.1,
+                    "llm_endpoints" => {
+                        saw_llm_endpoints = true;
+                        s.llm_endpoints = serde_json::from_str(&row.1).unwrap_or_default();
+                    }
+                    "llm_auto_switch" => {
+                        s.llm_auto_switch = row.1 == "1" || row.1 == "true";
+                    }
                     "llm_timeout_ms" => {
                         s.llm_timeout_ms = row.1.parse().unwrap_or(DEFAULT_LLM_TIMEOUT_MS)
                     }
@@ -1753,6 +1817,7 @@ impl Db {
                 s.llm_max_context_tokens = context_tokens_from_legacy_chars(chars);
             }
         }
+        migrate_llm_endpoints(&mut s, saw_llm_endpoints);
         s
     }
 
@@ -1822,6 +1887,14 @@ impl Db {
             ("llm_base_url", s.llm_base_url.clone()),
             ("llm_api_key", s.llm_api_key.clone()),
             ("llm_model", s.llm_model.clone()),
+            (
+                "llm_endpoints",
+                serde_json::to_string(&s.llm_endpoints).unwrap_or_else(|_| "[]".into()),
+            ),
+            (
+                "llm_auto_switch",
+                if s.llm_auto_switch { "1" } else { "0" }.to_string(),
+            ),
             ("llm_timeout_ms", s.llm_timeout_ms.to_string()),
             (
                 "llm_max_context_tokens",
@@ -8483,6 +8556,59 @@ mod folder_index_status_tests {
         let fallback = db.load_settings();
         assert_eq!(fallback.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(fallback.max_results, DEFAULT_MAX_RESULTS);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llm_endpoints_migrate_from_the_single_fields_and_round_trip() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let db = Db::open(&path).unwrap();
+
+        put_settings(
+            &db,
+            &[
+                ("llm_base_url", "http://127.0.0.1:8080/v1"),
+                ("llm_api_key", ""),
+                ("llm_model", "kept-model"),
+            ],
+        );
+        let migrated = db.load_settings();
+        assert_eq!(migrated.llm_endpoints.len(), 1);
+        assert_eq!(migrated.llm_endpoints[0].url, "http://127.0.0.1:8080/v1");
+        assert_eq!(migrated.llm_endpoints[0].api_key, "");
+        assert_eq!(migrated.llm_endpoints[0].model, "kept-model");
+        assert_eq!(migrated.llm_base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(migrated.llm_model, "kept-model");
+        assert!(!migrated.llm_auto_switch);
+
+        put_settings(
+            &db,
+            &[
+                ("llm_base_url", "http://127.0.0.1:9/v1"),
+                ("llm_model", "stale"),
+                (
+                    "llm_endpoints",
+                    r#"[{"url":"http://127.0.0.1:11434/v1","apiKey":"","model":"first"},{"url":"http://127.0.0.1:1234/v1","apiKey":"","model":"second"}]"#,
+                ),
+                ("llm_auto_switch", "1"),
+            ],
+        );
+        let listed = db.load_settings();
+        assert!(listed.llm_auto_switch);
+        assert_eq!(listed.llm_endpoints.len(), 2);
+        assert_eq!(listed.llm_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(listed.llm_model, "first");
+        assert_eq!(listed.llm_endpoints[1].model, "second");
+
+        let mut saved = listed.clone();
+        saved.llm_auto_switch = false;
+        db.save_settings(&saved).unwrap();
+        let again = db.load_settings();
+        assert!(!again.llm_auto_switch);
+        assert_eq!(again.llm_endpoints.len(), 2);
+        assert_eq!(again.llm_model, "first");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

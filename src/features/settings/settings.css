@@ -1011,3 +1011,25 @@
   gap: 4px;
   margin: 0 0 0 1.7em;
 }
+
+.llm-endpoint {
+  margin: 0 0 12px;
+  padding: 10px 12px 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(255, 253, 248, 0.55);
+}
+
+.llm-endpoint-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.llm-endpoint input[type="text"],
+.llm-endpoint input[type="password"] {
+  width: 100%;
+  max-width: none;
+}

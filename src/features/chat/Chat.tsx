@@ -823,6 +823,7 @@ export default function Chat() {
     }
     setActive(current);
     await loadThreadContent(current);
+    return current?.id ?? null;
   }, [loadThreadContent]);
 
   useEffect(() => {
@@ -873,8 +874,12 @@ export default function Chat() {
     }
   }, []);
 
-  const refreshThinkingBudget = useCallback(() => {
-    void invoke<ThinkingBudgetStatus>("llm_thinking_budget")
+  const refreshThinkingBudget = useCallback((threadId?: string | null) => {
+    const id = (threadId ?? activeIdRef.current ?? "").trim();
+    void invoke<ThinkingBudgetStatus>(
+      "llm_thinking_budget",
+      id ? { threadId: id } : {},
+    )
       .then(setThinkingBudget)
       .catch(() => {
         /* keep the last reading */
@@ -892,8 +897,8 @@ export default function Chat() {
       } catch {
         /* keep default */
       }
-      refreshThinkingBudget();
-      await loadThreads();
+      const openedThread = await loadThreads();
+      refreshThinkingBudget(openedThread);
       setError("");
       try {
         const focus = await invoke<boolean>("consume_chat_shortcut_focus");
@@ -1446,6 +1451,7 @@ export default function Chat() {
       }
       setActive(t);
       pendingThreadId.current = null;
+      refreshThinkingBudget(id);
       const applied = await loadThreadContent(t);
       if (activeIdRef.current !== id) return;
       const held = heldBanners.current.get(id) ?? null;

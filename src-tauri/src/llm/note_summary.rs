@@ -170,7 +170,8 @@ pub async fn summarize_into_note(
         .list_llm_messages(thread_id)
         .map_err(|e| e.to_string())?;
     let lines = transcript_lines(&messages, through_message_id)?;
-    let settings = state.settings.read().clone();
+    let mut settings = state.settings.read().clone();
+    crate::llm::endpoints::pin_settings(&mut settings).await?;
     let transcript = fit_transcript(
         &lines,
         summary_input_budget(settings.llm_max_context_tokens as usize),
