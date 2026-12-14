@@ -1008,6 +1008,7 @@ pub fn llm_list_messages(
 
 #[tauri::command]
 pub async fn llm_test_connection(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     endpoint: Option<crate::db::LlmEndpoint>,
 ) -> Result<LlmTestResult, String> {
@@ -1018,7 +1019,7 @@ pub async fn llm_test_connection(
     settings.llm_timeout_ms = settings.llm_timeout_ms.clamp(5_000, 20_000);
     let loopback = llm::is_loopback_url(&settings.llm_base_url);
     let (message, models) = llm::test_connection(&settings).await?;
-    remember_model_context(state.inner(), &models);
+    let _ = remember_model_context(&app, state.inner(), &settings, &models).await;
     Ok(LlmTestResult {
         message,
         loopback,
@@ -1055,6 +1056,7 @@ pub async fn llm_thinking_budget(
 
 #[tauri::command]
 pub async fn llm_list_models(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     endpoint: Option<crate::db::LlmEndpoint>,
 ) -> Result<Vec<LlmModelInfo>, String> {
@@ -1063,21 +1065,106 @@ pub async fn llm_list_models(
         llm::endpoints::apply_endpoint(&mut settings, &endpoint);
     }
     settings.llm_timeout_ms = settings.llm_timeout_ms.clamp(5_000, 20_000);
-    let models = llm::list_models(&settings).await?;
-    remember_model_context(state.inner(), &models);
+    let mut models = llm::list_models(&settings).await?;
+    if let Some(tokens) = remember_model_context(&app, state.inner(), &settings, &models).await {
+        if let Some(model) = models.iter_mut().find(|model| model.id == settings.llm_model) {
+            if model.context_tokens.is_none() {
+                model.context_tokens = Some(tokens);
+            }
+        }
+    }
     Ok(models)
 }
 
-fn remember_model_context(state: &Arc<AppState>, models: &[llm::LlmModelInfo]) {
-    let mut live = state.settings.read().clone();
-    let before = (live.llm_max_context_tokens, live.llm_context_from_server);
-    llm::store_reported_context(&mut live, models);
-    if (live.llm_max_context_tokens, live.llm_context_from_server) == before {
+/// Store this endpoint's context. `/v1/models` wins; later probes run only when it
+/// reported nothing. Does not overwrite a saved user cap.
+async fn remember_model_context(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    probed: &crate::db::Settings,
+    models: &[llm::LlmModelInfo],
+) -> Option<u32> {
+    let model = probed.llm_model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let from_list = models
+        .iter()
+        .find(|item| item.id == model)
+        .and_then(|item| item.context_tokens);
+    let reported = if let Some(tokens) = from_list {
+        Some(crate::db::cap_reported_context(tokens))
+    } else {
+        llm::server_context::probe_after_model_list(&probed.llm_base_url, &probed.llm_api_key, model)
+            .await
+            .map(crate::db::cap_reported_context)
+    };
+    store_endpoint_context(state, &probed.llm_base_url, model, reported);
+    let _ = app.emit("settings-updated", ());
+    reported
+}
+
+fn store_endpoint_context(state: &AppState, url: &str, model: &str, tokens: Option<u32>) {
+    let mut live = state.settings.write();
+    crate::db::upsert_endpoint_context(&mut live, url, model, tokens);
+    if crate::db::endpoint_key(&live.llm_base_url) == crate::db::endpoint_key(url)
+        && live.llm_model.trim() == model.trim()
+    {
+        live.llm_context_from_server = tokens.is_some();
+    }
+    let _ = state.db.save_settings(&live);
+}
+
+/// Learn the context for the next message. This does not wait, so a send stays responsive.
+fn start_context_probe<R: Runtime + 'static>(
+    app: &AppHandle<R>,
+    state: &Arc<AppState>,
+    url: String,
+    api_key: String,
+    model: String,
+) {
+    if cfg!(test) {
         return;
     }
-    if state.db.save_settings(&live).is_ok() {
-        *state.settings.write() = live;
+    let model = model.trim().to_string();
+    let url = url.trim().to_string();
+    if model.is_empty() || url.is_empty() {
+        return;
     }
+    if crate::db::endpoint_context_checked(&state.settings.read(), &url, &model) {
+        return;
+    }
+    let flight = format!("{}\n{model}", crate::db::endpoint_key(&url));
+    {
+        let mut guard = context_probes().lock().unwrap_or_else(|err| err.into_inner());
+        if !guard.insert(flight.clone()) {
+            return;
+        }
+    }
+    let app = app.clone();
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let _flight = ProbeFlight(flight);
+        let found = llm::server_context::probe_context(&url, &api_key, &model).await;
+        let tokens = found.map(crate::db::cap_reported_context);
+        store_endpoint_context(&state, &url, &model, tokens);
+        let _ = app.emit("settings-updated", ());
+    });
+}
+
+struct ProbeFlight(String);
+
+impl Drop for ProbeFlight {
+    fn drop(&mut self) {
+        let mut guard = context_probes().lock().unwrap_or_else(|err| err.into_inner());
+        guard.remove(&self.0);
+    }
+}
+
+fn context_probes() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static PROBES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    PROBES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
 /// Open a saved `.docx`, `.xlsx`, or `.html` with the OS association.
@@ -1147,6 +1234,42 @@ pub fn llm_cancel(app: AppHandle, state: State<'_, Arc<AppState>>) {
             emit_ocr_status(&app, &job.thread_id, false);
         }
     }
+}
+
+/// Save a chat setting only after the user presses 変更する. The value comes from
+/// the pending row, not from the button.
+#[tauri::command]
+pub fn confirm_chat_setting(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("変更が見つかりません。".into());
+    }
+    let Some(pending) = state
+        .db
+        .get_setting_confirm(id)
+        .map_err(|err| err.to_string())?
+    else {
+        return Err("この変更はもう反映済みか、見つかりません。".into());
+    };
+    let line = crate::llm::chat_settings::commit_confirmed(
+        state.inner(),
+        &pending.setting_key,
+        &pending.setting_value,
+    )?;
+    state
+        .db
+        .set_llm_message_content(&pending.message_id, &line)
+        .map_err(|err| err.to_string())?;
+    state
+        .db
+        .delete_setting_confirm(&pending.id)
+        .map_err(|err| err.to_string())?;
+    let _ = app.emit("settings-updated", ());
+    Ok(())
 }
 
 struct ChatRequestPlan {
@@ -1238,7 +1361,7 @@ fn plan_chat_request(
         calendar,
     );
     let schema_tokens = tool_schema_tokens(&tools_schema);
-    let full_limit = settings.llm_max_context_tokens as usize;
+    let full_limit = crate::db::effective_context_tokens(settings) as usize;
     let required = required_prompt_tokens(&system, content, sources);
     let Some(split) = context_budget(full_limit, schema_tokens, required) else {
         return ChatRequestPlan {
@@ -1429,6 +1552,13 @@ async fn llm_send_inner<R: Runtime>(
         }
     }
     let web_search_requested = web_search;
+    start_context_probe(
+        app,
+        state,
+        settings.llm_base_url.clone(),
+        settings.llm_api_key.clone(),
+        settings.llm_model.clone(),
+    );
     let thread_scope = Some(thread.path_prefix.trim().to_string()).filter(|s| !s.is_empty());
     let paste_line = paste.system_line();
     let plan = plan_chat_request(
@@ -1467,9 +1597,9 @@ async fn llm_send_inner<R: Runtime>(
     let mut summary_now = thread.summary.clone();
     let mut through_now = thread.summary_through_id.clone();
     let mut attempt = SummaryAttempt::NotRun;
-    if summary_trigger_reached(usage, settings.llm_max_context_tokens as usize) {
-        let chunk_budget =
-            summary::summary_request_budget(settings.llm_max_context_tokens as usize);
+    let context_limit = crate::db::effective_context_tokens(&settings) as usize;
+    if summary_trigger_reached(usage, context_limit) {
+        let chunk_budget = summary::summary_request_budget(context_limit);
         let mut announced = false;
         for _ in 0..summary::SUMMARY_CHUNKS_PER_SEND {
             let Some(chunk) = summary::next_summary_chunk(
@@ -1681,8 +1811,42 @@ async fn llm_send_inner<R: Runtime>(
     let mut recovered_cut: Option<RecoveredCut> = None;
     let mut kept_source_ids: Option<std::collections::HashSet<String>> = None;
     let mut result_text;
+    let mut hinted_ids = state.db.thread_hint_ids(&thread.id).unwrap_or_default();
+    let mut hints_to_claim: Vec<&'static str> = Vec::new();
 
     loop {
+        tokio::task::yield_now().await;
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            abandon_page_checks(
+                &state.db,
+                &mut current_turns,
+                send_start,
+                &mut pending_page_checks,
+                &crate::llm::office_check::not_checked_line("送信が中断されました"),
+            )?;
+            busy.finish();
+            kick_pending_ocr(app, Arc::clone(state));
+            let _ = state.db.delete_uncited_tool_sources(&thread.id);
+            emit_sources_updated(app, &thread.id);
+            let thread = state
+                .db
+                .get_llm_thread(&thread.id)
+                .map_err(|err| err.to_string())?
+                .unwrap_or(thread);
+            return Ok(LlmSendResult {
+                thread,
+                user_message,
+                assistant_message: None,
+                cancelled: true,
+                error: None,
+                truncated,
+                context_tokens,
+                thinking_budget_state: budget_fields(&settings.llm_base_url).0,
+                thinking_budget_tokens: budget_fields(&settings.llm_base_url).1,
+                warning,
+                note_writes: note_write_notices(state.as_ref(), &wrote_note_ids),
+            });
+        }
         if cut_hold.tools_off {
             use_tools = false;
         }
@@ -2481,7 +2645,7 @@ async fn llm_send_inner<R: Runtime>(
                             &content,
                             page_note.as_deref(),
                         );
-                        let content = crate::llm::hints::decorate_tool_result(
+                        let (content, hint_id) = crate::llm::hints::decorate_tool_result(
                             state.as_ref(),
                             &thread.id,
                             &tc.name,
@@ -2492,7 +2656,17 @@ async fn llm_send_inner<R: Runtime>(
                             vision_blocked,
                             saved_file.is_some(),
                             send_started.elapsed(),
+                            &settings.llm_base_url,
+                            &settings.llm_model,
+                            &hinted_ids,
                         );
+                        if let Some(id) = hint_id {
+                            hinted_ids.insert(id.to_string());
+                            hints_to_claim.push(id);
+                        }
+                        if tc.name == tools::TOOL_UPDATE_SETTING {
+                            let _ = app.emit("settings-updated", ());
+                        }
                         if tc.name == tools::TOOL_READ_NOTE {
                             if let Some(read) = this_send_reads.last_mut() {
                                 if read.tool_call_id == tc.id {
@@ -2947,6 +3121,11 @@ async fn llm_send_inner<R: Runtime>(
         }
     }
     let _ = state.db.delete_uncited_tool_sources(&thread.id);
+    if assistant_message.is_some() && !send_cancelled {
+        for id in &hints_to_claim {
+            let _ = state.db.claim_thread_hint(&thread.id, id);
+        }
+    }
     emit_sources_updated(&app, &thread.id);
     let thread = state
         .db

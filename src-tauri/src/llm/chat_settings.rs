@@ -14,13 +14,139 @@ enum ChatSetting {
     Searxng,
 }
 
-/// Apply one allow-listed change and return the one-line report.
-pub fn apply(state: &AppState, key: &str, value: &str) -> Result<String, String> {
+pub const SETTING_MARKER: &str = "[[argos-setting]]";
+
+pub struct PendingSetting {
+    pub key: &'static str,
+    pub value: String,
+    pub notice_line: String,
+    pub tool_line: String,
+}
+
+/// Bool settings save immediately. Author and SearXNG wait for 変更する.
+pub fn dispatch(
+    state: &AppState,
+    thread_id: &str,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
+    match classify(key)? {
+        ChatSetting::SelfCheck | ChatSetting::AutoSwitch => apply_immediate(state, key, value),
+        ChatSetting::Author | ChatSetting::Searxng => stage_confirm(state, thread_id, key, value),
+    }
+}
+
+fn apply_immediate(state: &AppState, key: &str, value: &str) -> Result<String, String> {
+    match classify(key)? {
+        ChatSetting::SelfCheck | ChatSetting::AutoSwitch => {}
+        _ => return Err("この項目は「変更する」を押すまで保存しません。".into()),
+    }
     let mut settings = state.settings.read().clone();
     let line = patch_settings(&mut settings, key, value)?;
     crate::commands::commit_settings(state, &settings)?;
     *state.settings.write() = settings;
     Ok(line)
+}
+
+/// Save a confirmed author or SearXNG value. The value is the one stored with the button.
+pub fn commit_confirmed(state: &AppState, key: &str, value: &str) -> Result<String, String> {
+    let mut settings = state.settings.read().clone();
+    let line = match key {
+        "author" => set_author(&mut settings, value)?,
+        "searxng" => set_searxng(&mut settings, value)?,
+        _ => return Err(NOT_CHANGEABLE.into()),
+    };
+    crate::commands::commit_settings(state, &settings)?;
+    *state.settings.write() = settings;
+    Ok(line)
+}
+
+pub fn preview_confirm(key: &str, value: &str) -> Result<PendingSetting, String> {
+    match classify(key)? {
+        ChatSetting::Author => preview_author(value),
+        ChatSetting::Searxng => preview_searxng(value),
+        ChatSetting::SelfCheck | ChatSetting::AutoSwitch => {
+            Err("この項目は確認なしで変更します。".into())
+        }
+    }
+}
+
+fn preview_author(value: &str) -> Result<PendingSetting, String> {
+    let mut draft = Settings::default();
+    let _ = set_author(&mut draft, value)?;
+    if draft.office_revision_author.is_empty() {
+        Ok(PendingSetting {
+            key: "author",
+            value: String::new(),
+            notice_line: "変更履歴の作成者を Windows のユーザー名に戻します。".into(),
+            tool_line: "まだ保存していません。チャットの「変更する」を押すと、変更履歴の作成者を Windows のユーザー名に戻します。".into(),
+        })
+    } else {
+        let name = draft.office_revision_author.clone();
+        Ok(PendingSetting {
+            key: "author",
+            value: name.clone(),
+            notice_line: format!("変更履歴の作成者を{name}に変更します。"),
+            tool_line: format!(
+                "まだ保存していません。チャットの「変更する」を押すと、変更履歴の作成者を{name}にします。"
+            ),
+        })
+    }
+}
+
+fn preview_searxng(value: &str) -> Result<PendingSetting, String> {
+    let mut draft = Settings::default();
+    let _ = set_searxng(&mut draft, value)?;
+    if draft.searxng_url.is_empty() {
+        Ok(PendingSetting {
+            key: "searxng",
+            value: String::new(),
+            notice_line: "SearXNG の URL を空にします。".into(),
+            tool_line: "まだ保存していません。チャットの「変更する」を押すと、SearXNG の URL を空にします。".into(),
+        })
+    } else {
+        let url = draft.searxng_url.clone();
+        Ok(PendingSetting {
+            key: "searxng",
+            value: url.clone(),
+            notice_line: format!("SearXNG の URL を {url} に変更します。"),
+            tool_line: format!(
+                "まだ保存していません。チャットの「変更する」を押すと、SearXNG の URL を {url} にします。"
+            ),
+        })
+    }
+}
+
+fn stage_confirm(
+    state: &AppState,
+    thread_id: &str,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
+    let pending = preview_confirm(key, value)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let notice = format!("{}\n{SETTING_MARKER}\t{id}", pending.notice_line);
+    let message = state
+        .db
+        .insert_llm_notice(thread_id, &notice)
+        .map_err(|err| err.to_string())?;
+    state
+        .db
+        .insert_setting_confirm(&id, thread_id, &message.id, pending.key, &pending.value)
+        .map_err(|err| err.to_string())?;
+    Ok(pending.tool_line)
+}
+
+/// A missing value is an error. Bool and number values are accepted as text.
+pub fn json_setting_value(value: Option<&serde_json::Value>) -> Result<String, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Err("値を指定してください。".into()),
+        Some(serde_json::Value::String(text)) => Ok(text.clone()),
+        Some(serde_json::Value::Bool(true)) => Ok("on".into()),
+        Some(serde_json::Value::Bool(false)) => Ok("off".into()),
+        Some(serde_json::Value::Number(number)) => Ok(number.to_string()),
+        _ => Err("値は文字列で指定してください。".into()),
+    }
 }
 
 pub fn patch_settings(settings: &mut Settings, key: &str, value: &str) -> Result<String, String> {
@@ -60,8 +186,8 @@ fn classify(key: &str) -> Result<ChatSetting, String> {
         "office_self_check" | "image_self_check" | "self_check" => Ok(ChatSetting::SelfCheck),
         "llm_auto_switch" | "auto_switch" => Ok(ChatSetting::AutoSwitch),
         "searxng_url" | "searxng" => Ok(ChatSetting::Searxng),
-        "url" | "base_url" | "llm_base_url" | "endpoint" | "endpoint_url" | "baseurl"
-        | "model" | "llm_model" => Err(MANUAL_ONLY.into()),
+        "url" | "base_url" | "llm_base_url" | "endpoint" | "endpoint_url" | "baseurl" | "model"
+        | "llm_model" => Err(MANUAL_ONLY.into()),
         _ => Err(NOT_CHANGEABLE.into()),
     }
 }
@@ -93,7 +219,7 @@ fn set_searxng(settings: &mut Settings, value: &str) -> Result<String, String> {
 }
 
 fn parse_bool(value: &str) -> Result<bool, String> {
-    match value.trim() {
+    match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "オン" | "はい" | "有効" => Ok(true),
         "0" | "false" | "off" | "オフ" | "いいえ" | "無効" => Ok(false),
         _ => Err("オンまたはオフで指定してください。".into()),
@@ -115,7 +241,15 @@ mod tests {
     #[test]
     fn allow_list_rejects_api_key_and_endpoint_url() {
         let mut settings = sample();
-        for key in ["api_key", "llm_api_key", "apiKey", "url", "llm_base_url", "endpoint_url", "model"] {
+        for key in [
+            "api_key",
+            "llm_api_key",
+            "apiKey",
+            "url",
+            "llm_base_url",
+            "endpoint_url",
+            "model",
+        ] {
             let err = patch_settings(&mut settings, key, "changed").unwrap_err();
             assert!(err.contains("設定画面"), "{key}: {err}");
         }
@@ -140,9 +274,59 @@ mod tests {
         assert!(settings.llm_auto_switch);
         assert!(on.contains("オン"));
 
-        let url = patch_settings(&mut settings, "searxng_url", "http://127.0.0.1:8080/search").unwrap();
+        let url =
+            patch_settings(&mut settings, "searxng_url", "http://127.0.0.1:8080/search").unwrap();
         assert_eq!(settings.searxng_url, "http://127.0.0.1:8080");
         assert!(url.contains("http://127.0.0.1:8080"));
         assert_eq!(settings.llm_api_key, "secret");
+
+        let off = patch_settings(&mut settings, "office_self_check", "OFF").unwrap();
+        assert!(!settings.office_self_check);
+        assert!(off.contains("オフ"));
+        let on = patch_settings(&mut settings, "llm_auto_switch", "True").unwrap();
+        assert!(settings.llm_auto_switch);
+        assert!(on.contains("オン"));
+    }
+
+    #[test]
+    fn author_and_searxng_wait_for_the_button() {
+        let mut settings = sample();
+        let author = preview_confirm("revision_author", "利用者").unwrap();
+        assert_eq!(author.key, "author");
+        assert_eq!(author.value, "利用者");
+        assert!(author.tool_line.contains("まだ保存していません"));
+        assert!(author.tool_line.contains("変更する"));
+        assert!(author.notice_line.contains("利用者"));
+        assert!(settings.office_revision_author.is_empty());
+
+        let url = preview_confirm("searxng_url", "http://127.0.0.1:8080/search").unwrap();
+        assert_eq!(url.key, "searxng");
+        assert_eq!(url.value, "http://127.0.0.1:8080");
+        assert!(url.tool_line.contains("まだ保存していません"));
+        assert!(settings.searxng_url.is_empty());
+        assert!(preview_confirm("office_self_check", "on").is_err());
+    }
+
+    #[test]
+    fn missing_or_non_string_value_is_an_error_except_bool_and_number() {
+        assert!(json_setting_value(None).is_err());
+        assert!(json_setting_value(Some(&serde_json::Value::Null)).is_err());
+        assert!(json_setting_value(Some(&serde_json::json!({"a": 1}))).is_err());
+        assert_eq!(
+            json_setting_value(Some(&serde_json::json!(true))).unwrap(),
+            "on"
+        );
+        assert_eq!(
+            json_setting_value(Some(&serde_json::json!(false))).unwrap(),
+            "off"
+        );
+        assert_eq!(
+            json_setting_value(Some(&serde_json::json!(0))).unwrap(),
+            "0"
+        );
+        assert_eq!(
+            json_setting_value(Some(&serde_json::json!("利用者"))).unwrap(),
+            "利用者"
+        );
     }
 }

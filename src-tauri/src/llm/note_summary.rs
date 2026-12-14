@@ -174,7 +174,7 @@ pub async fn summarize_into_note(
     crate::llm::endpoints::pin_settings(&mut settings).await?;
     let transcript = fit_transcript(
         &lines,
-        summary_input_budget(settings.llm_max_context_tokens as usize),
+        summary_input_budget(crate::db::effective_context_tokens(&settings) as usize),
     );
     if transcript.trim().is_empty() {
         return Err("要約する会話がありません。".into());

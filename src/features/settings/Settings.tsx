@@ -1754,19 +1754,6 @@ export default function Settings() {
           if (!row || row.url.trim() !== url) return current;
           let next = current;
           let changed = false;
-          const reported = models.find((model) => model?.id === current.llmModel)?.contextTokens;
-          if (
-            typeof reported === "number" &&
-            reported > 0 &&
-            (current.llmMaxContextTokens !== reported || !current.llmContextFromServer)
-          ) {
-            next = {
-              ...next,
-              llmMaxContextTokens: reported,
-              llmContextFromServer: true,
-            };
-            changed = true;
-          }
           const pickKey = `${index}\n${url}`;
           if (
             !row.model.trim() &&

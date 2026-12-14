@@ -42,6 +42,7 @@ import { noteLinksByMessage } from "./noteLinks";
 import { HtmlPreviews } from "./HtmlPreview";
 import { officeCardsByMessage } from "./officeCards";
 import { parseOfficeFileNotice } from "./officeFile";
+import { parseSettingConfirm } from "./settingConfirm";
 import { contextMeterLabel, fileGrainConfirmMessage } from "./contextEstimate";
 import {
   applyChatDelta,
@@ -2052,6 +2053,19 @@ export default function Chat() {
     }
   }
 
+  async function confirmSetting(id: string) {
+    try {
+      await invoke("confirm_chat_setting", { id });
+      const threadId = activeIdRef.current;
+      if (threadId) {
+        const msgs = await invoke<LlmMessageRow[]>("llm_list_messages", { threadId });
+        setMessages(msgs);
+      }
+    } catch (e) {
+      setError(formatInvokeError(e));
+    }
+  }
+
   async function openWindow(cmd: string) {
     try {
       await invoke(cmd);
@@ -2580,6 +2594,7 @@ export default function Chat() {
               const completeness =
                 m.role === "assistant" && !isNotice ? answerCompletenessLabel(m.kind) : "";
               const officeFile = isNotice ? parseOfficeFileNotice(m.content) : null;
+              const settingConfirm = isNotice ? parseSettingConfirm(m.content) : null;
               const cards = officeCards.get(m.id) ?? [];
               const notes = noteLinks.get(m.id) ?? [];
               const showArticle =
@@ -2616,7 +2631,18 @@ export default function Chat() {
                       {!item.suppressProcess && calls.length > 0 ? (
                         <p className="chat-tool-hint">{calls.join("、")}</p>
                       ) : null}
-                      {officeFile ? (
+                      {settingConfirm ? (
+                        <div className="chat-office-file">
+                          <span>{settingConfirm.line}</span>
+                          <button
+                            type="button"
+                            className="chat-office-open"
+                            onClick={() => void confirmSetting(settingConfirm.id)}
+                          >
+                            変更する
+                          </button>
+                        </div>
+                      ) : officeFile ? (
                         <div className="chat-office-file">
                           <span>{officeFile.label}</span>
                         </div>

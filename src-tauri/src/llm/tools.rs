@@ -3623,7 +3623,7 @@ pub fn execute_tool(
 }
 
 fn output_file_tool(state: &AppState, args: &Value) -> String {
-    let limit = state.settings.read().llm_max_context_tokens as usize;
+    let limit = crate::db::effective_context_tokens(&state.settings.read()) as usize;
     crate::llm::output_files::exec(&state.db, &state.data_dir, args, limit)
 }
 
@@ -4150,8 +4150,11 @@ fn execute_tool_inner(
         TOOL_READ_USAGE => Ok(ToolExec::text(crate::llm::usage::usage_reference())),
         TOOL_UPDATE_SETTING => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            let value = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
-            let line = match crate::llm::chat_settings::apply(state, key, value) {
+            let value = match crate::llm::chat_settings::json_setting_value(args.get("value")) {
+                Ok(value) => value,
+                Err(err) => return Ok(ToolExec::text(err)),
+            };
+            let line = match crate::llm::chat_settings::dispatch(state, thread_id, key, &value) {
                 Ok(line) => line,
                 Err(err) => err,
             };

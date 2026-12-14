@@ -574,6 +574,7 @@ pub fn run() {
             llm::commands::open_output_folder,
             llm::commands::show_html_preview,
             llm::commands::llm_cancel,
+            llm::commands::confirm_chat_setting,
             llm::commands::llm_test_connection,
             llm::commands::llm_thinking_budget,
             llm::commands::llm_list_models,
