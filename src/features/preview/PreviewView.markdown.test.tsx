@@ -118,6 +118,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       }
       return { text: "# 見出し\n\n損害賠償の定め。", tooLarge: false };
     }
+    if (cmd === "ocr_page_marks") return [];
     if (cmd === "pdf_preview_close") return null;
     if (cmd === "pdf_preview_info") {
       const count = path.endsWith("複数.pdf")
@@ -152,6 +153,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn(),
+  listen: vi.fn(async () => () => {}),
 }));
 
 vi.mock("@tauri-apps/api/window", () => ({

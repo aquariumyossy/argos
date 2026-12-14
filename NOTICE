@@ -190,3 +190,31 @@ from the dependency graph when the generator is re-run.
 These components reach Argos through the Tauri / WRY stack. They are not
 JavaScript dependencies. No copyleft license was found on the JavaScript
 packages shipped in the application UI; see THIRD_PARTY_LICENSES.
+
+
+PP-OCRv6 models (downloaded, Apache-2.0)
+
+Argos does not ship these weights. When the user chooses high-accuracy OCR in
+Settings, Argos downloads them into the per-user local data folder
+(%LOCALAPPDATA%\Argos\ocr), not the install directory.
+
+- PP-OCRv6_small_det_onnx, PP-OCRv6_small_rec_onnx
+- PP-OCRv6_medium_det_onnx, PP-OCRv6_medium_rec_onnx
+  Source: https://huggingface.co/PaddlePaddle
+  Upstream: https://github.com/PaddlePaddle/PaddleOCR
+  License: Apache License, Version 2.0
+  Copyright PaddlePaddle Authors. Tiny is not offered because that
+  recognition dictionary cannot read Japanese.
+
+ONNX Runtime (downloaded, MIT)
+
+Argos loads onnxruntime.dll from the same per-user folder by absolute path.
+It does not use the copy in C:\Windows\System32.
+
+- onnxruntime-win-x64-1.31.0
+  Source: https://github.com/microsoft/onnxruntime/releases/tag/v1.31.0
+  License: MIT
+  Copyright (c) Microsoft Corporation.
+
+The Rust crate `ort` (MIT OR Apache-2.0) is linked as a normal dependency.
+Its license text is in THIRD_PARTY_LICENSES when the generator is re-run.

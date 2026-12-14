@@ -708,6 +708,54 @@ impl TantivyBackend {
         Ok(())
     }
 
+    /// Queue OCR (or filename-only) documents. The caller publishes once, while
+    /// it holds the indexer's reindex guard.
+    pub fn stage_search_units(
+        &self,
+        fs_path: &Path,
+        store_path: &str,
+        folder: &str,
+        mtime: u64,
+        size: u64,
+        title: &str,
+        units: &[crate::extractor::SearchUnit],
+    ) -> Result<(), String> {
+        if units.is_empty() {
+            return self.stage_filename_only(fs_path, store_path, folder, mtime, size, title);
+        }
+        let path_str = store_path.to_string();
+        let ext = fs_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let writer = self.writer.lock();
+        writer.delete_term(Term::from_field_text(self.fields.path, &path_str));
+        for unit in units {
+            let key = format!("{}#{}", path_str, unit.unit_id);
+            let page_str = unit.page.map(|page| page.to_string()).unwrap_or_default();
+            let unit_id_str = unit.unit_id.to_string();
+            writer
+                .add_document(doc!(
+                    self.fields.title => title,
+                    self.fields.body => unit.text.as_str(),
+                    self.fields.path => path_str.as_str(),
+                    self.fields.mtime => mtime.to_string().as_str(),
+                    self.fields.size => size.to_string().as_str(),
+                    self.fields.ext => ext.as_str(),
+                    self.fields.folder => folder,
+                    self.fields.page => page_str.as_str(),
+                    self.fields.chunk_id => unit_id_str.as_str(),
+                    self.fields.doc_key => key.as_str(),
+                    self.fields.unit_id => unit_id_str.as_str(),
+                    self.fields.unit_label => unit.label.as_str(),
+                    self.fields.unit_kind => unit.kind.as_str(),
+                ))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Publish staged adds and reload the reader once. Background merges keep
     /// the segment count down. A forced merge races those merges and must not
     /// fail the batch: the commit is what makes the rows durable.

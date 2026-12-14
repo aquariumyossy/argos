@@ -74,6 +74,18 @@ pub struct Settings {
     pub office_revision_author: String,
     /// After Word/Excel output, look at page images when the model can read them.
     pub office_self_check: bool,
+    /// `windows` (default), `ppocr-small`, or `ppocr-medium`.
+    pub ocr_engine: String,
+    /// When true, background OCR does not claim the next file.
+    pub ocr_paused: bool,
+}
+
+/// Anything other than the two Japanese PP-OCRv6 tiers is Windows OCR.
+pub fn normalize_ocr_engine(engine: &str) -> String {
+    match engine {
+        "ppocr-small" | "ppocr-medium" => engine.to_string(),
+        _ => "windows".into(),
+    }
 }
 
 fn default_true() -> bool {
@@ -231,6 +243,8 @@ impl Default for Settings {
             llm_web_search_top_k: DEFAULT_LLM_WEB_SEARCH_TOP_K,
             office_revision_author: String::new(),
             office_self_check: true,
+            ocr_engine: "windows".into(),
+            ocr_paused: false,
         }
     }
 }
@@ -1543,6 +1557,41 @@ impl Db {
                 [],
             )?;
         }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ocr_jobs (
+                path TEXT PRIMARY KEY,
+                folder_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                claim_token INTEGER NOT NULL DEFAULT 0,
+                needs_publish INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS ocr_pages (
+                path TEXT NOT NULL,
+                page INTEGER NOT NULL,
+                content_hash TEXT NOT NULL DEFAULT '',
+                engine TEXT NOT NULL DEFAULT '',
+                ocr_text TEXT NOT NULL DEFAULT '',
+                corrected_text TEXT,
+                boxes_json TEXT NOT NULL DEFAULT '',
+                reading_order TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                skip_reason TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (path, page)
+             );
+             CREATE INDEX IF NOT EXISTS idx_ocr_jobs_status ON ocr_jobs(status, updated_at);",
+        )?;
+        // Databases created before claim_token existed.
+        let _ = conn.execute(
+            "ALTER TABLE ocr_jobs ADD COLUMN claim_token INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE ocr_jobs ADD COLUMN needs_publish INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: parking_lot::Mutex::new(conn),
         })
@@ -1693,6 +1742,8 @@ impl Db {
                     "office_self_check" => {
                         s.office_self_check = !(row.1 == "0" || row.1 == "false")
                     }
+                    "ocr_engine" => s.ocr_engine = normalize_ocr_engine(&row.1),
+                    "ocr_paused" => s.ocr_paused = row.1 == "1" || row.1 == "true",
                     _ => {}
                 }
             }
@@ -1787,6 +1838,11 @@ impl Db {
             (
                 "office_self_check",
                 if s.office_self_check { "1" } else { "0" }.to_string(),
+            ),
+            ("ocr_engine", normalize_ocr_engine(&s.ocr_engine)),
+            (
+                "ocr_paused",
+                if s.ocr_paused { "1" } else { "0" }.to_string(),
             ),
         ];
         for (k, v) in pairs {
@@ -1928,6 +1984,11 @@ impl Db {
             .query_row("SELECT path FROM folders WHERE id=?1", [id], |r| r.get(0))
             .ok();
         // Explicitly remove file rows (CASCADE may be off on older sessions)
+        conn.execute(
+            "DELETE FROM ocr_pages WHERE path IN (SELECT path FROM files WHERE folder_id=?1)",
+            [id],
+        )?;
+        conn.execute("DELETE FROM ocr_jobs WHERE folder_id=?1", [id])?;
         conn.execute("DELETE FROM files WHERE folder_id=?1", [id])?;
         conn.execute("DELETE FROM folders WHERE id=?1", [id])?;
         drop(conn);
@@ -2728,20 +2789,467 @@ impl Db {
 
     pub fn mark_file_deleted(&self, path: &str) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
+        conn.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
+        conn.execute("DELETE FROM ocr_jobs WHERE path=?1", [path])?;
         conn.execute("DELETE FROM files WHERE path=?1", [path])?;
         Ok(())
     }
 
     pub fn clear_all_files(&self) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
+        // OCR rows stay. A full rebuild puts back the file row when the bytes
+        // still match, so AI補正 is not thrown away with the search index.
         conn.execute("DELETE FROM files", [])?;
         Ok(())
     }
 
+    pub fn set_folder_enabled(&self, id: i64, enabled: bool) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE folders SET enabled=?1 WHERE id=?2",
+            rusqlite::params![if enabled { 1 } else { 0 }, id],
+        )?;
+        Ok(())
+    }
+
+    /// Drop OCR for paths in this folder that the crawl did not see.
+    pub fn delete_unseen_ocr(
+        &self,
+        folder_id: i64,
+        seen: &std::collections::HashSet<String>,
+        blocked: &[String],
+    ) -> Result<u32, rusqlite::Error> {
+        let paths: Vec<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare("SELECT path FROM ocr_jobs WHERE folder_id=?1")?;
+            let rows = stmt.query_map([folder_id], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut removed = 0u32;
+        let conn = self.conn.lock();
+        for path in paths {
+            if seen.contains(&path) || ocr_path_is_blocked(&path, blocked) {
+                continue;
+            }
+            conn.execute("DELETE FROM ocr_pages WHERE path=?1", [&path])?;
+            conn.execute("DELETE FROM ocr_jobs WHERE path=?1", [&path])?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    pub fn mark_ocr_needs_publish(&self, path: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE ocr_jobs SET needs_publish=1 WHERE path=?1",
+            [path],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_ocr_needs_publish(&self, path: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE ocr_jobs SET needs_publish=0 WHERE path=?1",
+            [path],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_ocr_needs_publish(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT path FROM ocr_jobs WHERE needs_publish!=0 ORDER BY updated_at")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+
     pub fn clear_files_by_folder(&self, folder_id: i64) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM ocr_pages WHERE path IN (SELECT path FROM files WHERE folder_id=?1)",
+            [folder_id],
+        )?;
+        conn.execute("DELETE FROM ocr_jobs WHERE folder_id=?1", [folder_id])?;
         conn.execute("DELETE FROM files WHERE folder_id=?1", [folder_id])?;
         Ok(())
+    }
+
+    /// Move OCR rows when a folder is rebound. AI補正 stays with the page.
+    pub fn remap_ocr_paths_prefix(
+        &self,
+        folder_id: i64,
+        from_prefix: &str,
+        to_prefix: &str,
+    ) -> Result<u32, rusqlite::Error> {
+        let from = crate::pathutil::simplify_windows_path(from_prefix);
+        let to = crate::pathutil::simplify_windows_path(to_prefix);
+        if from.is_empty() || to.is_empty() || from.eq_ignore_ascii_case(&to) {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        let paths: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT path FROM ocr_jobs WHERE folder_id=?1")?;
+            let rows = stmt.query_map([folder_id], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut pairs = Vec::new();
+        for path in paths {
+            let new_path = crate::pathutil::rewrite_prefix(&path, &from, &to);
+            if new_path != path {
+                pairs.push((path, new_path));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.unchecked_transaction()?;
+        const TEMP_MARK: &str = "\u{0001}argos_ocr_remap\u{0001}";
+        for (old, _) in &pairs {
+            let temp = format!("{TEMP_MARK}{old}");
+            tx.execute(
+                "UPDATE ocr_jobs SET path=?1 WHERE path=?2",
+                rusqlite::params![temp, old],
+            )?;
+            tx.execute(
+                "UPDATE ocr_pages SET path=?1 WHERE path=?2",
+                rusqlite::params![temp, old],
+            )?;
+        }
+        for (old, new_path) in &pairs {
+            let temp = format!("{TEMP_MARK}{old}");
+            let now = chrono::Utc::now().to_rfc3339();
+            tx.execute(
+                "UPDATE ocr_jobs SET
+                    path=?1,
+                    status=CASE WHEN status='running' THEN 'pending' ELSE status END,
+                    claim_token=CASE WHEN status='running' THEN claim_token+1 ELSE claim_token END,
+                    updated_at=CASE WHEN status='running' THEN ?2 ELSE updated_at END
+                 WHERE path=?3",
+                rusqlite::params![new_path, now, temp],
+            )?;
+            tx.execute(
+                "UPDATE ocr_pages SET path=?1 WHERE path=?2",
+                rusqlite::params![new_path, temp],
+            )?;
+        }
+        tx.commit()?;
+        Ok(pairs.len() as u32)
+    }
+
+    pub fn enqueue_ocr_job(&self, path: &str, folder_id: i64) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO ocr_jobs(path, folder_id, status, reason, claim_token, updated_at)
+             VALUES(?1, ?2, 'pending', '', 0, ?3)
+             ON CONFLICT(path) DO UPDATE SET
+               folder_id=excluded.folder_id,
+               status='pending',
+               reason='',
+               claim_token=ocr_jobs.claim_token+1,
+               updated_at=excluded.updated_at",
+            rusqlite::params![path, folder_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Jobs left `running` by a quit or crash are claimable again.
+    /// The claim token moves so a late finish cannot mark them done.
+    pub fn reset_running_ocr_jobs(&self) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs
+             SET status='pending', claim_token=claim_token+1, updated_at=?1
+             WHERE status='running'",
+            [now],
+        )?;
+        Ok(n as u32)
+    }
+
+    pub fn claim_next_ocr_job(&self) -> Result<Option<OcrClaim>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let path: Result<String, _> = conn.query_row(
+            "SELECT j.path FROM ocr_jobs j
+             INNER JOIN folders d ON d.id = j.folder_id AND d.enabled != 0
+             WHERE j.status='pending'
+             ORDER BY j.updated_at LIMIT 1",
+            [],
+            |row| row.get(0),
+        );
+        let path = match path {
+            Ok(path) => path,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs
+             SET status='running', claim_token=claim_token+1, updated_at=?1
+             WHERE path=?2 AND status='pending'",
+            rusqlite::params![now, path],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let token: i64 = conn.query_row(
+            "SELECT claim_token FROM ocr_jobs WHERE path=?1",
+            [&path],
+            |row| row.get(0),
+        )?;
+        Ok(Some(OcrClaim { path, token }))
+    }
+
+    pub fn claim_still_running(&self, path: &str, token: i64) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ocr_jobs WHERE path=?1 AND status='running' AND claim_token=?2",
+            rusqlite::params![path, token],
+            |row| row.get(0),
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Finish only the claim that is still running. A newer enqueue wins.
+    pub fn finish_ocr_job(
+        &self,
+        path: &str,
+        token: i64,
+        status: &str,
+        reason: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs
+             SET status=?1, reason=?2, updated_at=?3
+             WHERE path=?4 AND status='running' AND claim_token=?5",
+            rusqlite::params![status, reason, now, path, token],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Put this claim back to pending without bumping the token.
+    /// A concurrent enqueue has already bumped it, so this matches nothing.
+    pub fn release_ocr_claim(&self, path: &str, token: i64) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs SET status='pending', updated_at=?1
+             WHERE path=?2 AND status='running' AND claim_token=?3",
+            rusqlite::params![now, path, token],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn ocr_job_status(&self, path: &str) -> Result<Option<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let status: Result<String, _> = conn.query_row(
+            "SELECT status FROM ocr_jobs WHERE path=?1",
+            [path],
+            |row| row.get(0),
+        );
+        match status {
+            Ok(status) => Ok(Some(status)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// `(finished, total)` where finished is done, skipped, or error.
+    pub fn ocr_progress_counts(&self) -> Result<(u32, u32), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM ocr_jobs", [], |row| row.get(0))?;
+        let done: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ocr_jobs WHERE status IN ('done', 'skipped', 'error')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((done as u32, total as u32))
+    }
+
+    pub fn ocr_pending_count(&self) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ocr_jobs WHERE status='pending'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(n as u32)
+    }
+
+    /// Re-OCR after an engine change. AI補正 on unchanged bytes is kept.
+    pub fn requeue_ocr_jobs(&self) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE ocr_jobs
+             SET status='pending', reason='', claim_token=claim_token+1, updated_at=?1
+             WHERE status IN ('done', 'error', 'running')",
+            [now],
+        )?;
+        Ok(n as u32)
+    }
+
+    pub fn discard_ocr_for_rescan(&self, path: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
+        Ok(())
+    }
+
+    pub fn clear_ocr_path(&self, path: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
+        conn.execute("DELETE FROM ocr_jobs WHERE path=?1", [path])?;
+        Ok(())
+    }
+
+    pub fn ocr_content_hash(&self, path: &str) -> Result<Option<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let hash: Result<String, _> = conn.query_row(
+            "SELECT content_hash FROM ocr_pages
+             WHERE path=?1 AND content_hash != ''
+             ORDER BY page LIMIT 1",
+            [path],
+            |row| row.get(0),
+        );
+        match hash {
+            Ok(hash) => Ok(Some(hash)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Update size and mtime only. OCR pages and the search document stay.
+    pub fn touch_file_seen(&self, path: &str, size: i64, mtime: i64) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE files SET size=?1, mtime=?2 WHERE path=?3",
+            rusqlite::params![size, mtime, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_ocr_pages(
+        &self,
+        path: &str,
+        file_hash: &str,
+        engine: &str,
+        pages: &[OcrPageRecord],
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        write_ocr_pages(&conn, path, file_hash, engine, pages, true)?;
+        Ok(())
+    }
+
+    /// Replace pages only while this claim is still the running one.
+    /// A matching content hash keeps that page's AI補正.
+    pub fn replace_ocr_pages_if_claimed(
+        &self,
+        path: &str,
+        token: i64,
+        file_hash: &str,
+        engine: &str,
+        pages: &[OcrPageRecord],
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let running: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ocr_jobs
+             WHERE path=?1 AND status='running' AND claim_token=?2",
+            rusqlite::params![path, token],
+            |row| row.get(0),
+        )?;
+        if running != 1 {
+            return Ok(false);
+        }
+        write_ocr_pages(&conn, path, file_hash, engine, pages, true)?;
+        Ok(true)
+    }
+
+    pub fn list_ocr_pages(&self, path: &str) -> Result<Vec<OcrPageRecord>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT page, content_hash, engine, ocr_text, corrected_text, boxes_json,
+                    reading_order, status, skip_reason
+             FROM ocr_pages WHERE path=?1 ORDER BY page",
+        )?;
+        let rows = stmt.query_map([path], ocr_page_from_row)?;
+        rows.collect()
+    }
+
+    pub fn ocr_page(&self, path: &str, page: u32) -> Result<Option<OcrPageRecord>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT page, content_hash, engine, ocr_text, corrected_text, boxes_json,
+                    reading_order, status, skip_reason
+             FROM ocr_pages WHERE path=?1 AND page=?2",
+        )?;
+        let mut rows = stmt.query_map(rusqlite::params![path, page], ocr_page_from_row)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_ocr_correction(
+        &self,
+        path: &str,
+        page: u32,
+        text: Option<&str>,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE ocr_pages SET corrected_text=?1, updated_at=?2 WHERE path=?3 AND page=?4",
+            rusqlite::params![text, now, path, page],
+        )?;
+        Ok(())
+    }
+
+    /// One-time enqueue of scans that were indexed before OCR existed.
+    /// A job that already exists is left alone, including a finished one.
+    pub fn backfill_scan_ocr_jobs(&self) -> Result<u32, rusqlite::Error> {
+        if self.get_setting_value("ocr_backfill_v1_done")? == Some("1".into()) {
+            return Ok(0);
+        }
+        let rows = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT folder_id, path, lower(COALESCE(ext, '')), COALESCE(content_hash, '')
+                 FROM files
+                 WHERE status='ok'
+                   AND lower(COALESCE(ext, '')) IN ('pdf', 'jpg', 'jpeg', 'png')
+                   AND NOT EXISTS (SELECT 1 FROM ocr_jobs j WHERE j.path = files.path)",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut added = 0u32;
+        {
+            let conn = self.conn.lock();
+            for (folder_id, path, ext, hash) in rows {
+                if ext == "pdf" && !hash.is_empty() {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT INTO ocr_jobs(path, folder_id, status, reason, claim_token, updated_at)
+                     VALUES(?1, ?2, 'pending', '', 0, ?3)",
+                    rusqlite::params![path, folder_id, now],
+                )?;
+                added += 1;
+            }
+        }
+        self.set_setting_value("ocr_backfill_v1_done", "1")?;
+        Ok(added)
     }
 
     // --- Outlook mail metadata (not tied to FS folders) ---
@@ -6615,6 +7123,100 @@ fn indexed_file_exact(
         return Ok(Some(row?));
     }
     Ok(None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrPageRecord {
+    pub page: u32,
+    pub content_hash: String,
+    pub engine: String,
+    pub ocr_text: String,
+    pub corrected_text: Option<String>,
+    pub boxes_json: String,
+    pub reading_order: String,
+    pub status: String,
+    pub skip_reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrClaim {
+    pub path: String,
+    pub token: i64,
+}
+
+fn ocr_path_is_blocked(path: &str, blocked: &[String]) -> bool {
+    blocked
+        .iter()
+        .any(|prefix| crate::pathutil::path_starts_with(path, prefix))
+}
+
+fn ocr_page_from_row(row: &rusqlite::Row<'_>) -> Result<OcrPageRecord, rusqlite::Error> {
+    Ok(OcrPageRecord {
+        page: row.get(0)?,
+        content_hash: row.get(1)?,
+        engine: row.get(2)?,
+        ocr_text: row.get(3)?,
+        corrected_text: row.get(4)?,
+        boxes_json: row.get(5)?,
+        reading_order: row.get(6)?,
+        status: row.get(7)?,
+        skip_reason: row.get(8)?,
+    })
+}
+
+fn write_ocr_pages(
+    conn: &rusqlite::Connection,
+    path: &str,
+    file_hash: &str,
+    engine: &str,
+    pages: &[OcrPageRecord],
+    keep_matching_correction: bool,
+) -> Result<(), rusqlite::Error> {
+    let old: Vec<(u32, String, Option<String>)> = if keep_matching_correction {
+        let mut stmt =
+            conn.prepare("SELECT page, content_hash, corrected_text FROM ocr_pages WHERE path=?1")?;
+        let rows = stmt.query_map([path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM ocr_pages WHERE path=?1", [path])?;
+    let now = chrono::Utc::now().to_rfc3339();
+    for page in pages {
+        let corrected = old.iter().find_map(|(number, hash, text)| {
+            if *number == page.page && hash == file_hash {
+                text.clone()
+            } else {
+                None
+            }
+        });
+        tx.execute(
+            "INSERT INTO ocr_pages(
+                path, page, content_hash, engine, ocr_text, corrected_text,
+                boxes_json, reading_order, status, skip_reason, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                path,
+                page.page,
+                file_hash,
+                if page.engine.is_empty() {
+                    engine
+                } else {
+                    page.engine.as_str()
+                },
+                page.ocr_text,
+                corrected,
+                page.boxes_json,
+                page.reading_order,
+                page.status,
+                page.skip_reason,
+                now,
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

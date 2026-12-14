@@ -170,6 +170,160 @@ async fn run_look_image(
     }
 }
 
+struct PreparedScan {
+    store_path: String,
+    fs_path: std::path::PathBuf,
+    mime: String,
+    bytes: Vec<u8>,
+    page: u32,
+    label: String,
+    focus: String,
+}
+
+fn prepare_indexed_scan(state: &AppState, thread_id: &str, arguments: &str) -> Result<PreparedScan, String> {
+    let args: serde_json::Value =
+        serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::json!({}));
+    let sources = state
+        .db
+        .list_llm_sources(thread_id)
+        .map_err(|err| err.to_string())?;
+    let scan = tools::resolve_indexed_scan_look(&sources, &args)?.ok_or_else(|| {
+        "見返せるスキャン文書がありません。".to_string()
+    })?;
+    let fs_path = crate::indexed_read::resolve_indexed_file(
+        &state.db,
+        &scan.path,
+        &["pdf", "png", "jpg", "jpeg"],
+    )?;
+    let indexed = state
+        .db
+        .find_indexed_file(&scan.path)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "索引にそのファイルはありません。".to_string())?;
+    let file_bytes = std::fs::read(&fs_path)
+        .map_err(|err| format!("元ファイルを読めません（{err}）。"))?;
+    let ext = files::file_ext(&fs_path);
+    let (bytes, mime) = if ext == "pdf" {
+        let snapshot = std::env::temp_dir().join(format!(
+            "argos-ocr-look-{}-{}.pdf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&snapshot, &file_bytes)
+            .map_err(|err| format!("作業用のコピーを作れません（{err}）。"))?;
+        let image = crate::llm::pdf_win::pdf_preview_page(
+            &snapshot,
+            scan.page.saturating_sub(1),
+            1400,
+        );
+        let _ = std::fs::remove_file(&snapshot);
+        (image?, "image/jpeg".to_string())
+    } else {
+        (file_bytes, files::mime_for_ext(&ext).to_string())
+    };
+    Ok(PreparedScan {
+        store_path: indexed.path,
+        fs_path,
+        mime,
+        bytes,
+        page: scan.page,
+        label: scan.label,
+        focus: scan.focus,
+    })
+}
+
+async fn run_indexed_scan_look(
+    state: Arc<AppState>,
+    thread_id: String,
+    arguments: String,
+    cancel: Arc<AtomicBool>,
+) -> ToolRun {
+    let prepared = {
+        let state = Arc::clone(&state);
+        let thread_id = thread_id.clone();
+        let arguments = arguments.clone();
+        match tauri::async_runtime::spawn_blocking(move || {
+            prepare_indexed_scan(&state, &thread_id, &arguments)
+        })
+        .await
+        {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(message)) => return ToolRun::Done(ToolExec::text(message)),
+            Err(_) => {
+                return ToolRun::Done(ToolExec::text(
+                    "ページ画像の準備が中断しました。".to_string(),
+                ))
+            }
+        }
+    };
+    let settings = state.settings.read().clone();
+    let prompt = llm::look_image_prompt(&prepared.focus);
+    let answer = match llm::ask_vision(
+        &settings,
+        &prepared.mime,
+        &prepared.bytes,
+        &prompt,
+        cancel.clone(),
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(err) if llm::is_cancelled_error(&err) => return ToolRun::Cancelled,
+        Err(err) if err == crate::llm::http_error::VISION_UNSUPPORTED_ERROR => {
+            return ToolRun::VisionUnsupported(ToolExec::text(tools::look_image_failure(&err)));
+        }
+        Err(err) => return ToolRun::Done(ToolExec::text(tools::look_image_failure(&err))),
+    };
+    let transcript = match llm::transcribe_page(
+        &settings,
+        &prepared.mime,
+        &prepared.bytes,
+        cancel,
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(err) if llm::is_cancelled_error(&err) => return ToolRun::Cancelled,
+        Err(_) => String::new(),
+    };
+    let mut body = tools::format_look_image_answer(&prepared.label, &answer);
+    if transcript.chars().any(|ch| !ch.is_whitespace()) {
+        let state = Arc::clone(&state);
+        let store_path = prepared.store_path.clone();
+        let fs_path = prepared.fs_path.clone();
+        let page = prepared.page;
+        let transcript = transcript.clone();
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            crate::ocr::save_page_correction(
+                &state.db,
+                &state.indexer,
+                &fs_path,
+                &store_path,
+                page,
+                &transcript,
+            )
+        })
+        .await;
+        match saved {
+            Ok(Ok(true)) => {
+                body.push_str("\n\nこのページの全文を索引に保存しました（AI補正）。");
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                body.push_str("\n\n");
+                body.push_str(&err);
+            }
+            Err(_) => {
+                body.push_str("\n\n全文の保存が中断しました。");
+            }
+        }
+    }
+    ToolRun::Done(ToolExec::text(body))
+}
+
 fn push_tool_turn(
     db: &crate::db::Db,
     thread_id: &str,
@@ -1015,7 +1169,8 @@ fn plan_chat_request(
         system.push_str(line);
     }
     let remote_only = tools::is_remote_only_thread(&thread.path_prefix);
-    let look_image = tools::thread_has_relook_image(sources);
+    let look_image =
+        tools::thread_has_relook_image(sources) || tools::thread_has_indexed_scan(sources);
     if look_image {
         system.push_str(&tools::format_look_image_system_line());
     }
@@ -1981,13 +2136,32 @@ async fn llm_send_inner<R: Runtime>(
                         }
                         let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
                         let run = if tc.name == tools::TOOL_LOOK_IMAGE {
-                            run_look_image(
-                                state_arc.clone(),
-                                thread.id.clone(),
-                                tc.arguments.clone(),
-                                cancel.clone(),
-                            )
-                            .await
+                            let args: serde_json::Value = serde_json::from_str(&tc.arguments)
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                            let sources = state
+                                .db
+                                .list_llm_sources(&thread.id)
+                                .unwrap_or_default();
+                            match tools::resolve_indexed_scan_look(&sources, &args) {
+                                Ok(None) => {
+                                    run_look_image(
+                                        state_arc.clone(),
+                                        thread.id.clone(),
+                                        tc.arguments.clone(),
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                }
+                                _ => {
+                                    run_indexed_scan_look(
+                                        state_arc.clone(),
+                                        thread.id.clone(),
+                                        tc.arguments.clone(),
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                }
+                            }
                         } else {
                             ToolRun::Done(
                                 execute_tool_off_runtime(

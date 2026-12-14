@@ -1362,6 +1362,12 @@ const OCR_PROMPT: &str = "\
 図や表の配置から読み取れる関係を書いてください。人物の続柄、婚姻、死亡、相続、矢印や線が何と何をつないでいるか、表の行と列の対応を含みます。
 画像に書かれていない条文・事実・日付や、線や配置から読み取れない関係を推測で補わないでください。図や表が無いときは「図・表から読み取れることはありません。」と書いてください。";
 
+/// Full-page transcription stored as AI補正. Not the focus-specific chat answer.
+pub const PAGE_TRANSCRIBE_PROMPT: &str = "\
+このページ全体の文字を、上から読める順に、見えるとおり書き起こしてください。\
+表は、どの行がどの列に対応するか分かるように書いてください。読み取れない箇所は「（判読不能）」としてください。\
+図の意味の説明、推測、確認点への回答は書かないでください。書き起こし以外の文は足さないでください。";
+
 /// Prompt for one re-look. The image is sent only with this request.
 pub fn look_image_prompt(focus: &str) -> String {
     let focus: String = focus.trim().chars().take(2_000).collect();
@@ -1393,6 +1399,28 @@ pub async fn transcribe_image(
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
     ask_vision(settings, mime, bytes, OCR_PROMPT, cancel).await
+}
+
+/// Literal transcription of a whole page. This is what AI補正 stores.
+pub async fn transcribe_page(
+    settings: &Settings,
+    mime: &str,
+    bytes: &[u8],
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
+    ask_vision(settings, mime, bytes, PAGE_TRANSCRIBE_PROMPT, cancel).await
+}
+
+#[cfg(test)]
+mod page_transcribe_prompt_tests {
+    #[test]
+    fn page_transcription_is_the_whole_page_not_the_focus_answer() {
+        let prompt = super::PAGE_TRANSCRIBE_PROMPT;
+        assert!(prompt.contains("ページ全体"));
+        assert!(!prompt.contains("図・表から読み取れること"));
+        assert!(!prompt.contains("確認点に絞って"));
+        assert!(prompt.contains("確認点への回答は書かない"));
+    }
 }
 
 /// One vision request. The image is only in this body. Callers keep the reply as text.

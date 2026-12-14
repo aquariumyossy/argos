@@ -6,7 +6,8 @@ use std::path::Path;
 use crate::llm::files::IMAGE_MAX_BYTES;
 
 pub const MAX_PDF_OCR_PAGES: u32 = 20;
-pub const MAX_PDF_BYTES: u64 = 80 * 1024 * 1024;
+/// Same ceiling as the indexer. A scan that was indexed must still open here.
+pub const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 const PDF_RENDER_DPI: f32 = 150.0;
 const PDF_DIP_DPI: f32 = 96.0;
 const PDF_MAX_EDGE_PX: f32 = 1600.0;

@@ -1,0 +1,51 @@
+//! Scan OCR for image-only PDFs and jpg/png files in indexed folders.
+//!
+//! Windows OCR is the default and does not download anything. PP-OCRv6 small
+//! or medium is optional and is stored per user under local app data.
+
+pub mod api;
+mod correct;
+mod dict;
+mod download;
+mod layout;
+mod ppocr;
+mod preprocess;
+mod publish;
+mod runtime;
+mod skip;
+mod storage;
+mod windows_ocr;
+mod worker;
+
+pub use api::{
+    ocr_check_runtime, ocr_download, ocr_page_marks, ocr_pause, ocr_resume, ocr_set_engine,
+    ocr_status,
+};
+pub use correct::{citation_suffix, AI_MARK};
+pub use publish::save_page_correction;
+pub(crate) use publish::units_from_pages;
+pub use runtime::{
+    assess_runtime, check_runtime, check_runtime_cached, RuntimeReport, EXPECTED_ORT_PREFIX,
+    EXPECTED_ORT_VERSION,
+};
+pub use storage::{
+    default_ocr_dir, is_inside, model_dir, ocr_dir_from_local_data_dir, runtime_dir,
+    runtime_dll_path,
+};
+pub use worker::spawn;
+pub use worker::clear_engine_hold;
+
+pub fn is_scan_image(path: &std::path::Path) -> bool {
+    matches!(extension(path).as_str(), "jpg" | "jpeg" | "png")
+}
+
+pub fn is_pdf(path: &std::path::Path) -> bool {
+    extension(path) == "pdf"
+}
+
+fn extension(path: &std::path::Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}

@@ -28,6 +28,7 @@ export function PdfPages({
   scrollNonce = 0,
   quiet = false,
   onReady,
+  marks = [],
 }: {
   path: string;
   scrollRef: RefObject<HTMLDivElement | null>;
@@ -39,6 +40,7 @@ export function PdfPages({
   /** Hide the stack, including the loading line, until the parent reveals it. */
   quiet?: boolean;
   onReady?: () => void;
+  marks?: { page: number; aiCorrected: boolean; skipReason: string }[];
 }) {
   const [pages, setPages] = useState<PageSize[] | null>(null);
   const [urls, setUrls] = useState<(string | null)[]>([]);
@@ -289,6 +291,14 @@ export function PdfPages({
           <section key={index} className="pdf-page" data-pdf-page={index}>
             <div className="pdf-page-label">
               {index + 1} / {pages.length}
+              {(marks ?? []).find((mark) => mark.page === index + 1)?.aiCorrected ? (
+                <span className="ocr-mark">AI補正</span>
+              ) : null}
+              {(marks ?? []).find((mark) => mark.page === index + 1)?.skipReason ? (
+                <span className="ocr-mark">
+                  {(marks ?? []).find((mark) => mark.page === index + 1)?.skipReason}
+                </span>
+              ) : null}
             </div>
             <div className="pdf-page-frame" style={{ aspectRatio: ratio }}>
               {urls[index] ? (
