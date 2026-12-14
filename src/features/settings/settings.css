@@ -250,6 +250,91 @@
   color: var(--muted);
 }
 
+.settings-fold {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 253, 248, 0.55);
+  margin-top: 12px;
+}
+
+.settings-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  padding: 10px 12px;
+  font-weight: 650;
+  list-style: none;
+}
+
+.settings-fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.settings-fold > summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.settings-fold[open] > summary::before {
+  content: "▾";
+}
+
+.settings-fold-title {
+  flex: 1;
+}
+
+.settings-fold-body {
+  padding: 0 12px 12px;
+}
+
+.help-tip {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.help-tip-btn {
+  width: 1.4em;
+  height: 1.4em;
+  padding: 0;
+  border-radius: 999px;
+  line-height: 1;
+  font-size: 12px;
+}
+
+.help-tip-bubble {
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  z-index: 6;
+  top: 1.7em;
+  right: 0;
+  width: min(320px, 70vw);
+  padding: 8px 10px;
+  background: var(--bg-elevated, #fffdf8);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--ink);
+  white-space: normal;
+}
+
+.help-tip:hover .help-tip-bubble,
+.help-tip:focus-within .help-tip-bubble {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.field-status {
+  margin: 8px 0 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 /* Hints after buttons / lists need clear clearance (no negative pull-up). */
 .settings-main .row + .field-hint,
 .settings-main ul + .field-hint,

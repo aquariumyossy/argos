@@ -1015,8 +1015,10 @@ pub async fn llm_test_connection(
     if let Some(endpoint) = endpoint {
         llm::endpoints::apply_endpoint(&mut settings, &endpoint);
     }
+    settings.llm_timeout_ms = settings.llm_timeout_ms.clamp(5_000, 20_000);
     let loopback = llm::is_loopback_url(&settings.llm_base_url);
     let (message, models) = llm::test_connection(&settings).await?;
+    remember_model_context(state.inner(), &models);
     Ok(LlmTestResult {
         message,
         loopback,
@@ -1060,7 +1062,22 @@ pub async fn llm_list_models(
     if let Some(endpoint) = endpoint {
         llm::endpoints::apply_endpoint(&mut settings, &endpoint);
     }
-    llm::list_models(&settings).await
+    settings.llm_timeout_ms = settings.llm_timeout_ms.clamp(5_000, 20_000);
+    let models = llm::list_models(&settings).await?;
+    remember_model_context(state.inner(), &models);
+    Ok(models)
+}
+
+fn remember_model_context(state: &Arc<AppState>, models: &[llm::LlmModelInfo]) {
+    let mut live = state.settings.read().clone();
+    let before = (live.llm_max_context_tokens, live.llm_context_from_server);
+    llm::store_reported_context(&mut live, models);
+    if (live.llm_max_context_tokens, live.llm_context_from_server) == before {
+        return;
+    }
+    if state.db.save_settings(&live).is_ok() {
+        *state.settings.write() = live;
+    }
 }
 
 /// Open a saved `.docx`, `.xlsx`, or `.html` with the OS association.
@@ -1295,6 +1312,7 @@ async fn llm_send_inner<R: Runtime>(
 ) -> Result<LlmSendResult, String> {
     let web_search = web_search.unwrap_or(false);
     let content = content.trim().to_string();
+    let user_text = content.clone();
     if content.is_empty() {
         return Err("メッセージが空です。".into());
     }
@@ -1410,6 +1428,7 @@ async fn llm_send_inner<R: Runtime>(
             ));
         }
     }
+    let web_search_requested = web_search;
     let thread_scope = Some(thread.path_prefix.trim().to_string()).filter(|s| !s.is_empty());
     let paste_line = paste.system_line();
     let plan = plan_chat_request(
@@ -1611,6 +1630,7 @@ async fn llm_send_inner<R: Runtime>(
     }
     let mut busy = busy.expect("llm send owns the busy guard");
 
+    let send_started = std::time::Instant::now();
     let mut use_tools = true;
     // A full read_note may spend the tool budget. The next model call can still
     // call write_note once. After that call, the budget rule applies again.
@@ -2460,6 +2480,18 @@ async fn llm_send_inner<R: Runtime>(
                         let content = crate::llm::office_check::with_page_note(
                             &content,
                             page_note.as_deref(),
+                        );
+                        let content = crate::llm::hints::decorate_tool_result(
+                            state.as_ref(),
+                            &thread.id,
+                            &tc.name,
+                            &tc.arguments,
+                            content,
+                            &user_text,
+                            web_search_requested,
+                            vision_blocked,
+                            saved_file.is_some(),
+                            send_started.elapsed(),
                         );
                         if tc.name == tools::TOOL_LAW {
                             verified_cites

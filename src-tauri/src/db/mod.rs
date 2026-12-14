@@ -65,7 +65,11 @@ pub struct Settings {
     pub llm_auto_switch: bool,
     pub llm_timeout_ms: u32,
     /// Soft cap for one request, in tokens (not characters).
+    /// The settings screen no longer edits this. A server-reported length is
+    /// kept when `llm_context_from_server` is set; otherwise the generous default.
     pub llm_max_context_tokens: u32,
+    /// True when `llm_max_context_tokens` came from the model list, not the old UI.
+    pub llm_context_from_server: bool,
     pub llm_system_prompt: String,
     /// "on" | "off". Strength and the token cap are MTPLX's, not Argos's.
     pub llm_thinking: String,
@@ -77,7 +81,7 @@ pub struct Settings {
     pub searxng_url: String,
     pub searxng_timeout_ms: u32,
     pub llm_web_search_top_k: u32,
-    /// Name written on edit_office tracked changes and comments. Blank means Argos.
+    /// Name written on edit_office tracked changes and comments. Blank means the Windows user name.
     pub office_revision_author: String,
     /// After Word/Excel output, look at page images when the model can read them.
     pub office_self_check: bool,
@@ -200,6 +204,27 @@ pub const MIN_LLM_CONTEXT_TOKENS: u32 = 16_384;
 pub const MAX_LLM_CONTEXT_TOKENS: u32 = 1_048_576;
 pub const DEFAULT_LLM_THINKING: &str = "on";
 pub const DEFAULT_LLM_MAX_TOOL_ROUNDS: u32 = 8;
+/// Chat wait after the timeout control was removed from the settings screen.
+pub const RUNTIME_LLM_TIMEOUT_MS: u32 = 1_800_000;
+pub const RUNTIME_LLM_MAX_TOOL_ROUNDS: u32 = 32;
+pub const RUNTIME_LLM_SEARCH_TOP_K: u32 = 16;
+pub const RUNTIME_LLM_WEB_SEARCH_TOP_K: u32 = 8;
+pub const RUNTIME_SEARXNG_TIMEOUT_MS: u32 = 30_000;
+
+/// Removed controls stay in the file so old settings still load. Requests use these.
+pub fn apply_runtime_llm_limits(settings: &mut Settings) {
+    settings.llm_thinking = "on".into();
+    settings.llm_timeout_ms = RUNTIME_LLM_TIMEOUT_MS;
+    settings.llm_max_tool_rounds = RUNTIME_LLM_MAX_TOOL_ROUNDS;
+    settings.llm_search_top_k = RUNTIME_LLM_SEARCH_TOP_K;
+    settings.llm_web_search_top_k = RUNTIME_LLM_WEB_SEARCH_TOP_K;
+    settings.searxng_timeout_ms = RUNTIME_SEARXNG_TIMEOUT_MS;
+    if settings.llm_context_from_server {
+        settings.llm_max_context_tokens = clamp_context_tokens(settings.llm_max_context_tokens);
+    } else {
+        settings.llm_max_context_tokens = DEFAULT_LLM_MAX_CONTEXT_TOKENS;
+    }
+}
 
 /// "brief" and "auto" meant thinking on, with a budget Argos tried to send.
 /// That budget now belongs to MTPLX, so both become "on". "off" stays off.
@@ -290,6 +315,7 @@ impl Default for Settings {
             llm_auto_switch: false,
             llm_timeout_ms: DEFAULT_LLM_TIMEOUT_MS,
             llm_max_context_tokens: DEFAULT_LLM_MAX_CONTEXT_TOKENS,
+            llm_context_from_server: false,
             llm_system_prompt: DEFAULT_LLM_SYSTEM_PROMPT.into(),
             llm_thinking: DEFAULT_LLM_THINKING.into(),
             llm_max_tool_rounds: DEFAULT_LLM_MAX_TOOL_ROUNDS,
@@ -1648,6 +1674,13 @@ impl Db {
             "ALTER TABLE ocr_jobs ADD COLUMN needs_publish INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS llm_thread_hints (
+                thread_id TEXT NOT NULL,
+                hint_id TEXT NOT NULL,
+                PRIMARY KEY (thread_id, hint_id)
+             );",
+        )?;
         Ok(Self {
             conn: parking_lot::Mutex::new(conn),
         })
@@ -1761,6 +1794,9 @@ impl Db {
                             .map(clamp_context_tokens)
                             .unwrap_or(DEFAULT_LLM_MAX_CONTEXT_TOKENS);
                     }
+                    "llm_context_from_server" => {
+                        s.llm_context_from_server = row.1 == "1" || row.1 == "true";
+                    }
                     "llm_max_context_chars" => {
                         legacy_context_chars = row.1.parse().ok();
                     }
@@ -1818,6 +1854,7 @@ impl Db {
             }
         }
         migrate_llm_endpoints(&mut s, saw_llm_endpoints);
+        apply_runtime_llm_limits(&mut s);
         s
     }
 
@@ -1899,6 +1936,10 @@ impl Db {
             (
                 "llm_max_context_tokens",
                 s.llm_max_context_tokens.to_string(),
+            ),
+            (
+                "llm_context_from_server",
+                if s.llm_context_from_server { "1" } else { "0" }.to_string(),
             ),
             ("llm_system_prompt", s.llm_system_prompt.clone()),
             ("llm_thinking", s.llm_thinking.clone()),
@@ -3140,6 +3181,30 @@ impl Db {
             |row| row.get(0),
         )?;
         Ok((done as u32, total as u32))
+    }
+
+    pub fn note_count(&self) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))?;
+        Ok(n as u32)
+    }
+
+    pub fn thread_hint_ids(&self, thread_id: &str) -> Result<std::collections::HashSet<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT hint_id FROM llm_thread_hints WHERE thread_id=?1")?;
+        let rows = stmt.query_map([thread_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// First claim wins. False means this conversation already showed the hint.
+    pub fn claim_thread_hint(&self, thread_id: &str, hint_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n = conn.execute(
+            "INSERT OR IGNORE INTO llm_thread_hints(thread_id, hint_id) VALUES(?1, ?2)",
+            rusqlite::params![thread_id, hint_id],
+        )?;
+        Ok(n == 1)
     }
 
     pub fn ocr_pending_count(&self) -> Result<u32, rusqlite::Error> {
@@ -8446,7 +8511,8 @@ mod folder_index_status_tests {
         assert_eq!(s.llm_thinking, "on");
         assert_eq!(s.llm_max_context_tokens, DEFAULT_LLM_MAX_CONTEXT_TOKENS);
         assert_eq!(s.llm_system_prompt, DEFAULT_LLM_SYSTEM_PROMPT);
-        assert_eq!(s.llm_max_tool_rounds, DEFAULT_LLM_MAX_TOOL_ROUNDS);
+        assert_eq!(s.llm_max_tool_rounds, RUNTIME_LLM_MAX_TOOL_ROUNDS);
+        assert_eq!(s.llm_timeout_ms, RUNTIME_LLM_TIMEOUT_MS);
         assert!(s.llm_system_prompt.contains("資料です"));
         assert!(s.llm_system_prompt.contains("件数や有無を推測で書きません"));
 
@@ -8461,9 +8527,9 @@ mod folder_index_status_tests {
         );
         let s = db.load_settings();
         assert_eq!(s.llm_thinking, "on");
-        assert_eq!(s.llm_max_context_tokens, MIN_LLM_CONTEXT_TOKENS);
+        assert_eq!(s.llm_max_context_tokens, DEFAULT_LLM_MAX_CONTEXT_TOKENS);
         assert_eq!(s.llm_system_prompt, "独自の指示です");
-        assert_eq!(s.llm_max_tool_rounds, 16);
+        assert_eq!(s.llm_max_tool_rounds, RUNTIME_LLM_MAX_TOOL_ROUNDS);
 
         put_settings(
             &db,
@@ -8475,17 +8541,39 @@ mod folder_index_status_tests {
             ],
         );
         let s = db.load_settings();
-        assert_eq!(s.llm_thinking, "off");
-        assert_eq!(s.llm_max_context_tokens, 20_000);
-        assert_eq!(s.llm_max_tool_rounds, 0);
+        assert_eq!(s.llm_thinking, "on");
+        assert_eq!(s.llm_max_context_tokens, DEFAULT_LLM_MAX_CONTEXT_TOKENS);
+        assert_eq!(s.llm_max_tool_rounds, RUNTIME_LLM_MAX_TOOL_ROUNDS);
         assert_eq!(s.llm_system_prompt, DEFAULT_LLM_SYSTEM_PROMPT);
 
         put_settings(&db, &[("llm_max_context_tokens", "4096")]);
         let s = db.load_settings();
-        assert_eq!(s.llm_max_context_tokens, MIN_LLM_CONTEXT_TOKENS);
-        assert_eq!(s.llm_max_context_tokens, 16_384);
+        assert_eq!(s.llm_max_context_tokens, DEFAULT_LLM_MAX_CONTEXT_TOKENS);
         assert_eq!(s.office_revision_author, "");
         assert!(s.office_self_check);
+
+        put_settings(
+            &db,
+            &[
+                ("llm_context_from_server", "1"),
+                ("llm_max_context_tokens", "65536"),
+                ("llm_timeout_ms", "nope"),
+                ("llm_thinking", "off"),
+                ("llm_max_tool_rounds", "8"),
+                ("llm_search_top_k", "4"),
+                ("llm_web_search_top_k", "5"),
+                ("searxng_timeout_ms", "8000"),
+            ],
+        );
+        let kept = db.load_settings();
+        assert!(kept.llm_context_from_server);
+        assert_eq!(kept.llm_max_context_tokens, 65_536);
+        assert_eq!(kept.llm_thinking, "on");
+        assert_eq!(kept.llm_timeout_ms, RUNTIME_LLM_TIMEOUT_MS);
+        assert_eq!(kept.llm_max_tool_rounds, RUNTIME_LLM_MAX_TOOL_ROUNDS);
+        assert_eq!(kept.llm_search_top_k, RUNTIME_LLM_SEARCH_TOP_K);
+        assert_eq!(kept.llm_web_search_top_k, RUNTIME_LLM_WEB_SEARCH_TOP_K);
+        assert_eq!(kept.searxng_timeout_ms, RUNTIME_SEARXNG_TIMEOUT_MS);
 
         let mut saved = db.load_settings();
         saved.office_revision_author = "審査太郎".into();
@@ -8495,6 +8583,22 @@ mod folder_index_status_tests {
         assert_eq!(loaded.office_revision_author, "審査太郎");
         assert!(!loaded.office_self_check);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_hint_is_claimed_once() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let db = Db::open(&path).unwrap();
+        assert!(db.claim_thread_hint("t1", "searxng").unwrap());
+        assert!(!db.claim_thread_hint("t1", "searxng").unwrap());
+        assert!(db.claim_thread_hint("t1", "mail").unwrap());
+        assert!(db.claim_thread_hint("t2", "searxng").unwrap());
+        let shown = db.thread_hint_ids("t1").unwrap();
+        assert!(shown.contains("searxng"));
+        assert!(shown.contains("mail"));
+        assert_eq!(shown.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

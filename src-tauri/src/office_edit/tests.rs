@@ -2730,10 +2730,19 @@ fn tracked(items: &[(&str, &str, &str)], author: &str) -> EditRequest {
 }
 
 #[test]
-fn blank_revision_author_is_argos() {
-    assert_eq!(super::office_revision_author(""), "Argos");
-    assert_eq!(super::office_revision_author(" 　 "), "Argos");
-    assert_eq!(super::office_revision_author(" 山田 "), "山田");
+fn blank_revision_author_uses_the_windows_user_name() {
+    assert_eq!(super::revision_author_from("", ""), "Argos");
+    assert_eq!(super::revision_author_from(" 　 ", ""), "Argos");
+    assert_eq!(super::revision_author_from(" 　 ", "利用者"), "利用者");
+    assert_eq!(super::revision_author_from("", "利用者"), "利用者");
+    assert_eq!(super::revision_author_from(" 担当 ", "利用者"), "担当");
+    let resolved = super::office_revision_author("");
+    let windows = super::windows_user_name();
+    if windows.trim().is_empty() {
+        assert_eq!(resolved, "Argos");
+    } else {
+        assert_eq!(resolved, windows.trim());
+    }
 }
 
 #[test]
@@ -2763,7 +2772,11 @@ fn tracked_replacement_records_deletion_and_insertion() {
     let document = read_entry(&edited.path, "word/document.xml");
     assert!(document.contains("<w:del "), "{document}");
     assert!(document.contains("<w:ins "), "{document}");
-    assert!(document.contains("w:author=\"Argos\""), "{document}");
+    let author = super::office_revision_author("");
+    assert!(
+        document.contains(&format!("w:author=\"{author}\"")),
+        "{document}"
+    );
     assert!(
         document.contains("w:date=\"2026-11-16T00:00:00Z\""),
         "{document}"
@@ -2785,7 +2798,7 @@ fn tracked_replacement_records_deletion_and_insertion() {
     assert!(
         edited
             .report
-            .contains("変更履歴: 作成者「Argos」で記録しました。"),
+            .contains(&format!("変更履歴: 作成者「{author}」で記録しました。")),
         "{}",
         edited.report
     );

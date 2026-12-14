@@ -162,6 +162,11 @@ pub fn consume_chat_shortcut_focus() -> bool {
 }
 
 #[tauri::command]
+pub fn windows_user_name() -> String {
+    crate::office_edit::windows_user_name()
+}
+
+#[tauri::command]
 pub fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {
     state.settings.read().clone()
 }
@@ -224,6 +229,7 @@ pub fn update_settings(
         settings.llm_system_prompt = crate::db::DEFAULT_LLM_SYSTEM_PROMPT.into();
     }
     settings.ocr_engine = crate::db::normalize_ocr_engine(&settings.ocr_engine);
+    crate::db::apply_runtime_llm_limits(&mut settings);
     let prev_engine = state.settings.read().ocr_engine.clone();
     search::ensure_server_token(&mut settings);
 

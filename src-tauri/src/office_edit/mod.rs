@@ -79,7 +79,7 @@ pub struct EditRequest {
     pub paragraphs: Vec<ParagraphEdit>,
     /// Write each docx replacement as `w:del` + `w:ins` instead of changing the text.
     pub track_changes: bool,
-    /// Author stored on those revisions and comments. Never empty (`Argos` when unset).
+    /// Author stored on those revisions and comments. Never empty (Windows user name when unset).
     pub revision_author: String,
     /// `w:date` for those revisions and comments. Empty until the edit starts.
     pub revision_date: String,
@@ -91,13 +91,34 @@ pub struct EditRequest {
     pub excel: crate::xlsx_fmt::ExcelEdit,
 }
 
-/// Blank settings use this author on revisions and comments.
+/// Blank settings use the Windows account name. `Argos` is only the last resort.
 pub fn office_revision_author(raw: &str) -> String {
+    revision_author_from(raw, &windows_user_name())
+}
+
+pub fn revision_author_from(raw: &str, windows_name: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let name = windows_name.trim();
+    if name.is_empty() {
         "Argos".into()
     } else {
-        trimmed.to_string()
+        name.to_string()
+    }
+}
+
+pub fn windows_user_name() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("USERNAME").unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_default()
     }
 }
 

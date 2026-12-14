@@ -439,6 +439,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::windows_user_name,
             commands::get_settings,
             commands::is_app_ready,
             commands::update_settings,

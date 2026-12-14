@@ -92,7 +92,7 @@ function install(overrides: Partial<typeof baseSettings> = {}) {
 }
 
 function field(name: string): HTMLInputElement {
-  return screen.getByRole("spinbutton", { name }) as HTMLInputElement;
+  return screen.getByRole("spinbutton", { name, hidden: true }) as HTMLInputElement;
 }
 
 async function openTab(name: string) {
@@ -105,44 +105,32 @@ describe("settings numeric fields", () => {
     mockInvoke.mockReset();
   });
 
-  it("lets a context length be cleared and retyped, and clamps on blur and save", async () => {
+  it("lets a result count be cleared and retyped, and clamps on blur and save", async () => {
     install();
     render(<Settings />);
-    await openTab("ローカルLLM");
+    await openTab("各種設定");
 
-    const context = field("コンテキスト上限（トークン）");
-    expect(context.value).toBe("120000");
-    fireEvent.change(context, { target: { value: "" } });
-    expect(context.value).toBe("");
-    fireEvent.change(context, { target: { value: "2" } });
-    expect(context.value).toBe("2");
-    fireEvent.change(context, { target: { value: "260000" } });
-    expect(context.value).toBe("260000");
+    const count = field("検索結果表示数");
+    expect(count.value).toBe("10");
+    fireEvent.change(count, { target: { value: "" } });
+    expect(count.value).toBe("");
+    fireEvent.change(count, { target: { value: "2" } });
+    expect(count.value).toBe("2");
+    fireEvent.change(count, { target: { value: "80" } });
+    expect(count.value).toBe("80");
     expect(mockInvoke).not.toHaveBeenCalledWith("update_settings", expect.anything());
 
-    fireEvent.blur(context);
-    expect(context.value).toBe("260000");
+    fireEvent.blur(count);
+    expect(count.value).toBe("50");
 
-    const topK = field("インデックス検索の件数");
-    expect(topK.value).toBe("8");
-    fireEvent.change(topK, { target: { value: "" } });
-    expect(topK.value).toBe("");
-    fireEvent.change(topK, { target: { value: "1" } });
-    expect(topK.value).toBe("1");
-    fireEvent.change(topK, { target: { value: "99" } });
-    expect(topK.value).toBe("99");
-    fireEvent.blur(topK);
-    expect(topK.value).toBe("16");
-
-    fireEvent.change(context, { target: { value: "2" } });
-    expect(context.value).toBe("2");
+    fireEvent.change(count, { target: { value: "0" } });
     fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
     const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
     const saved = saves[saves.length - 1];
     expect(saved?.[1]).toMatchObject({
-      settings: { llmMaxContextTokens: 16384, llmSearchTopK: 16 },
+      settings: { maxResults: 1 },
     });
-    expect(context.value).toBe("16384");
+    expect(count.value).toBe("1");
   });
 
   it("uses the same on/off selector as thinking for the office self-check", async () => {
@@ -240,11 +228,10 @@ describe("settings numeric fields", () => {
     expect(field("検索ポップアップの初期高さ（px）").value).toBe("280");
 
     await openTab("ローカルLLM");
-    expect(field("タイムアウト（ミリ秒）").value).toBe("5000");
-    expect(field("コンテキスト上限（トークン）").value).toBe("16384");
-    expect(field("インデックス検索の件数").value).toBe("16");
-    expect(field("SearXNG タイムアウト（ミリ秒）").value).toBe("5000");
-    expect(field("ウェブ検索の件数").value).toBe("1");
+    expect(screen.queryByRole("spinbutton", { name: "タイムアウト（ミリ秒）", hidden: true })).toBeNull();
+    expect(screen.queryByRole("spinbutton", { name: "コンテキスト上限（トークン）", hidden: true })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ollama" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "思考" })).toBeNull();
 
     await openTab("メール設定");
     expect(field("同期対象の期間（日）").value).toBe("3650");

@@ -1,6 +1,7 @@
 //! OpenAI-compatible local LLM client (chat completions + /models).
 
 pub mod articles;
+pub mod chat_settings;
 pub mod commands;
 pub mod completeness;
 pub mod context;
@@ -12,6 +13,7 @@ pub mod fetch_url;
 pub mod files;
 pub mod grain;
 pub mod han_fix;
+pub mod hints;
 pub mod http_error;
 pub mod indexed_office;
 pub mod japanese_han;
@@ -25,6 +27,7 @@ pub mod summary;
 pub mod thinking;
 pub mod tools;
 pub mod transcript;
+pub mod usage;
 
 pub use http_error::is_tools_unsupported_error;
 
@@ -309,6 +312,9 @@ pub(crate) fn build_chat_body(
 #[serde(rename_all = "camelCase")]
 pub struct LlmModelInfo {
     pub id: String,
+    /// Set when the server reports a context length on the model object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
 }
 
 pub async fn list_models(settings: &Settings) -> Result<Vec<LlmModelInfo>, String> {
@@ -347,7 +353,8 @@ fn parse_models_json(text: &str) -> Result<Vec<LlmModelInfo>, String> {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
         return Err("モデル一覧の形式を解釈できませんでした。".into());
     };
-    let mut ids: Vec<String> = Vec::new();
+    let mut models: Vec<LlmModelInfo> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut arrays: Vec<&Vec<Value>> = Vec::new();
     if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
         arrays.push(arr);
@@ -366,17 +373,67 @@ fn parse_models_json(text: &str) -> Result<Vec<LlmModelInfo>, String> {
                 .or_else(|| item.get("name").and_then(|x| x.as_str()))
                 .unwrap_or("")
                 .trim();
-            if !id.is_empty() {
-                ids.push(id.to_string());
+            if id.is_empty() || !seen.insert(id.to_string()) {
+                continue;
             }
+            models.push(LlmModelInfo {
+                id: id.to_string(),
+                context_tokens: context_tokens_from_model(item),
+            });
         }
     }
-    if ids.is_empty() && v.get("data").is_none() && v.get("models").is_none() && !v.is_array() {
+    if models.is_empty() && v.get("data").is_none() && v.get("models").is_none() && !v.is_array() {
         return Err("モデル一覧の形式を解釈できませんでした。".into());
     }
-    ids.sort();
-    ids.dedup();
-    Ok(ids.into_iter().map(|id| LlmModelInfo { id }).collect())
+    Ok(models)
+}
+
+fn context_tokens_from_model(item: &Value) -> Option<u32> {
+    const KEYS: &[&str] = &[
+        "context_length",
+        "max_context_length",
+        "max_model_len",
+        "context_window",
+        "n_ctx",
+        "max_context_tokens",
+    ];
+    for key in KEYS {
+        if let Some(tokens) = json_u32(item.get(*key)) {
+            return Some(tokens);
+        }
+    }
+    json_u32(item.pointer("/meta/n_ctx_train"))
+        .or_else(|| json_u32(item.pointer("/meta/context_length")))
+}
+
+fn json_u32(value: Option<&Value>) -> Option<u32> {
+    let value = value?;
+    let n = value
+        .as_u64()
+        .or_else(|| value.as_f64().map(|n| n as u64))
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))?;
+    if n == 0 || n > u32::MAX as u64 {
+        None
+    } else {
+        Some(n as u32)
+    }
+}
+
+/// Remember a server-reported context length on the active model.
+pub fn store_reported_context(settings: &mut crate::db::Settings, models: &[LlmModelInfo]) {
+    let active = settings.llm_model.trim();
+    if active.is_empty() {
+        return;
+    }
+    let Some(tokens) = models
+        .iter()
+        .find(|model| model.id == active)
+        .and_then(|model| model.context_tokens)
+    else {
+        return;
+    };
+    settings.llm_max_context_tokens = crate::db::clamp_context_tokens(tokens);
+    settings.llm_context_from_server = true;
 }
 
 pub async fn test_connection(settings: &Settings) -> Result<(String, Vec<LlmModelInfo>), String> {
@@ -975,7 +1032,7 @@ async fn stream_chat_once(
         let remaining = idle.saturating_sub(last.elapsed());
         if remaining.is_zero() {
             return Err(StreamStop::terminal(
-                "応答が止まりました（タイムアウト）。指示を分けるか、設定の「思考」をオフにしてください。",
+                "応答が止まりました（タイムアウト）。指示を分けて送り直してください。",
             ));
         }
         tokio::select! {
@@ -2507,6 +2564,23 @@ mod tests {
         assert!(!raw.contains("data:image"), "{raw}");
         assert!(raw.contains("続柄は記載のとおり"), "{raw}");
         assert_eq!(msg["role"], "tool");
+    }
+
+    #[test]
+    fn model_list_keeps_server_order_and_reads_context() {
+        let models = parse_models_json(
+            r#"{"data":[{"id":"second","context_length":8192},{"id":"first","max_model_len":"131072"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].id, "second");
+        assert_eq!(models[0].context_tokens, Some(8192));
+        assert_eq!(models[1].id, "first");
+        assert_eq!(models[1].context_tokens, Some(131_072));
+        let mut settings = crate::db::Settings::default();
+        settings.llm_model = "first".into();
+        store_reported_context(&mut settings, &models);
+        assert!(settings.llm_context_from_server);
+        assert_eq!(settings.llm_max_context_tokens, 131_072);
     }
 
     #[tokio::test]
