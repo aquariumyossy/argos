@@ -148,6 +148,17 @@ def test_missing_notes_refuse_before_release_action() -> None:
         assert "action=release" not in text
 
 
+def published_release(version: str, size: int = 10) -> dict:
+    setup_name, zip_name = release_tooling.asset_names(version)
+    return {
+        "isDraft": False,
+        "assets": [
+            {"name": setup_name, "size": size},
+            {"name": zip_name, "size": size},
+        ],
+    }
+
+
 def test_existing_tag_skips_without_notes() -> None:
     import tempfile
 
@@ -155,9 +166,85 @@ def test_existing_tag_skips_without_notes() -> None:
         root = Path(tmp)
         write_repo(root, "2.0.0")
         with redirect_stderr(io.StringIO()):
-            action, version = release_tooling.decide(root, "v2.0.0", True)
+            action, version = release_tooling.decide(
+                root,
+                "v2.0.0",
+                True,
+                published_release("2.0.0"),
+            )
         assert action == "skip"
         assert version == "2.0.0"
+
+
+def test_tag_without_a_proper_release_fails() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_repo(root, "2.0.0")
+        notes = release_tooling.notes_file(root, "2.0.0")
+        notes.parent.mkdir(parents=True)
+        notes.write_text("- 直した\n", encoding="utf-8")
+        expect_fail(
+            lambda: release_tooling.decide(root, "", True, None),
+            ["Refusing to tag or publish", "No GitHub Release", "will not delete"],
+        )
+        draft = published_release("2.0.0")
+        draft["isDraft"] = True
+        expect_fail(
+            lambda: release_tooling.decide(root, "", True, draft),
+            ["draft", "will not delete"],
+        )
+        wrong = published_release("2.0.0")
+        wrong["assets"] = wrong["assets"][:1]
+        expect_fail(
+            lambda: release_tooling.decide(root, "", False, wrong),
+            ["exactly two assets", "will not delete"],
+        )
+        empty = published_release("2.0.0", size=0)
+        expect_fail(
+            lambda: release_tooling.decide(root, "", True, empty),
+            ["size is 0", "will not delete"],
+        )
+
+
+def test_dry_run_does_not_publish() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_repo(root, "2.0.0")
+        notes = release_tooling.notes_file(root, "2.0.0")
+        notes.parent.mkdir(parents=True)
+        notes.write_text("- 直した\n  続き\n", encoding="utf-8")
+        with redirect_stderr(io.StringIO()):
+            action, version = release_tooling.decide(
+                root,
+                "",
+                True,
+                published_release("2.0.0"),
+                dry_run=True,
+            )
+        assert (action, version) == ("dry_run", "2.0.0")
+
+
+def test_wrapped_bullet_lines_are_allowed() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_repo(root, "2.0.0")
+        notes = release_tooling.notes_file(root, "2.0.0")
+        notes.parent.mkdir(parents=True)
+        notes.write_text("- 長い変更\n  次の行に続く\n- 次の項目\n", encoding="utf-8")
+        with redirect_stderr(io.StringIO()):
+            action, _version = release_tooling.decide(root, "", False, None)
+        assert action == "release"
+        notes.write_text("- 項目\n折り返しはインデントが要る\n", encoding="utf-8")
+        expect_fail(
+            lambda: release_tooling.decide(root, "", False, None),
+            ["indented", "Refusing to tag or publish"],
+        )
 
 
 def test_dispatch_version_must_match() -> None:
@@ -223,9 +310,10 @@ def test_zip_licenses_and_x64_bundle() -> None:
         archive_path = root / "release" / f"Argos-v{version}-windows-x64.zip"
         with zipfile.ZipFile(archive_path, "w") as archive:
             archive.writestr("LICENSE", b"license")
-            notice = zipfile.ZipInfo("portable\\NOTICE")
-            archive.writestr(notice, b"notice")
-            archive.writestr("nested/THIRD_PARTY_LICENSES", b"third")
+            archive.writestr("NOTICE", b"notice")
+            archive.writestr("THIRD_PARTY_LICENSES", b"third")
+            nested = zipfile.ZipInfo("portable\\LICENSE")
+            archive.writestr(nested, b"also-license")
         bundle = root / "src-tauri" / "target" / "release" / "bundle" / "nsis"
         bundle.mkdir(parents=True)
         (bundle / f"Argos_{version}_x64-setup.exe").write_bytes(b"installer")
@@ -267,10 +355,11 @@ def test_zip_licenses_and_x64_bundle() -> None:
         archive_path.unlink()
         with zipfile.ZipFile(archive_path, "w") as archive:
             archive.writestr("LICENSE", b"license")
-            archive.writestr("THIRD_PARTY_LICENSES", b"third")
+            archive.writestr("portable/NOTICE", b"notice")
+            archive.writestr("nested/THIRD_PARTY_LICENSES", b"third")
         expect_fail(
             lambda: release_tooling.verify_assets(setup, archive_path, version),
-            ["NOTICE", "Argos-v2.0.0-windows-x64.zip"],
+            ["NOTICE", "THIRD_PARTY_LICENSES", "root of the zip"],
         )
 
         (bundle / "Argos_2.0.0_x86-setup.exe").write_bytes(b"x86")
@@ -290,7 +379,13 @@ def test_push_event_ignores_a_placeholder_dispatch_version() -> None:
         env = os.environ.copy()
         env["GITHUB_EVENT_NAME"] = "push"
         env["DISPATCH_VERSION"] = "null"
+        env["DRY_RUN"] = "true"
         env.pop("EXPECT_VERSION", None)
+        release_path = Path(tmp) / "release.json"
+        release_path.write_text(
+            json.dumps(published_release("2.0.0")),
+            encoding="utf-8",
+        )
         proc = subprocess.run(
             [
                 sys.executable,
@@ -300,6 +395,8 @@ def test_push_event_ignores_a_placeholder_dispatch_version() -> None:
                 str(root),
                 "--tag-exists",
                 "yes",
+                "--release-json",
+                str(release_path),
                 "--github-output",
                 str(output),
             ],
@@ -323,6 +420,8 @@ def test_push_event_ignores_a_placeholder_dispatch_version() -> None:
                 str(root),
                 "--tag-exists",
                 "yes",
+                "--release-json",
+                "missing",
             ],
             check=False,
             capture_output=True,
@@ -346,24 +445,106 @@ def test_tag_listing_ignores_peeled_and_prefix_refs() -> None:
     ) is False
 
 
+def test_release_pages_include_drafts_without_a_tag_ref() -> None:
+    setup_name, zip_name = release_tooling.asset_names("2.0.0")
+    page_one = json.dumps(
+        [
+            {
+                "tag_name": "v1.34.0",
+                "draft": False,
+                "id": 1,
+                "name": "Argos v1.34.0",
+                "assets": [],
+            }
+        ]
+    )
+    page_two = json.dumps(
+        [
+            {
+                "tag_name": "v2.0.0",
+                "draft": True,
+                "id": 9,
+                "name": "Argos v2.0.0",
+                "assets": [
+                    {"name": setup_name, "size": 4},
+                    {"name": zip_name, "size": 5},
+                ],
+            }
+        ]
+    )
+    found = release_tooling.release_from_api_pages(page_one + "\n" + page_two, "2.0.0")
+    assert found is not None
+    assert found["isDraft"] is True
+    assert found["databaseId"] == 9
+    assert release_tooling.release_from_api_pages(page_one, "2.0.0") is None
+
+
+def test_newest_version_and_upload_sizes() -> None:
+    assert release_tooling.is_newest_version("1.35.0", ["v1.34.0", "v1.2.0"])
+    assert release_tooling.is_newest_version("1.35.0", ["not-a-version", "v1.35.0"])
+    assert release_tooling.is_newest_version("1.34.0", []) is True
+    assert release_tooling.is_newest_version("1.34.0", ["v1.35.0"]) is False
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        setup = root / "Argos-Setup-v2.0.0.exe"
+        archive = root / "Argos-v2.0.0-windows-x64.zip"
+        setup.write_bytes(b"setup")
+        archive.write_bytes(b"zip-bytes")
+        payload = {
+            "isDraft": True,
+            "assets": [
+                {"name": setup.name, "size": setup.stat().st_size},
+                {"name": archive.name, "size": archive.stat().st_size},
+            ],
+        }
+        release_tooling.assert_uploaded("2.0.0", payload, setup, archive, expect_draft=True)
+        payload["assets"][0]["size"] = 1
+        expect_fail(
+            lambda: release_tooling.assert_uploaded(
+                "2.0.0",
+                payload,
+                setup,
+                archive,
+                expect_draft=True,
+            ),
+            ["size"],
+        )
+
+
 def test_tooling_does_not_tag_or_publish() -> None:
     source = SCRIPT.read_text(encoding="utf-8")
-    assert source.count("subprocess.run") == 1
+    assert source.count("subprocess.run") == 2
     assert "ls-remote" in source
+    assert "databaseId" in source
     assert "git tag" not in source
-    assert "gh release" not in source
+    assert "release create" not in source
+    assert "release delete" not in source
     workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     assert re.search(r"secrets\.[A-Za-z_]", workflow) is None
     assert "github.token" in workflow
+    assert "contents: read" in workflow
     assert "contents: write" in workflow
+    assert "actions: write" in workflow
     assert "id-token" not in workflow
     assert "TAURI_SIGNING" not in workflow
-    assert "--draft" not in workflow
+    assert "|| true" not in workflow
     assert "--prerelease" not in workflow
+    assert "draft:true" in workflow
     assert "package-release.ps1" in workflow
-    assert "cancel-in-progress: false" in workflow
+    assert "npm test" in workflow
+    assert "cargo test --locked" in workflow
+    assert "PYTHONUTF8" in workflow
+    assert "dry_run" in workflow
+    assert "pull_request:" in workflow
+    assert "persist-credentials: false" in workflow
+    for use in re.findall(r"uses:\s*(\S+)", workflow):
+        revision = use.split("@", 1)[1]
+        assert re.fullmatch(r"[0-9a-f]{40}", revision), use
     windows = (ROOT / ".github/workflows/windows.yml").read_text(encoding="utf-8")
     assert "contents: read" in windows
+    assert "actions/checkout@v7.0.1" in windows
     package = (ROOT / "scripts" / "package-release.ps1").read_text(encoding="utf-8")
     assert "GITHUB_ACTIONS" in package
     assert "--no-sign" in package
@@ -377,12 +558,17 @@ def main() -> None:
         test_version_mismatch_lists_every_file,
         test_missing_notes_refuse_before_release_action,
         test_existing_tag_skips_without_notes,
+        test_tag_without_a_proper_release_fails,
+        test_dry_run_does_not_publish,
+        test_wrapped_bullet_lines_are_allowed,
         test_dispatch_version_must_match,
         test_ready_to_release_when_tag_is_absent,
         test_notes_must_be_bullets_only,
         test_zip_licenses_and_x64_bundle,
         test_push_event_ignores_a_placeholder_dispatch_version,
         test_tag_listing_ignores_peeled_and_prefix_refs,
+        test_release_pages_include_drafts_without_a_tag_ref,
+        test_newest_version_and_upload_sizes,
         test_tooling_does_not_tag_or_publish,
     ]
     failed = 0

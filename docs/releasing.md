@@ -2,7 +2,7 @@
 
 GitHub Release は、main への push で GitHub Actions が作ります。手元の PC でインストーラをビルドしてアップロードしません。バージョン番号はこのワークフローでは上げません。
 
-権限はリポジトリの `GITHUB_TOKEN` だけです。`contents: write` 以外は使いません。署名鍵やその他の secret はありません。コード署名もしません。32bit ビルドもしません。
+トークンはリポジトリの `GITHUB_TOKEN` だけです。ワークフロー全体の既定は `contents: read` です。Windows のビルドジョブも内容の書き込みはできず、成果物のアップロードに必要な `actions: write` だけを追加します。`contents: write` は公開ジョブだけが持ち、タグの作成と Release の公開のステップにだけ渡します。署名鍵やその他の secret はありません。コード署名もしません。32bit ビルドもしません。
 
 ## バージョンを上げる PR
 
@@ -17,7 +17,7 @@ GitHub Release は、main への push で GitHub Actions が作ります。手�
 | `src-tauri/tauri.conf.json` | `version` |
 | `src/features/settings/Settings.tsx` | `APP_VERSION` |
 
-同じ PR に `docs/release-notes/vX.Y.Z.md` を追加します。中身は「このバージョンの変更点」の箇条書きだけです。見出し、ダウンロード表、SHA-256 は書きません。例は [`docs/release-notes/v1.34.0.md`](release-notes/v1.34.0.md) です。
+同じ PR に `docs/release-notes/vX.Y.Z.md` を追加します。中身は「このバージョンの変更点」の箇条書きです。行頭が `- ` の項目と、その下にインデントした折り返し行だけを書きます。見出し、ダウンロード表、SHA-256 は書きません。例は [`docs/release-notes/v1.34.0.md`](release-notes/v1.34.0.md) です。
 
 公開時の本文は [`scripts/release-notes.template.md`](../scripts/release-notes.template.md) に、バージョンと成果物の SHA-256（大文字）を埋めて作ります。テンプレートの固定文は v1.34.0 の Release に合わせています。
 
@@ -31,30 +31,33 @@ Windows では `py -3 scripts/release_tooling.py check` です。一致しない
 
 ## main にマージしたあと
 
-Release ワークフローが main への push で動きます。同時に 2 本は走りません。
+Release ワークフローが main への push で動きます。先に `npm test` と `cargo test --locked` を実行し、そのあと `scripts/package-release.ps1` でビルドします。
 
 - 6 ファイルが一致しない → 失敗します。公開しません。
-- タグ `vX.Y.Z` が既にある → 成功のまま何もしません。バージョンを上げていない push は Release を作りません。いまの `1.34.0` にはタグがあるので、この手順を入れた PR をマージしても Release は出ません。
-- タグが無く、変更点ファイルが無い、空、または箇条書きでない → 失敗します。タグを打つ前、公開する前に止まります。
-- それ以外 → `windows-latest` で `scripts/package-release.ps1` を実行します。
+- タグ `vX.Y.Z` があり、下書きではない Release に `Argos-Setup-vX.Y.Z.exe` と `Argos-vX.Y.Z-windows-x64.zip` の 2 つだけが、どちらも空でない状態で載っている → 成功のまま何もしません。いまの `1.34.0` はこの状態なので、この手順を入れた PR をマージしても Release は出ません。
+- タグだけがある、Release が下書きのまま、資産が 2 つでない、名前が違う、サイズが 0 → 失敗します。既にあるタグや Release は消しません。
+- タグも Release も無く、変更点ファイルが無い、空、または箇条書きでない → 失敗します。タグを打つ前、公開する前に止まります。
+- それ以外 → ビルドして公開します。
 
-公開される資産は次の 2 つだけです。
+公開は次の順です。下書きの Release を作り、2 つのファイルをアップロードし、名前・個数・サイズを確認します。確認できたあとで、その push のコミットに注釈付きタグ `vX.Y.Z` を打ち、下書きを公開します。そのバージョンが既存の公開 Release より新しいときだけ latest にします。
 
-- `Argos-Setup-vX.Y.Z.exe`
-- `Argos-vX.Y.Z-windows-x64.zip`（`LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES` を含む）
+zip のルートに `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES` があることも確認します。サブフォルダにあるだけでは足りません。
 
-zip を確認したあと、その push のコミットに注釈付きタグ `vX.Y.Z` を打ち、下書きではない Release「Argos vX.Y.Z」を作ります。
+`package-release.ps1` はビルド中に `src-tauri/Cargo.toml` を書き換え、終了時に元のバイト列へ戻します。ワークフローはその変更をコミットしません。戻っていない場合は公開しません。
 
-`package-release.ps1` はビルド中に `src-tauri/Cargo.toml` を書き換え、終了時に元のバイト列へ戻します。ワークフローはその変更をコミットしません。戻っていない場合はタグを打ちません。
+連続してバージョンを上げると、実行中のリリースの後ろで待っている実行は、さらに新しい push が来た時点でキャンセルされます。間のバージョンは Release されないことがあります。そのバージョンがまだ main の先頭なら、下の手順でやり直せます。
 
 ## 失敗したあとの再実行
 
-タグがまだ無いとき（公開に失敗した場合は、ワークフローがタグを消します）は、Actions の Release で **Run workflow** します。
+Actions の Release で **Run workflow** します。
 
-1. Branch は `main`
-2. version に `X.Y.Z`（先頭の `v` はあってもなくてもよい）
+1. Branch は `main`。`workflow_dispatch` は、その時点の main の先頭コミットにタグを打ちます。過去のコミットは選べません。
+2. version に `X.Y.Z`（先頭の `v` はあってもなくてもよい）。6 ファイルのバージョンと一致している必要があります。
+3. ビルドだけ確認したいときは dry_run をオンにします。タグも Release も作りません。
 
-main 以外では失敗します。指定したバージョンが 6 ファイルと違うときは失敗します。タグが既にあるときは失敗せず、何も公開しません。
+main 以外では失敗します。タグと、2 つの資産を持つ公開済み Release が既にあるときは失敗せず、何も公開しません。タグだけ残っているなど公開が完了していないときは失敗し、その既存のタグや Release は自動では消しません。
+
+この実行が作った下書きや、この実行が push したタグは、公開前に失敗したとき削除を試みます。削除に失敗したときはログに ERROR と出ます。消えたことは保証しません。公開まで終わった Release は、その後の確認が一時的に失敗しても消しません。
 
 ## 手元でパッケージだけ作る
 

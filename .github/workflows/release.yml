@@ -1,37 +1,64 @@
-# Publish an unsigned Windows release when main has a version whose tag is absent.
-# windows.yml is the compile gate and stays as it is. This workflow does not bump
-# the version and does not commit. package-release.ps1 restores Cargo.toml itself;
-# a dirty tree aborts before any tag is created.
-# Credentials: the built-in GITHUB_TOKEN only. The publish job has contents: write.
-# The prepare job has contents: read, so it cannot push a tag or create a release.
-# No signing keys and no other secrets.
+# Publish an unsigned Windows release when main has a new version.
+# windows.yml is unchanged. This workflow does not bump the version and does not commit.
+#
+# The default token can only read contents. The Windows build job keeps that
+# read token, plus actions: write so it can upload artifacts. npm and Cargo
+# therefore never run with a token that can push or publish.
+# contents: write is granted only to the publish job, and GH_TOKEN is passed
+# only to the final tag-and-publish step. Checkouts use persist-credentials: false.
 name: Release
 
 on:
+  pull_request:
   push:
     branches:
       - main
   workflow_dispatch:
     inputs:
       version:
-        description: "公開するバージョン（X.Y.Z）。version ファイルと一致し、まだタグが無いもの"
+        description: "公開するバージョン（X.Y.Z）。version ファイルと一致し、まだ正しく公開されていないもの"
         required: true
         type: string
+      dry_run:
+        description: "ビルドと検証だけ行う。タグも Release も作らない"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: argos-release
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('argos-release-pr-{0}', github.ref) || 'argos-release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  prepare:
-    name: Check version and tag
+  tooling:
+    name: Test release tooling
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Test release tooling
+        env:
+          PYTHONUTF8: "1"
+        run: python scripts/test_release_tooling.py
+
+  prepare:
+    name: Check version and release
+    needs: tooling
+    if: needs.tooling.result == 'success' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       action: ${{ steps.plan.outputs.action }}
       version: ${{ steps.plan.outputs.version }}
@@ -43,76 +70,79 @@ jobs:
           exit 1
 
       - name: Checkout
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Test release tooling
-        run: python3 scripts/test_release_tooling.py
+      - name: Setup Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
 
       - name: Decide whether to release
         id: plan
         env:
+          PYTHONUTF8: "1"
+          GH_TOKEN: ${{ github.token }}
           DISPATCH_VERSION: ${{ github.event.inputs.version }}
-        run: python3 scripts/release_tooling.py plan --github-output "$GITHUB_OUTPUT"
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: python scripts/release_tooling.py plan --github-output "$GITHUB_OUTPUT"
 
-  release:
-    name: Build and publish
+  build:
+    name: Build and verify
     needs: prepare
-    if: needs.prepare.result == 'success' && needs.prepare.outputs.action == 'release'
+    if: >-
+      needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.action == 'release' || needs.prepare.outputs.action == 'dry_run')
     runs-on: windows-latest
     timeout-minutes: 180
     permissions:
-      contents: write
+      contents: read
+      actions: write
     env:
       CARGO_TERM_COLOR: always
+      PYTHONUTF8: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: true
+          persist-credentials: false
 
-      - name: Confirm the tag is still absent
-        id: confirm
-        shell: bash
-        env:
-          DISPATCH_VERSION: ${{ github.event.inputs.version }}
-          EXPECT_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            PY=python3
-          else
-            PY=python
-          fi
-          "$PY" scripts/release_tooling.py plan --github-output "$GITHUB_OUTPUT"
+      - name: Setup Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
 
       # Same Node as .github/workflows/windows.yml.
       - name: Setup Node.js
-        if: steps.confirm.outputs.action == 'release'
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22.22.2
           cache: npm
 
       - name: Setup Rust
-        if: steps.confirm.outputs.action == 'release'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
 
       - name: Cache Cargo
-        if: steps.confirm.outputs.action == 'release'
-        uses: Swatinem/rust-cache@v2.9.3
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
 
       - name: Install npm dependencies
-        if: steps.confirm.outputs.action == 'release'
         run: npm ci
 
+      - name: Test
+        run: npm test
+
+      - name: Cargo test
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Package
-        if: steps.confirm.outputs.action == 'release'
         run: npm run package
 
       - name: Refuse to keep build side effects
-        if: steps.confirm.outputs.action == 'release'
         shell: bash
         run: |
           set -euo pipefail
@@ -125,89 +155,216 @@ jobs:
           fi
 
       - name: Verify artifacts and assemble notes
-        if: steps.confirm.outputs.action == 'release'
         shell: bash
         env:
           EXPECT_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            PY=python3
-          else
-            PY=python
-          fi
-          "$PY" scripts/release_tooling.py verify-assets \
+          python scripts/release_tooling.py verify-assets \
             --version "$EXPECT_VERSION" \
             --setup "release/Argos-v${EXPECT_VERSION}/Argos-Setup-v${EXPECT_VERSION}.exe" \
             --zip "release/Argos-v${EXPECT_VERSION}-windows-x64.zip" \
             --bundle-dir "src-tauri/target/release/bundle/nsis" \
             --output "release/release-body.md"
+          mkdir -p release-upload
+          cp "release/Argos-v${EXPECT_VERSION}/Argos-Setup-v${EXPECT_VERSION}.exe" release-upload/
+          cp "release/Argos-v${EXPECT_VERSION}-windows-x64.zip" release-upload/
+          cp release/release-body.md release-upload/
+
+      - name: Upload release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: argos-release
+          path: release-upload/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Tag and publish
+    needs: [prepare, build]
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.action == 'release' &&
+      needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Download release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: argos-release
+          path: release-download
 
       - name: Tag and publish
-        if: steps.confirm.outputs.action == 'release'
-        shell: bash
         env:
+          PYTHONUTF8: "1"
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
           set -euo pipefail
           export LC_ALL=C
+          export GIT_TERMINAL_PROMPT=0
           TAG="v${VERSION}"
-          NOTES="release/release-body.md"
-          SETUP="release/Argos-v${VERSION}/Argos-Setup-v${VERSION}.exe"
-          ZIP="release/Argos-v${VERSION}-windows-x64.zip"
-          for release_file in "$NOTES" "$SETUP" "$ZIP"; do
+          SETUP="release-download/Argos-Setup-v${VERSION}.exe"
+          ZIP="release-download/Argos-v${VERSION}-windows-x64.zip"
+          NOTES="release-download/release-body.md"
+          for release_file in "$SETUP" "$ZIP"; do
             if [ ! -s "$release_file" ]; then
               echo "Missing release file: ${release_file}" >&2
               exit 1
             fi
           done
-          remote="$(git ls-remote --tags origin "refs/tags/${TAG}")"
-          if [ -n "$remote" ]; then
-            echo "Tag ${TAG} already exists. Skipping publish."
+
+          created_release_id=""
+          created_tag=0
+          published=0
+          cleanup() {
+            status=$?
+            if [ "$published" = "1" ]; then
+              if [ "$status" -ne 0 ]; then
+                echo "The release was already published. Not deleting it." >&2
+              fi
+              exit "$status"
+            fi
+            cleanup_failed=0
+            if [ -n "$created_release_id" ]; then
+              echo "Deleting draft release ${created_release_id} created by this run." >&2
+              if ! gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/releases/${created_release_id}"; then
+                echo "ERROR: failed to delete draft release ${created_release_id} created by this run." >&2
+                cleanup_failed=1
+              fi
+            fi
+            if [ "$created_tag" = "1" ]; then
+              echo "Deleting tag ${TAG} pushed by this run." >&2
+              if ! gh auth setup-git; then
+                echo "ERROR: gh auth setup-git failed while deleting tag ${TAG}." >&2
+                cleanup_failed=1
+              elif ! git push origin ":refs/tags/${TAG}"; then
+                echo "ERROR: failed to delete tag ${TAG} pushed by this run." >&2
+                cleanup_failed=1
+              fi
+            fi
+            if [ "$cleanup_failed" = "1" ]; then
+              echo "ERROR: cleanup failed. A draft or tag created by this run may still exist." >&2
+              if [ "$status" -eq 0 ]; then
+                status=1
+              fi
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          plan_file=$(mktemp)
+          if ! python scripts/release_tooling.py plan --github-output "$plan_file"; then
+            echo "Release state check failed. Not deleting any pre-existing tag or release." >&2
+            exit 1
+          fi
+          action=$(grep '^action=' "$plan_file" | head -n 1 | cut -d= -f2- | tr -d '\r')
+          if [ "$action" = "skip" ]; then
+            echo "A published release already exists. Skipping publish."
             exit 0
+          fi
+          if [ "$action" != "release" ]; then
+            echo "Refusing to publish. Plan action is ${action}." >&2
+            exit 1
+          fi
+
+          python scripts/release_tooling.py verify-assets \
+            --version "$VERSION" \
+            --setup "$SETUP" \
+            --zip "$ZIP" \
+            --output "$NOTES"
+
+          response=$(
+            jq -n \
+              --arg tag "$TAG" \
+              --arg target "$GITHUB_SHA" \
+              --arg name "Argos ${TAG}" \
+              --rawfile body "$NOTES" \
+              '{tag_name:$tag, target_commitish:$target, name:$name, body:$body, draft:true, prerelease:false, make_latest:"false"}' \
+              | gh api --method POST --input - "/repos/${GITHUB_REPOSITORY}/releases"
+          )
+          created_release_id=$(printf '%s\n' "$response" | tr -d '\r' | jq -r '.id')
+          if ! printf '%s\n' "$created_release_id" | grep -Eq '^[0-9]+$'; then
+            echo "ERROR: draft release response did not include an id." >&2
+            printf '%s\n' "$response" | tr -d '\r' >&2
+            created_release_id=""
+            exit 1
+          fi
+
+          upload_asset() {
+            asset_name=$(basename "$1")
+            gh api --method POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/octet-stream" \
+              "repos/{owner}/{repo}/releases/${created_release_id}/assets?name=${asset_name}" \
+              --input "$1"
+          }
+          upload_asset "$SETUP"
+          upload_asset "$ZIP"
+
+          view_file=$(mktemp)
+          gh api "repos/{owner}/{repo}/releases/${created_release_id}" \
+            --jq '{isDraft:.draft, assets:[.assets[] | {name:.name, size:.size}]}' \
+            | tr -d '\r' > "$view_file"
+          python scripts/release_tooling.py check-upload \
+            --version "$VERSION" \
+            --setup "$SETUP" \
+            --zip "$ZIP" \
+            --release-json "$view_file" \
+            --expect-draft true
+
+          released_tags=$(
+            gh api --paginate "/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.draft == false) | .tag_name' \
+              | tr -d '\r'
+          )
+          latest=$(printf '%s\n' "$released_tags" | python scripts/release_tooling.py latest-flag --version "$VERSION")
+          if [ "$latest" != "true" ] && [ "$latest" != "false" ]; then
+            echo "Could not decide whether ${VERSION} is the newest release (got ${latest})." >&2
+            exit 1
           fi
 
           export GIT_AUTHOR_NAME="github-actions[bot]"
           export GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
           export GIT_COMMITTER_NAME="${GIT_AUTHOR_NAME}"
           export GIT_COMMITTER_EMAIL="${GIT_AUTHOR_EMAIL}"
-
-          tagged=0
-          cleanup() {
-            status=$?
-            if [ "$status" -ne 0 ] && [ "$tagged" = "1" ]; then
-              echo "Publish failed. Deleting ${TAG} so this version can be released again." >&2
-              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag \
-                || git push origin ":refs/tags/${TAG}" \
-                || true
-            fi
-            exit "$status"
-          }
-          trap cleanup EXIT
-
           git tag -a "$TAG" "$GITHUB_SHA" -m "Argos ${TAG}"
+          gh auth setup-git
           git push origin "refs/tags/${TAG}"
-          tagged=1
+          created_tag=1
 
-          gh release create "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Argos ${TAG}" \
-            --notes-file "$NOTES" \
-            --target "$GITHUB_SHA" \
-            --verify-tag \
-            "$SETUP" \
-            "$ZIP"
+          jq -n --arg latest "$latest" '{draft:false, prerelease:false, make_latest:$latest}' \
+            | gh api --method PATCH --input - "/repos/${GITHUB_REPOSITORY}/releases/${created_release_id}"
+          published=1
 
-          draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
-          asset_names="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[].name")"
-          expected_setup="Argos-Setup-${TAG}.exe"
-          expected_zip="Argos-${TAG}-windows-x64.zip"
-          got="$(printf '%s\n' "$asset_names" | sed '/^$/d' | sort)"
-          want="$(printf '%s\n%s\n' "$expected_setup" "$expected_zip" | sort)"
-          if [ "$draft" != "false" ] || [ "$got" != "$want" ]; then
-            echo "Release ${TAG} was not published with the two expected assets." >&2
-            echo "draft=${draft}" >&2
-            printf '%s\n' "$got" >&2
+          if ! gh api "repos/{owner}/{repo}/releases/${created_release_id}" \
+            --jq '{isDraft:.draft, assets:[.assets[] | {name:.name, size:.size}]}' \
+            | tr -d '\r' > "$view_file"; then
+            echo "ERROR: could not re-read the published release. Not deleting it." >&2
+            exit 1
+          fi
+          if ! python scripts/release_tooling.py check-upload \
+            --version "$VERSION" \
+            --setup "$SETUP" \
+            --zip "$ZIP" \
+            --release-json "$view_file" \
+            --expect-draft false; then
+            echo "ERROR: published release did not match the local assets. Not deleting it." >&2
             exit 1
           fi
