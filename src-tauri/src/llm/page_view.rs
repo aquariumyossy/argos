@@ -5,7 +5,7 @@
 //! cap. A small source is not enlarged.
 
 use image::imageops::FilterType;
-use image::{ExtendedColorType, Rgb, RgbImage};
+use image::{ExtendedColorType, GenericImageView, Rgb, RgbImage};
 use serde_json::Value;
 
 /// Long edge of a zoomed region, a rotated page, or a deskewed page sent to the model.
@@ -211,37 +211,76 @@ pub fn dest_long_edge(src_w: f32, src_h: f32, long_edge: f32) -> (u32, u32) {
     (w as u32, h as u32)
 }
 
-pub fn fit_long_edge(image: &RgbImage, max_edge: u32) -> RgbImage {
-    let long = image.width().max(image.height());
-    if max_edge == 0 || long <= max_edge || long == 0 {
-        return image.clone();
-    }
-    let scale = max_edge as f32 / long as f32;
+fn needs_shrink(width: u32, height: u32, max_edge: u32) -> bool {
+    let long = width.max(height);
+    max_edge != 0 && long > max_edge && long != 0
+}
+
+fn shrink_long_edge(
+    image: &impl GenericImageView<Pixel = Rgb<u8>>,
+    max_edge: u32,
+) -> RgbImage {
+    let scale = max_edge as f32 / image.width().max(image.height()) as f32;
     let width = ((image.width() as f32) * scale).round().max(1.0) as u32;
     let height = ((image.height() as f32) * scale).round().max(1.0) as u32;
     image::imageops::resize(image, width, height, FilterType::Triangle)
 }
 
+/// Shrink so the long edge is at most `max_edge`. A buffer that already fits is returned as-is.
+pub fn fit_long_edge(image: RgbImage, max_edge: u32) -> RgbImage {
+    if needs_shrink(image.width(), image.height(), max_edge) {
+        shrink_long_edge(&image, max_edge)
+    } else {
+        image
+    }
+}
+
 /// Crop from `image` as-is, then shrink to [`LOOK_SEND_MAX_EDGE`]. Never upscales.
 pub fn raster_for_look(image: &RgbImage, view: &LookView) -> RgbImage {
-    let (x, y, w, h) = region_pixels(image.width(), image.height(), view.region);
-    let cropped = image::imageops::crop_imm(image, x, y, w, h).to_image();
-    let fitted = fit_long_edge(&cropped, LOOK_SEND_MAX_EDGE);
-    let turned = quarter_turn(&fitted, view.rotate);
+    let fitted = if view.region == PageRegion::Page {
+        // The whole page is already one buffer. Resize that, instead of copying it first.
+        if needs_shrink(image.width(), image.height(), LOOK_SEND_MAX_EDGE) {
+            shrink_long_edge(image, LOOK_SEND_MAX_EDGE)
+        } else {
+            image.clone()
+        }
+    } else {
+        let (x, y, w, h) = region_pixels(image.width(), image.height(), view.region);
+        let cropped = image::imageops::crop_imm(image, x, y, w, h);
+        if needs_shrink(cropped.width(), cropped.height(), LOOK_SEND_MAX_EDGE) {
+            shrink_long_edge(&*cropped, LOOK_SEND_MAX_EDGE)
+        } else {
+            cropped.to_image()
+        }
+    };
+    finish_look(fitted, view)
+}
+
+fn finish_look(fitted: RgbImage, view: &LookView) -> RgbImage {
+    let turned = match view.rotate {
+        90 => image::imageops::rotate90(&fitted),
+        180 => image::imageops::rotate180(&fitted),
+        270 => image::imageops::rotate270(&fitted),
+        _ => fitted,
+    };
     if !view.deskew {
-        return fit_long_edge(&turned, LOOK_SEND_MAX_EDGE);
+        return fit_long_edge(turned, LOOK_SEND_MAX_EDGE);
     }
     let degrees = deskew_degrees(&turned);
     if degrees.abs() < 0.25 {
         return turned;
     }
     let straightened = rotate_expand(&turned, degrees);
-    fit_long_edge(&straightened, LOOK_SEND_MAX_EDGE)
+    fit_long_edge(straightened, LOOK_SEND_MAX_EDGE)
 }
 
 pub fn encode_look(bytes: &[u8], view: &LookView) -> Result<Vec<u8>, String> {
     let image = decode_rgb_limited(bytes, view.region == PageRegion::Page)?;
-    let image = raster_for_look(&image, view);
+    let image = if view.region == PageRegion::Page {
+        finish_look(fit_long_edge(image, LOOK_SEND_MAX_EDGE), view)
+    } else {
+        raster_for_look(&image, view)
+    };
     encode_jpeg_capped(&image)
 }
 
@@ -304,22 +343,13 @@ fn decode_rgb_limited(bytes: &[u8], whole_page: bool) -> Result<RgbImage, String
             format!("画像を読めません（{text}）。")
         }
     })?;
-    Ok(image.to_rgb8())
+    Ok(image.into_rgb8())
 }
 
 fn image_reader(bytes: &[u8]) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, String> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| format!("画像を読めません（{err}）。"))
-}
-
-fn quarter_turn(image: &RgbImage, degrees: u16) -> RgbImage {
-    match degrees {
-        90 => image::imageops::rotate90(image),
-        180 => image::imageops::rotate180(image),
-        270 => image::imageops::rotate270(image),
-        _ => image.clone(),
-    }
 }
 
 /// Degrees to rotate the image counter-clockwise (image y grows downward) so
@@ -329,7 +359,12 @@ pub fn deskew_degrees(image: &RgbImage) -> f32 {
     if image.width() < 24 || image.height() < 24 {
         return 0.0;
     }
-    let small = fit_long_edge(image, 480);
+    let reduced = if needs_shrink(image.width(), image.height(), 480) {
+        Some(shrink_long_edge(image, 480))
+    } else {
+        None
+    };
+    let small = reduced.as_ref().unwrap_or(image);
     let ink = ink_points(&small);
     if ink.len() < 40 {
         return 0.0;
@@ -497,7 +532,7 @@ pub fn encode_jpeg_capped(image: &RgbImage) -> Result<Vec<u8>, String> {
         if next < 64 || next >= long {
             return Ok(last);
         }
-        owned = Some(fit_long_edge(current, next));
+        owned = Some(shrink_long_edge(current, next));
     }
 }
 
@@ -561,7 +596,7 @@ pub fn measure_resize_cost(long_edge: u32) -> String {
     });
     let time_edge = |edge: u32| -> (std::time::Duration, u32, usize) {
         let start = std::time::Instant::now();
-        let fitted = fit_long_edge(&src, edge);
+        let fitted = shrink_long_edge(&src, edge);
         let jpeg = encode_jpeg(&fitted, 82).unwrap_or_default();
         (
             start.elapsed(),
@@ -720,6 +755,47 @@ mod tests {
             },
         );
         assert_eq!(looked.dimensions(), level.dimensions());
+        assert_eq!(
+            looked.as_raw(),
+            level.as_raw(),
+            "a level page is not rewritten"
+        );
+    }
+
+    #[test]
+    fn whole_page_rotate_and_quadrant_keep_the_source_pixels() {
+        let mut page = RgbImage::from_fn(48, 32, |x, y| Rgb([(x * 3) as u8, (y * 5) as u8, 80]));
+        page.put_pixel(36, 6, Rgb([9, 8, 7]));
+        page.put_pixel(6, 24, Rgb([1, 2, 3]));
+
+        let turned = raster_for_look(
+            &page,
+            &LookView {
+                rotate: 90,
+                ..LookView::default()
+            },
+        );
+        assert_eq!(turned.as_raw(), image::imageops::rotate90(&page).as_raw());
+        let half = raster_for_look(
+            &page,
+            &LookView {
+                rotate: 180,
+                ..LookView::default()
+            },
+        );
+        assert_eq!(half.as_raw(), image::imageops::rotate180(&page).as_raw());
+
+        let quadrant = raster_for_look(&page, &view_region(PageRegion::TopRight));
+        let (x, y, w, h) = region_pixels(page.width(), page.height(), PageRegion::TopRight);
+        let expected = image::imageops::crop_imm(&page, x, y, w, h).to_image();
+        assert_eq!(quadrant.as_raw(), expected.as_raw());
+        assert_eq!(*quadrant.get_pixel(36 - x, 6 - y), Rgb([9, 8, 7]));
+
+        let wide = RgbImage::from_fn(1800, 900, |x, y| Rgb([(x % 200) as u8, (y % 150) as u8, 20]));
+        let fitted = raster_for_look(&wide, &LookView::default());
+        let expected = image::imageops::resize(&wide, 1600, 800, FilterType::Triangle);
+        assert_eq!(fitted.dimensions(), (1600, 800));
+        assert_eq!(fitted.as_raw(), expected.as_raw());
     }
 
     #[test]
