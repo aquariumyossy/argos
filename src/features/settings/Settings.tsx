@@ -1967,6 +1967,47 @@ export default function Settings() {
           id="panel-howto"
           aria-labelledby="tab-howto"
         >
+          <section className="settings-card howto-overview" aria-labelledby="howto-overview-title">
+            <h2 id="howto-overview-title" className="settings-heading">
+              <span className="settings-heading-text">Argosとは</span>
+            </h2>
+            <p>法律実務向けのローカルAIエージェントハーネス</p>
+            <ul>
+              <li>日本語の全文検索</li>
+              <li>スキャン文書のOCR</li>
+              <li>AIとのチャット</li>
+              <li>Word・Excelの作成と編集</li>
+              <li>メールや予定表の検索</li>
+            </ul>
+            <ul>
+              <li>チャットに書いた内容は、利用者が設定した LLM の接続先へだけ送ります。</li>
+              <li>
+                ほかにつながるのは、次のときだけです。チャットに貼った URL
+                は、ウェブ検索がオフでも取得します。ウェブ検索をオンにすると、SearXNG
+                へ検索語を送り、モデルが読むページも直接開きます。予定表の iCal の
+                URL、PC に無い法令の条文（e-Gov）、高精度の文字認識に必要な PP-OCR
+                と実行環境のダウンロード（Hugging Face と GitHub）も同様です。インデックス共有をオンにすると、他の
+                PC からこの PC の索引を検索できます。他の PC の索引を使うときは、検索語をその PC
+                へ送ります。
+              </li>
+              <li>
+                添付や索引の原本は変更しません。Word と Excel
+                は別のファイルに保存します。同じ会話の続きは、その編集済みファイルを更新します。出力フォルダの同名ファイルは、利用者が同意したときだけ置き換えるよう、AI
+                に指示しています。
+              </li>
+            </ul>
+            <h3 className="settings-heading">
+              <span className="settings-heading-text">最初にやること</span>
+            </h3>
+            <ol>
+              <li>フォルダ設定で、検索するフォルダを追加する。</li>
+              <li>ローカルLLMで、接続先を入れる。</li>
+              <li>
+                文字の読み取りは Windows の機能が標準で、ダウンロードは要りません。精度を上げたいときだけ
+                PP-OCR をダウンロードします。
+              </li>
+            </ol>
+          </section>
           {usageSections.map((section) => (
             <SettingsFold key={section.id} title={section.title}>
               <p>{section.body}</p>

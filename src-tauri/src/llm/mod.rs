@@ -19,6 +19,7 @@ pub mod indexed_office;
 pub mod japanese_han;
 pub mod note_summary;
 pub mod office_check;
+pub mod office_guide;
 pub mod office_raster;
 pub mod output_files;
 pub mod pdf_win;

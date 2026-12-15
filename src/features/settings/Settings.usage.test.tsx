@@ -103,6 +103,30 @@ describe("操作方法", () => {
 
     render(<Settings />);
     const panel = await screen.findByRole("region", { name: "操作方法" });
+    const overview = panel.querySelector(".howto-overview");
+    expect(overview).toBeTruthy();
+    expect(overview?.tagName).toBe("SECTION");
+    expect(overview?.querySelector("details")).toBeNull();
+    expect(overview?.textContent).toContain("Argosとは");
+    expect(overview?.textContent).toContain("法律実務向けのローカルAIエージェントハーネス");
+    expect(overview?.textContent).toContain("日本語の全文検索");
+    expect(overview?.textContent).toContain("最初にやること");
+    expect(overview?.textContent).toContain("フォルダ設定で、検索するフォルダを追加する。");
+    expect(overview?.textContent).toContain(
+      "チャットに書いた内容は、利用者が設定した LLM の接続先へだけ送ります。",
+    );
+    expect(overview?.textContent).toContain("チャットに貼った URL");
+    expect(overview?.textContent).toContain("モデルが読むページも直接開きます");
+    expect(overview?.textContent).toContain("ダウンロードは要りません");
+    expect(overview?.textContent).toContain(
+      "利用者が同意したときだけ置き換えるよう、AI に指示しています。",
+    );
+    const firstFold = panel.querySelector("details");
+    expect(firstFold).toBeTruthy();
+    expect(
+      (overview as Element).compareDocumentPosition(firstFold as Node) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     for (const section of usageSections) {
       expect(panel.textContent).toContain(section.title);
       expect(panel.textContent).toContain(section.body);
