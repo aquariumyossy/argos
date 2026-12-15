@@ -823,6 +823,10 @@ export default function Chat() {
       });
     }
     setActive(current);
+    const openedId = current?.id ?? null;
+    if (pendingThreadId.current == null || pendingThreadId.current === openedId) {
+      activeIdRef.current = openedId;
+    }
     await loadThreadContent(current);
     return current?.id ?? null;
   }, [loadThreadContent]);
