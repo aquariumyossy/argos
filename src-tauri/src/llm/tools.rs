@@ -383,7 +383,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_LOOK_IMAGE,
-                "description": "原本を画像で見る。画素を送るのはこの呼び出しだけ。focusに確認点。読めないときはOCR文だけ。",
+                "description": "必要なときだけ呼ぶ。画素を送るのはこの呼び出しだけ。スキャンはAI補正で索引保存",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -392,9 +392,9 @@ pub fn tools_schema_with(
                         "path": { "type": "string", "description": "索引にあるスキャンPDFまたは画像のパス。cite_no があるときは省略できる。" },
                         "paragraph_id": { "type": "string", "description": "出典の paragraph_id。そのファイルのページを見る。" },
                         "focus": { "type": "string", "description": "確認したい点。矢印の接続、続柄、表の行と列、疑わしいOCRなど。" },
-                        "region": { "type": "string", "description": "top-left top-right bottom-left bottom-right" },
-                        "rotate": { "type": "integer", "description": "90 180 270" },
-                        "deskew": { "type": "boolean", "description": "傾き" }
+                        "region": { "type": "string", "description": "page既定 top-left top-right bottom-left bottom-right" },
+                        "rotate": { "type": "integer", "description": "時計回り 90 180 270" },
+                        "deskew": { "type": "boolean", "description": "約8度まで水平" }
                     },
                     "required": ["focus"]
                 }

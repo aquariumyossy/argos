@@ -1050,6 +1050,37 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn raster_region_of_a_blank_pdf_decodes() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-pdf-region-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blank.pdf");
+        std::fs::write(&path, minimal_blank_pdf()).unwrap();
+        let jpeg = pdf_raster_page(
+            &path,
+            0,
+            super::super::page_view::LOOK_SEND_MAX_EDGE,
+            super::super::page_view::PageRegion::TopLeft,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let jpeg = jpeg.expect("region render");
+        assert!(jpeg.len() > 20, "{}", jpeg.len());
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        let image = super::super::page_view::decode_rgb(&jpeg).expect("jpeg");
+        assert_eq!(
+            image.width().max(image.height()),
+            super::super::page_view::LOOK_SEND_MAX_EDGE
+        );
+        assert!(image.width() >= 1 && image.height() >= 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn rasterize_blank_pdf_makes_jpeg() {
         let dir = std::env::temp_dir().join(format!(
             "argos-pdf-win-{}",

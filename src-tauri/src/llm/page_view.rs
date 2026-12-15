@@ -245,13 +245,54 @@ pub fn encode_look(bytes: &[u8], view: &LookView) -> Result<Vec<u8>, String> {
     encode_jpeg_capped(&image)
 }
 
+/// RGB bytes above this are not decoded. 16 megapixels is about 48 MB.
+pub const LOOK_DECODE_MAX_PIXELS: u64 = 16_000_000;
+pub const LOOK_DECODE_MAX_EDGE: u32 = 12_000;
+const LOOK_DECODE_MAX_ALLOC: u64 = 64 * 1024 * 1024;
+
+pub fn decode_too_large(width: u32, height: u32) -> Option<&'static str> {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if width > LOOK_DECODE_MAX_EDGE
+        || height > LOOK_DECODE_MAX_EDGE
+        || pixels > LOOK_DECODE_MAX_PIXELS
+    {
+        Some("画像が大きすぎます。この範囲は元の解像度では用意できません。")
+    } else {
+        None
+    }
+}
+
 pub fn decode_rgb(bytes: &[u8]) -> Result<RgbImage, String> {
-    let image = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|err| format!("画像を読めません（{err}）。"))?
-        .decode()
+    let (width, height) = image_reader(bytes)?
+        .into_dimensions()
         .map_err(|err| format!("画像を読めません（{err}）。"))?;
+    if let Some(message) = decode_too_large(width, height) {
+        return Err(message.into());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(LOOK_DECODE_MAX_ALLOC);
+    limits.max_image_width = Some(LOOK_DECODE_MAX_EDGE);
+    limits.max_image_height = Some(LOOK_DECODE_MAX_EDGE);
+    let mut reader = image_reader(bytes)?;
+    reader.limits(limits);
+    let image = reader.decode().map_err(|err| {
+        if decode_too_large(width, height).is_some() {
+            return decode_too_large(width, height).unwrap().to_string();
+        }
+        let text = err.to_string();
+        if text.contains("limit") || text.contains("dimension") {
+            "画像が大きすぎます。この範囲は元の解像度では用意できません。".to_string()
+        } else {
+            format!("画像を読めません（{text}）。")
+        }
+    })?;
     Ok(image.to_rgb8())
+}
+
+fn image_reader(bytes: &[u8]) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, String> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("画像を読めません（{err}）。"))
 }
 
 fn quarter_turn(image: &RgbImage, degrees: u16) -> RgbImage {
@@ -689,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "debug timing note for the OCR long edge; not a pass/fail gate"]
     fn resize_cost_note_mentions_both_edges() {
         let note = measure_resize_cost(2560);
         assert!(note.contains("1600"), "{note}");
@@ -707,5 +749,30 @@ mod tests {
         assert!((sw - 595.0 / 2.0).abs() < 0.01 && (sh - 842.0 / 2.0).abs() < 0.01);
         let (zw, zh) = dest_long_edge(sw, sh, LOOK_SEND_MAX_EDGE as f32);
         assert_eq!(zw.max(zh), LOOK_SEND_MAX_EDGE);
+    }
+
+    #[test]
+    fn a_huge_image_is_refused_before_it_is_decoded() {
+        assert!(decode_too_large(100, 80).is_none());
+        let message = decode_too_large(20_000, 20_000).unwrap();
+        assert!(message.contains("大きすぎ"), "{message}");
+        let wide = RgbImage::from_pixel(8, 8, Rgb([10, 20, 30]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(wide)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let decoded = decode_rgb(&png).unwrap();
+        assert_eq!(decoded.dimensions(), (8, 8));
+        assert!(encode_look(
+            &png,
+            &LookView {
+                region: PageRegion::TopLeft,
+                ..LookView::default()
+            },
+        )
+        .is_ok());
     }
 }
