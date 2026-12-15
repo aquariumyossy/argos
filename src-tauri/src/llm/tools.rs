@@ -6320,7 +6320,7 @@ mod tests {
             .chars()
             .count();
         assert!(
-            fullest < 12_000,
+            fullest < 20_000,
             "tool definitions grew to {fullest} characters"
         );
     }

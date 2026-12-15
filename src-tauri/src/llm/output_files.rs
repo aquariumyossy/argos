@@ -332,7 +332,7 @@ fn schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_OUTPUT_FILE,
-            "description": "出力フォルダの Word・Excel・HTML を list / read / rename する。パスは渡さない。候補が複数なら名前・種類・更新日時を挙げて利用者に聞き、決まるまで読まない。rename は拡張子を変えず、同名は overwrite が true のときだけ置き換える。編集は edit_office か edit_html。",
+            "description": "出力フォルダの Word・Excel・HTML を list / read / rename する。パスは渡さない。候補が複数なら名前・種類・更新日時を挙げて利用者に聞き、決まるまで読まない。rename は拡張子を変えない。overwrite は利用者が同意したときだけ true にする。編集は edit_office か edit_html。",
             "parameters": {
                 "type": "object",
                 "properties": {
