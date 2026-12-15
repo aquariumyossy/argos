@@ -367,7 +367,7 @@ fn recognize_pdf(
             }
             return Ok(PdfRead::Released);
         }
-        let jpeg = crate::llm::pdf_win::pdf_preview_page(snapshot, index, 1600)?;
+        let jpeg = crate::llm::pdf_win::pdf_ocr_page(snapshot, index)?;
         match recognize_bytes(&jpeg, page_no, settings) {
             Ok(page) => {
                 pages.push(page);

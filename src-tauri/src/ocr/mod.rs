@@ -7,6 +7,9 @@ pub mod api;
 mod correct;
 mod dict;
 mod download;
+mod kana;
+
+pub use kana::normalize_halfwidth_kana;
 mod layout;
 mod ppocr;
 mod preprocess;

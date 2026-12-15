@@ -22,6 +22,7 @@ pub mod office_check;
 pub mod office_guide;
 pub mod office_raster;
 pub mod output_files;
+pub mod page_view;
 pub mod pdf_win;
 pub mod searxng;
 pub mod server_context;
@@ -1413,6 +1414,14 @@ pub async fn refresh_thinking_budget(
     thinking::known_budget_for(&base)
 }
 
+/// Shown with a page image and with OCR text. Half-width passbook kana keeps the dots separate.
+pub const PASSBOOK_READ_HINT: &str =
+    "通帳の半角カナは、点や離れた濁点・半濁点を前の字に付ける（ﾌﾞはブ、ﾊﾟはパ）。";
+
+pub fn with_reading_hint(prompt: &str) -> String {
+    format!("{prompt}\n{PASSBOOK_READ_HINT}")
+}
+
 const OCR_PROMPT: &str = "\
 この画像を、次の2つに分けて書き起こしてください。戸籍謄本や相続関係図のように、文字と図・表が一緒にある資料を想定しています。
 
@@ -1432,7 +1441,7 @@ pub const PAGE_TRANSCRIBE_PROMPT: &str = "\
 /// Prompt for one re-look. The image is sent only with this request.
 pub fn look_image_prompt(focus: &str) -> String {
     let focus: String = focus.trim().chars().take(2_000).collect();
-    format!(
+    with_reading_hint(&format!(
         "添付画像を、次の確認点に絞って見返してください。\n確認点: {focus}\n\n\
 答えは次の2つに分けてください。\n\
 ## 画像に書かれている文字\n\
@@ -1440,7 +1449,7 @@ pub fn look_image_prompt(focus: &str) -> String {
 ## 図・表から読み取れること\n\
 確認点に関係する、図や表の配置から読み取れる関係を書いてください。人物の続柄、婚姻、死亡、相続、矢印や線が何と何をつないでいるか、表の行と列の対応を含みます。\n\
 画像に書かれていない条文・事実・日付や、線や配置から読み取れない関係を推測で補わないでください。"
-    )
+    ))
 }
 
 async fn wait_cancel_flag(cancel: &AtomicBool) {
@@ -1456,7 +1465,7 @@ pub async fn transcribe_image(
     bytes: &[u8],
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
-    ask_vision(settings, mime, bytes, OCR_PROMPT, cancel).await
+    ask_vision(settings, mime, bytes, &with_reading_hint(OCR_PROMPT), cancel).await
 }
 
 /// Literal transcription of a whole page. This is what AI補正 stores.
@@ -1466,7 +1475,14 @@ pub async fn transcribe_page(
     bytes: &[u8],
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
-    ask_vision(settings, mime, bytes, PAGE_TRANSCRIBE_PROMPT, cancel).await
+    ask_vision(
+        settings,
+        mime,
+        bytes,
+        &with_reading_hint(PAGE_TRANSCRIBE_PROMPT),
+        cancel,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2477,6 +2493,8 @@ mod tests {
         assert!(focus.contains("（判読不能）"), "{focus}");
         assert!(focus.contains("推測で補わない"), "{focus}");
         assert!(focus.contains("続柄"), "{focus}");
+        assert!(focus.contains("ﾌﾞはブ"), "{focus}");
+        assert!(with_reading_hint(PAGE_TRANSCRIBE_PROMPT).contains("ﾊﾟはパ"));
         let mut long = "あ".repeat(2_000);
         long.push('☆');
         assert!(!look_image_prompt(&long).contains('☆'));

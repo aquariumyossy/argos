@@ -383,7 +383,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_LOOK_IMAGE,
-                "description": "書き起こしやOCRでは足りないとき、原本のページを画像で見る。必要なときだけ呼ぶ。画素を送るのはこの呼び出しだけ。結果は会話に残り、スキャンのページは AI補正 として索引に保存される。focus に確認したい点を書く。読めないときはOCR文だけを根拠にする。",
+                "description": "必要なときだけ呼ぶ。画素を送るのはこの呼び出しだけ。スキャンはAI補正で索引保存",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -391,7 +391,10 @@ pub fn tools_schema_with(
                         "page": { "type": "integer", "description": "スキャンPDFのページ番号。1ページなら省略できる。" },
                         "path": { "type": "string", "description": "索引にあるスキャンPDFまたは画像のパス。cite_no があるときは省略できる。" },
                         "paragraph_id": { "type": "string", "description": "出典の paragraph_id。そのファイルのページを見る。" },
-                        "focus": { "type": "string", "description": "確認したい点。矢印の接続、続柄、表の行と列、疑わしいOCRなど。" }
+                        "focus": { "type": "string", "description": "確認したい点。矢印の接続、続柄、表の行と列、疑わしいOCRなど。" },
+                        "region": { "type": "string", "description": "page既定 top-left top-right bottom-left bottom-right" },
+                        "rotate": { "type": "integer", "description": "時計回り 90 180 270" },
+                        "deskew": { "type": "boolean", "description": "約8度まで水平" }
                     },
                     "required": ["focus"]
                 }
@@ -1094,7 +1097,10 @@ pub fn thread_has_relook_image(sources: &[crate::db::LlmSourceRow]) -> bool {
 }
 
 pub fn format_look_image_system_line() -> String {
-    "\n添付画像に入っているのは書き起こしだけである。足りないときは look_image を呼ぶ。画像を送るのはその呼び出しだけ。索引のスキャンPDFや画像はOCR文である。疑わしいときだけ look_image で原本のそのページを見る。画像を読めないときはOCR文だけを根拠にする。".into()
+    format!(
+        "\n添付画像に入っているのは書き起こしだけである。足りないときは look_image を呼ぶ。画像を送るのはその呼び出しだけ。索引のスキャンPDFや画像はOCR文である。疑わしいときだけ look_image で原本を見る。四分の一は元の解像度から切る。画像を読めないときはOCR文だけを根拠にする。{}",
+        super::PASSBOOK_READ_HINT
+    )
 }
 
 pub fn thread_has_indexed_scan(sources: &[crate::db::LlmSourceRow]) -> bool {
@@ -1126,6 +1132,7 @@ pub struct IndexedScanLook {
     pub page: u32,
     pub focus: String,
     pub label: String,
+    pub view: super::page_view::LookView,
 }
 
 /// `Ok(None)` when this call is about an attachment image, not an indexed scan.
@@ -1203,12 +1210,23 @@ pub fn resolve_indexed_scan_look(
     } else {
         title.trim().to_string()
     };
+    let view = super::page_view::parse_look_view(args)?;
     Ok(Some(IndexedScanLook {
         path,
         page,
         focus: focus.to_string(),
-        label: format!("{name} {page}ページ目を見返した結果"),
+        label: with_view_note(format!("{name} {page}ページ目を見返した結果"), &view),
+        view,
     }))
+}
+
+fn with_view_note(label: String, view: &super::page_view::LookView) -> String {
+    let note = super::page_view::look_view_note(view);
+    if note.is_empty() {
+        label
+    } else {
+        format!("{label}（{note}）")
+    }
 }
 
 fn page_number_in(text: &str) -> Option<u32> {
@@ -1254,6 +1272,7 @@ pub struct LookImageTarget {
     pub source_id: String,
     pub focus: String,
     pub label: String,
+    pub view: super::page_view::LookView,
 }
 
 /// Pick one stored image. Does not read pixels.
@@ -1343,10 +1362,12 @@ pub fn resolve_look_image(
             page_list(&rows)
         ));
     };
+    let view = super::page_view::parse_look_view(args)?;
     Ok(LookImageTarget {
         source_id: row.id.clone(),
         focus: focus.to_string(),
-        label: look_label(chosen_cite, &row),
+        label: with_view_note(look_label(chosen_cite, &row), &view),
+        view,
     })
 }
 
@@ -5792,6 +5813,10 @@ mod tests {
         assert!(line.contains("look_image"), "{line}");
         assert!(line.contains("書き起こしだけ"), "{line}");
         assert!(line.contains("その呼び出しだけ"), "{line}");
+        assert!(line.contains("ﾌﾞはブ"), "{line}");
+        assert!(offered.contains("top-left"), "{offered}");
+        assert!(offered.contains("deskew"), "{offered}");
+        assert!(offered.contains("rotate"), "{offered}");
     }
 
     #[test]
@@ -5856,6 +5881,52 @@ mod tests {
         assert!(down.contains("接続できません"), "{down}");
         assert!(down.contains("書き起こしだけ"), "{down}");
         assert!(!down.contains("sk-live"), "{down}");
+
+        let zoomed = resolve_look_image(
+            &single,
+            &json!({
+                "focus": "残高",
+                "region": "bottom-left",
+                "rotate": 180,
+                "deskew": false
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            zoomed.view.region,
+            crate::llm::page_view::PageRegion::BottomLeft
+        );
+        assert_eq!(zoomed.view.rotate, 180);
+        assert!(!zoomed.view.deskew);
+        assert!(zoomed.label.contains("左下"), "{}", zoomed.label);
+        assert!(
+            resolve_look_image(&single, &json!({"focus": "残高", "region": "center"})).is_err()
+        );
+
+        let mut scan = source_row("text", r"C:\scans\通帳.pdf", 6);
+        scan.title = "通帳.pdf（OCR 2ページ目）".into();
+        scan.path = r"C:\scans\通帳.pdf".into();
+        let indexed = resolve_indexed_scan_look(
+            std::slice::from_ref(&scan),
+            &json!({
+                "focus": "摘要",
+                "page": 2,
+                "region": "top-right",
+                "rotate": "270",
+                "deskew": true
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(indexed.page, 2);
+        assert_eq!(
+            indexed.view.region,
+            crate::llm::page_view::PageRegion::TopRight
+        );
+        assert_eq!(indexed.view.rotate, 270);
+        assert!(indexed.view.deskew);
+        assert!(indexed.label.contains("右上"), "{}", indexed.label);
+        assert!(indexed.label.contains("傾き補正"), "{}", indexed.label);
     }
 
     fn stored_image(id: &str, cite: i64, title: &str, page: Option<u32>) -> LlmSourceRow {
@@ -6322,7 +6393,10 @@ mod tests {
         assert!(guide.contains("heading_numbers を渡した階層だけ変え、無ければ文書の形式を残す。"));
         let usage = crate::llm::usage::usage_reference();
         assert_eq!(read_usage_text(&serde_json::json!({})), usage);
-        assert_eq!(read_usage_text(&serde_json::json!({"topic": "office"})), guide);
+        assert_eq!(
+            read_usage_text(&serde_json::json!({"topic": "office"})),
+            guide
+        );
         for alias in ["WORD", "Excel", "Docx", "xlsx", "Format", "書式"] {
             assert_eq!(
                 read_usage_text(&serde_json::json!({"topic": alias})),

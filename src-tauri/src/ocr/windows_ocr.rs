@@ -29,7 +29,16 @@ pub fn skipped(reason: impl Into<String>) -> RecognizedPage {
 }
 
 pub fn from_words(words: Vec<WordBox>) -> RecognizedPage {
-    let laid = layout_words(&words);
+    let mut laid = layout_words(&words);
+    for line in &mut laid.lines {
+        line.text = super::kana::normalize_halfwidth_kana(&line.text);
+    }
+    laid.text = laid
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     RecognizedPage {
         text: laid.text.clone(),
         order: laid.order.as_str().into(),
@@ -195,6 +204,34 @@ fn scale_to_edge(image: &image::RgbImage, max_edge: u32) -> image::RgbImage {
 #[cfg(windows)]
 fn win_err(err: windows::core::Error) -> String {
     format!("Windows の文字認識に失敗しました（{err}）。")
+}
+
+#[cfg(test)]
+mod kana_tests {
+    use super::from_words;
+    use crate::ocr::layout::WordBox;
+
+    #[test]
+    fn split_halfwidth_dakuten_is_composed_in_the_page_text() {
+        let page = from_words(vec![
+            WordBox {
+                text: "ﾌ".into(),
+                x: 0.0,
+                y: 10.0,
+                w: 40.0,
+                h: 16.0,
+            },
+            WordBox {
+                text: "ﾞ".into(),
+                x: 42.0,
+                y: 10.0,
+                w: 16.0,
+                h: 16.0,
+            },
+        ]);
+        assert_eq!(page.text, "ブ");
+        assert!(page.boxes_json.contains("ブ"), "{}", page.boxes_json);
+    }
 }
 
 #[cfg(windows)]
