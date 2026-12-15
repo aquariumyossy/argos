@@ -118,7 +118,9 @@ describe("操作方法", () => {
     expect(overview?.textContent).toContain("チャットに貼った URL");
     expect(overview?.textContent).toContain("モデルが読むページも直接開きます");
     expect(overview?.textContent).toContain("ダウンロードは要りません");
-    expect(overview?.textContent).toContain("利用者が同意したときだけ");
+    expect(overview?.textContent).toContain(
+      "利用者が同意したときだけ置き換えるよう、AI に指示しています。",
+    );
     const firstFold = panel.querySelector("details");
     expect(firstFold).toBeTruthy();
     expect(

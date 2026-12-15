@@ -22,7 +22,9 @@ pub const OFFICE_MARKER: &str = "[[argos-office]]";
 pub const LLM_OFFICE_SENTINEL: &str = "新しい Word と Excel を作るツールがあります";
 pub const LLM_OFFICE_HINT: &str = "\
 新しい Word と Excel を作るツールがあります。作成を求められたときだけ create_docx と create_xlsx を使います。\
-既存の書式を変えるときは edit_office。書式や見出し番号を決めて作る・直す前に、read_usage の topic を office にして読んでください。\
+既存の書式を変えるときは edit_office。\
+番号は、利用者の指示、次にノートの手順、無ければ種類で決める（契約・規程は第1条、訴訟文書は第1・1・(1)・ア・(ア)）。見出しの文には番号を書かない。\
+用紙、字下げ、表、ページ番号、Excel の表示形式など、番号以外の細かい書式が要るときだけ、read_usage の topic を office にして読んでください。\
 Word の書体・サイズ・用紙・字数×行数・ページ番号は create_docx の項目です。\
 Excel の書体、列幅、行の高さ、太字、罫線、塗り、配置、表示形式、結合、印刷、先頭行の固定は create_xlsx と edit_office の xlsx です。";
 
@@ -4459,8 +4461,11 @@ mod tests {
         assert!(guide.contains("第1条"));
         assert!(LLM_OFFICE_HINT.contains("read_usage"));
         assert!(LLM_OFFICE_HINT.contains("office"));
-        assert!(!LLM_OFFICE_HINT.contains("訴訟文書"));
+        assert!(LLM_OFFICE_HINT.contains("訴訟文書"));
+        assert!(LLM_OFFICE_HINT.contains("見出しの文には番号を書かない"));
+        assert!(LLM_OFFICE_HINT.contains("番号以外の細かい書式"));
         assert!(!LLM_OFFICE_HINT.contains("decimalFullWidth"));
+        assert!(guide.contains("decimalFullWidth"));
         assert!(LLM_OFFICE_HINT.contains("create_docx の項目です"));
         assert!(LLM_OFFICE_HINT.contains("edit_office の xlsx"));
         let _ = std::fs::remove_dir_all(&tmp.0);
