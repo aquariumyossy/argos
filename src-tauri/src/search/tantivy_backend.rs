@@ -1291,7 +1291,14 @@ impl TantivyBackend {
             }
         }
         for unit in units {
+            let folded = crate::ocr::normalize_halfwidth_kana(&unit);
+            let differs = folded != unit;
             push(unit);
+            // The whole sentence's full-width form is one string the page may not
+            // contain. Each unit's full-width spelling is what the excerpt can anchor on.
+            if differs {
+                push(folded);
+            }
         }
         for phrase in &parsed.phrases {
             // Show the registered/quoted phrase as one chip; skip particle pieces.
@@ -3093,6 +3100,70 @@ mod tests {
         assert!(
             excluded_paths.iter().all(|p| !p.contains("passbook")),
             "-ﾌﾞ must drop both stored spellings: {excluded_paths:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sentence_query_highlights_fullwidth_form_of_halfwidth_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-tantivy-kana-sentence-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = TantivyBackend::open(&dir).expect("open index").backend;
+        let body = "摘要の前に別件がある。振込の相手はヤマダタロウで、日付は3月です。";
+        let extracted = crate::extractor::ExtractedDoc {
+            title: "通帳".into(),
+            pages: vec![body.into()],
+        };
+        let file = dir.join("passbook.txt");
+        std::fs::write(&file, body).unwrap();
+        backend
+            .index_file(
+                &file,
+                file.to_str().unwrap(),
+                dir.to_str().unwrap(),
+                1,
+                1,
+                &extracted,
+            )
+            .expect("index");
+
+        let query = "ﾔﾏﾀﾞﾀﾛｳへの振込はいつか";
+        let parsed = parse_query_syntax(query);
+        let collected = backend
+            .highlight_terms_for(&parsed, true, true)
+            .expect("terms");
+        assert!(
+            collected.iter().any(|t| t == "ﾔﾏﾀﾞﾀﾛｳ"),
+            "keep the half-width unit: {collected:?}"
+        );
+        assert!(
+            collected.iter().any(|t| t == "ヤマダタロウ"),
+            "full-width unit must be collected: {collected:?}"
+        );
+
+        let hits = backend
+            .search_opts(query, 10, None, None, true, SearchOpts::for_llm(3))
+            .expect("chat");
+        assert!(
+            hits.iter().any(|hit| hit.path.contains("passbook")),
+            "sentence should find the full-width page: {hits:?}"
+        );
+        let terms = &hits[0].highlight_terms;
+        assert!(
+            terms.iter().any(|t| t == "ヤマダタロウ"),
+            "excerpt should be able to anchor on the full-width name: {terms:?}"
+        );
+        assert!(
+            hits[0].snippet.contains("ヤマダタロウ"),
+            "snippet should sit by the name: {}",
+            hits[0].snippet
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

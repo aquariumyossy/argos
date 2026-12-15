@@ -240,34 +240,52 @@ pub fn raster_for_look(image: &RgbImage, view: &LookView) -> RgbImage {
 }
 
 pub fn encode_look(bytes: &[u8], view: &LookView) -> Result<Vec<u8>, String> {
-    let image = decode_rgb(bytes)?;
+    let image = decode_rgb_limited(bytes, view.region == PageRegion::Page)?;
     let image = raster_for_look(&image, view);
     encode_jpeg_capped(&image)
 }
 
-/// RGB bytes above this are not decoded. 16 megapixels is about 48 MB.
-pub const LOOK_DECODE_MAX_PIXELS: u64 = 16_000_000;
-pub const LOOK_DECODE_MAX_EDGE: u32 = 12_000;
-const LOOK_DECODE_MAX_ALLOC: u64 = 64 * 1024 * 1024;
+/// Pixels above this are not decoded. 60 megapixels covers an A4 scan at 600 dpi
+/// (about 35) and an A3 scan at 300 dpi (about 17).
+pub const LOOK_DECODE_MAX_PIXELS: u64 = 60_000_000;
+pub const LOOK_DECODE_MAX_EDGE: u32 = 16_000;
+/// RGBA bytes of the pixel cap. A PNG of that size has to fit in one allocation.
+const LOOK_DECODE_MAX_ALLOC: u64 = LOOK_DECODE_MAX_PIXELS * 4;
 
 pub fn decode_too_large(width: u32, height: u32) -> Option<&'static str> {
-    let pixels = u64::from(width).saturating_mul(u64::from(height));
-    if width > LOOK_DECODE_MAX_EDGE
-        || height > LOOK_DECODE_MAX_EDGE
-        || pixels > LOOK_DECODE_MAX_PIXELS
-    {
-        Some("画像が大きすぎます。この範囲は元の解像度では用意できません。")
+    if image_exceeds_decode_limit(width, height) {
+        Some(too_large_message(false))
     } else {
         None
     }
 }
 
+fn image_exceeds_decode_limit(width: u32, height: u32) -> bool {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    width > LOOK_DECODE_MAX_EDGE
+        || height > LOOK_DECODE_MAX_EDGE
+        || pixels > LOOK_DECODE_MAX_PIXELS
+}
+
+/// A quadrant can say which range failed. A rotated or deskewed full page cannot.
+fn too_large_message(whole_page: bool) -> &'static str {
+    if whole_page {
+        "画像が大きすぎます。元の解像度では用意できません。"
+    } else {
+        "画像が大きすぎます。この範囲は元の解像度では用意できません。"
+    }
+}
+
 pub fn decode_rgb(bytes: &[u8]) -> Result<RgbImage, String> {
+    decode_rgb_limited(bytes, false)
+}
+
+fn decode_rgb_limited(bytes: &[u8], whole_page: bool) -> Result<RgbImage, String> {
     let (width, height) = image_reader(bytes)?
         .into_dimensions()
         .map_err(|err| format!("画像を読めません（{err}）。"))?;
-    if let Some(message) = decode_too_large(width, height) {
-        return Err(message.into());
+    if image_exceeds_decode_limit(width, height) {
+        return Err(too_large_message(whole_page).into());
     }
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(LOOK_DECODE_MAX_ALLOC);
@@ -276,12 +294,12 @@ pub fn decode_rgb(bytes: &[u8]) -> Result<RgbImage, String> {
     let mut reader = image_reader(bytes)?;
     reader.limits(limits);
     let image = reader.decode().map_err(|err| {
-        if decode_too_large(width, height).is_some() {
-            return decode_too_large(width, height).unwrap().to_string();
+        if image_exceeds_decode_limit(width, height) {
+            return too_large_message(whole_page).to_string();
         }
         let text = err.to_string();
         if text.contains("limit") || text.contains("dimension") {
-            "画像が大きすぎます。この範囲は元の解像度では用意できません。".to_string()
+            too_large_message(whole_page).to_string()
         } else {
             format!("画像を読めません（{text}）。")
         }
@@ -754,8 +772,16 @@ mod tests {
     #[test]
     fn a_huge_image_is_refused_before_it_is_decoded() {
         assert!(decode_too_large(100, 80).is_none());
+        // A4 at 600 dpi is about 4961×7016, just under 35 megapixels.
+        assert!(decode_too_large(4961, 7016).is_none());
+        // A3 at 300 dpi is about 3508×4961.
+        assert!(decode_too_large(3508, 4961).is_none());
         let message = decode_too_large(20_000, 20_000).unwrap();
         assert!(message.contains("大きすぎ"), "{message}");
+        assert!(message.contains("この範囲は"), "{message}");
+        let page = too_large_message(true);
+        assert!(page.contains("大きすぎ"), "{page}");
+        assert!(!page.contains("この範囲は"), "{page}");
         let wide = RgbImage::from_pixel(8, 8, Rgb([10, 20, 30]));
         let mut png = Vec::new();
         image::DynamicImage::ImageRgb8(wide)
