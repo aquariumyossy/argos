@@ -12,7 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { HelpTip, SettingsFold } from "./settingsChrome";
+import { HelpTip, OnOffField, SettingNumberRow, SettingsFold, SettingsSection } from "./settingsChrome";
 import { usageSections } from "../../usage/usageGuide";
 import { SettingsNumberInput } from "./SettingsNumberInput";
 import {
@@ -280,14 +280,14 @@ function OcrSettings({
   const showProgress = status != null && status.total > 0 && (status.current < status.total || status.paused);
   return (
     <section>
-      <h2>
-        スキャン文書の読み取り
+      <h2 className="settings-heading">
+        <span className="settings-heading-text">スキャン文書の読み取り</span>
         <HelpTip
           text={`文字レイヤーのない PDF と、登録フォルダ内の JPG / PNG を読みます。標準は Windows に入っている文字認識で、ダウンロードはありません。高精度が必要なときは PP-OCRv6（Apache-2.0）を利用者の PC に保存します。インストール先ではなく、更新しても残る場所です（${status?.modelDir || "%LOCALAPPDATA%\\Argos\\ocr"}）。高精度モデルはクリックするとすぐダウンロードします。確認のダイアログはありません。small は約 30MB、medium は約 136MB です。初回だけ ONNX Runtime（約 80MB）も同じ場所に保存します。エンジンを切り替えると、読み取り済みのスキャンは裏側で読み直します。`}
         />
       </h2>
       {showProgress ? (
-        <div className="row">
+        <div className="ocr-actions">
           <strong>
             OCR中 {status?.current}/{status?.total}
             {status?.paused ? "（一時停止）" : ""}
@@ -297,41 +297,40 @@ function OcrSettings({
           </button>
         </div>
       ) : null}
-      <div className="row">
+      <div className="options-form">
         <label>
-          <input
-            type="radio"
-            name="ocr-engine"
-            checked={!status || status.engine === "windows"}
-            onChange={() => void run("ocr_set_engine", { engine: "windows" })}
-          />
-          Windows の文字認識（標準）
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="ocr-engine"
-            checked={status?.engine === "ppocr-small"}
-            disabled={!status?.smallReady}
-            onChange={() => void run("ocr_set_engine", { engine: "ppocr-small" })}
-          />
-          PP-OCRv6 small
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="ocr-engine"
-            checked={status?.engine === "ppocr-medium"}
-            disabled={!status?.mediumReady}
-            onChange={() => void run("ocr_set_engine", { engine: "ppocr-medium" })}
-          />
-          PP-OCRv6 medium
+          <span className="field-label">読み取りエンジン</span>
+          <span className="field-leader" aria-hidden="true" />
+          <select
+            className="ocr-engine-select"
+            aria-label="読み取りエンジン"
+            value={
+              status?.engine === "ppocr-small" || status?.engine === "ppocr-medium"
+                ? status.engine
+                : "windows"
+            }
+            onChange={(event) => void run("ocr_set_engine", { engine: event.target.value })}
+          >
+            <option value="windows">Windows の文字認識（標準）</option>
+            <option
+              value="ppocr-small"
+              disabled={!status?.smallReady && status?.engine !== "ppocr-small"}
+            >
+              {status?.smallReady ? "PP-OCRv6 small" : "PP-OCRv6 small（未ダウンロード）"}
+            </option>
+            <option
+              value="ppocr-medium"
+              disabled={!status?.mediumReady && status?.engine !== "ppocr-medium"}
+            >
+              {status?.mediumReady ? "PP-OCRv6 medium" : "PP-OCRv6 medium（未ダウンロード）"}
+            </option>
+          </select>
         </label>
       </div>
       {status && !status.japaneseOcrReady ? (
         <p className="msg">{status.japaneseOcrMessage || "日本語の光学式文字認識を確認できません。"}</p>
       ) : null}
-      <div className="row">
+      <div className="ocr-actions">
         <button
           type="button"
           disabled={status?.downloadRunning}
@@ -1984,8 +1983,10 @@ export default function Settings() {
           aria-labelledby="tab-folders"
         >
           <section>
-            <h2>検索対象フォルダ</h2>
-            <HelpTip text="ここに追加したフォルダ内の文書がこの PC の検索対象になります。LAN 共有がオンのときは、出すフォルダだけ「共有」にしてください。入れ子の登録フォルダがあるときは、内側の切替が勝ちます。" />
+            <h2 className="settings-heading">
+              <span className="settings-heading-text">検索対象フォルダ</span>
+              <HelpTip text="ここに追加したフォルダ内の文書がこの PC の検索対象になります。LAN 共有がオンのときは、出すフォルダだけ「共有」にしてください。入れ子の登録フォルダがあるときは、内側の切替が勝ちます。" />
+            </h2>
             <div className="row">
               <input
                 placeholder="例: D:\事件 または \\他PC\共有"
@@ -2003,6 +2004,10 @@ export default function Settings() {
                 追加
               </button>
             </div>
+            <h3 className="settings-heading">
+              <span className="settings-heading-text">登録フォルダ</span>
+              <HelpTip text="フォルダを追加すると、そのフォルダだけが自動でインデックスされます。ほかの登録フォルダは対象外です。LAN 上の別 PC からファイルを開きたいときだけ、各フォルダ右端のメニューから公開パス（UNC）を設定してください。この PC だけで使うなら不要です。" />
+            </h3>
             <ul className="folder-list">
               {folders.length === 0 ? (
                 <li className="empty">フォルダがまだ登録されていません</li>
@@ -2256,12 +2261,13 @@ export default function Settings() {
                 })
               )}
             </ul>
-            <HelpTip text="フォルダを追加すると、そのフォルダだけが自動でインデックスされます。ほかの登録フォルダは対象外です。LAN 上の別 PC からファイルを開きたいときだけ、各フォルダ右端のメニューから公開パス（UNC）を設定してください。この PC だけで使うなら不要です。" />
           </section>
 
           <section>
-            <h2>除外フォルダ</h2>
-            <HelpTip text="検索・インデックスから除外するパスを指定します。" />
+            <h2 className="settings-heading">
+              <span className="settings-heading-text">除外フォルダ</span>
+              <HelpTip text="検索・インデックスから除外するパスを指定します。" />
+            </h2>
             <div className="row">
               <input
                 placeholder="除外するフォルダパス"
@@ -2296,8 +2302,10 @@ export default function Settings() {
           </section>
 
           <section>
-            <h2>インデックス</h2>
-            <HelpTip text="登録フォルダ内の PDF / DOCX / DOC / JTD / XLS / XLSX / TXT / Markdown / HTML / JSON を検索用に登録します。文字のないスキャン PDF と JPG / PNG は、そのインデックスが終わってから 1 件ずつ OCR します。既存フォルダのファイル変更は自動監視されるため、通常はフォルダ追加時の自動インデックスだけで十分です。全フォルダ再構築は、インデックスの不整合を直すときだけ使ってください。" />
+            <h2 className="settings-heading">
+              <span className="settings-heading-text">インデックス</span>
+              <HelpTip text="登録フォルダ内の PDF / DOCX / DOC / JTD / XLS / XLSX / TXT / Markdown / HTML / JSON を検索用に登録します。文字のないスキャン PDF と JPG / PNG は、そのインデックスが終わってから 1 件ずつ OCR します。既存フォルダのファイル変更は自動監視されるため、通常はフォルダ追加時の自動インデックスだけで十分です。全フォルダ再構築は、インデックスの不整合を直すときだけ使ってください。" />
+            </h2>
             <button
               type="button"
               className="primary"
@@ -2333,7 +2341,7 @@ export default function Settings() {
           id="panel-mail"
           aria-labelledby="tab-mail"
         >
-          <SettingsFold title="Outlookメール検索" tip="同一 PC の Outlook クラシックのメールを全文検索できます（新しい Outlook のみの環境では利用できません）。LAN リモート検索にはメールは公開されません。下の手順どおりに進めてください。">
+          <SettingsSection title="Outlookメール検索" tip="同一 PC の Outlook クラシックのメールを全文検索できます（新しい Outlook のみの環境では利用できません）。LAN リモート検索にはメールは公開されません。下の手順どおりに進めてください。">
             
             
             <ol className="mail-flow">
@@ -2342,9 +2350,9 @@ export default function Settings() {
               <li>フォルダを選んで同期</li>
             </ol>
           
-</SettingsFold>
+</SettingsSection>
 
-          <SettingsFold title="1. Outlook を検出" tip="この PC に Outlook クラシックが入っているか確認します。初回操作時にセキュリティ許可のダイアログが出ることがあります。">
+          <SettingsSection title="1. Outlook を検出" tip="この PC に Outlook クラシックが入っているか確認します。初回操作時にセキュリティ許可のダイアログが出ることがあります。">
             
             
             <div className="row">
@@ -2362,55 +2370,34 @@ export default function Settings() {
               )}
             </div>
           
-</SettingsFold>
+</SettingsSection>
 
-          <SettingsFold title="2. 設定" tip="インデックスのオン／オフと同期の範囲を決め、「設定を保存」を押してください。">
+          <SettingsSection title="2. 設定" tip="インデックスのオン／オフと同期の範囲を決め、「設定を保存」を押してください。">
             
             
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={!!settings?.mailEnabled}
-                onChange={(e) =>
-                  settings &&
-                  setSettings({ ...settings, mailEnabled: e.target.checked })
-                }
+            <div className="options-form">
+              <OnOffField
+                label="Outlook メールをインデックスする"
+                checked={!!settings.mailEnabled}
+                onChange={(on) => setSettings({ ...settings, mailEnabled: on })}
               />
-              Outlook メールをインデックスする
-            </label>
-            <label>
-              同期対象の期間（日）
-              {renderNumberInput("mailDaysBack")}
-            </label>
-            <label>
-              自動同期間隔（秒・0 で手動のみ）
-              {renderNumberInput("mailSyncIntervalSecs")}
-            </label>
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={!!settings?.mailThreadCollapse}
-                onChange={(e) =>
-                  settings &&
-                  setSettings({
-                    ...settings,
-                    mailThreadCollapse: e.target.checked,
-                  })
-                }
+              <SettingNumberRow label="同期対象の期間（日）">
+                {renderNumberInput("mailDaysBack")}
+              </SettingNumberRow>
+              <SettingNumberRow label="自動同期間隔（秒・0 で手動のみ）">
+                {renderNumberInput("mailSyncIntervalSecs")}
+              </SettingNumberRow>
+              <OnOffField
+                label="検索結果で同一スレッドを1行にまとめる（推奨）"
+                checked={!!settings.mailThreadCollapse}
+                onChange={(on) => setSettings({ ...settings, mailThreadCollapse: on })}
               />
-              検索結果で同一スレッドを1行にまとめる（推奨）
-            </label>
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={!!settings?.mailLatestOnly}
-                onChange={(e) =>
-                  settings &&
-                  setSettings({ ...settings, mailLatestOnly: e.target.checked })
-                }
+              <OnOffField
+                label="インデックスはスレッド最新通のみ残す（容量節約・古い固有文が欠ける可能性）"
+                checked={!!settings.mailLatestOnly}
+                onChange={(on) => setSettings({ ...settings, mailLatestOnly: on })}
               />
-              インデックスはスレッド最新通のみ残す（容量節約・古い固有文が欠ける可能性）
-            </label>
+            </div>
             <div className="row">
               <button
                 type="button"
@@ -2421,9 +2408,9 @@ export default function Settings() {
               </button>
             </div>
           
-</SettingsFold>
+</SettingsSection>
 
-          <SettingsFold title="3. フォルダの選択・同期" tip="まずフォルダ一覧を取得し、対象にチェックを入れてから「今すぐ同期」を実行します。チェックしたフォルダだけが検索対象になります。">
+          <SettingsSection title="3. フォルダの選択・同期" tip="まずフォルダ一覧を取得し、対象にチェックを入れてから「今すぐ同期」を実行します。チェックしたフォルダだけが検索対象になります。">
             
             
             <div className="row">
@@ -2497,7 +2484,7 @@ export default function Settings() {
               )}
             </ul>
           
-</SettingsFold>
+</SettingsSection>
           {message ? <p className="msg">{message}</p> : null}
         </div>
       ) : null}
@@ -2509,7 +2496,7 @@ export default function Settings() {
           id="panel-calendar"
           aria-labelledby="tab-calendar"
         >
-          <SettingsFold title="予定表" tip="Google と Outlook の予定を、この PC のチャットと検索に出します。LAN には公開しません。取り込み元は別々に足し、同期は一度にまとめて行います。">
+          <SettingsSection title="予定表" tip="Google と Outlook の予定を、この PC のチャットと検索に出します。LAN には公開しません。取り込み元は別々に足し、同期は一度にまとめて行います。">
             
             
             <ol className="mail-flow">
@@ -2518,34 +2505,27 @@ export default function Settings() {
               <li>今すぐ同期</li>
             </ol>
           
-</SettingsFold>
+</SettingsSection>
 
-          <SettingsFold title="1. 共通の設定と同期" tip="オフのあいだは、下で登録してあってもチャットと検索に出ません。">
+          <SettingsSection title="1. 共通の設定と同期" tip="オフのあいだは、下で登録してあってもチャットと検索に出ません。">
             
             
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={!!settings?.calendarEnabled}
-                onChange={(e) =>
-                  settings &&
-                  setSettings({ ...settings, calendarEnabled: e.target.checked })
-                }
+            <div className="options-form">
+              <OnOffField
+                label="予定表をチャットと検索に出す"
+                checked={!!settings.calendarEnabled}
+                onChange={(on) => setSettings({ ...settings, calendarEnabled: on })}
               />
-              予定表をチャットと検索に出す
-            </label>
-            <label>
-              過去（日）
-              {renderNumberInput("calendarDaysBack")}
-            </label>
-            <label>
-              未来（日）
-              {renderNumberInput("calendarDaysAhead")}
-            </label>
-            <label>
-              自動同期間隔（秒・0 で手動のみ）
-              {renderNumberInput("calendarSyncIntervalSecs")}
-            </label>
+              <SettingNumberRow label="過去（日）">
+                {renderNumberInput("calendarDaysBack")}
+              </SettingNumberRow>
+              <SettingNumberRow label="未来（日）">
+                {renderNumberInput("calendarDaysAhead")}
+              </SettingNumberRow>
+              <SettingNumberRow label="自動同期間隔（秒・0 で手動のみ）">
+                {renderNumberInput("calendarSyncIntervalSecs")}
+              </SettingNumberRow>
+            </div>
             <div className="row">
               <button type="button" onClick={() => void saveSettings()}>
                 設定を保存
@@ -2567,11 +2547,15 @@ export default function Settings() {
               {calendarCount.toLocaleString()} 件
               {settings?.calendarTruncated ? " / 前回は件数上限で打ち切り" : ""}</p>
           
-</SettingsFold>
+</SettingsSection>
 
-          <SettingsFold title="2. Google カレンダー" tip="ブラウザで Google カレンダー → 設定 → カレンダーの統合 → 非公開URL（ICAL形式）をコピーして追加します。チェックしたカレンダーだけを、上の「今すぐ同期」で取り込みます。">
+          <SettingsSection title="2. Google カレンダー" tip="ブラウザで Google カレンダー → 設定 → カレンダーの統合 → 非公開URL（ICAL形式）をコピーして追加します。チェックしたカレンダーだけを、上の「今すぐ同期」で取り込みます。">
             
             
+            <h3 className="settings-heading">
+              <span className="settings-heading-text">追加したカレンダー</span>
+              <HelpTip text={`最大 ${ICAL_FEED_CAP} 件。チェックを外して上の「設定を保存」を押すと、そのカレンダーの予定は消えます。同じ予定を Outlook からも取り込まないでください。Google 側の反映は遅れることがあります。`} />
+            </h3>
             <ul className="folder-list ical-feed-list">
               {(settings?.calendarIcalFeeds ?? []).length === 0 ? (
                 <li className="empty">
@@ -2643,11 +2627,10 @@ export default function Settings() {
                 カレンダーを追加
               </button>
             </div>
-            <HelpTip text={`最大 ${ICAL_FEED_CAP} 件。チェックを外して上の「設定を保存」を押すと、そのカレンダーの予定は消えます。同じ予定を Outlook からも取り込まないでください。Google 側の反映は遅れることがあります。`} />
           
-</SettingsFold>
+</SettingsSection>
 
-          <SettingsFold title="3. Outlook クラシック" tip="この PC の Outlook クラシックがあるときだけ使えます（新しい Outlook のみでは不可）。一覧を取得してチェックした予定表だけを、上の「今すぐ同期」で取り込みます。チェックを外すと、その予定表から取り込んだ予定はすぐに消えます。Google と同じ予定が Outlook 側にもあるときは、Outlook のチェックを外してください。">
+          <SettingsSection title="3. Outlook クラシック" tip="この PC の Outlook クラシックがあるときだけ使えます（新しい Outlook のみでは不可）。一覧を取得してチェックした予定表だけを、上の「今すぐ同期」で取り込みます。チェックを外すと、その予定表から取り込んだ予定はすぐに消えます。Google と同じ予定が Outlook 側にもあるときは、Outlook のチェックを外してください。">
             
             
             <div className="row">
@@ -2695,7 +2678,7 @@ export default function Settings() {
               )}
             </ul>
           
-</SettingsFold>
+</SettingsSection>
           {message ? <p className="msg">{message}</p> : null}
         </div>
       ) : null}
@@ -2708,8 +2691,10 @@ export default function Settings() {
           aria-labelledby="tab-words"
         >
           <section>
-            <h2>辞書登録</h2>
-            <HelpTip text="法律用語などの複合語を登録すると、検索時に隣接フレーズとして扱われます（インデックスの分解は変えないため、部分語でもヒットします）。 各種設定の品詞フィルタと連携し、登録語内の助詞は除外されません。検索ポップアップでは語をドラッグして「辞書に登録」できます。入力中の候補からも履歴・登録語を選べます。" />
+            <h2 className="settings-heading">
+              <span className="settings-heading-text">辞書登録</span>
+              <HelpTip text="法律用語などの複合語を登録すると、検索時に隣接フレーズとして扱われます（インデックスの分解は変えないため、部分語でもヒットします）。 各種設定の品詞フィルタと連携し、登録語内の助詞は除外されません。検索ポップアップでは語をドラッグして「辞書に登録」できます。入力中の候補からも履歴・登録語を選べます。" />
+            </h2>
             <div className="row">
               <input
                 placeholder="例: 弁済による代位 / 損害賠償"
@@ -2726,7 +2711,11 @@ export default function Settings() {
                 追加
               </button>
             </div>
-            <div className="row" style={{ marginTop: "0.5rem" }}>
+            <h3 className="settings-heading">
+              <span className="settings-heading-text">一括登録</span>
+              <HelpTip text="CSV 形式: 1列（表層）または 表層,品詞,読み。法令から抽出した用語リストの一括登録向けです。" />
+            </h3>
+            <div className="row">
               <button type="button" onClick={() => importSearchWordsCsv()}>
                 CSV 取り込み
               </button>
@@ -2749,7 +2738,6 @@ export default function Settings() {
                 検索履歴をクリア
               </button>
             </div>
-            <HelpTip text="CSV 形式: 1列（表層）または 表層,品詞,読み。法令から抽出した用語リストの一括登録向けです。" />
             <ul>
               {searchWords.length === 0 ? (
                 <li className="empty">検索ワードはまだ登録されていません</li>
@@ -2828,7 +2816,7 @@ export default function Settings() {
           id="panel-options"
           aria-labelledby="tab-options"
         >
-          <SettingsFold
+          <SettingsSection
             title="ショートカット"
             tip="左手で押しやすい候補です。Shift + Alt + Z は、OS の入力言語切替（Alt + Shift）と干渉することがあります。変更は保存時に反映されます。ノート用ショートカットは検索用と同じ値にはできません。"
           >
@@ -2875,8 +2863,8 @@ export default function Settings() {
                 </select>
               </label>
             </div>
-          </SettingsFold>
-          <SettingsFold
+          </SettingsSection>
+          <SettingsSection
             title="表示"
             tip="ポップアップを開き直すときにサイズと位置が適用されます。表示中の手動移動とリサイズは、閉じるまで維持されます。"
           >
@@ -2921,8 +2909,8 @@ export default function Settings() {
                 </select>
               </label>
             </div>
-          </SettingsFold>
-          <SettingsFold
+          </SettingsSection>
+          <SettingsSection
             title="起動と検索"
             tip="ファイルインデックスは登録フォルダの変更監視と、設定画面からの手動再構築で更新されます。品詞フィルタは自然文のノイズを減らします。ユーザ辞書や引用内の助詞は除外しません。"
           >
@@ -2946,8 +2934,8 @@ export default function Settings() {
               />
               助詞・助動詞を検索から除外する（品詞フィルタ）
             </label>
-          </SettingsFold>
-          <SettingsFold
+          </SettingsSection>
+          <SettingsSection
             title="変更履歴"
             tip="Word を変更履歴として直すときと、そのコメントに付く名前です。空なら Windows のユーザー名です。チャットからも変えられます。"
           >
@@ -2969,8 +2957,8 @@ export default function Settings() {
                 />
               </label>
             </div>
-          </SettingsFold>
-          <button type="button" className="primary" onClick={() => void saveSettings()}>
+          </SettingsSection>
+          <button type="button" className="primary settings-save" onClick={() => void saveSettings()}>
             設定を保存
           </button>
           {message ? <p className="msg">{message}</p> : null}
@@ -2985,8 +2973,8 @@ export default function Settings() {
           aria-labelledby="tab-llm"
         >
           <section>
-            <h2>
-              ローカルLLM
+            <h2 className="settings-heading">
+              <span className="settings-heading-text">ローカルLLM</span>
               <HelpTip text="OpenAI 互換の /v1/chat/completions に接続します。ホストとポートだけ書いた場合は保存時に /v1 を付けます。接続先は複数登録できます。オフのときは先頭の接続先だけを使います。オンのときは、送る直前に動いている接続先と処理件数を見て選び、その回答が終わるまで変えません。モデルが空のときは一覧の先頭を選びます。思考は常にオンです。待ち時間、往復回数、検索件数、コンテキスト上限はサーバに合わせて内部で大きめに取ります。" />
             </h2>
             {settings.llmEndpoints.some((ep) => llmUrlLooksRemote(ep.url)) ? (
@@ -3097,7 +3085,10 @@ export default function Settings() {
             </div>
             <div className="options-form">
               <label>
-                <span className="field-label">仕上がりの画像セルフチェック（Word/Excel）</span>
+                <span className="field-label">
+                  仕上がりの画像セルフチェック（Word/Excel）
+                  <HelpTip text="オンのとき、作成または編集のあとページ画像を見て書式を確かめます。オフでは Office も画像も使いません。" />
+                </span>
                 <span className="field-leader" aria-hidden="true" />
                 <select
                   aria-label="仕上がりの画像セルフチェック（Word/Excel）"
@@ -3114,9 +3105,11 @@ export default function Settings() {
                   <option value="off">オフ</option>
                 </select>
               </label>
-              <HelpTip text="オンのとき、作成または編集のあとページ画像を見て書式を確かめます。オフでは Office も画像も使いません。" />
               <label>
-                <span className="field-label">SearXNG URL</span>
+                <span className="field-label">
+                  SearXNG URL
+                  <HelpTip text="別 PC の SearXNG のベース URL です。/search は不要です。空ならチャットのウェブ検索は使えません。検索語は接続先へ送られます。" />
+                </span>
                 <span className="field-leader" aria-hidden="true" />
                 <input
                   aria-label="SearXNG URL"
@@ -3129,7 +3122,6 @@ export default function Settings() {
                   autoComplete="off"
                 />
               </label>
-              <HelpTip text="別 PC の SearXNG のベース URL です。/search は不要です。空ならチャットのウェブ検索は使えません。検索語は接続先へ送られます。" />
               <label className="llm-prompt-label">
                 <span className="field-label">システムプロンプト</span>
                 <textarea
@@ -3173,39 +3165,46 @@ export default function Settings() {
           id="panel-remote"
           aria-labelledby="tab-remote"
         >
-          <SettingsFold title="この PC を検索ホストにする" tip="ポート（既定 17890）は、LAN 共有のオンオフに関係なく、同一 PC 向けのローカル検索 API（http://127.0.0.1）でも使います。">
+          <SettingsSection title="この PC を検索ホストにする" tip="ポート（既定 17890）は、LAN 共有のオンオフに関係なく、同一 PC 向けのローカル検索 API（http://127.0.0.1）でも使います。">
             
             
-            <HelpTip text="有効にすると、フォルダ設定で「LAN共有」を付けた登録フォルダのインデックスだけを、LAN 上の他の Argos から検索できるようになります（既定ポート 17890）。共有フォルダがゼロ件なら、サーバをオンにしてもファイルは出ません。Windows ファイアウォールで当該ポートの受信を許可してください。" />
             <div className="options-form">
-              <label className="row-check">
-                <input
-                  type="checkbox"
-                  checked={settings.remoteServerEnabled}
-                  onChange={(e) => {
-                    const enabled = e.target.checked;
-                    setSettings({
-                      ...settings,
-                      remoteServerEnabled: enabled,
-                      remoteServerToken:
-                        enabled && !settings.remoteServerToken.trim()
-                          ? newToken()
-                          : settings.remoteServerToken,
-                    });
-                  }}
-                />
-                このPCのインデックスを共有する
-              </label>
+              <div className="setting-check">
+                <label className="row-check">
+                  <input
+                    type="checkbox"
+                    checked={settings.remoteServerEnabled}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setSettings({
+                        ...settings,
+                        remoteServerEnabled: enabled,
+                        remoteServerToken:
+                          enabled && !settings.remoteServerToken.trim()
+                            ? newToken()
+                            : settings.remoteServerToken,
+                      });
+                    }}
+                  />
+                  このPCのインデックスを共有する
+                </label>
+                <HelpTip text="有効にすると、フォルダ設定で「LAN共有」を付けた登録フォルダのインデックスだけを、LAN 上の他の Argos から検索できるようになります（既定ポート 17890）。共有フォルダがゼロ件なら、サーバをオンにしてもファイルは出ません。Windows ファイアウォールで当該ポートの受信を許可してください。" />
+              </div>
               <label>
                 <span className="field-label">ポート</span>
                 <span className="field-leader" aria-hidden="true" />
                 {renderNumberInput("remoteServerPort")}
               </label>
               <label>
-                <span className="field-label">共有トークン</span>
+                <span className="field-label">
+                  共有トークン
+                  <HelpTip text="初回有効化時に UUID 乱数が自動生成されます。任意の文字列への変更や「トークンを再生成」も可能です。トークンは %APPDATA%\Argos\argos.db に保存されます。漏洩時は再生成のうえ、全クライアントの接続トークンを更新してください。" />
+                  <HelpTip text={`クライアント用 URL の例: ${clientUrlHint} （トークンもクライアントに同じものを設定）`} />
+                </span>
                 <span className="field-leader" aria-hidden="true" />
                 <input
                   type="text"
+                  aria-label="共有トークン"
                   value={settings.remoteServerToken}
                   onChange={(e) =>
                     setSettings({ ...settings, remoteServerToken: e.target.value })
@@ -3223,16 +3222,14 @@ export default function Settings() {
                 トークンを再生成
               </button>
             </div>
-            <HelpTip text="初回有効化時に UUID 乱数が自動生成されます。任意の文字列への変更や「トークンを再生成」も可能です。トークンは %APPDATA%\Argos\argos.db に保存されます。漏洩時は再生成のうえ、全クライアントの接続トークンを更新してください。" />
-            <HelpTip text={`クライアント用 URL の例: ${clientUrlHint} （トークンもクライアントに同じものを設定）`} />
             <p className="field-status">いま LAN 共有している登録フォルダ:{" "}
               {folders.filter((f) => f.shareRemote).length.toLocaleString()} /{" "}
               {folders.length.toLocaleString()}{" "}
               （変更は「フォルダ設定」）</p>
           
-</SettingsFold>
+</SettingsSection>
 
-          <SettingsFold title="他の Argos を検索する（クライアント）" tip="ホスト側でサーバを有効にしたあと、こちらで URL とトークンを設定します。">
+          <SettingsSection title="他の Argos を検索する（クライアント）" tip="ホスト側でサーバを有効にしたあと、こちらで URL とトークンを設定します。">
             
             
             <div className="options-form">
@@ -3256,10 +3253,14 @@ export default function Settings() {
                 </select>
               </label>
               <label>
-                <span className="field-label">ホスト URL</span>
+                <span className="field-label">
+                  ホスト URL
+                  <HelpTip text="リモート結果のファイルパスがホストのローカルパス（例: C:\\…）の場合、この PC からは開けないことがあります。ホスト側でフォルダの「公開パス（UNC）」を設定し、再インデックスしてください。" />
+                </span>
                 <span className="field-leader" aria-hidden="true" />
                 <input
                   type="text"
+                  aria-label="ホスト URL"
                   placeholder="http://192.168.x.x:17890"
                   value={settings.remoteUrl}
                   onChange={(e) =>
@@ -3293,9 +3294,8 @@ export default function Settings() {
                 {testing ? "テスト中…" : "接続テスト"}
               </button>
             </div>
-            <HelpTip text="リモート結果のファイルパスがホストのローカルパス（例: C:\\…）の場合、この PC からは開けないことがあります。ホスト側でフォルダの「公開パス（UNC）」を設定し、再インデックスしてください。" />
           
-</SettingsFold>
+</SettingsSection>
 
           <section>
             <button type="button" className="primary" onClick={() => void saveSettings()}>
