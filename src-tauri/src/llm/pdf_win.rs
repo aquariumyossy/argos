@@ -11,6 +11,11 @@ pub const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 const PDF_RENDER_DPI: f32 = 150.0;
 const PDF_DIP_DPI: f32 = 96.0;
 const PDF_MAX_EDGE_PX: f32 = 1600.0;
+/// Index-time OCR long edge. The UI preview stays at [`PDF_MAX_EDGE_PX`].
+/// 2560 is about 220 DPI on A4: 2.56× the pixels of the old 1600 edge, and the
+/// bitmap stays within 2560² pixels (about 25 MB of BGRA). Windows OCR may
+/// still clamp to its own max dimension, often 2048.
+pub const OCR_PDF_LONG_EDGE: u32 = 2560;
 #[cfg(windows)]
 const PDF_MIN_EDGE_PX: u32 = 320;
 
@@ -151,6 +156,16 @@ pub fn pdf_preview_page(_path: &Path, _index: u32, _target_width: u32) -> Result
 }
 
 #[cfg(not(windows))]
+pub fn pdf_raster_page(
+    _path: &Path,
+    _index: u32,
+    _long_edge: u32,
+    _region: super::page_view::PageRegion,
+) -> Result<Vec<u8>, String> {
+    Err(pdf_preview_unsupported())
+}
+
+#[cfg(not(windows))]
 pub fn pdf_preview_close(_path: &Path) -> Result<(), String> {
     Ok(())
 }
@@ -187,6 +202,27 @@ pub fn pdf_preview_info(path: &Path) -> Result<PdfPreviewInfo, String> {
 #[cfg(windows)]
 pub fn pdf_preview_page(path: &Path, index: u32, target_width: u32) -> Result<Vec<u8>, String> {
     win::pdf_preview_page(path, index, target_width)
+}
+
+#[cfg(windows)]
+pub fn pdf_raster_page(
+    path: &Path,
+    index: u32,
+    long_edge: u32,
+    region: super::page_view::PageRegion,
+) -> Result<Vec<u8>, String> {
+    win::pdf_raster_page(path, index, long_edge, region)
+}
+
+/// Render one PDF page for index OCR. The long edge is [`OCR_PDF_LONG_EDGE`],
+/// not the 1600px preview cap.
+pub fn pdf_ocr_page(path: &Path, index: u32) -> Result<Vec<u8>, String> {
+    pdf_raster_page(
+        path,
+        index,
+        OCR_PDF_LONG_EDGE,
+        super::page_view::PageRegion::Page,
+    )
 }
 
 #[cfg(windows)]
@@ -455,6 +491,13 @@ mod win {
             u32,
             std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
         ),
+        Raster(
+            std::path::PathBuf,
+            u32,
+            u32,
+            super::super::page_view::PageRegion,
+            std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+        ),
         Close(std::path::PathBuf),
     }
 
@@ -571,6 +614,9 @@ mod win {
                 PreviewJob::Page(path, index, width, reply) => {
                     let _ = reply.send(preview_page_cached(cache, &path, index, width));
                 }
+                PreviewJob::Raster(path, index, long_edge, region, reply) => {
+                    let _ = reply.send(raster_page_cached(cache, &path, index, long_edge, region));
+                }
             }
         }
     }
@@ -640,6 +686,24 @@ mod win {
             .map_err(|_| "PDF の読み込みがタイムアウトしました。".to_string())?
     }
 
+    pub fn pdf_raster_page(
+        path: &std::path::Path,
+        index: u32,
+        long_edge: u32,
+        region: super::super::page_view::PageRegion,
+    ) -> Result<Vec<u8>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        submit_preview(PreviewJob::Raster(
+            path.to_path_buf(),
+            index,
+            long_edge,
+            region,
+            tx,
+        ))?;
+        rx.recv_timeout(PREVIEW_WAIT)
+            .map_err(|_| "PDF の読み込みがタイムアウトしました。".to_string())?
+    }
+
     pub fn pdf_preview_close(path: &std::path::Path) -> Result<(), String> {
         submit_preview(PreviewJob::Close(path.to_path_buf()))
     }
@@ -669,6 +733,41 @@ mod win {
         let (dest_w, dest_h) = super::preview_dest(width, height, target_width);
         let page = slot.doc.GetPage(index).map_err(win_err)?;
         let jpeg = match render_page_jpeg_bounded(&page, dest_w, dest_h) {
+            Ok(jpeg) => jpeg,
+            Err(err) => {
+                close_page(&page);
+                return Err(err);
+            }
+        };
+        close_page(&page);
+        Ok(jpeg)
+    }
+
+    fn raster_page_cached(
+        cache: &mut std::collections::VecDeque<CachedPdf>,
+        path: &std::path::Path,
+        index: u32,
+        long_edge: u32,
+        region: super::super::page_view::PageRegion,
+    ) -> Result<Vec<u8>, String> {
+        let slot = cached_doc(cache, path)?;
+        let (width, height) = page_size(slot, index)?;
+        if width <= 0.0 || height <= 0.0 {
+            return Err("ページサイズが不正です。".into());
+        }
+        let (sx, sy, sw, sh) = super::super::page_view::source_rect(width, height, region);
+        let (dest_w, dest_h) =
+            super::super::page_view::dest_long_edge(sw, sh, long_edge.max(1) as f32);
+        if dest_w > 4096 || dest_h > 4096 {
+            return Err("ページ画像が大きすぎます。".into());
+        }
+        let page = slot.doc.GetPage(index).map_err(win_err)?;
+        let source = if region == super::super::page_view::PageRegion::Page {
+            None
+        } else {
+            Some((sx, sy, sw, sh))
+        };
+        let jpeg = match render_page_jpeg_region(&page, dest_w, dest_h, source) {
             Ok(jpeg) => jpeg,
             Err(err) => {
                 close_page(&page);
@@ -795,10 +894,28 @@ mod win {
         dest_w: u32,
         dest_h: u32,
     ) -> Result<Vec<u8>, String> {
+        render_page_jpeg_region(page, dest_w, dest_h, None)
+    }
+
+    fn render_page_jpeg_region(
+        page: &PdfPage,
+        dest_w: u32,
+        dest_h: u32,
+        source: Option<(f32, f32, f32, f32)>,
+    ) -> Result<Vec<u8>, String> {
         let out = InMemoryRandomAccessStream::new().map_err(win_err)?;
         let opts = PdfPageRenderOptions::new().map_err(win_err)?;
         opts.SetDestinationWidth(dest_w).map_err(win_err)?;
         opts.SetDestinationHeight(dest_h).map_err(win_err)?;
+        if let Some((x, y, w, h)) = source {
+            let rect = windows::Foundation::Rect {
+                X: x,
+                Y: y,
+                Width: w,
+                Height: h,
+            };
+            opts.SetSourceRect(rect).map_err(win_err)?;
+        }
         let jpeg_id = BitmapEncoder::JpegEncoderId().map_err(win_err)?;
         opts.SetBitmapEncoderId(jpeg_id).map_err(win_err)?;
         let render = page
@@ -850,7 +967,10 @@ mod tests {
             true,
             "ページ画像が大きすぎます（96 KBまで）。"
         ));
-        assert!(!page_too_large_to_attach(false, "ページ画像が大きすぎます。"));
+        assert!(!page_too_large_to_attach(
+            false,
+            "ページ画像が大きすぎます。"
+        ));
         assert!(!page_too_large_to_attach(true, "PDF を開けませんでした。"));
     }
 
@@ -873,6 +993,37 @@ mod tests {
         assert!(w >= 1 && h >= 1);
         let (w2, h2) = preview_dest(400.0, 200.0, 200);
         assert_eq!((w2, h2), (200, 100));
+    }
+
+    #[test]
+    fn ocr_render_is_finer_than_1600_and_a_quadrant_is_not_an_upscale() {
+        assert!(OCR_PDF_LONG_EDGE > 1600);
+        let (ow, oh) =
+            super::super::page_view::dest_long_edge(595.0, 842.0, OCR_PDF_LONG_EDGE as f32);
+        assert_eq!(ow.max(oh), OCR_PDF_LONG_EDGE, "{ow}x{oh}");
+        assert!(ow as u64 * oh as u64 <= (OCR_PDF_LONG_EDGE as u64).pow(2));
+        let (huge_w, huge_h) =
+            super::super::page_view::dest_long_edge(20_000.0, 40_000.0, OCR_PDF_LONG_EDGE as f32);
+        assert!(huge_w.max(huge_h) <= OCR_PDF_LONG_EDGE, "{huge_w}x{huge_h}");
+        let (preview_w, preview_h) = preview_dest(595.0, 842.0, 1400);
+        let preview_quadrant = preview_w.max(preview_h) / 2;
+        let (sx, sy, sw, sh) = super::super::page_view::source_rect(
+            595.0,
+            842.0,
+            super::super::page_view::PageRegion::TopLeft,
+        );
+        assert_eq!(sx, 0.0);
+        assert_eq!(sy, 0.0);
+        let (zw, zh) = super::super::page_view::dest_long_edge(
+            sw,
+            sh,
+            super::super::page_view::LOOK_SEND_MAX_EDGE as f32,
+        );
+        assert!(
+            zw.max(zh) > preview_quadrant,
+            "quadrant {zw}x{zh} should be finer than cropping the {preview_w}x{preview_h} preview"
+        );
+        assert_eq!(zw.max(zh), super::super::page_view::LOOK_SEND_MAX_EDGE);
     }
 
     #[cfg(windows)]

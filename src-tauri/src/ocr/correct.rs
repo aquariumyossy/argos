@@ -45,6 +45,7 @@ impl CorrectionReject {
 /// Drop runaway repetition and cap a page transcription before it is stored.
 pub fn cap_transcription(text: &str) -> String {
     const MAX_CHARS: usize = 12_000;
+    let text = super::kana::normalize_halfwidth_kana(text);
     let mut out = String::new();
     let mut previous = String::new();
     let mut repeats = 0u32;
@@ -244,5 +245,6 @@ mod tests {
         assert!(capped.chars().count() < runaway.chars().count() / 4, "{capped}");
         let long = "文".repeat(20_000);
         assert!(cap_transcription(&long).chars().count() <= 12_000);
+        assert_eq!(cap_transcription("摘要 ﾌﾞ"), "摘要 ブ");
     }
 }

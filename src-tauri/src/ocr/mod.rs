@@ -7,6 +7,7 @@ pub mod api;
 mod correct;
 mod dict;
 mod download;
+mod kana;
 mod layout;
 mod ppocr;
 mod preprocess;

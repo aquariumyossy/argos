@@ -145,19 +145,27 @@ async fn run_look_image(
     let Some(row) = sources.into_iter().find(|row| row.id == target.source_id) else {
         return ToolRun::Done(ToolExec::text("見返せる添付画像がありません。"));
     };
-    let path = match files::resolve_stored(&state.data_dir, &row.stored_relpath) {
-        Ok(path) => path,
-        Err(message) => return ToolRun::Done(ToolExec::text(message)),
-    };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return ToolRun::Done(ToolExec::text(format!("画像を読めません（{err}）。")));
+    let data_dir = state.data_dir.clone();
+    let stored = row.stored_relpath.clone();
+    let source_path = row.path.clone();
+    let page = crate::llm::transcript::parse_pdf_page_no(&row.paragraph_id);
+    let view = target.view;
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let path = files::resolve_stored(&data_dir, &stored)?;
+        let bytes = std::fs::read(&path).map_err(|err| format!("画像を読めません（{err}）。"))?;
+        let mime = files::mime_for_ext(&files::file_ext(&path)).to_string();
+        prepare_look_bytes(&source_path, page, &bytes, &mime, &view)
+    })
+    .await;
+    let (bytes, mime) = match prepared {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(message)) => return ToolRun::Done(ToolExec::text(message)),
+        Err(_) => {
+            return ToolRun::Done(ToolExec::text("画像の準備が中断しました。".to_string()));
         }
     };
-    let mime = files::mime_for_ext(&files::file_ext(&path));
     let prompt = llm::look_image_prompt(&target.focus);
-    match llm::ask_vision(&settings, mime, &bytes, &prompt, cancel).await {
+    match llm::ask_vision(&settings, &mime, &bytes, &prompt, cancel).await {
         Ok(text) => ToolRun::Done(ToolExec::text(tools::format_look_image_answer(
             &target.label,
             &text,
@@ -214,15 +222,16 @@ fn prepare_indexed_scan(state: &AppState, thread_id: &str, arguments: &str) -> R
         ));
         std::fs::write(&snapshot, &file_bytes)
             .map_err(|err| format!("作業用のコピーを作れません（{err}）。"))?;
-        let image = crate::llm::pdf_win::pdf_preview_page(
-            &snapshot,
-            scan.page.saturating_sub(1),
-            1400,
-        );
+        let image = render_pdf_look(&snapshot, scan.page.saturating_sub(1), &scan.view);
         let _ = std::fs::remove_file(&snapshot);
         (image?, "image/jpeg".to_string())
-    } else {
+    } else if scan.view.is_plain() {
         (file_bytes, files::mime_for_ext(&ext).to_string())
+    } else {
+        (
+            crate::llm::page_view::encode_look(&file_bytes, &scan.view)?,
+            "image/jpeg".to_string(),
+        )
     };
     Ok(PreparedScan {
         store_path: indexed.path,
@@ -322,6 +331,72 @@ async fn run_indexed_scan_look(
         }
     }
     ToolRun::Done(ToolExec::text(body))
+}
+
+fn is_pdf_source(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+/// Whole page with no rotation stays on the existing preview. A quadrant is
+/// rendered from the PDF at [`crate::llm::page_view::LOOK_SEND_MAX_EDGE`], not
+/// cropped out of the downscaled preview and enlarged.
+fn render_pdf_look(
+    path: &std::path::Path,
+    index: u32,
+    view: &crate::llm::page_view::LookView,
+) -> Result<Vec<u8>, String> {
+    use crate::llm::page_view::{LookView, PageRegion};
+    if view.region == PageRegion::Page && view.rotate == 0 && !view.deskew {
+        return crate::llm::pdf_win::pdf_preview_page(path, index, 1400);
+    }
+    let jpeg = if view.region == PageRegion::Page {
+        crate::llm::pdf_win::pdf_preview_page(path, index, 1400)?
+    } else {
+        crate::llm::pdf_win::pdf_raster_page(
+            path,
+            index,
+            crate::llm::page_view::LOOK_SEND_MAX_EDGE,
+            view.region,
+        )?
+    };
+    if view.region != PageRegion::Page && view.rotate == 0 && !view.deskew {
+        return Ok(jpeg);
+    }
+    crate::llm::page_view::encode_look(
+        &jpeg,
+        &LookView {
+            region: PageRegion::Page,
+            rotate: view.rotate,
+            deskew: view.deskew,
+        },
+    )
+}
+
+fn prepare_look_bytes(
+    source_path: &str,
+    page_no: Option<u32>,
+    stored: &[u8],
+    stored_mime: &str,
+    view: &crate::llm::page_view::LookView,
+) -> Result<(Vec<u8>, String), String> {
+    if view.is_plain() {
+        return Ok((stored.to_vec(), stored_mime.to_string()));
+    }
+    if is_pdf_source(source_path) {
+        let index = page_no.unwrap_or(1).saturating_sub(1);
+        match render_pdf_look(std::path::Path::new(source_path), index, view) {
+            Ok(jpeg) => return Ok((jpeg, "image/jpeg".into())),
+            // The stored page is the earlier preview. Use it only when the PDF
+            // itself cannot be opened; a render error should stay visible.
+            Err(err) if err.contains("PDF を読めません") => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let jpeg = crate::llm::page_view::encode_look(stored, view)?;
+    Ok((jpeg, "image/jpeg".into()))
 }
 
 fn push_tool_turn(
