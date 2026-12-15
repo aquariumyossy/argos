@@ -201,6 +201,34 @@ h3.settings-heading {
   margin-bottom: 12px;
 }
 
+.settings-main .howto-overview p {
+  margin: 0 0 10px;
+}
+
+.settings-main .howto-overview ul,
+.settings-main .howto-overview ol {
+  margin: 0 0 12px;
+  padding-left: 1.25em;
+}
+
+.settings-main .howto-overview ul {
+  list-style: disc;
+}
+
+.settings-main .howto-overview ol {
+  list-style: decimal;
+}
+
+.settings-main .howto-overview li {
+  display: list-item;
+  justify-content: unset;
+  align-items: unset;
+  gap: 0;
+  padding: 2px 0;
+  border-bottom: none;
+  word-break: normal;
+}
+
 .settings-save {
   margin-top: 24px;
 }

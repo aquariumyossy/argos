@@ -1967,6 +1967,39 @@ export default function Settings() {
           id="panel-howto"
           aria-labelledby="tab-howto"
         >
+          <section className="settings-card howto-overview" aria-labelledby="howto-overview-title">
+            <h2 id="howto-overview-title" className="settings-heading">
+              <span className="settings-heading-text">Argosとは</span>
+            </h2>
+            <p>法律実務向けのローカルAIエージェントハーネス</p>
+            <ul>
+              <li>日本語の全文検索</li>
+              <li>スキャン文書のOCR</li>
+              <li>AIとのチャット</li>
+              <li>Word・Excelの作成と編集</li>
+              <li>メールや予定表の検索</li>
+            </ul>
+            <ul>
+              <li>
+                ファイルと索引は利用者の PC に保存する。チャットは、利用者が設定した LLM
+                の接続先へだけ送る。ウェブ検索は自分でオンにしたときだけ、検索語をその SearXNG
+                へ送る。別の PC の索引を使うときだけ、検索語をその PC へ送る。PC
+                に無い法令の条文だけ、e-Gov から取得する。
+              </li>
+              <li>
+                添付や索引の原本は変更しない。Word と Excel
+                の作成と編集は別のファイルに保存する。同じ会話で続けて編集するときは、その編集済みファイルを更新する。
+              </li>
+            </ul>
+            <h3 className="settings-heading">
+              <span className="settings-heading-text">最初にやること</span>
+            </h3>
+            <ol>
+              <li>フォルダ設定で、検索するフォルダを追加する。</li>
+              <li>ローカルLLMで、接続先を入れる。</li>
+              <li>スキャンの文字が要るときだけ、PP-OCR をダウンロードする。</li>
+            </ol>
+          </section>
           {usageSections.map((section) => (
             <SettingsFold key={section.id} title={section.title}>
               <p>{section.body}</p>

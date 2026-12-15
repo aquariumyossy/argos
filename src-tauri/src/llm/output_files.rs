@@ -332,7 +332,7 @@ fn schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_OUTPUT_FILE,
-            "description": "出力フォルダの Word・Excel・HTML を list / read / rename する。パスは渡さない。検索フォルダや出力フォルダの外は見ない。list は名前・種類・更新日時（新しい順、最大200件）を返し、本文は返さない。name でファイル名の一部を指定すると、それより古いファイルもその語を含むものだけ返す。一つに決まったら read で中身を読む。候補が複数あるときは、名前・種類・更新日時を挙げて利用者に聞き、答えがあるまで読んだり編集したりしない。read の Word と Excel は本文、HTML はソース。Word には作成者（dc:creator）と最終更新者（cp:lastModifiedBy）を含める。空なら（なし）。HTML が文脈に入りきらないときはソースを返さず、edit_html に渡させない。rename は filename を new_filename に変える。拡張子は変えない。同名があるときは何も書かず既存のファイル名を返す。overwrite が true のときだけ置き換える。overwrite は利用者が同意したときだけ true にする。開かれていて失敗したときはどちらも動かさない。結果にはリネームしたことと旧名と新名を書く。編集は Word と Excel が edit_office、HTML が edit_html。",
+            "description": "出力フォルダの Word・Excel・HTML を list / read / rename する。パスは渡さない。候補が複数なら名前・種類・更新日時を挙げて利用者に聞き、決まるまで読まない。rename は拡張子を変えず、同名は overwrite が true のときだけ置き換える。編集は edit_office か edit_html。",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -272,9 +272,7 @@ pub fn tools_schema_with(
                         "query": { "type": "string", "description": "検索語（単語を空白区切り。\"...\" で完全一致、-語 で除外）" },
                         "path_prefix": {
                             "type": "string",
-                            "description": "優先するフォルダパス（任意）。そのフォルダを厚く返すが、結果には他フォルダの関連候補も混ざる（どれかは応答に示す）。\
-        ユーザーが特定の案件やフォルダを指したとき、または出典のパス配下を深掘りするときに、分かっているフルパスを渡す。\
-        検索語にフォルダ名が入っているだけなら渡さなくてよい。スレッドに検索範囲があるときは、その配下だけが有効。"
+                            "description": "任意。優先するフォルダのフルパス。検索語にフォルダ名があるだけなら渡さない。"
                         },
                         "k": { "type": "integer", "description": "件数（1〜16）" },
                         "after": {
@@ -305,7 +303,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_LAW,
-                "description": "法令の条文本文を取得する。内蔵の法令DBを先に使い、無い条は e-Gov 法令APIから取得して保存する。回答で条を引用する前に、引用する条をすべて渡す。1回10条まで、1つの回答で10回まで。この回数はウェブ検索や他のツール往復の上限に数えない。返った見出しと本文にない効果は書かない。取得できない条は要確認と書く。オフラインなら保存済みの本文を返し、無ければ要確認。",
+                "description": "法令の条文本文を取得する。内蔵DBを先に使い、無い条は e-Gov から取得する。引用する条をすべて渡す。1回10条まで、1回答で10回まで。本文にない効果は書かない。取得できない条は要確認。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -347,10 +345,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_READ,
-                "description": "段落の本文を読む。既読 [n] の原文は cite_no に n を渡すと、この会話に保存された本文を読む。\
-        根拠にする条は articles で指定する。答える前に読み直す。\
-        条の見出しが無い文書は start と end で文字範囲を指定する。articles も範囲も省略すると保存された全文を返す。\
-        出典に (paragraph_id: ...) と示された段落や、末尾が […] で切れている出典の続きは paragraph_id で索引から読む。",
+                "description": "段落の本文を読む。既読 [n] は cite_no。根拠の条は articles。条の見出しが無い文書は start と end。出典の paragraph_id でも索引から読む。答える前に読み直す。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -388,7 +383,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_LOOK_IMAGE,
-                "description": "添付画像の書き起こしでは足りないとき、または索引にあるスキャンPDF・画像のOCRが疑わしいとき、原本のそのページを画像で見る。画素を送るのはこの呼び出しだけ。必要なときだけ呼ぶ。結果は文章で会話に残り、スキャンのページは AI補正 としてそのページだけ索引に保存される。元のOCR文も検索できる。cite_no は出典番号 [n]。page はページ番号。path は索引のファイルパス。focus に確認したい点を書く。画像を読めないときは失敗するので、OCR文だけを根拠にする。",
+                "description": "書き起こしやOCRでは足りないとき、原本のページを画像で見る。画素を送るのはこの呼び出しだけ。focus に確認したい点を書く。読めないときはOCR文だけを根拠にする。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -476,7 +471,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_WRITE_NOTE,
-            "description": "読んだノートのメモ全体を、渡した memo で置き換える。この送信で、前のモデル呼び出しが受け取った read_note の全文があるノートだけを変更する。同じ応答の中の read_note や、前の送信の読み取り、省略された本文では書けない。読んだ後にノートが変わっていたら、もう一度 read_note してから書く。memo は新しい全文で、残す箇所もそのまま書く。見出し単位の置換や追記はできない。同じ送信で再度書くと、直前の全文を新しい全文で上書きする。note_id を省略したら対象ノート。keeps に索引の id、またはウェブの url と title を渡すと、その出典をキープのバッジとして足す。remove_keeps に read_note の出典バッジの keep_id（または番号）を渡すと、そのバッジを外す。同じ呼び出しで足すことも外すこともできる。",
+            "description": "読んだノートのメモ全体を memo で置き換える。この送信で read_note の全文を受け取ったノートだけ。同じ応答の read_note や、前の送信の読み取りでは書けない。memo は新しい全文。見出しだけの追記はできない。keeps で出典バッジを足し、remove_keeps で外す。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -512,7 +507,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_EDIT_OFFICE,
-            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。指定しなかった書式は残す。番号はlegal_level。本文外。階層は飛ばさない。Word の書式は font、size、page、page_number。見出しの書体は変える。記号・コード用フォント、箇条書きの記号、見出しとタイトルの文字サイズは残す。行数を指定すると本文は1行送りで段落後は0。Excel の書式は xlsx（era は元年）。取り違えると失敗する。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
+            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。指定しなかった書式は残す。番号はlegal_level。本文外。階層は飛ばさない。書式の詳細は、先に read_usage の topic を office にして読む。取り違えると失敗する。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -532,7 +527,7 @@ pub fn tools_schema_with(
                     "size": { "type": "number", "description": "Word だけ。本文の文字サイズ（ポイント）。例: 12。見出し・タイトルと、本文より 4pt 以上大きい文字は変えない。" },
                     "page": {
                         "type": "object",
-                        "description": "Word だけ。用紙・余白・字数×行数。行数を指定すると本文は1行送り、段落後は0。字数と行数は同じ用紙なら横向きも、その幅で入れます。",
+                        "description": "Word だけ。用紙・余白・字数×行数。詳細は read_usage の topic=office。",
                         "properties": {
                             "paper": { "type": "string", "description": "A4, A3, B5（JIS）, Letter" },
                             "orientation": { "type": "string", "description": "portrait または landscape" },
@@ -546,11 +541,11 @@ pub fn tools_schema_with(
                         }
                     },
                     "page_number": {
-                        "description": "Word だけ。フッターのページ番号。\"center\"、\"right\"、または {position, format}。format は plain、dash（- 1 -）、fraction（1 / N）。"
+                        "description": "Word だけ。フッターのページ番号。center、right、または {position, format}。"
                     },
                     "heading_numbers": {
                         "type": "array",
-                        "description": "Word だけ。見出しの番号は legal_level に付け、本文には書かず、階層は飛ばさない。形式は利用者の指示、次に利用者のノートの手順、無ければ文書の種類で決める。heading_numbers を渡した階層だけ変え、無ければ文書の形式を残す。番号の直後には全角スペースを付ける。suffix が空白で終わるときは足さない。付けないときは space を false。第1条は {\"level\":1,\"format\":\"decimal\",\"prefix\":\"第\",\"suffix\":\"条\"}。format は decimal、decimalFullWidth、aiueo、aiueoFullWidth、iroha、irohaFullWidth、japaneseCounting、japaneseLegal、upperLetter、lowerLetter、upperRoman、lowerRoman、decimalEnclosedParen、decimalEnclosedCircle。",
+                        "description": "Word だけ。見出し番号。{level, format, prefix, suffix, space}。詳細は read_usage の topic=office。",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -558,14 +553,14 @@ pub fn tools_schema_with(
                                 "format": { "type": "string" },
                                 "prefix": { "type": "string", "description": "番号の前。例: 第" },
                                 "suffix": { "type": "string", "description": "番号の後。例: 条" },
-                                "space": { "type": "boolean", "description": "false なら番号の後の全角スペースを付けない。省略は付ける。suffix が空白で終わるときは付けない。" }
+                                "space": { "type": "boolean", "description": "false なら番号の後の全角スペースを付けない。" }
                             },
                             "required": ["level", "format"]
                         }
                     },
                     "xlsx": {
                         "type": "object",
-                        "description": "Excel だけ。省略した書式は残す。font と size はブック。sheets は name、columns（列幅）、heights（行の高さ pt）、freeze（先頭行数）、merges、print（paper, orientation, fit_width, fit_height, area）、cells（range に bold, fill, border, align, valign, wrap, format, font, size）。format は yen, comma, date, era（元年）。paper は A4, A3, B4, B5, Letter。",
+                        "description": "Excel だけ。font、size、sheets。詳細は read_usage の topic=office。",
                         "properties": {
                             "font": { "type": "string", "description": "例: 游明朝" },
                             "size": { "type": "number", "description": "ポイント" },
@@ -610,7 +605,7 @@ pub fn tools_schema_with(
                                 "first_line_chars": { "type": "number" },
                                 "hanging_chars": { "type": "number" },
                                 "page_break_before": { "type": "boolean" },
-                                "legal_level": { "type": "integer", "description": "見出しに付ける番号の階層（1〜5）。見た目は heading_numbers。本文には付けない。階層は飛ばさない。" },
+                                "legal_level": { "type": "integer", "description": "見出し番号の階層 1〜5。本文には付けない。" },
                                 "runs": {
                                     "type": "array",
                                     "description": "この段落の文字を run ごとに置き換える。図や欄がある段落では使わない。",
@@ -635,14 +630,34 @@ pub fn tools_schema_with(
 pub const TOOL_READ_USAGE: &str = "read_usage";
 pub const TOOL_UPDATE_SETTING: &str = "update_setting";
 
+/// `topic` omitted is the usage guide. `office` is the Word/Excel format guide.
+/// Any other topic stays the usage guide so the result text does not vary.
+pub fn read_usage_text(args: &Value) -> String {
+    let topic = args
+        .get("topic")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim();
+    if topic.eq_ignore_ascii_case("office") {
+        crate::llm::office_guide::office_format_guide().to_string()
+    } else {
+        crate::llm::usage::usage_reference()
+    }
+}
+
 fn usage_and_setting_tools() -> Vec<Value> {
     vec![
         json!({
             "type": "function",
             "function": {
                 "name": TOOL_READ_USAGE,
-                "description": "Argosの使い方を返す。操作を聞かれたときだけ呼ぶ。",
-                "parameters": { "type": "object", "properties": {} }
+                "description": "Argosの使い方、または Word と Excel の書式を返す。操作を聞かれたときは topic を省略する。文書の番号・書式・用紙・表・セルを作る前に topic を office にする。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "topic": { "type": "string", "description": "省略は使い方。office は Word と Excel の書式。" }
+                    }
+                }
             }
         }),
         json!({
@@ -4147,7 +4162,7 @@ fn execute_tool_inner(
             &state.data_dir,
             &args,
         ))),
-        TOOL_READ_USAGE => Ok(ToolExec::text(crate::llm::usage::usage_reference())),
+        TOOL_READ_USAGE => Ok(ToolExec::text(read_usage_text(&args))),
         TOOL_UPDATE_SETTING => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
             let value = match crate::llm::chat_settings::json_setting_value(key, args.get("value")) {
@@ -6261,10 +6276,12 @@ mod tests {
         assert!(desc.contains("1回の呼び出しにすべて入れる"));
         assert!(desc.contains("候補が複数なら呼ばず"));
         assert!(desc.contains("名前を推測して入れたり消したりせず"));
-        assert!(desc.contains("行数を指定すると本文は1行送りで段落後は0"));
-        assert!(desc.contains("見出しの書体は変える"));
-        assert!(desc.contains("箇条書きの記号"));
+        assert!(desc.contains("read_usage"));
         assert!(desc.contains("取り違えると失敗する"));
+        let guide = crate::llm::office_guide::office_format_guide();
+        assert!(guide.contains("行数を指定すると本文は 1 行送り、段落後は 0"));
+        assert!(guide.contains("見出しスタイルの書体は変わる"));
+        assert!(guide.contains("箇条書きの記号は変えない"));
         assert!(desc.contains("別の会話のファイルは上書きしない"));
         assert!(desc.contains("番号はlegal_level。本文外。階層は飛ばさない。"));
         assert!(!desc.contains("heading_numbers。"));
@@ -6282,11 +6299,30 @@ mod tests {
         assert!(schema_text.contains("変更履歴"), "{schema_text}");
         assert!(schema_text.contains("tracked"), "{schema_text}");
         assert!(schema_text.contains("comment"), "{schema_text}");
-        assert!(schema_text.contains(
-            "見出しの番号は legal_level に付け、本文には書かず、階層は飛ばさない。形式は利用者の指示、次に利用者のノートの手順、無ければ文書の種類で決める。heading_numbers を渡した階層だけ変え、無ければ文書の形式を残す。"
+        assert!(guide.contains(
+            "見出しの番号は legal_level（1〜5）に付け、本文の paragraph には付けない。階層は飛ばさない。"
         ));
+        assert!(guide.contains("heading_numbers を渡した階層だけ変え、無ければ文書の形式を残す。"));
+        assert_eq!(
+            read_usage_text(&serde_json::json!({})),
+            crate::llm::usage::usage_reference()
+        );
+        assert_eq!(
+            read_usage_text(&serde_json::json!({"topic": "office"})),
+            guide
+        );
+        assert!(read_usage_text(&serde_json::json!({"topic": "other"}))
+            .contains("APIキーと接続先の URL は、設定画面でだけ変えます。"));
         assert!(counts_toward_tool_round(&[TOOL_EDIT_OFFICE]));
         assert!(!counts_toward_tool_round(&[TOOL_LAW]));
+        let fullest = tools_schema_with(true, true, false, true, true, true)
+            .to_string()
+            .chars()
+            .count();
+        assert!(
+            fullest < 12_000,
+            "tool definitions grew to {fullest} characters"
+        );
     }
 
     fn tool_names(schema: &Value) -> Vec<String> {

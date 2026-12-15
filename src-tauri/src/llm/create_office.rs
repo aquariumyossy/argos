@@ -351,61 +351,61 @@ fn docx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_DOCX,
-            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。見出し1〜3、本文、箇条書き、番号、表、改ページが使える。見出しの番号は legal_level（1〜5。飛ばさない）。形式は heading_numbers。まず利用者の指示、次に利用者のノートの手順、どちらも無ければ文書の種類（契約・規程は第1条、訴訟文書は第1・1・(1)・ア・(ア) が多い）で決め、heading_numbers に書く。省略時は従来の第1、1、(1)、ア、(ア)。level 省略時の見出しは 1→1、2→2、3〜5→3。本文の paragraph には番号を付けない。例: {\"type\":\"heading\",\"legal_level\":1,\"text\":\"趣旨\"}。書体・サイズ・用紙・37字×26行・ページ番号は各項目。省略は従来どおり。既存は edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。blocks に heading、paragraph、bullets、numbered、table、page_break を上から入れる。番号は見出しの legal_level。書式の詳細は、先に read_usage の topic を office にして読む。既存ファイルは edit_office。保存したファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 打ち合わせメモ" },
-                    "font": { "type": "string", "description": "文書と見出しスタイルの書体。日本語は東アジアのフォントになる。例: 游明朝" },
-                    "east_asia_font": { "type": "string", "description": "日本語用の書体。省略時は font と同じ。font と違うときだけ指定する。" },
-                    "size": { "type": "number", "description": "本文の文字サイズ（ポイント）。例: 12。legal_level の見出しもこのサイズ。番号なし見出しは変えない。" },
+                    "font": { "type": "string", "description": "文書の書体。例: 游明朝" },
+                    "east_asia_font": { "type": "string", "description": "日本語の書体。省略時は font。" },
+                    "size": { "type": "number", "description": "本文のポイント。例: 12" },
                     "page": {
                         "type": "object",
-                        "description": "用紙・余白・字数×行数。行数を指定すると本文は1行送り、段落後は0。字数と行数は、この用紙のセクションに、その幅で入ります。",
+                        "description": "用紙・余白・字数×行数。詳細は read_usage の topic=office。",
                         "properties": {
-                            "paper": { "type": "string", "description": "A4, A3, B5（JIS B5）, Letter。省略時は A4。" },
-                            "orientation": { "type": "string", "description": "portrait または landscape。省略時は portrait。" },
-                            "margin_mm": { "type": "number", "description": "上下左右を同じ余白（mm）。" },
+                            "paper": { "type": "string", "description": "A4, A3, B5, Letter" },
+                            "orientation": { "type": "string", "description": "portrait または landscape" },
+                            "margin_mm": { "type": "number", "description": "上下左右の余白（mm）" },
                             "margin_top_mm": { "type": "number" },
                             "margin_bottom_mm": { "type": "number" },
                             "margin_left_mm": { "type": "number" },
                             "margin_right_mm": { "type": "number" },
-                            "chars_per_line": { "type": "integer", "description": "1行の字数。例: 37。本文の文字サイズで計算する。" },
-                            "lines_per_page": { "type": "integer", "description": "1ページの行数。例: 26。" }
+                            "chars_per_line": { "type": "integer", "description": "1行の字数" },
+                            "lines_per_page": { "type": "integer", "description": "1ページの行数" }
                         }
                     },
                     "page_number": {
-                        "description": "フッターのページ番号。\"center\" や \"right\"、または {position, format}。format は plain、dash（- 1 -）、fraction（1 / N）、または {page} と {pages}。"
+                        "description": "フッターのページ番号。center、right、または {position, format}。"
                     },
                     "heading_numbers": {
                         "type": "array",
-                        "description": "文書全体の見出し番号。階層ごとに1件。書いた階層だけ従来の形式から変える。第1条は {\"level\":1,\"format\":\"decimal\",\"prefix\":\"第\",\"suffix\":\"条\"}。番号の直後には全角スペースを付ける。suffix が空白で終わるときは足さない。付けないときは space を false。省略すると従来の第1、1、(1)、ア、(ア)。",
+                        "description": "見出し番号。階層ごとに {level, format, prefix, suffix, space}。詳細は read_usage の topic=office。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "level": { "type": "integer", "description": "1〜5。legal_level と同じ階層。" },
-                                "format": { "type": "string", "description": "番号の種類。decimal、decimalFullWidth（全角数字）、aiueo、aiueoFullWidth、iroha、irohaFullWidth、japaneseCounting（漢数字）、japaneseLegal、upperLetter、lowerLetter、upperRoman、lowerRoman、decimalEnclosedParen、decimalEnclosedCircle。" },
-                                "prefix": { "type": "string", "description": "番号の前。例: 第。空でもよい。" },
-                                "suffix": { "type": "string", "description": "番号の後。例: 条。空でもよい。" },
-                                "space": { "type": "boolean", "description": "false なら番号の後の全角スペースを付けない。省略は付ける。suffix が空白で終わるときは付けない。" }
+                                "format": { "type": "string", "description": "番号の種類。一覧は read_usage の topic=office。" },
+                                "prefix": { "type": "string", "description": "番号の前。例: 第" },
+                                "suffix": { "type": "string", "description": "番号の後。例: 条" },
+                                "space": { "type": "boolean", "description": "false なら番号の後の全角スペースを付けない。" }
                             },
                             "required": ["level", "format"]
                         }
                     },
                     "blocks": {
                         "type": "array",
-                        "description": "上から順。番号付きの見出しは heading の legal_level、番号なしの本文は paragraph。type は heading, paragraph, bullets, numbered, table, page_break。",
+                        "description": "上から順のブロック。type は heading, paragraph, bullets, numbered, table, page_break。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "type": { "type": "string", "description": "heading, paragraph, bullets, numbered, table, page_break" },
-                                "level": { "type": "integer", "description": "見出しの見た目 1〜3。省略時は legal_level（最大3）。" },
-                                "legal_level": { "type": "integer", "description": "見出しに付ける番号の階層（1〜5）。見た目は heading_numbers。本文には付けない。階層は飛ばさない。level 省略時は 1→見出し1、2→2、3〜5→3。" },
+                                "level": { "type": "integer", "description": "見出しの見た目 1〜3。" },
+                                "legal_level": { "type": "integer", "description": "見出し番号の階層 1〜5。本文には付けない。" },
                                 "text": { "type": "string", "description": "heading と paragraph の本文。" },
                                 "restart": { "type": "boolean", "description": "true なら番号を 1 に戻す。" },
                                 "items": {
                                     "type": "array",
-                                    "description": "bullets または numbered の項目。文字列、または text を持つオブジェクト。",
+                                    "description": "bullets または numbered の項目。",
                                     "items": {
                                         "anyOf": [
                                             { "type": "string" },
@@ -415,7 +415,7 @@ fn docx_schema() -> Value {
                                 },
                                 "rows": {
                                     "type": "array",
-                                    "description": "table の行。セルは文字列、または text / align / bold。先頭行は header を false にしない限り太字の見出し。",
+                                    "description": "table の行。セルは文字列、または text / align / bold。",
                                     "items": {
                                         "type": "array",
                                         "items": {
@@ -435,7 +435,7 @@ fn docx_schema() -> Value {
                                 },
                                 "runs": {
                                     "type": "array",
-                                    "description": "段落内の部分書式。text の代わり。各要素は {text, font, size, bold, italic, underline}。",
+                                    "description": "段落内の部分書式。{text, font, size, bold, italic, underline}。",
                                     "items": { "type": "object" }
                                 },
                                 "font": { "type": "string", "description": "この段落の書体。省略時は文書の書体。" },
@@ -443,14 +443,14 @@ fn docx_schema() -> Value {
                                 "bold": { "type": "boolean" },
                                 "italic": { "type": "boolean" },
                                 "underline": { "type": "boolean" },
-                                "align": { "type": "string", "description": "left, center, right, justify。表ではセルの配置。" },
-                                "line_spacing": { "type": "number", "description": "行間の倍率。例: 1.5。" },
-                                "line_spacing_pt": { "type": "number", "description": "固定の行間（ポイント）。line_spacing とは同時に使わない。" },
+                                "align": { "type": "string", "description": "left, center, right, justify" },
+                                "line_spacing": { "type": "number", "description": "行間の倍率" },
+                                "line_spacing_pt": { "type": "number", "description": "固定行間（ポイント）" },
                                 "indent_left_mm": { "type": "number" },
                                 "indent_right_mm": { "type": "number" },
-                                "first_line_mm": { "type": "number", "description": "最初の行の字下げ（mm）。hanging とは同時に使わない。" },
-                                "hanging_mm": { "type": "number", "description": "ぶら下げ（mm）。" },
-                                "indent_left_chars": { "type": "number", "description": "左インデント（文字数）。mm 指定とは同時に使わない。" },
+                                "first_line_mm": { "type": "number", "description": "最初の行の字下げ（mm）" },
+                                "hanging_mm": { "type": "number", "description": "ぶら下げ（mm）" },
+                                "indent_left_chars": { "type": "number", "description": "左インデント（文字数）" },
                                 "indent_right_chars": { "type": "number" },
                                 "first_line_chars": { "type": "number" },
                                 "hanging_chars": { "type": "number" },
@@ -471,7 +471,7 @@ fn xlsx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_XLSX,
-            "description": "新しい Excel (.xlsx) を作り、Argos の出力フォルダに保存する。複数シート、値、数式（例: =SUM(A1:A3)）が使える。数式はファイルを開いたときに計算される。font と size はブック（例: 游明朝、11）。シートは columns、heights、freeze、merges、print、cells。セルは {v, format, bold, fill, border, align, valign, wrap, font, size} でもよい。format は yen, comma, date, era（和暦。元年）。省略した書式は従来どおり。Word の page や page_number は失敗する。既存ファイルは edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Excel (.xlsx) を作り、Argos の出力フォルダに保存する。シート、値、数式（例: =SUM(A1:A3)）が使える。書式の詳細は、先に read_usage の topic を office にして読む。既存ファイルは edit_office。保存したファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -480,19 +480,19 @@ fn xlsx_schema() -> Value {
                     "size": { "type": "number", "description": "ブックの文字サイズ（ポイント）。例: 11" },
                     "sheets": {
                         "type": "array",
-                        "description": "シート。name、rows、それに列幅・行高・固定・結合・印刷・セル書式。",
+                        "description": "シート。name と rows。列幅・行高・固定・結合・印刷・セル書式も渡せる。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "name": { "type": "string", "description": "シート名。31文字以内。" },
                                 "rows": {
                                     "type": "array",
-                                    "description": "上から順の行。セルは文字列、数値、= の数式、または {v, format, bold, fill, border, align, valign, wrap, font, size}。",
+                                    "description": "上から順の行。セルは値、= の数式、または {v, format, ...}。",
                                     "items": { "type": "array", "items": {} }
                                 },
                                 "columns": {
                                     "type": "array",
-                                    "description": "列幅。{col, width}。col は A、width は Excel の文字幅。",
+                                    "description": "列幅。{col, width}。col は A。",
                                     "items": { "type": "object" }
                                 },
                                 "heights": {
@@ -508,11 +508,11 @@ fn xlsx_schema() -> Value {
                                 },
                                 "print": {
                                     "type": "object",
-                                    "description": "orientation（portrait/landscape）、paper（A4, A3, B4, B5, Letter）、fit_width、fit_height、area（A1:G40）。"
+                                    "description": "用紙・向き・fit_width・fit_height・area。"
                                 },
                                 "cells": {
                                     "type": "array",
-                                    "description": "範囲の書式。{range, font, size, bold, fill, border, align, valign, wrap, format}。format は yen, comma, date, era（元年）。",
+                                    "description": "範囲の書式。{range, format, bold, fill, ...}。",
                                     "items": { "type": "object" }
                                 }
                             },
