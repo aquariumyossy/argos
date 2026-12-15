@@ -1772,12 +1772,14 @@ impl TantivyBackend {
         path_allowlist: Option<&[String]>,
         share: Option<&RemoteShareSnapshot>,
     ) -> Result<Vec<(f32, SearchHit)>, String> {
-        let q = query.trim();
+        // Query-time only. Indexed pages stay as stored; half-width kana in the
+        // query is folded to the same full-width form OCR now writes.
+        let q = crate::ocr::normalize_halfwidth_kana(query.trim());
         if q.is_empty() {
             return Ok(vec![]);
         }
 
-        let parsed = parse_query_syntax(q);
+        let parsed = parse_query_syntax(&q);
         if parsed.includes.is_empty() && parsed.phrases.is_empty() {
             return Ok(vec![]);
         }
@@ -1939,7 +1941,7 @@ impl TantivyBackend {
             let mut scored: Vec<(f32, SearchHit)> = Vec::new();
             for (score, addr) in top {
                 let doc: TantivyDocument = searcher.doc(addr).map_err(|e| e.to_string())?;
-                let Some(mut hit) = self.hit_from_doc(score, &doc, q, &highlight_terms) else {
+                let Some(mut hit) = self.hit_from_doc(score, &doc, &q, &highlight_terms) else {
                     continue;
                 };
                 if let Some(ref set) = allow_set {
@@ -2894,6 +2896,51 @@ mod tests {
                 .any(|t| t == "そうした" || t == "い"),
             "chips must not be debris: {:?}",
             hits[0].highlight_terms
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn halfwidth_kana_query_finds_fullwidth_text_for_popup_and_chat() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-tantivy-kana-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = TantivyBackend::open(&dir).expect("open index").backend;
+        let body = "振込先はトヨタで、摘要はブ。";
+        let extracted = crate::extractor::ExtractedDoc {
+            title: "通帳".into(),
+            pages: vec![body.into()],
+        };
+        let file = dir.join("passbook.txt");
+        std::fs::write(&file, body).unwrap();
+        backend
+            .index_file(
+                &file,
+                file.to_str().unwrap(),
+                dir.to_str().unwrap(),
+                1,
+                1,
+                &extracted,
+            )
+            .expect("index");
+
+        let popup = backend.search("ﾄﾖﾀ", 10, None, None, true).expect("popup");
+        assert!(
+            popup.iter().any(|hit| hit.path.contains("passbook")),
+            "popup query ﾄﾖﾀ should hit トヨタ: {popup:?}"
+        );
+        let chat = backend
+            .search_opts("ﾌﾞ", 10, None, None, true, SearchOpts::for_llm(3))
+            .expect("chat");
+        assert!(
+            chat.iter().any(|hit| hit.path.contains("passbook")),
+            "chat query ﾌﾞ should hit ブ: {chat:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

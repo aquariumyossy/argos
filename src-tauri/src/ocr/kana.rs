@@ -1,9 +1,10 @@
 //! Half-width katakana from bank passbooks, including a dakuten or handakuten
 //! printed as its own character (`ﾌﾞ` → `ブ`).
 //!
-//! This rewrites recognized text only. It does not change the search schema.
-//! Pages already in the index keep their stored text until that file is read
-//! again.
+//! Recognized text is rewritten when it is stored. Search queries are rewritten
+//! the same way at query time, so a half-width query matches full-width pages
+//! already in the index. The search schema is not changed and files are not
+//! reindexed.
 
 /// Map half-width kana to full-width, and fold a following voiced-sound mark
 /// into the preceding kana.
