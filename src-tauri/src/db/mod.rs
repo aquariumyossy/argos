@@ -65,7 +65,19 @@ pub struct Settings {
     pub llm_auto_switch: bool,
     pub llm_timeout_ms: u32,
     /// Soft cap for one request, in tokens (not characters).
+    /// The settings screen no longer edits this. An old file's value is a cap.
+    /// A server report is used when nothing was saved, and is never raised to
+    /// the old 16384 minimum.
     pub llm_max_context_tokens: u32,
+    /// True when the active endpoint has a cached server report.
+    pub llm_context_from_server: bool,
+    /// True when an old file stored `llm_max_context_tokens` before this flag.
+    /// That number then caps a larger server report. A new install leaves this false.
+    #[serde(default)]
+    pub llm_context_user_set: bool,
+    /// Context learned per endpoint. The settings screen does not edit this.
+    #[serde(default)]
+    pub llm_endpoint_contexts: Vec<EndpointContext>,
     pub llm_system_prompt: String,
     /// "on" | "off". Strength and the token cap are MTPLX's, not Argos's.
     pub llm_thinking: String,
@@ -77,7 +89,7 @@ pub struct Settings {
     pub searxng_url: String,
     pub searxng_timeout_ms: u32,
     pub llm_web_search_top_k: u32,
-    /// Name written on edit_office tracked changes and comments. Blank means Argos.
+    /// Name written on edit_office tracked changes and comments. Blank means the Windows user name.
     pub office_revision_author: String,
     /// After Word/Excel output, look at page images when the model can read them.
     pub office_self_check: bool,
@@ -120,6 +132,26 @@ pub struct LlmEndpoint {
     pub url: String,
     pub api_key: String,
     pub model: String,
+}
+
+/// Context learned for one endpoint and model. `tokens` is absent when the
+/// server was asked and reported nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EndpointContext {
+    pub url: String,
+    pub model: String,
+    pub tokens: Option<u32>,
+    pub checked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingConfirm {
+    pub id: String,
+    pub thread_id: String,
+    pub message_id: String,
+    pub setting_key: String,
+    pub setting_value: String,
 }
 
 impl Default for LlmEndpoint {
@@ -200,6 +232,26 @@ pub const MIN_LLM_CONTEXT_TOKENS: u32 = 16_384;
 pub const MAX_LLM_CONTEXT_TOKENS: u32 = 1_048_576;
 pub const DEFAULT_LLM_THINKING: &str = "on";
 pub const DEFAULT_LLM_MAX_TOOL_ROUNDS: u32 = 8;
+/// No tool-round cap. Stop ends a long or looping answer.
+pub const RUNTIME_LLM_MAX_TOOL_ROUNDS: u32 = 0;
+pub const RUNTIME_LLM_SEARCH_TOP_K: u32 = 16;
+pub const RUNTIME_LLM_WEB_SEARCH_TOP_K: u32 = 8;
+pub const RUNTIME_SEARXNG_TIMEOUT_MS: u32 = 30_000;
+
+/// Removed controls stay in the file so old settings still load.
+/// Chat has no answer timeout and no tool-round cap. Stop is the user's control.
+/// A saved context length is kept; it is not replaced with 131072.
+pub fn apply_runtime_llm_limits(settings: &mut Settings) {
+    settings.llm_thinking = "on".into();
+    settings.llm_max_tool_rounds = RUNTIME_LLM_MAX_TOOL_ROUNDS;
+    settings.llm_search_top_k = RUNTIME_LLM_SEARCH_TOP_K;
+    settings.llm_web_search_top_k = RUNTIME_LLM_WEB_SEARCH_TOP_K;
+    settings.searxng_timeout_ms = RUNTIME_SEARXNG_TIMEOUT_MS;
+    settings.llm_max_context_tokens = settings
+        .llm_max_context_tokens
+        .max(1)
+        .min(MAX_LLM_CONTEXT_TOKENS);
+}
 
 /// "brief" and "auto" meant thinking on, with a budget Argos tried to send.
 /// That budget now belongs to MTPLX, so both become "on". "off" stays off.
@@ -245,7 +297,102 @@ pub fn context_tokens_from_legacy_chars(chars: u32) -> u32 {
         return DEFAULT_LLM_MAX_CONTEXT_TOKENS;
     }
     let tokens = ((chars as f64) / 1.6).round() as u32;
-    clamp_context_tokens(tokens)
+    tokens.max(1).min(MAX_LLM_CONTEXT_TOKENS)
+}
+
+/// A server report is not raised to [`MIN_LLM_CONTEXT_TOKENS`].
+pub fn cap_reported_context(tokens: u32) -> u32 {
+    tokens.max(1).min(MAX_LLM_CONTEXT_TOKENS)
+}
+
+pub fn endpoint_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+pub fn upsert_endpoint_context(settings: &mut Settings, url: &str, model: &str, tokens: Option<u32>) {
+    let url = endpoint_key(url);
+    let model = model.trim().to_string();
+    if url.is_empty() || model.is_empty() {
+        return;
+    }
+    let tokens = tokens.map(cap_reported_context);
+    if let Some(row) = settings
+        .llm_endpoint_contexts
+        .iter_mut()
+        .find(|row| row.url == url && row.model == model)
+    {
+        row.tokens = tokens;
+        row.checked = true;
+        return;
+    }
+    settings.llm_endpoint_contexts.push(EndpointContext {
+        url,
+        model,
+        tokens,
+        checked: true,
+    });
+}
+
+pub fn endpoint_context_checked(settings: &Settings, url: &str, model: &str) -> bool {
+    let url = endpoint_key(url);
+    let model = model.trim();
+    settings
+        .llm_endpoint_contexts
+        .iter()
+        .any(|row| row.checked && row.url == url && row.model == model)
+}
+
+pub fn reported_context(settings: &Settings, url: &str, model: &str) -> Option<u32> {
+    let url = endpoint_key(url);
+    let model = model.trim();
+    settings
+        .llm_endpoint_contexts
+        .iter()
+        .find(|row| row.url == url && row.model == model)
+        .and_then(|row| row.tokens)
+}
+
+/// Drop cached rows whose endpoint or model is no longer saved.
+pub fn retain_endpoint_contexts(settings: &mut Settings) {
+    settings.llm_endpoint_contexts.retain(|row| {
+        settings.llm_endpoints.iter().any(|endpoint| {
+            endpoint_key(&endpoint.url) == row.url && endpoint.model.trim() == row.model
+        }) || (endpoint_key(&settings.llm_base_url) == row.url && settings.llm_model.trim() == row.model)
+    });
+}
+
+/// The request budget. A user cap limits a larger server report.
+/// A server report below 16384 is kept. 131072 is used only when nothing was saved
+/// and nothing was reported.
+pub fn effective_context_tokens(settings: &Settings) -> u32 {
+    let saved = settings.llm_max_context_tokens.max(1).min(MAX_LLM_CONTEXT_TOKENS);
+    match reported_context(settings, &settings.llm_base_url, &settings.llm_model) {
+        Some(server) if settings.llm_context_user_set => saved.min(server),
+        Some(server) => server,
+        None => saved,
+    }
+}
+
+/// Drop the confirm marker so an older proposal no longer shows 変更する.
+pub fn invalidate_setting_notice(content: &str) -> String {
+    let kept: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("[[argos-setting]]"))
+        .collect();
+    let mut text = kept.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str("（あとの提案に置き換わりました）");
+    text
+}
+
+/// What the settings window and the chat meter show. The stored cap stays in the database.
+pub fn settings_for_client(settings: &Settings) -> Settings {
+    let mut shown = settings.clone();
+    shown.llm_max_context_tokens = effective_context_tokens(settings);
+    shown
 }
 pub const DEFAULT_SEARXNG_TIMEOUT_MS: u32 = 8_000;
 pub const DEFAULT_LLM_WEB_SEARCH_TOP_K: u32 = 5;
@@ -290,6 +437,9 @@ impl Default for Settings {
             llm_auto_switch: false,
             llm_timeout_ms: DEFAULT_LLM_TIMEOUT_MS,
             llm_max_context_tokens: DEFAULT_LLM_MAX_CONTEXT_TOKENS,
+            llm_context_from_server: false,
+            llm_context_user_set: false,
+            llm_endpoint_contexts: Vec::new(),
             llm_system_prompt: DEFAULT_LLM_SYSTEM_PROMPT.into(),
             llm_thinking: DEFAULT_LLM_THINKING.into(),
             llm_max_tool_rounds: DEFAULT_LLM_MAX_TOOL_ROUNDS,
@@ -1648,6 +1798,21 @@ impl Db {
             "ALTER TABLE ocr_jobs ADD COLUMN needs_publish INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS llm_thread_hints (
+                thread_id TEXT NOT NULL,
+                hint_id TEXT NOT NULL,
+                PRIMARY KEY (thread_id, hint_id)
+             );
+             CREATE TABLE IF NOT EXISTS llm_setting_confirms (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                setting_key TEXT NOT NULL,
+                setting_value TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );",
+        )?;
         Ok(Self {
             conn: parking_lot::Mutex::new(conn),
         })
@@ -1656,6 +1821,7 @@ impl Db {
     pub fn load_settings(&self) -> Settings {
         let mut s = Settings::default();
         let mut saw_context_tokens = false;
+        let mut saw_context_user_flag = false;
         let mut saw_llm_endpoints = false;
         let mut legacy_context_chars: Option<u32> = None;
         let conn = self.conn.lock();
@@ -1757,9 +1923,19 @@ impl Db {
                         saw_context_tokens = true;
                         s.llm_max_context_tokens = row
                             .1
-                            .parse()
-                            .map(clamp_context_tokens)
+                            .parse::<u32>()
+                            .map(|n| n.max(1).min(MAX_LLM_CONTEXT_TOKENS))
                             .unwrap_or(DEFAULT_LLM_MAX_CONTEXT_TOKENS);
+                    }
+                    "llm_context_from_server" => {
+                        s.llm_context_from_server = row.1 == "1" || row.1 == "true";
+                    }
+                    "llm_context_user_set" => {
+                        saw_context_user_flag = true;
+                        s.llm_context_user_set = row.1 == "1" || row.1 == "true";
+                    }
+                    "llm_endpoint_contexts" => {
+                        s.llm_endpoint_contexts = serde_json::from_str(&row.1).unwrap_or_default();
                     }
                     "llm_max_context_chars" => {
                         legacy_context_chars = row.1.parse().ok();
@@ -1815,9 +1991,16 @@ impl Db {
         if !saw_context_tokens {
             if let Some(chars) = legacy_context_chars {
                 s.llm_max_context_tokens = context_tokens_from_legacy_chars(chars);
+                if !saw_context_user_flag && chars != LEGACY_DEFAULT_LLM_MAX_CONTEXT_CHARS {
+                    s.llm_context_user_set = true;
+                }
             }
+        } else if !saw_context_user_flag {
+            // An old file stored a length before this flag existed. Treat it as a cap.
+            s.llm_context_user_set = true;
         }
         migrate_llm_endpoints(&mut s, saw_llm_endpoints);
+        apply_runtime_llm_limits(&mut s);
         s
     }
 
@@ -1899,6 +2082,18 @@ impl Db {
             (
                 "llm_max_context_tokens",
                 s.llm_max_context_tokens.to_string(),
+            ),
+            (
+                "llm_context_from_server",
+                if s.llm_context_from_server { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "llm_context_user_set",
+                if s.llm_context_user_set { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "llm_endpoint_contexts",
+                serde_json::to_string(&s.llm_endpoint_contexts).unwrap_or_else(|_| "[]".into()),
             ),
             ("llm_system_prompt", s.llm_system_prompt.clone()),
             ("llm_thinking", s.llm_thinking.clone()),
@@ -3140,6 +3335,126 @@ impl Db {
             |row| row.get(0),
         )?;
         Ok((done as u32, total as u32))
+    }
+
+    pub fn llm_thread_image_count(&self, thread_id: &str) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM llm_thread_sources WHERE thread_id=?1 AND kind='image'",
+            [thread_id],
+            |row| row.get(0),
+        )?;
+        Ok(n as u32)
+    }
+
+    pub fn note_count(&self) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))?;
+        Ok(n as u32)
+    }
+
+    pub fn thread_hint_ids(&self, thread_id: &str) -> Result<std::collections::HashSet<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT hint_id FROM llm_thread_hints WHERE thread_id=?1")?;
+        let rows = stmt.query_map([thread_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// First claim wins. False means this conversation already showed the hint.
+    pub fn claim_thread_hint(&self, thread_id: &str, hint_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n = conn.execute(
+            "INSERT OR IGNORE INTO llm_thread_hints(thread_id, hint_id) VALUES(?1, ?2)",
+            rusqlite::params![thread_id, hint_id],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn insert_setting_confirm(
+        &self,
+        id: &str,
+        thread_id: &str,
+        message_id: &str,
+        setting_key: &str,
+        setting_value: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO llm_setting_confirms(id, thread_id, message_id, setting_key, setting_value, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                id,
+                thread_id,
+                message_id,
+                setting_key,
+                setting_value,
+                chrono::Utc::now().timestamp()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting_confirm(&self, id: &str) -> Result<Option<SettingConfirm>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, message_id, setting_key, setting_value
+             FROM llm_setting_confirms WHERE id=?1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(SettingConfirm {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            message_id: row.get(2)?,
+            setting_key: row.get(3)?,
+            setting_value: row.get(4)?,
+        }))
+    }
+
+    pub fn delete_setting_confirm(&self, id: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM llm_setting_confirms WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    /// Drop older proposals for this thread and key. `keep_id` stays. Their notices lose the button.
+    pub fn supersede_setting_confirms(
+        &self,
+        thread_id: &str,
+        setting_key: &str,
+        keep_id: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, message_id FROM llm_setting_confirms
+                 WHERE thread_id=?1 AND setting_key=?2 AND id<>?3",
+            )?;
+            let mapped = stmt.query_map(
+                rusqlite::params![thread_id, setting_key, keep_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        for (id, message_id) in rows {
+            let content: String = conn
+                .query_row(
+                    "SELECT content FROM llm_messages WHERE id=?1",
+                    [&message_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or_default();
+            let replaced = invalidate_setting_notice(&content);
+            conn.execute(
+                "UPDATE llm_messages SET content=?1 WHERE id=?2",
+                rusqlite::params![replaced, message_id],
+            )?;
+            conn.execute("DELETE FROM llm_setting_confirms WHERE id=?1", [&id])?;
+        }
+        Ok(())
     }
 
     pub fn ocr_pending_count(&self) -> Result<u32, rusqlite::Error> {
@@ -5089,6 +5404,8 @@ impl Db {
 
     pub fn delete_llm_thread(&self, id: &str) -> Result<bool, rusqlite::Error> {
         let conn = self.conn.lock();
+        conn.execute("DELETE FROM llm_thread_hints WHERE thread_id=?1", [id])?;
+        conn.execute("DELETE FROM llm_setting_confirms WHERE thread_id=?1", [id])?;
         let n = conn.execute("DELETE FROM llm_threads WHERE id=?1", [id])?;
         Ok(n > 0)
     }
@@ -8445,8 +8762,10 @@ mod folder_index_status_tests {
         let s = db.load_settings();
         assert_eq!(s.llm_thinking, "on");
         assert_eq!(s.llm_max_context_tokens, DEFAULT_LLM_MAX_CONTEXT_TOKENS);
+        assert!(!s.llm_context_user_set);
         assert_eq!(s.llm_system_prompt, DEFAULT_LLM_SYSTEM_PROMPT);
-        assert_eq!(s.llm_max_tool_rounds, DEFAULT_LLM_MAX_TOOL_ROUNDS);
+        assert_eq!(s.llm_max_tool_rounds, RUNTIME_LLM_MAX_TOOL_ROUNDS);
+        assert_eq!(s.llm_timeout_ms, DEFAULT_LLM_TIMEOUT_MS);
         assert!(s.llm_system_prompt.contains("資料です"));
         assert!(s.llm_system_prompt.contains("件数や有無を推測で書きません"));
 
@@ -8461,9 +8780,10 @@ mod folder_index_status_tests {
         );
         let s = db.load_settings();
         assert_eq!(s.llm_thinking, "on");
-        assert_eq!(s.llm_max_context_tokens, MIN_LLM_CONTEXT_TOKENS);
+        assert_eq!(s.llm_max_context_tokens, 10_000);
+        assert!(s.llm_context_user_set);
         assert_eq!(s.llm_system_prompt, "独自の指示です");
-        assert_eq!(s.llm_max_tool_rounds, 16);
+        assert_eq!(s.llm_max_tool_rounds, RUNTIME_LLM_MAX_TOOL_ROUNDS);
 
         put_settings(
             &db,
@@ -8475,17 +8795,43 @@ mod folder_index_status_tests {
             ],
         );
         let s = db.load_settings();
-        assert_eq!(s.llm_thinking, "off");
+        assert_eq!(s.llm_thinking, "on");
         assert_eq!(s.llm_max_context_tokens, 20_000);
-        assert_eq!(s.llm_max_tool_rounds, 0);
+        assert!(s.llm_context_user_set);
+        assert_eq!(s.llm_max_tool_rounds, RUNTIME_LLM_MAX_TOOL_ROUNDS);
         assert_eq!(s.llm_system_prompt, DEFAULT_LLM_SYSTEM_PROMPT);
 
         put_settings(&db, &[("llm_max_context_tokens", "4096")]);
         let s = db.load_settings();
-        assert_eq!(s.llm_max_context_tokens, MIN_LLM_CONTEXT_TOKENS);
-        assert_eq!(s.llm_max_context_tokens, 16_384);
+        assert_eq!(s.llm_max_context_tokens, 4096);
+        assert!(s.llm_context_user_set);
+        assert_eq!(effective_context_tokens(&s), 4096);
         assert_eq!(s.office_revision_author, "");
         assert!(s.office_self_check);
+
+        put_settings(
+            &db,
+            &[
+                ("llm_context_from_server", "1"),
+                ("llm_max_context_tokens", "65536"),
+                ("llm_timeout_ms", "nope"),
+                ("llm_thinking", "off"),
+                ("llm_max_tool_rounds", "8"),
+                ("llm_search_top_k", "4"),
+                ("llm_web_search_top_k", "5"),
+                ("searxng_timeout_ms", "8000"),
+            ],
+        );
+        let kept = db.load_settings();
+        assert!(kept.llm_context_from_server);
+        assert_eq!(kept.llm_max_context_tokens, 65_536);
+        assert!(kept.llm_context_user_set);
+        assert_eq!(kept.llm_thinking, "on");
+        assert_eq!(kept.llm_timeout_ms, DEFAULT_LLM_TIMEOUT_MS);
+        assert_eq!(kept.llm_max_tool_rounds, RUNTIME_LLM_MAX_TOOL_ROUNDS);
+        assert_eq!(kept.llm_search_top_k, RUNTIME_LLM_SEARCH_TOP_K);
+        assert_eq!(kept.llm_web_search_top_k, RUNTIME_LLM_WEB_SEARCH_TOP_K);
+        assert_eq!(kept.searxng_timeout_ms, RUNTIME_SEARXNG_TIMEOUT_MS);
 
         let mut saved = db.load_settings();
         saved.office_revision_author = "審査太郎".into();
@@ -8495,6 +8841,83 @@ mod folder_index_status_tests {
         assert_eq!(loaded.office_revision_author, "審査太郎");
         assert!(!loaded.office_self_check);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_hint_is_claimed_once() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let db = Db::open(&path).unwrap();
+        assert!(db.claim_thread_hint("t1", "searxng").unwrap());
+        assert!(!db.claim_thread_hint("t1", "searxng").unwrap());
+        assert!(db.claim_thread_hint("t1", "mail").unwrap());
+        assert!(db.claim_thread_hint("t2", "searxng").unwrap());
+        let shown = db.thread_hint_ids("t1").unwrap();
+        assert!(shown.contains("searxng"));
+        assert!(!db.delete_llm_thread("t1").unwrap());
+        assert!(db.thread_hint_ids("t1").unwrap().is_empty());
+        assert!(!db.thread_hint_ids("t2").unwrap().is_empty());
+        assert!(shown.contains("mail"));
+        assert_eq!(shown.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_context_caps_the_server_and_a_model_change_drops_the_cache() {
+        let mut settings = Settings::default();
+        settings.llm_base_url = "http://127.0.0.1:11434/v1".into();
+        settings.llm_model = "local".into();
+        settings.llm_endpoints = vec![LlmEndpoint {
+            url: settings.llm_base_url.clone(),
+            api_key: String::new(),
+            model: "local".into(),
+        }];
+        settings.llm_max_context_tokens = 20_000;
+        settings.llm_context_user_set = true;
+        let url = settings.llm_base_url.clone();
+        upsert_endpoint_context(&mut settings, &url, "local", Some(8_192));
+        assert_eq!(effective_context_tokens(&settings), 8_192);
+        upsert_endpoint_context(&mut settings, &url, "local", Some(262_144));
+        assert_eq!(effective_context_tokens(&settings), 20_000);
+        settings.llm_model = "other".into();
+        settings.llm_endpoints[0].model = "other".into();
+        retain_endpoint_contexts(&mut settings);
+        assert!(reported_context(&settings, &settings.llm_base_url, "other").is_none());
+        assert_eq!(effective_context_tokens(&settings), 20_000);
+    }
+
+    #[test]
+    fn a_new_setting_proposal_replaces_the_older_one_for_the_same_key() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let db = Db::open(&path).unwrap();
+        let thread = db.create_llm_thread("会話", true).unwrap();
+        let first = db
+            .insert_llm_notice(
+                &thread.id,
+                "変更履歴の作成者を甲に変更します。\n[[argos-setting]]\told",
+            )
+            .unwrap();
+        db.insert_setting_confirm("old", &thread.id, &first.id, "author", "甲")
+            .unwrap();
+        db.supersede_setting_confirms(&thread.id, "author", "").unwrap();
+        assert!(db.get_setting_confirm("old").unwrap().is_none());
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(!messages[0].content.contains("[[argos-setting]]"));
+        assert!(messages[0].content.contains("置き換わりました"));
+        let second = db
+            .insert_llm_notice(
+                &thread.id,
+                "変更履歴の作成者を乙に変更します。\n[[argos-setting]]\tnew",
+            )
+            .unwrap();
+        db.insert_setting_confirm("new", &thread.id, &second.id, "author", "乙")
+            .unwrap();
+        assert_eq!(
+            db.get_setting_confirm("new").unwrap().unwrap().setting_value,
+            "乙"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

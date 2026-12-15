@@ -1,6 +1,7 @@
 //! OpenAI-compatible local LLM client (chat completions + /models).
 
 pub mod articles;
+pub mod chat_settings;
 pub mod commands;
 pub mod completeness;
 pub mod context;
@@ -12,6 +13,7 @@ pub mod fetch_url;
 pub mod files;
 pub mod grain;
 pub mod han_fix;
+pub mod hints;
 pub mod http_error;
 pub mod indexed_office;
 pub mod japanese_han;
@@ -21,10 +23,12 @@ pub mod office_raster;
 pub mod output_files;
 pub mod pdf_win;
 pub mod searxng;
+pub mod server_context;
 pub mod summary;
 pub mod thinking;
 pub mod tools;
 pub mod transcript;
+pub mod usage;
 
 pub use http_error::is_tools_unsupported_error;
 
@@ -147,11 +151,15 @@ fn client_for(timeout_ms: u32) -> Result<reqwest::Client, String> {
         .map_err(|e| map_reqwest_error(&e))
 }
 
-/// Streaming chat: no overall timeout. Idle gaps are enforced while reading.
+/// Streaming chat: no overall timeout and no idle timeout. Stop cancels the read.
 fn client_for_stream() -> Result<reqwest::Client, String> {
+    // Keepalive turns a dead LAN host into a socket error. It is not an answer timeout.
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(15))
+        .tcp_keepalive_interval(Duration::from_secs(5))
+        .tcp_keepalive_retries(3)
         .build()
         .map_err(|e| map_reqwest_error(&e))
 }
@@ -309,6 +317,9 @@ pub(crate) fn build_chat_body(
 #[serde(rename_all = "camelCase")]
 pub struct LlmModelInfo {
     pub id: String,
+    /// Set when the server reports a context length on the model object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
 }
 
 pub async fn list_models(settings: &Settings) -> Result<Vec<LlmModelInfo>, String> {
@@ -316,7 +327,8 @@ pub async fn list_models(settings: &Settings) -> Result<Vec<LlmModelInfo>, Strin
     if bases.is_empty() {
         return Err("LLM の URL が空です。".into());
     }
-    let client = client_for(settings.llm_timeout_ms)?;
+    // Model list stays short even when a saved chat timeout is large.
+    let client = client_for(settings.llm_timeout_ms.min(20_000))?;
     let mut last_err = String::new();
     for base in bases {
         let url = join_url(&base, "models");
@@ -347,7 +359,8 @@ fn parse_models_json(text: &str) -> Result<Vec<LlmModelInfo>, String> {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
         return Err("モデル一覧の形式を解釈できませんでした。".into());
     };
-    let mut ids: Vec<String> = Vec::new();
+    let mut models: Vec<LlmModelInfo> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut arrays: Vec<&Vec<Value>> = Vec::new();
     if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
         arrays.push(arr);
@@ -366,17 +379,47 @@ fn parse_models_json(text: &str) -> Result<Vec<LlmModelInfo>, String> {
                 .or_else(|| item.get("name").and_then(|x| x.as_str()))
                 .unwrap_or("")
                 .trim();
-            if !id.is_empty() {
-                ids.push(id.to_string());
+            if id.is_empty() || !seen.insert(id.to_string()) {
+                continue;
             }
+            models.push(LlmModelInfo {
+                id: id.to_string(),
+                context_tokens: context_tokens_from_model(item),
+            });
         }
     }
-    if ids.is_empty() && v.get("data").is_none() && v.get("models").is_none() && !v.is_array() {
+    if models.is_empty() && v.get("data").is_none() && v.get("models").is_none() && !v.is_array() {
         return Err("モデル一覧の形式を解釈できませんでした。".into());
     }
-    ids.sort();
-    ids.dedup();
-    Ok(ids.into_iter().map(|id| LlmModelInfo { id }).collect())
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(models)
+}
+
+fn context_tokens_from_model(item: &Value) -> Option<u32> {
+    server_context::context_from_model_value(item)
+}
+
+/// Remember a server-reported context on this endpoint. A saved user cap stays put.
+pub fn store_reported_context(settings: &mut crate::db::Settings, models: &[LlmModelInfo]) {
+    let active = settings.llm_model.trim().to_string();
+    let url = settings.llm_base_url.clone();
+    if active.is_empty() {
+        return;
+    }
+    let Some(tokens) = models
+        .iter()
+        .find(|model| model.id == active)
+        .and_then(|model| model.context_tokens)
+    else {
+        return;
+    };
+    crate::db::upsert_endpoint_context(
+        settings,
+        &url,
+        &active,
+        Some(crate::db::cap_reported_context(tokens)),
+    );
+    settings.llm_context_from_server = true;
 }
 
 pub async fn test_connection(settings: &Settings) -> Result<(String, Vec<LlmModelInfo>), String> {
@@ -900,7 +943,19 @@ async fn stream_chat_once(
                 .json(&body),
             &settings.llm_api_key,
         );
-        let resp = match req.send().await {
+        let send_fut = req.send();
+        tokio::pin!(send_fut);
+        let sent = loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(StreamStop::terminal("cancelled"));
+                    }
+                }
+                result = &mut send_fut => break result,
+            }
+        };
+        let resp = match sent {
             Ok(resp) => resp,
             Err(error) => {
                 if cancel.load(Ordering::SeqCst) {
@@ -945,17 +1000,30 @@ async fn stream_chat_once(
         .to_ascii_lowercase();
     let mut parse = StreamParse::default();
     if content_type.contains("application/json") && !content_type.contains("event-stream") {
-        let text = match resp.text().await {
-            Ok(text) => text,
-            Err(error) => {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(StreamStop::terminal("cancelled"));
+        let text_fut = resp.text();
+        tokio::pin!(text_fut);
+        let text = loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(StreamStop::terminal("cancelled"));
+                    }
                 }
-                return Err(StreamStop::from_transport(
-                    &error_chain(&error),
-                    false,
-                    false,
-                ));
+                result = &mut text_fut => {
+                    break match result {
+                        Ok(text) => text,
+                        Err(error) => {
+                            if cancel.load(Ordering::SeqCst) {
+                                return Err(StreamStop::terminal("cancelled"));
+                            }
+                            return Err(StreamStop::from_transport(
+                                &error_chain(&error),
+                                false,
+                                false,
+                            ));
+                        }
+                    };
+                }
             }
         };
         if let Err(stop) = ingest_payload(&text, &mut parse, runaway_chars, on_delta) {
@@ -966,20 +1034,12 @@ async fn stream_chat_once(
 
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
-    let idle = Duration::from_millis(settings.llm_timeout_ms.max(5_000) as u64);
-    let mut last = Instant::now();
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(StreamStop::terminal("cancelled"));
         }
-        let remaining = idle.saturating_sub(last.elapsed());
-        if remaining.is_zero() {
-            return Err(StreamStop::terminal(
-                "応答が止まりました（タイムアウト）。指示を分けるか、設定の「思考」をオフにしてください。",
-            ));
-        }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(200).min(remaining)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
             chunk = stream.next() => {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(StreamStop::terminal("cancelled"));
@@ -1004,7 +1064,6 @@ async fn stream_chat_once(
                 if let Err(stop) = drain_sse_lines(&mut buf, &mut parse, runaway_chars, on_delta) {
                     return Err(stop.with_saw_text(partial_on_screen(&parse)));
                 }
-                last = Instant::now();
             }
         }
     }
@@ -1383,11 +1442,8 @@ pub fn look_image_prompt(focus: &str) -> String {
     )
 }
 
-async fn wait_cancel_flag(cancel: Arc<AtomicBool>) {
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return;
-        }
+async fn wait_cancel_flag(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
@@ -1447,8 +1503,7 @@ pub async fn ask_vision(
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     let data_url = format!("data:{mime};base64,{b64}");
     let url = join_url(&base, "chat/completions");
-    let timeout_ms = settings.llm_timeout_ms.max(120_000);
-    let client = client_for(timeout_ms)?;
+    let client = client_for_stream()?;
     let mut body = serde_json::json!({
         "model": model,
         "stream": false,
@@ -1466,7 +1521,7 @@ pub async fn ask_vision(
 
     let req = apply_auth(client.post(&url).json(&body), &settings.llm_api_key);
     let resp = tokio::select! {
-        _ = wait_cancel_flag(cancel.clone()) => {
+        _ = wait_cancel_flag(cancel.as_ref()) => {
             return Err("cancelled".into());
         }
         sent = req.send() => sent.map_err(|e| map_reqwest_error(&e))?,
@@ -1475,7 +1530,12 @@ pub async fn ask_vision(
         return Err("cancelled".into());
     }
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| map_reqwest_error(&e))?;
+    let text = tokio::select! {
+        _ = wait_cancel_flag(cancel.as_ref()) => {
+            return Err("cancelled".into());
+        }
+        body = resp.text() => body.map_err(|e| map_reqwest_error(&e))?,
+    };
     if !status.is_success() {
         return Err(http_error::ocr_failure(status.as_u16(), &text));
     }
@@ -2507,6 +2567,40 @@ mod tests {
         assert!(!raw.contains("data:image"), "{raw}");
         assert!(raw.contains("続柄は記載のとおり"), "{raw}");
         assert_eq!(msg["role"], "tool");
+    }
+
+    #[test]
+    fn streaming_client_builds_with_tcp_keepalive() {
+        client_for_stream().expect("keepalive client");
+    }
+
+    #[test]
+    fn model_list_keeps_sorted_ids_and_reads_context() {
+        let models = parse_models_json(
+            r#"{"data":[{"id":"second","context_length":8192},{"id":"first","max_model_len":"131072"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].id, "first");
+        assert_eq!(models[0].context_tokens, Some(131_072));
+        assert_eq!(models[1].id, "second");
+        assert_eq!(models[1].context_tokens, Some(8192));
+        let mut settings = crate::db::Settings::default();
+        settings.llm_model = "first".into();
+        store_reported_context(&mut settings, &models);
+        assert!(settings.llm_context_from_server);
+        assert_eq!(settings.llm_max_context_tokens, crate::db::DEFAULT_LLM_MAX_CONTEXT_TOKENS);
+        assert_eq!(crate::db::effective_context_tokens(&settings), 131_072);
+        settings.llm_context_user_set = true;
+        settings.llm_max_context_tokens = 20_000;
+        store_reported_context(&mut settings, &models);
+        assert_eq!(settings.llm_max_context_tokens, 20_000);
+        assert_eq!(crate::db::effective_context_tokens(&settings), 20_000);
+        let short = parse_models_json(r#"{"data":[{"id":"first","context_length":8192}]}"#).unwrap();
+        settings.llm_context_user_set = false;
+        settings.llm_max_context_tokens = crate::db::DEFAULT_LLM_MAX_CONTEXT_TOKENS;
+        store_reported_context(&mut settings, &short);
+        assert_eq!(crate::db::effective_context_tokens(&settings), 8192);
+        assert_eq!(settings.llm_max_context_tokens, crate::db::DEFAULT_LLM_MAX_CONTEXT_TOKENS);
     }
 
     #[tokio::test]

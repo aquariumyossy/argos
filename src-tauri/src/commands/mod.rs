@@ -162,8 +162,13 @@ pub fn consume_chat_shortcut_focus() -> bool {
 }
 
 #[tauri::command]
+pub fn windows_user_name() -> String {
+    crate::office_edit::windows_user_name()
+}
+
+#[tauri::command]
 pub fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {
-    state.settings.read().clone()
+    crate::db::settings_for_client(&state.settings.read())
 }
 
 #[tauri::command]
@@ -212,8 +217,6 @@ pub fn update_settings(
     }
     crate::llm::endpoints::sync_settings_endpoints(&mut settings);
     settings.llm_timeout_ms = settings.llm_timeout_ms.clamp(5_000, 600_000);
-    settings.llm_max_context_tokens =
-        crate::db::clamp_context_tokens(settings.llm_max_context_tokens);
     settings.llm_search_top_k = settings.llm_search_top_k.clamp(1, 16);
     settings.searxng_url = crate::llm::searxng::normalize_base_url(&settings.searxng_url);
     settings.searxng_timeout_ms = settings.searxng_timeout_ms.clamp(5_000, 30_000);
@@ -224,6 +227,18 @@ pub fn update_settings(
         settings.llm_system_prompt = crate::db::DEFAULT_LLM_SYSTEM_PROMPT.into();
     }
     settings.ocr_engine = crate::db::normalize_ocr_engine(&settings.ocr_engine);
+    let previous = state.settings.read().clone();
+    settings.llm_max_context_tokens = previous
+        .llm_max_context_tokens
+        .max(1)
+        .min(crate::db::MAX_LLM_CONTEXT_TOKENS);
+    settings.llm_context_user_set = previous.llm_context_user_set;
+    settings.llm_endpoint_contexts = previous.llm_endpoint_contexts;
+    crate::db::retain_endpoint_contexts(&mut settings);
+    settings.llm_context_from_server =
+        crate::db::reported_context(&settings, &settings.llm_base_url, &settings.llm_model)
+            .is_some();
+    crate::db::apply_runtime_llm_limits(&mut settings);
     let prev_engine = state.settings.read().ocr_engine.clone();
     search::ensure_server_token(&mut settings);
 
@@ -275,7 +290,7 @@ pub fn update_settings(
         }
     }
     let _ = app.emit("settings-updated", ());
-    Ok(settings)
+    Ok(crate::db::settings_for_client(&settings))
 }
 
 #[tauri::command]

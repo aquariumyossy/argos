@@ -2722,18 +2722,29 @@ fn tracked(items: &[(&str, &str, &str)], author: &str) -> EditRequest {
         })).collect::<Vec<_>>(),
     }))
     .unwrap();
-    if !author.is_empty() {
-        req.revision_author = author.into();
-    }
+    req.revision_author = if author.trim().is_empty() {
+        "Argos".into()
+    } else {
+        author.into()
+    };
     req.revision_date = "2026-11-16T00:00:00Z".into();
     req
 }
 
 #[test]
-fn blank_revision_author_is_argos() {
-    assert_eq!(super::office_revision_author(""), "Argos");
-    assert_eq!(super::office_revision_author(" 　 "), "Argos");
-    assert_eq!(super::office_revision_author(" 山田 "), "山田");
+fn blank_revision_author_uses_the_windows_user_name() {
+    assert_eq!(super::revision_author_from("", ""), "Argos");
+    assert_eq!(super::revision_author_from(" 　 ", ""), "Argos");
+    assert_eq!(super::revision_author_from(" 　 ", "利用者"), "利用者");
+    assert_eq!(super::revision_author_from("", "利用者"), "利用者");
+    assert_eq!(super::revision_author_from(" 担当 ", "利用者"), "担当");
+    let resolved = super::office_revision_author("");
+    let windows = super::windows_user_name();
+    if windows.trim().is_empty() {
+        assert_eq!(resolved, "Argos");
+    } else {
+        assert_eq!(resolved, windows.trim());
+    }
 }
 
 #[test]

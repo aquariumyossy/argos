@@ -825,13 +825,41 @@ pub async fn summarize_chat_to_note(
     note_id: String,
     through_message_id: Option<String>,
 ) -> Result<SummarizeNoteResult, String> {
-    let note = crate::llm::note_summary::summarize_into_note(
-        state.inner(),
-        &thread_id,
-        &note_id,
-        through_message_id.as_deref(),
-    )
-    .await?;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let request_id = uuid::Uuid::new_v4().to_string();
+    if !state.start_llm(
+        request_id.clone(),
+        thread_id.clone(),
+        "summary",
+        Arc::clone(&cancel),
+    ) {
+        let ocr_busy = state
+            .llm_job
+            .read()
+            .as_ref()
+            .is_some_and(|job| job.kind == "ocr");
+        if ocr_busy {
+            return Err("文字認識の処理中です。終わるまで待ってください。".into());
+        }
+        return Err("生成中です。停止してから送信してください。".into());
+    }
+    let note = {
+        let _busy = LlmBusyGuard::new(Arc::clone(state.inner()), request_id);
+        crate::llm::note_summary::summarize_into_note(
+            state.inner(),
+            &thread_id,
+            &note_id,
+            through_message_id.as_deref(),
+            cancel,
+        )
+        .await
+    };
+    kick_pending_ocr(&app, Arc::clone(state.inner()));
+    let note = match note {
+        Ok(note) => note,
+        Err(err) if llm::is_cancelled_error(&err) => return Err("要約を中断しました。".into()),
+        Err(err) => return Err(err),
+    };
     after_llm_note_write(&app, state.inner(), &thread_id, &note.id);
     Ok(SummarizeNoteResult { note })
 }
@@ -1008,6 +1036,7 @@ pub fn llm_list_messages(
 
 #[tauri::command]
 pub async fn llm_test_connection(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     endpoint: Option<crate::db::LlmEndpoint>,
 ) -> Result<LlmTestResult, String> {
@@ -1015,8 +1044,10 @@ pub async fn llm_test_connection(
     if let Some(endpoint) = endpoint {
         llm::endpoints::apply_endpoint(&mut settings, &endpoint);
     }
+    settings.llm_timeout_ms = settings.llm_timeout_ms.clamp(5_000, 20_000);
     let loopback = llm::is_loopback_url(&settings.llm_base_url);
     let (message, models) = llm::test_connection(&settings).await?;
+    let _ = remember_model_context(&app, state.inner(), &settings, &models).await;
     Ok(LlmTestResult {
         message,
         loopback,
@@ -1053,6 +1084,7 @@ pub async fn llm_thinking_budget(
 
 #[tauri::command]
 pub async fn llm_list_models(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     endpoint: Option<crate::db::LlmEndpoint>,
 ) -> Result<Vec<LlmModelInfo>, String> {
@@ -1060,7 +1092,203 @@ pub async fn llm_list_models(
     if let Some(endpoint) = endpoint {
         llm::endpoints::apply_endpoint(&mut settings, &endpoint);
     }
-    llm::list_models(&settings).await
+    settings.llm_timeout_ms = settings.llm_timeout_ms.clamp(5_000, 20_000);
+    let mut models = llm::list_models(&settings).await?;
+    if let Some(tokens) = remember_model_context(&app, state.inner(), &settings, &models).await {
+        if let Some(model) = models.iter_mut().find(|model| model.id == settings.llm_model) {
+            if model.context_tokens.is_none() {
+                model.context_tokens = Some(tokens);
+            }
+        }
+    }
+    Ok(models)
+}
+
+/// Store this endpoint's context. `/v1/models` wins; later probes run only when it
+/// reported nothing. Does not overwrite a saved user cap.
+async fn remember_model_context(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    probed: &crate::db::Settings,
+    models: &[llm::LlmModelInfo],
+) -> Option<u32> {
+    let model = probed.llm_model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let from_list = models
+        .iter()
+        .find(|item| item.id == model)
+        .and_then(|item| item.context_tokens);
+    let probe = if let Some(tokens) = from_list {
+        llm::server_context::ContextProbe::Found(tokens)
+    } else {
+        llm::server_context::probe_after_model_list(&probed.llm_base_url, &probed.llm_api_key, model)
+            .await
+    };
+    let reported = apply_context_probe(state, &probed.llm_base_url, model, probe);
+    if !matches!(probe, llm::server_context::ContextProbe::Retry) {
+        let _ = app.emit("settings-updated", ());
+    }
+    reported
+}
+
+/// Store a length, or remember that the server answered without one.
+/// A timeout, a network error, or an unloaded model leaves the endpoint unchecked.
+fn apply_context_probe(
+    state: &AppState,
+    url: &str,
+    model: &str,
+    probe: llm::server_context::ContextProbe,
+) -> Option<u32> {
+    match probe {
+        llm::server_context::ContextProbe::Found(tokens) => {
+            let tokens = crate::db::cap_reported_context(tokens);
+            store_endpoint_context(state, url, model, Some(tokens));
+            Some(tokens)
+        }
+        llm::server_context::ContextProbe::NoLength => {
+            store_endpoint_context(state, url, model, None);
+            None
+        }
+        llm::server_context::ContextProbe::Retry => None,
+    }
+}
+
+fn store_endpoint_context(state: &AppState, url: &str, model: &str, tokens: Option<u32>) {
+    let mut live = state.settings.write();
+    crate::db::upsert_endpoint_context(&mut live, url, model, tokens);
+    if crate::db::endpoint_key(&live.llm_base_url) == crate::db::endpoint_key(url)
+        && live.llm_model.trim() == model.trim()
+    {
+        live.llm_context_from_server = tokens.is_some();
+    }
+    let _ = state.db.save_settings(&live);
+}
+
+/// Learn the context for the next message. This does not wait, so a send stays responsive.
+fn start_context_probe<R: Runtime + 'static>(
+    app: &AppHandle<R>,
+    state: &Arc<AppState>,
+    url: String,
+    api_key: String,
+    model: String,
+) {
+    if cfg!(test) {
+        return;
+    }
+    let model = model.trim().to_string();
+    let url = url.trim().to_string();
+    if model.is_empty() || url.is_empty() {
+        return;
+    }
+    if crate::db::endpoint_context_checked(&state.settings.read(), &url, &model) {
+        return;
+    }
+    let flight = format!("{}\n{model}", crate::db::endpoint_key(&url));
+    if let Some(failed_at) = probe_failed_at(&flight) {
+        if probe_is_cooling_down(Some(failed_at), std::time::Instant::now(), PROBE_RETRY_GAP) {
+            return;
+        }
+    }
+    {
+        let mut guard = context_probes().lock().unwrap_or_else(|err| err.into_inner());
+        if !guard.insert(flight.clone()) {
+            return;
+        }
+    }
+    let app = app.clone();
+    let state = Arc::clone(state);
+    let failed_key = flight.clone();
+    tokio::spawn(async move {
+        let _flight = ProbeFlight(flight);
+        let probe = llm::server_context::probe_context(&url, &api_key, &model).await;
+        if matches!(probe, llm::server_context::ContextProbe::Retry) {
+            note_probe_failure(&failed_key);
+            return;
+        }
+        clear_probe_failure(&failed_key);
+        let _ = apply_context_probe(&state, &url, &model, probe);
+        let _ = app.emit("settings-updated", ());
+    });
+}
+
+const PROBE_RETRY_GAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn probe_is_cooling_down(
+    last_failure: Option<std::time::Instant>,
+    now: std::time::Instant,
+    gap: std::time::Duration,
+) -> bool {
+    last_failure.is_some_and(|at| now.saturating_duration_since(at) < gap)
+}
+
+fn probe_failures() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>
+{
+    static FAILURES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn probe_failed_at(key: &str) -> Option<std::time::Instant> {
+    probe_failures()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(key)
+        .copied()
+}
+
+fn note_probe_failure(key: &str) {
+    probe_failures()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(key.to_string(), std::time::Instant::now());
+}
+
+fn clear_probe_failure(key: &str) {
+    probe_failures()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(key);
+}
+
+#[cfg(test)]
+mod probe_gap_tests {
+    use super::probe_is_cooling_down;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_failed_probe_is_not_repeated_for_a_minute() {
+        let start = Instant::now();
+        let gap = Duration::from_secs(60);
+        assert!(!probe_is_cooling_down(None, start, gap));
+        assert!(probe_is_cooling_down(
+            Some(start),
+            start + Duration::from_secs(59),
+            gap
+        ));
+        assert!(!probe_is_cooling_down(
+            Some(start),
+            start + Duration::from_secs(60),
+            gap
+        ));
+    }
+}
+
+struct ProbeFlight(String);
+
+impl Drop for ProbeFlight {
+    fn drop(&mut self) {
+        let mut guard = context_probes().lock().unwrap_or_else(|err| err.into_inner());
+        guard.remove(&self.0);
+    }
+}
+
+fn context_probes() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static PROBES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    PROBES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
 /// Open a saved `.docx`, `.xlsx`, or `.html` with the OS association.
@@ -1130,6 +1358,42 @@ pub fn llm_cancel(app: AppHandle, state: State<'_, Arc<AppState>>) {
             emit_ocr_status(&app, &job.thread_id, false);
         }
     }
+}
+
+/// Save a chat setting only after the user presses 変更する. The value comes from
+/// the pending row, not from the button.
+#[tauri::command]
+pub fn confirm_chat_setting(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("変更が見つかりません。".into());
+    }
+    let Some(pending) = state
+        .db
+        .get_setting_confirm(id)
+        .map_err(|err| err.to_string())?
+    else {
+        return Err("この変更はもう反映済みか、見つかりません。".into());
+    };
+    let line = crate::llm::chat_settings::commit_confirmed(
+        state.inner(),
+        &pending.setting_key,
+        &pending.setting_value,
+    )?;
+    state
+        .db
+        .set_llm_message_content(&pending.message_id, &line)
+        .map_err(|err| err.to_string())?;
+    state
+        .db
+        .delete_setting_confirm(&pending.id)
+        .map_err(|err| err.to_string())?;
+    let _ = app.emit("settings-updated", ());
+    Ok(())
 }
 
 struct ChatRequestPlan {
@@ -1221,7 +1485,7 @@ fn plan_chat_request(
         calendar,
     );
     let schema_tokens = tool_schema_tokens(&tools_schema);
-    let full_limit = settings.llm_max_context_tokens as usize;
+    let full_limit = crate::db::effective_context_tokens(settings) as usize;
     let required = required_prompt_tokens(&system, content, sources);
     let Some(split) = context_budget(full_limit, schema_tokens, required) else {
         return ChatRequestPlan {
@@ -1295,6 +1559,7 @@ async fn llm_send_inner<R: Runtime>(
 ) -> Result<LlmSendResult, String> {
     let web_search = web_search.unwrap_or(false);
     let content = content.trim().to_string();
+    let user_text = content.clone();
     if content.is_empty() {
         return Err("メッセージが空です。".into());
     }
@@ -1410,6 +1675,14 @@ async fn llm_send_inner<R: Runtime>(
             ));
         }
     }
+    let web_search_requested = web_search;
+    start_context_probe(
+        app,
+        state,
+        settings.llm_base_url.clone(),
+        settings.llm_api_key.clone(),
+        settings.llm_model.clone(),
+    );
     let thread_scope = Some(thread.path_prefix.trim().to_string()).filter(|s| !s.is_empty());
     let paste_line = paste.system_line();
     let plan = plan_chat_request(
@@ -1448,9 +1721,9 @@ async fn llm_send_inner<R: Runtime>(
     let mut summary_now = thread.summary.clone();
     let mut through_now = thread.summary_through_id.clone();
     let mut attempt = SummaryAttempt::NotRun;
-    if summary_trigger_reached(usage, settings.llm_max_context_tokens as usize) {
-        let chunk_budget =
-            summary::summary_request_budget(settings.llm_max_context_tokens as usize);
+    let context_limit = crate::db::effective_context_tokens(&settings) as usize;
+    if summary_trigger_reached(usage, context_limit) {
+        let chunk_budget = summary::summary_request_budget(context_limit);
         let mut announced = false;
         for _ in 0..summary::SUMMARY_CHUNKS_PER_SEND {
             let Some(chunk) = summary::next_summary_chunk(
@@ -1611,6 +1884,7 @@ async fn llm_send_inner<R: Runtime>(
     }
     let mut busy = busy.expect("llm send owns the busy guard");
 
+    let send_started = std::time::Instant::now();
     let mut use_tools = true;
     // A full read_note may spend the tool budget. The next model call can still
     // call write_note once. After that call, the budget rule applies again.
@@ -1661,8 +1935,42 @@ async fn llm_send_inner<R: Runtime>(
     let mut recovered_cut: Option<RecoveredCut> = None;
     let mut kept_source_ids: Option<std::collections::HashSet<String>> = None;
     let mut result_text;
+    let mut hinted_ids = state.db.thread_hint_ids(&thread.id).unwrap_or_default();
+    let mut hints_to_claim: Vec<&'static str> = Vec::new();
 
     loop {
+        tokio::task::yield_now().await;
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            abandon_page_checks(
+                &state.db,
+                &mut current_turns,
+                send_start,
+                &mut pending_page_checks,
+                &crate::llm::office_check::not_checked_line("送信が中断されました"),
+            )?;
+            busy.finish();
+            kick_pending_ocr(app, Arc::clone(state));
+            let _ = state.db.delete_uncited_tool_sources(&thread.id);
+            emit_sources_updated(app, &thread.id);
+            let thread = state
+                .db
+                .get_llm_thread(&thread.id)
+                .map_err(|err| err.to_string())?
+                .unwrap_or(thread);
+            return Ok(LlmSendResult {
+                thread,
+                user_message,
+                assistant_message: None,
+                cancelled: true,
+                error: None,
+                truncated,
+                context_tokens,
+                thinking_budget_state: budget_fields(&settings.llm_base_url).0,
+                thinking_budget_tokens: budget_fields(&settings.llm_base_url).1,
+                warning,
+                note_writes: note_write_notices(state.as_ref(), &wrote_note_ids),
+            });
+        }
         if cut_hold.tools_off {
             use_tools = false;
         }
@@ -2128,6 +2436,9 @@ async fn llm_send_inner<R: Runtime>(
                     let mut page_turns: Vec<crate::llm::office_check::QueuedPages> = Vec::new();
                     let mut office_saved = false;
                     for tc in out.tool_calls {
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            cancel_tools = true;
+                        }
                         if cancel_tools {
                             let content =
                                 fit_tool_text("中断しました。".into(), tool_budget, tool_used);
@@ -2461,6 +2772,35 @@ async fn llm_send_inner<R: Runtime>(
                             &content,
                             page_note.as_deref(),
                         );
+                        let (content, hint_id) = crate::llm::hints::decorate_tool_result(
+                            state.as_ref(),
+                            &thread.id,
+                            &tc.name,
+                            &tc.arguments,
+                            content,
+                            &user_text,
+                            web_search_requested,
+                            vision_blocked,
+                            saved_file.is_some(),
+                            send_started.elapsed(),
+                            &settings.llm_base_url,
+                            &settings.llm_model,
+                            &hinted_ids,
+                        );
+                        if let Some(id) = hint_id {
+                            hinted_ids.insert(id.to_string());
+                            hints_to_claim.push(id);
+                        }
+                        if tc.name == tools::TOOL_UPDATE_SETTING {
+                            let _ = app.emit("settings-updated", ());
+                        }
+                        if tc.name == tools::TOOL_READ_NOTE {
+                            if let Some(read) = this_send_reads.last_mut() {
+                                if read.tool_call_id == tc.id {
+                                    read.content_chars = content.chars().count();
+                                }
+                            }
+                        }
                         if tc.name == tools::TOOL_LAW {
                             verified_cites
                                 .extend(crate::statute::verified_from_delivered(&content));
@@ -2908,6 +3248,11 @@ async fn llm_send_inner<R: Runtime>(
         }
     }
     let _ = state.db.delete_uncited_tool_sources(&thread.id);
+    if assistant_message.is_some() && !send_cancelled {
+        for id in &hints_to_claim {
+            let _ = state.db.claim_thread_hint(&thread.id, id);
+        }
+    }
     emit_sources_updated(&app, &thread.id);
     let thread = state
         .db
@@ -8272,6 +8617,7 @@ mod tests {
             &thread.id,
             &note.id,
             Some(&answer.id),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
         .await
         .unwrap();

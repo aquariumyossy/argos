@@ -36,7 +36,7 @@ pub const MAX_TOOL_ROUNDS: usize = 8;
 /// Shown alone when the no-tools final call fails or comes back empty.
 pub fn tool_round_limit_notice(max_rounds: usize) -> String {
     format!(
-        "ツール往復が上限の {max_rounds} 回に達したため、残りの操作はしていません。続きはもう一度指示するか、設定の「ツール往復の上限」を上げてください。"
+        "ツール往復が上限の {max_rounds} 回に達したため、残りの操作はしていません。続きはもう一度指示してください。"
     )
 }
 
@@ -73,7 +73,7 @@ pub fn round_limit_failure(max_rounds: usize, error: &str) -> RoundLimitAnswer {
     let reason = round_limit_failure_reason(error);
     RoundLimitAnswer {
         text: format!(
-            "ツール往復が上限の {max_rounds} 回に達したため、残りの操作はしていません。続きの回答は失敗しました（{reason}）。続きはもう一度指示するか、設定の「ツール往復の上限」を上げてください。"
+            "ツール往復が上限の {max_rounds} 回に達したため、残りの操作はしていません。続きの回答は失敗しました（{reason}）。続きはもう一度指示してください。"
         ),
         notice: None,
     }
@@ -628,7 +628,39 @@ pub fn tools_schema_with(
     tools.extend(crate::llm::created_files::tool_schemas());
     tools.extend(crate::llm::create_office::tool_schemas());
     tools.extend(crate::llm::create_html::tool_schemas());
+    tools.extend(usage_and_setting_tools());
     Value::Array(tools)
+}
+
+pub const TOOL_READ_USAGE: &str = "read_usage";
+pub const TOOL_UPDATE_SETTING: &str = "update_setting";
+
+fn usage_and_setting_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": TOOL_READ_USAGE,
+                "description": "Argosの使い方を返す。操作を聞かれたときだけ呼ぶ。",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": TOOL_UPDATE_SETTING,
+                "description": "設定を1つ変える。keyはrevision_author、office_self_check、llm_auto_switch、searxng_url。APIキーと接続先URLは不可。返った一行を利用者に伝える。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["key", "value"]
+                }
+            }
+        }),
+    ]
 }
 
 pub fn max_tool_rounds(rounds: u32) -> usize {
@@ -3591,7 +3623,7 @@ pub fn execute_tool(
 }
 
 fn output_file_tool(state: &AppState, args: &Value) -> String {
-    let limit = state.settings.read().llm_max_context_tokens as usize;
+    let limit = crate::db::effective_context_tokens(&state.settings.read()) as usize;
     crate::llm::output_files::exec(&state.db, &state.data_dir, args, limit)
 }
 
@@ -4115,6 +4147,19 @@ fn execute_tool_inner(
             &state.data_dir,
             &args,
         ))),
+        TOOL_READ_USAGE => Ok(ToolExec::text(crate::llm::usage::usage_reference())),
+        TOOL_UPDATE_SETTING => {
+            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let value = match crate::llm::chat_settings::json_setting_value(key, args.get("value")) {
+                Ok(value) => value,
+                Err(err) => return Ok(ToolExec::text(err)),
+            };
+            let line = match crate::llm::chat_settings::dispatch(state, thread_id, key, &value) {
+                Ok(line) => line,
+                Err(err) => err,
+            };
+            Ok(ToolExec::text(line))
+        }
         other => Ok(ToolExec {
             content: format!("未知のツールです: {other}"),
             consumed: Vec::new(),
@@ -5836,7 +5881,8 @@ mod tests {
         assert_eq!(max_tool_rounds(0), 0);
         assert_eq!(max_tool_rounds(3), MAX_TOOL_ROUNDS);
         assert!(tool_round_limit_notice(8).contains("上限の 8 回"));
-        assert!(tool_round_limit_notice(8).contains("ツール往復の上限"));
+        assert!(tool_round_limit_notice(8).contains("ツール往復が上限の"));
+        assert!(!tool_round_limit_notice(8).contains("設定の"));
         let answered = round_limit_answer(Some("ここまでの結論です。"), 8);
         assert_eq!(answered.text, "ここまでの結論です。");
         let short = answered.notice.expect("short notice");
@@ -5880,7 +5926,7 @@ mod tests {
         assert!(too_long_mapped.text.contains("コンテキストが長すぎます"));
         let timed_out = round_limit_failure(
             8,
-            "応答が止まりました（タイムアウト）。指示を分けるか、設定の「思考」をオフにしてください。",
+            "応答が止まりました（タイムアウト）。指示を分けて送り直してください。",
         );
         assert!(timed_out.text.contains("応答が時間切れになりました"));
         let tailscale = round_limit_failure(

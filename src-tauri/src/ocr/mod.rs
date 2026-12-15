@@ -35,6 +35,17 @@ pub use storage::{
 pub use worker::spawn;
 pub use worker::clear_engine_hold;
 
+/// True when a PP-OCRv6 tier is already on disk.
+pub fn ppocr_downloaded() -> bool {
+    let Ok(dir) = default_ocr_dir() else {
+        return false;
+    };
+    download::Tier::parse("ppocr-small")
+        .into_iter()
+        .chain(download::Tier::parse("ppocr-medium"))
+        .any(|tier| download::tier_ready(&dir, tier))
+}
+
 pub fn is_scan_image(path: &std::path::Path) -> bool {
     matches!(extension(path).as_str(), "jpg" | "jpeg" | "png")
 }

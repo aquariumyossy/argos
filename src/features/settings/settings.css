@@ -158,6 +158,116 @@
   font-size: 16px;
 }
 
+h2.settings-heading,
+h3.settings-heading,
+span.settings-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+}
+
+h2.settings-heading,
+h3.settings-heading {
+  margin: 0 0 10px;
+  font-weight: 650;
+}
+
+h2.settings-heading {
+  font-size: 16px;
+}
+
+h3.settings-heading {
+  margin-top: 16px;
+  font-size: 14px;
+}
+
+.settings-heading-text {
+  min-width: 0;
+}
+
+.settings-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 253, 248, 0.55);
+  margin-top: 12px;
+  padding: 12px 14px 14px;
+}
+
+.settings-card > .settings-heading {
+  margin-bottom: 12px;
+}
+
+.settings-save {
+  margin-top: 24px;
+}
+
+.field-label:has(.help-tip) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.setting-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.setting-check .row-check {
+  width: auto;
+  margin: 0;
+}
+
+.settings-main label.row-check,
+.settings-main label.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.options-form > label.setting-line {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+.options-form > label.setting-line > .field-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+}
+
+.options-form > label.setting-line > .field-leader {
+  flex: 0 1 2em;
+  min-width: 0.75em;
+}
+
+.options-form > label.setting-line > select,
+.options-form > label.setting-line > input {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 7em;
+  max-width: 46%;
+}
+
+.options-form select.ocr-engine-select {
+  flex: 1 1 18em;
+  width: auto;
+  max-width: none;
+}
+
+.ocr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 .settings-main label {
   display: grid;
   gap: 6px;
@@ -245,6 +355,113 @@
 }
 
 .field-hint {
+  margin: 8px 0 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.settings-fold {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 253, 248, 0.55);
+  margin-top: 12px;
+}
+
+.settings-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  padding: 10px 12px;
+  font-weight: 650;
+  list-style: none;
+}
+
+.settings-fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.settings-fold > summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.settings-fold[open] > summary::before {
+  content: "▾";
+}
+
+.settings-fold > summary > .settings-heading {
+  margin: 0;
+  font-weight: inherit;
+  font-size: inherit;
+}
+
+.settings-fold-body {
+  padding: 0 12px 12px;
+}
+
+.help-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  vertical-align: middle;
+}
+
+/* Beats `.settings-main button` and `#panel-folders button`, which otherwise
+   apply padding that collapses this control and lets 「？」 spill out. */
+.settings-main button.help-tip-btn,
+#panel-folders button.help-tip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.help-tip-bubble {
+  opacity: 0;
+  pointer-events: none;
+  position: fixed;
+  z-index: 80;
+  left: 0;
+  top: 0;
+  width: min(320px, 70vw);
+  padding: 8px 10px;
+  background: var(--bg-elevated, #fffdf8);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-shadow: 0 8px 24px rgba(40, 36, 28, 0.12);
+}
+
+.help-tip-bubble.is-open {
+  opacity: 1;
+}
+
+.field-status {
   margin: 8px 0 14px;
   font-size: 12px;
   color: var(--muted);
