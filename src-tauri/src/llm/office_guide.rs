@@ -30,7 +30,7 @@ legal_level の見出しもそのサイズ。番号なし見出しの文字サ�
 line_spacing は倍率、line_spacing_pt は固定のポイント。同時に使わない。\
 表の罫線は single（省略時）、double、none。列幅は widths_mm。先頭行は header を false にしない限り見出し。\
 Excel のセル format は yen、comma、date、era（和暦。元年）。font と size はブック。\
-sheets は name、rows、columns（列幅。col は A）、heights（行の高さ pt）、freeze（固定する先頭行数）、\
+sheets は name、rows、columns（列幅。col は A、width は Excel の文字幅）、heights（行の高さ pt）、freeze（固定する先頭行数）、\
 merges（例: A1:C1）、print（paper は A4、A3、B4、B5、Letter。orientation、fit_width、fit_height、area）、\
 cells（range に bold、fill、border、align、valign、wrap、format、font、size）。\
 数式は =SUM(A1:A3) のように = で始め、ファイルを開いたときに計算される。計算式の入ったセルは edit_office の置換で変えない。"
@@ -48,17 +48,15 @@ mod tests {
             "heading_numbers",
             "decimalFullWidth",
             "第1条",
-            "chars_per_line",
-            "lines_per_page",
+            "chars_per_line は 1 行の字数（例: 37）",
+            "lines_per_page は 1 ページの行数（例: 26）",
             "行数を指定すると本文は 1 行送り、段落後は 0",
             "first_line_mm",
             "hanging_mm",
             "箇条書きの記号は変えない",
-            "era",
-            "元年",
+            "width は Excel の文字幅",
+            "era（和暦。元年）",
             "=SUM(A1:A3)",
-            "37",
-            "26",
         ] {
             assert!(text.contains(needle), "{needle}");
         }

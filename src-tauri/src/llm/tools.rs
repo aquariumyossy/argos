@@ -272,7 +272,7 @@ pub fn tools_schema_with(
                         "query": { "type": "string", "description": "検索語（単語を空白区切り。\"...\" で完全一致、-語 で除外）" },
                         "path_prefix": {
                             "type": "string",
-                            "description": "任意。優先するフォルダのフルパス。検索語にフォルダ名があるだけなら渡さない。"
+                            "description": "利用者が案件やフォルダを指したとき、そのフルパスを渡す。スレッドに検索範囲があるときは、その配下だけが有効。検索語にフォルダ名があるだけなら渡さない。"
                         },
                         "k": { "type": "integer", "description": "件数（1〜16）" },
                         "after": {
@@ -345,7 +345,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_READ,
-                "description": "段落の本文を読む。既読 [n] は cite_no。根拠の条は articles。条の見出しが無い文書は start と end。出典の paragraph_id でも索引から読む。答える前に読み直す。",
+                "description": "段落の本文を読む。既読 [n] は cite_no。根拠の条は articles。条の見出しが無い文書は start と end。末尾が […] で切れた出典の続きは paragraph_id。articles も範囲も省略すると保存された全文を返す。答える前に読み直す。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -383,7 +383,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_LOOK_IMAGE,
-                "description": "書き起こしやOCRでは足りないとき、原本のページを画像で見る。画素を送るのはこの呼び出しだけ。focus に確認したい点を書く。読めないときはOCR文だけを根拠にする。",
+                "description": "書き起こしやOCRでは足りないとき、原本のページを画像で見る。必要なときだけ呼ぶ。画素を送るのはこの呼び出しだけ。結果は会話に残り、スキャンのページは AI補正 として索引に保存される。focus に確認したい点を書く。読めないときはOCR文だけを根拠にする。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -471,7 +471,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_WRITE_NOTE,
-            "description": "読んだノートのメモ全体を memo で置き換える。この送信で read_note の全文を受け取ったノートだけ。同じ応答の read_note や、前の送信の読み取りでは書けない。memo は新しい全文。見出しだけの追記はできない。keeps で出典バッジを足し、remove_keeps で外す。",
+            "description": "読んだノートのメモ全体を memo で置き換える。この送信で read_note の全文を受け取ったノートだけ。同じ応答の read_note や、前の送信の読み取りでは書けない。読んだ後にノートが変わっていたら、もう一度 read_note してから書く。memo は新しい全文で、残す箇所もそのまま書く。同じ送信で再度書くと、直前の全文を新しい全文で上書きする。見出しだけの追記はできない。keeps で出典バッジを足し、remove_keeps で外す。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -608,7 +608,7 @@ pub fn tools_schema_with(
                                 "legal_level": { "type": "integer", "description": "見出し番号の階層 1〜5。本文には付けない。" },
                                 "runs": {
                                     "type": "array",
-                                    "description": "この段落の文字を run ごとに置き換える。図や欄がある段落では使わない。",
+                                    "description": "text の代わりに、この段落の文字を run ごとに置き換える。図や欄がある段落では使わない。",
                                     "items": { "type": "object" }
                                 }
                             },
@@ -630,19 +630,32 @@ pub fn tools_schema_with(
 pub const TOOL_READ_USAGE: &str = "read_usage";
 pub const TOOL_UPDATE_SETTING: &str = "update_setting";
 
-/// `topic` omitted is the usage guide. `office` is the Word/Excel format guide.
-/// Any other topic stays the usage guide so the result text does not vary.
+const OFFICE_TOPIC_ALIASES: &[&str] = &[
+    "office", "word", "excel", "docx", "xlsx", "format", "書式",
+];
+const UNKNOWN_TOPIC_LINE: &str = "指定できる topic は office だけです。";
+
+/// No topic is the usage guide. Office aliases return the format guide.
+/// An unknown topic is the usage guide plus one fixed line.
 pub fn read_usage_text(args: &Value) -> String {
     let topic = args
         .get("topic")
         .and_then(|value| value.as_str())
         .unwrap_or("")
         .trim();
-    if topic.eq_ignore_ascii_case("office") {
-        crate::llm::office_guide::office_format_guide().to_string()
-    } else {
-        crate::llm::usage::usage_reference()
+    if topic.is_empty() {
+        return crate::llm::usage::usage_reference();
     }
+    if OFFICE_TOPIC_ALIASES
+        .iter()
+        .any(|name| topic.eq_ignore_ascii_case(name))
+    {
+        return crate::llm::office_guide::office_format_guide().to_string();
+    }
+    let mut text = crate::llm::usage::usage_reference();
+    text.push('\n');
+    text.push_str(UNKNOWN_TOPIC_LINE);
+    text
 }
 
 fn usage_and_setting_tools() -> Vec<Value> {
@@ -655,7 +668,11 @@ fn usage_and_setting_tools() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "topic": { "type": "string", "description": "省略は使い方。office は Word と Excel の書式。" }
+                        "topic": {
+                            "type": "string",
+                            "enum": ["office"],
+                            "description": "省略は使い方。office は Word と Excel の書式。"
+                        }
                     }
                 }
             }
@@ -6303,16 +6320,30 @@ mod tests {
             "見出しの番号は legal_level（1〜5）に付け、本文の paragraph には付けない。階層は飛ばさない。"
         ));
         assert!(guide.contains("heading_numbers を渡した階層だけ変え、無ければ文書の形式を残す。"));
-        assert_eq!(
-            read_usage_text(&serde_json::json!({})),
-            crate::llm::usage::usage_reference()
-        );
-        assert_eq!(
-            read_usage_text(&serde_json::json!({"topic": "office"})),
-            guide
-        );
-        assert!(read_usage_text(&serde_json::json!({"topic": "other"}))
-            .contains("APIキーと接続先の URL は、設定画面でだけ変えます。"));
+        let usage = crate::llm::usage::usage_reference();
+        assert_eq!(read_usage_text(&serde_json::json!({})), usage);
+        assert_eq!(read_usage_text(&serde_json::json!({"topic": "office"})), guide);
+        for alias in ["WORD", "Excel", "Docx", "xlsx", "Format", "書式"] {
+            assert_eq!(
+                read_usage_text(&serde_json::json!({"topic": alias})),
+                guide,
+                "{alias}"
+            );
+        }
+        let unknown = read_usage_text(&serde_json::json!({"topic": "other"}));
+        assert!(unknown.starts_with(&usage), "{unknown}");
+        assert!(unknown.ends_with("\n指定できる topic は office だけです。"));
+        assert!(!unknown.contains("other"));
+        let topic = schema
+            .pointer("/0/function/parameters/properties/topic")
+            .or_else(|| {
+                schema.as_array().unwrap().iter().find_map(|tool| {
+                    (tool["function"]["name"] == TOOL_READ_USAGE)
+                        .then(|| &tool["function"]["parameters"]["properties"]["topic"])
+                })
+            })
+            .expect("topic");
+        assert_eq!(topic["enum"], serde_json::json!(["office"]));
         assert!(counts_toward_tool_round(&[TOOL_EDIT_OFFICE]));
         assert!(!counts_toward_tool_round(&[TOOL_LAW]));
         let fullest = tools_schema_with(true, true, false, true, true, true)
@@ -6320,7 +6351,7 @@ mod tests {
             .chars()
             .count();
         assert!(
-            fullest < 20_000,
+            fullest < 19_500,
             "tool definitions grew to {fullest} characters"
         );
     }

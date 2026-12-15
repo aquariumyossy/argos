@@ -112,6 +112,13 @@ describe("操作方法", () => {
     expect(overview?.textContent).toContain("日本語の全文検索");
     expect(overview?.textContent).toContain("最初にやること");
     expect(overview?.textContent).toContain("フォルダ設定で、検索するフォルダを追加する。");
+    expect(overview?.textContent).toContain(
+      "チャットに書いた内容は、利用者が設定した LLM の接続先へだけ送ります。",
+    );
+    expect(overview?.textContent).toContain("チャットに貼った URL");
+    expect(overview?.textContent).toContain("モデルが読むページも直接開きます");
+    expect(overview?.textContent).toContain("ダウンロードは要りません");
+    expect(overview?.textContent).toContain("利用者が同意したときだけ");
     const firstFold = panel.querySelector("details");
     expect(firstFold).toBeTruthy();
     expect(

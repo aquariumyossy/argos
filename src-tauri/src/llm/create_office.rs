@@ -22,7 +22,9 @@ pub const OFFICE_MARKER: &str = "[[argos-office]]";
 pub const LLM_OFFICE_SENTINEL: &str = "新しい Word と Excel を作るツールがあります";
 pub const LLM_OFFICE_HINT: &str = "\
 新しい Word と Excel を作るツールがあります。作成を求められたときだけ create_docx と create_xlsx を使います。\
-Word の書体・サイズ・用紙・字数×行数・ページ番号は create_docx の項目です。見出しの番号は legal_level（1〜5）に付け、本文には番号を書かず、階層は飛ばしません。番号の形式は、まず利用者の指示、次に利用者のノートに書かれた手順に従います。どちらも形式を決めていないときは、文書の種類から判断します（契約書や規程は第1条、訴訟文書は第1・1・(1)・ア・(ア) が多いです）。形式は文書全体の heading_numbers で渡します。省略した新しいファイルは、これまでと同じ第1、1、(1)、ア、(ア) になります。既存ファイルの編集で heading_numbers を省略したときは、その文書の形式を残します。Excel の書体、列幅、行の高さ、太字、罫線、塗り、配置、表示形式、結合、印刷、先頭行の固定は create_xlsx と edit_office の xlsx です。既存の書式を変えるときは edit_office。指定しなかった書式は残します。";
+既存の書式を変えるときは edit_office。書式や見出し番号を決めて作る・直す前に、read_usage の topic を office にして読んでください。\
+Word の書体・サイズ・用紙・字数×行数・ページ番号は create_docx の項目です。\
+Excel の書体、列幅、行の高さ、太字、罫線、塗り、配置、表示形式、結合、印刷、先頭行の固定は create_xlsx と edit_office の xlsx です。";
 
 const MAX_DOCX_BLOCKS: usize = 80;
 const MAX_TABLE_ROWS: usize = 40;
@@ -435,7 +437,7 @@ fn docx_schema() -> Value {
                                 },
                                 "runs": {
                                     "type": "array",
-                                    "description": "段落内の部分書式。{text, font, size, bold, italic, underline}。",
+                                    "description": "段落内の部分書式。text の代わり。各要素は {text, font, size, bold, italic, underline}。",
                                     "items": { "type": "object" }
                                 },
                                 "font": { "type": "string", "description": "この段落の書体。省略時は文書の書体。" },
@@ -443,7 +445,7 @@ fn docx_schema() -> Value {
                                 "bold": { "type": "boolean" },
                                 "italic": { "type": "boolean" },
                                 "underline": { "type": "boolean" },
-                                "align": { "type": "string", "description": "left, center, right, justify" },
+                                "align": { "type": "string", "description": "left, center, right, justify。表ではセルの配置。" },
                                 "line_spacing": { "type": "number", "description": "行間の倍率" },
                                 "line_spacing_pt": { "type": "number", "description": "固定行間（ポイント）" },
                                 "indent_left_mm": { "type": "number" },
@@ -492,7 +494,7 @@ fn xlsx_schema() -> Value {
                                 },
                                 "columns": {
                                     "type": "array",
-                                    "description": "列幅。{col, width}。col は A。",
+                                    "description": "列幅。{col, width}。col は A、width は Excel の文字幅。",
                                     "items": { "type": "object" }
                                 },
                                 "heights": {
@@ -4451,9 +4453,16 @@ mod tests {
         let schema = docx_schema().to_string();
         assert!(schema.contains("heading_numbers"));
         assert!(!schema.contains("1=第1"));
-        assert!(LLM_OFFICE_HINT.contains("利用者の指示"));
-        assert!(LLM_OFFICE_HINT.contains("ノート"));
-        assert!(LLM_OFFICE_HINT.contains("第1条"));
+        let guide = crate::llm::office_guide::office_format_guide();
+        assert!(guide.contains("利用者の指示"));
+        assert!(guide.contains("ノート"));
+        assert!(guide.contains("第1条"));
+        assert!(LLM_OFFICE_HINT.contains("read_usage"));
+        assert!(LLM_OFFICE_HINT.contains("office"));
+        assert!(!LLM_OFFICE_HINT.contains("訴訟文書"));
+        assert!(!LLM_OFFICE_HINT.contains("decimalFullWidth"));
+        assert!(LLM_OFFICE_HINT.contains("create_docx の項目です"));
+        assert!(LLM_OFFICE_HINT.contains("edit_office の xlsx"));
         let _ = std::fs::remove_dir_all(&tmp.0);
     }
 
