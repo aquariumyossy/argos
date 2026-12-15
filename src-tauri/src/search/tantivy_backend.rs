@@ -976,14 +976,34 @@ impl TantivyBackend {
     /// One unit becomes one Should clause, so `minimum_number_should_match` counts words
     /// and compounds rather than the two title/body alternatives of each word. Tokens
     /// always come from the index tokenizer, so every Term exists in the inverted index.
+    fn index_tokens_of_units(
+        &self,
+        text: &str,
+        pos_filter: bool,
+        drop_intent: bool,
+    ) -> Result<Vec<Vec<String>>, String> {
+        let units = {
+            let morph = self.morph.lock();
+            morph.query_units(text, pos_filter, drop_intent)?
+        };
+        let mut groups = Vec::new();
+        for unit in units {
+            let tokens = self.passage_tokens(&unit.text)?;
+            if !tokens.is_empty() {
+                groups.push(tokens);
+            }
+        }
+        Ok(groups)
+    }
+
     fn search_units_for(
         &self,
         parsed: &ParsedQuery,
         pos_filter: bool,
         drop_intent: bool,
-    ) -> Result<Vec<Vec<String>>, String> {
+    ) -> Result<Vec<UnitAlts>, String> {
         let mut seen: HashSet<String> = HashSet::new();
-        let mut out: Vec<Vec<String>> = Vec::new();
+        let mut out: Vec<UnitAlts> = Vec::new();
         for raw in &parsed.includes {
             // `legal_cite_group` already requires these characters; letting them become
             // free units too would inflate the minimum-should denominator.
@@ -992,19 +1012,34 @@ impl TantivyBackend {
             } else {
                 raw.clone()
             };
-            let units = {
-                let morph = self.morph.lock();
-                morph.query_units(&masked, pos_filter, drop_intent)?
-            };
-            for unit in units {
-                let tokens = self.passage_tokens(&unit.text)?;
-                if tokens.is_empty() {
+            // A half-width spelling and its full-width form are one unit: a hit on
+            // either counts once toward minimum_number_should_match.
+            let mut per_form = Vec::new();
+            for form in kana_forms(&masked) {
+                per_form.push(self.index_tokens_of_units(&form, pos_filter, drop_intent)?);
+            }
+            let slots = per_form.iter().map(|g| g.len()).max().unwrap_or(0);
+            for slot in 0..slots {
+                let mut alts = Vec::new();
+                for groups in &per_form {
+                    if let Some(tokens) = groups.get(slot) {
+                        let key = tokens.join("\u{1}");
+                        if alts
+                            .iter()
+                            .any(|alt: &Vec<String>| alt.join("\u{1}") == key)
+                        {
+                            continue;
+                        }
+                        alts.push(tokens.clone());
+                    }
+                }
+                if alts.is_empty() || !seen.insert(alts[0].join("\u{1}")) {
                     continue;
                 }
-                if !seen.insert(tokens.join("\u{1}")) {
-                    continue;
+                for alt in &alts[1..] {
+                    seen.insert(alt.join("\u{1}"));
                 }
-                out.push(tokens);
+                out.push(UnitAlts { alts });
             }
         }
         Ok(out)
@@ -1096,7 +1131,7 @@ impl TantivyBackend {
     fn build_parsed_query(
         &self,
         parsed: &ParsedQuery,
-        units: &[Vec<String>],
+        units: &[UnitAlts],
         min_should_ratio: f32,
         pos_filter: bool,
         cite_required: bool,
@@ -1105,8 +1140,14 @@ impl TantivyBackend {
         let mut should_units = 0usize;
         let mut has_must = false;
 
-        for tokens in units {
-            if let Some(q) = self.unit_clause(tokens) {
+        for unit in units {
+            let mut ors = Vec::new();
+            for tokens in &unit.alts {
+                if let Some(q) = self.unit_clause(tokens) {
+                    ors.push((Occur::Should, q));
+                }
+            }
+            if let Some(q) = one_of(ors) {
                 clauses.push((Occur::Should, q));
                 should_units += 1;
             }
@@ -1124,27 +1165,38 @@ impl TantivyBackend {
         }
 
         for phrase in &parsed.phrases {
-            let tokens = self.phrase_tokens(phrase)?;
-            if let Some(q) = self.phrase_in_title_or_body(&tokens) {
-                // Quoted phrases are required (Google-like).
+            let mut ors = Vec::new();
+            for form in kana_forms(phrase) {
+                let tokens = self.phrase_tokens(&form)?;
+                if let Some(q) = self.phrase_in_title_or_body(&tokens) {
+                    ors.push((Occur::Should, q));
+                }
+            }
+            // Quoted phrases are required (Google-like). Either kana spelling satisfies it.
+            if let Some(q) = one_of(ors) {
                 clauses.push((Occur::Must, q));
                 has_must = true;
             }
         }
 
         for raw in &parsed.excludes {
-            let tokens = self.content_tokens(raw, pos_filter)?;
-            for tok in &tokens {
-                for (_, q) in self.term_in_title_or_body(tok) {
-                    clauses.push((Occur::MustNot, q));
+            // MustNot each spelling, so -ﾌﾞ drops a page stored as ブ and one stored as ﾌﾞ.
+            for form in kana_forms(raw) {
+                let tokens = self.content_tokens(&form, pos_filter)?;
+                for tok in &tokens {
+                    for (_, q) in self.term_in_title_or_body(tok) {
+                        clauses.push((Occur::MustNot, q));
+                    }
                 }
             }
         }
 
         for phrase in &parsed.exclude_phrases {
-            let tokens = self.phrase_tokens(phrase)?;
-            if let Some(q) = self.phrase_in_title_or_body(&tokens) {
-                clauses.push((Occur::MustNot, q));
+            for form in kana_forms(phrase) {
+                let tokens = self.phrase_tokens(&form)?;
+                if let Some(q) = self.phrase_in_title_or_body(&tokens) {
+                    clauses.push((Occur::MustNot, q));
+                }
             }
         }
 
@@ -1228,6 +1280,10 @@ impl TantivyBackend {
             if !pos_filter || (units.len() == 1 && units[0] == *raw) {
                 push(raw.clone());
             }
+            let folded = crate::ocr::normalize_halfwidth_kana(raw);
+            if folded != *raw {
+                push(folded);
+            }
             // Every spelling of the citation; `hit_from_doc` keeps only the one the
             // document actually uses, and the snippet anchors on it because it is long.
             for cite in legal_ref_cite_variants(raw) {
@@ -1240,6 +1296,10 @@ impl TantivyBackend {
         for phrase in &parsed.phrases {
             // Show the registered/quoted phrase as one chip; skip particle pieces.
             push(phrase.clone());
+            let folded = crate::ocr::normalize_halfwidth_kana(phrase);
+            if folded != *phrase {
+                push(folded);
+            }
             if !pos_filter {
                 for tok in self.phrase_tokens(phrase)? {
                     push(tok);
@@ -1345,6 +1405,34 @@ pub struct ParsedQuery {
     pub phrases: Vec<String>,
     pub excludes: Vec<String>,
     pub exclude_phrases: Vec<String>,
+}
+
+/// One free-text unit. Each alternative is the index tokens of one spelling.
+/// Half-width kana and its full-width form share a unit, so either spelling
+/// satisfies the same minimum-should count.
+#[derive(Debug, Clone)]
+struct UnitAlts {
+    alts: Vec<Vec<String>>,
+}
+
+/// The spelling as typed, plus the full-width form when it differs.
+fn kana_forms(text: &str) -> Vec<String> {
+    let folded = crate::ocr::normalize_halfwidth_kana(text);
+    if folded != text {
+        vec![text.to_string(), folded]
+    } else {
+        vec![text.to_string()]
+    }
+}
+
+fn one_of(ors: Vec<(Occur, Box<dyn Query>)>) -> Option<Box<dyn Query>> {
+    match ors.len() {
+        0 => None,
+        1 => ors.into_iter().next().map(|(_, q)| q),
+        _ => Some(Box::new(BooleanQuery::with_minimum_required_clauses(
+            ors, 1,
+        ))),
+    }
 }
 
 /// Short function-word surfaces to skip when guessing snippet anchors.
@@ -1772,14 +1860,16 @@ impl TantivyBackend {
         path_allowlist: Option<&[String]>,
         share: Option<&RemoteShareSnapshot>,
     ) -> Result<Vec<(f32, SearchHit)>, String> {
-        // Query-time only. Indexed pages stay as stored; half-width kana in the
-        // query is folded to the same full-width form OCR now writes.
-        let q = crate::ocr::normalize_halfwidth_kana(query.trim());
+        // Query-time only. Pages already indexed keep their spelling. A query that
+        // still has half-width kana is matched against that spelling and the
+        // full-width form, including exclusions.
+        let q = query.trim();
         if q.is_empty() {
             return Ok(vec![]);
         }
+        let kana_dual = crate::ocr::normalize_halfwidth_kana(q) != q;
 
-        let parsed = parse_query_syntax(&q);
+        let parsed = parse_query_syntax(q);
         if parsed.includes.is_empty() && parsed.phrases.is_empty() {
             return Ok(vec![]);
         }
@@ -1799,8 +1889,18 @@ impl TantivyBackend {
 
         let highlight_terms =
             self.highlight_terms_for(&parsed, pos_filter_enabled, drop_intent)?;
-        let proximity_tokens =
+        let mut proximity_tokens =
             self.proximity_tokens_for(&parsed, pos_filter_enabled, drop_intent, cite_norm)?;
+        if kana_dual {
+            // Rescore compares characters exactly. Fold both sides so a full-width
+            // page and a half-width page each count as the same word, once.
+            let mut seen_prox = HashSet::new();
+            proximity_tokens = proximity_tokens
+                .into_iter()
+                .map(|t| crate::ocr::normalize_halfwidth_kana(&t))
+                .filter(|t| seen_prox.insert(t.clone()))
+                .collect();
+        }
         let scope = path_prefix
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1941,7 +2041,7 @@ impl TantivyBackend {
             let mut scored: Vec<(f32, SearchHit)> = Vec::new();
             for (score, addr) in top {
                 let doc: TantivyDocument = searcher.doc(addr).map_err(|e| e.to_string())?;
-                let Some(mut hit) = self.hit_from_doc(score, &doc, &q, &highlight_terms) else {
+                let Some(mut hit) = self.hit_from_doc(score, &doc, q, &highlight_terms) else {
                     continue;
                 };
                 if let Some(ref set) = allow_set {
@@ -1978,16 +2078,24 @@ impl TantivyBackend {
                 let haystack = format!("{} {}", hit.title, hit.preview_text);
 
                 // Exclusions stay on the original text: `-第五百五十五条` means that spelling.
-                if parsed
-                    .exclude_phrases
-                    .iter()
-                    .any(|p| haystack_contains_phrase(&haystack, p))
-                {
+                // Half-width kana is the exception: -ﾌﾞ also drops a page stored as ブ.
+                if parsed.exclude_phrases.iter().any(|p| {
+                    kana_forms(p)
+                        .iter()
+                        .any(|form| haystack_contains_phrase(&haystack, form))
+                }) {
                     continue;
                 }
 
                 let prox_hay: Cow<str> = if cite_norm {
-                    Cow::Owned(normalize_legal_refs(&haystack))
+                    let folded = normalize_legal_refs(&haystack);
+                    if kana_dual {
+                        Cow::Owned(crate::ocr::normalize_halfwidth_kana(&folded))
+                    } else {
+                        Cow::Owned(folded)
+                    }
+                } else if kana_dual {
+                    Cow::Owned(crate::ocr::normalize_halfwidth_kana(&haystack))
                 } else {
                     Cow::Borrowed(haystack.as_str())
                 };
@@ -2061,9 +2169,15 @@ impl TantivyBackend {
         };
         // Compounds are adjacency phrases. If nothing matches them, split them into
         // single terms as a last resort so a partial word still finds something.
-        let flat_units: Vec<Vec<String>> = units
+        let flat_units: Vec<UnitAlts> = units
             .iter()
-            .flat_map(|u| u.iter().map(|t| vec![t.clone()]))
+            .flat_map(|u| {
+                u.alts.iter().flat_map(|tokens| {
+                    tokens.iter().map(|t| UnitAlts {
+                        alts: vec![vec![t.clone()]],
+                    })
+                })
+            })
             .collect();
 
         // Skip rungs that would re-run an identical query (a Must clause collapses every
@@ -2698,11 +2812,15 @@ mod tests {
         let units = backend.search_units_for(&parsed, true, true).unwrap();
         eprintln!("units={units:?}");
         assert!(
-            units.iter().any(|u| u.concat() == "裁判例"),
+            units
+                .iter()
+                .any(|u| u.alts.iter().any(|a| a.concat() == "裁判例")),
             "裁判例 must survive as one unit: {units:?}"
         );
         assert!(
-            !units.iter().any(|u| u.concat() == "件"),
+            !units
+                .iter()
+                .any(|u| u.alts.iter().any(|a| a.concat() == "件")),
             "question boilerplate must be dropped in precision mode: {units:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2725,9 +2843,13 @@ mod tests {
         let parsed = parse_query_syntax("民法第555条の内容を教えて");
         let units = backend.search_units_for(&parsed, true, true).unwrap();
         eprintln!("units={units:?}");
-        assert!(units.iter().any(|u| u.concat() == "民法"));
+        assert!(units
+            .iter()
+            .any(|u| u.alts.iter().any(|a| a.concat() == "民法")));
         assert!(
-            !units.iter().any(|u| u.concat().contains("555")),
+            !units
+                .iter()
+                .any(|u| u.alts.iter().any(|a| a.concat().contains("555"))),
             "citation chars are masked out of free units: {units:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2912,35 +3034,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let backend = TantivyBackend::open(&dir).expect("open index").backend;
-        let body = "振込先はトヨタで、摘要はブ。";
-        let extracted = crate::extractor::ExtractedDoc {
-            title: "通帳".into(),
-            pages: vec![body.into()],
+        let index_body = |name: &str, body: &str| {
+            let extracted = crate::extractor::ExtractedDoc {
+                title: name.into(),
+                pages: vec![body.into()],
+            };
+            let file = dir.join(name);
+            std::fs::write(&file, body).unwrap();
+            backend
+                .index_file(
+                    &file,
+                    file.to_str().unwrap(),
+                    dir.to_str().unwrap(),
+                    1,
+                    1,
+                    &extracted,
+                )
+                .expect("index");
         };
-        let file = dir.join("passbook.txt");
-        std::fs::write(&file, body).unwrap();
-        backend
-            .index_file(
-                &file,
-                file.to_str().unwrap(),
-                dir.to_str().unwrap(),
-                1,
-                1,
-                &extracted,
-            )
-            .expect("index");
+        index_body("passbook-full.txt", "振込先はトヨタで、摘要はブ。");
+        index_body("passbook-half.txt", "振込先はﾄﾖﾀで、摘要はﾌﾞ。");
+        index_body("contract.txt", "振込先は契約だけ。");
 
+        let paths = |hits: &[SearchHit]| -> Vec<String> {
+            hits.iter().map(|hit| hit.path.clone()).collect()
+        };
         let popup = backend.search("ﾄﾖﾀ", 10, None, None, true).expect("popup");
+        let popup_paths = paths(&popup);
         assert!(
-            popup.iter().any(|hit| hit.path.contains("passbook")),
-            "popup query ﾄﾖﾀ should hit トヨタ: {popup:?}"
+            popup_paths.iter().any(|p| p.contains("passbook-full")),
+            "half-width query should hit full-width text: {popup_paths:?}"
+        );
+        assert!(
+            popup_paths.iter().any(|p| p.contains("passbook-half")),
+            "half-width query should still hit half-width text: {popup_paths:?}"
         );
         let chat = backend
             .search_opts("ﾌﾞ", 10, None, None, true, SearchOpts::for_llm(3))
             .expect("chat");
+        let chat_paths = paths(&chat);
         assert!(
-            chat.iter().any(|hit| hit.path.contains("passbook")),
-            "chat query ﾌﾞ should hit ブ: {chat:?}"
+            chat_paths.iter().any(|p| p.contains("passbook-full")),
+            "chat query ﾌﾞ should hit ブ: {chat_paths:?}"
+        );
+        assert!(
+            chat_paths.iter().any(|p| p.contains("passbook-half")),
+            "chat query ﾌﾞ should hit ﾌﾞ: {chat_paths:?}"
+        );
+
+        let excluded = backend
+            .search("振込先 -ﾌﾞ", 10, None, None, true)
+            .expect("exclude");
+        let excluded_paths = paths(&excluded);
+        assert!(
+            excluded_paths.iter().any(|p| p.contains("contract")),
+            "a page without ブ stays: {excluded_paths:?}"
+        );
+        assert!(
+            excluded_paths.iter().all(|p| !p.contains("passbook")),
+            "-ﾌﾞ must drop both stored spellings: {excluded_paths:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
