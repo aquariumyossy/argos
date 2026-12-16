@@ -444,6 +444,33 @@ type BlockHandlers = {
   copy: CopyContext;
 };
 
+/**
+ * Take headings that are actually drawn in these parts, in order.
+ * Intro runs before the section headers, but its body renders afterward, so
+ * the shared cursor has to move past the title before the first section.
+ */
+function takeShownHeadings(
+  parts: AnswerPart[],
+  sections: readonly HeadingSection[],
+  cursor: CopyCursor,
+): HeadingSection[] {
+  const taken: HeadingSection[] = [];
+  for (const part of parts) {
+    if (part.kind !== "prose") continue;
+    for (const block of part.blocks) {
+      if (block.type !== "md") continue;
+      for (const line of block.text.split("\n")) {
+        const heading = matchHeading(line);
+        if (!heading) continue;
+        const next = takeSection(sections, cursor, heading.title, heading.level);
+        if (!next) return taken;
+        taken.push(next);
+      }
+    }
+  }
+  return taken;
+}
+
 /** Pair heading lines in one block with the nested sections reserved for it. */
 function assignBlockHeadings(
   text: string,
@@ -483,7 +510,7 @@ function RegionParts({
 }: {
   parts: AnswerPart[];
   showProse: boolean;
-  /** Nested headings already taken for an open section. Omit to use `copy.cursor`. */
+  /** Headings already taken for this region. Omit to use `copy.cursor`. */
   nestedHeadings?: readonly HeadingSection[];
 } & BlockHandlers) {
   const nestedAt = { i: 0 };
@@ -587,6 +614,9 @@ function CollapsibleAnswer({
     <>
       {regions.map((region, index) => {
         if (region.kind === "intro") {
+          const introHeadings = sectionCopy.onCopy
+            ? takeShownHeadings(region.parts, sectionCopy.sections, sectionCopy.cursor)
+            : undefined;
           return (
             <RegionParts
               key={`intro-${index}`}
@@ -599,6 +629,7 @@ function CollapsibleAnswer({
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
               copy={sectionCopy}
+              nestedHeadings={introHeadings}
             />
           );
         }
