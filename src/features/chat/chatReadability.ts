@@ -248,10 +248,20 @@ function isNoticeMessage(message: { kind?: string }): boolean {
   return message.kind === "notice";
 }
 
+function isQuickMessage(message: { kind?: string }): boolean {
+  return message.kind === "quick";
+}
+
 function lastAnswerIndex<T extends TranscriptMessage>(body: readonly T[]): number {
   for (let index = body.length - 1; index >= 0; index -= 1) {
     const message = body[index];
-    if (message.role === "assistant" && !isNoticeMessage(message)) return index;
+    if (
+      message.role === "assistant" &&
+      !isNoticeMessage(message) &&
+      !isQuickMessage(message)
+    ) {
+      return index;
+    }
   }
   return -1;
 }
@@ -299,6 +309,7 @@ function layoutTurn<T extends TranscriptMessage>(
 
   const entries: ProcessEntry[] = [];
   const artifactMessageIds: string[] = [];
+  const quicks: T[] = [];
   const visible: { message: T; isAnswer: boolean; suppressProcess: boolean }[] = [];
   body.forEach((message, index) => {
     if (message.role === "tool") {
@@ -311,6 +322,10 @@ function layoutTurn<T extends TranscriptMessage>(
       artifactMessageIds.push(message.id);
       return;
     }
+    if (isQuickMessage(message)) {
+      quicks.push(message);
+      return;
+    }
     if (message.role !== "assistant" || isNoticeMessage(message)) {
       visible.push({ message, isAnswer: false, suppressProcess: false });
       return;
@@ -318,6 +333,20 @@ function layoutTurn<T extends TranscriptMessage>(
     const reasoning = (message.reasoning ?? "").trim();
     const names = toolCallNames(message.toolCalls);
     const isAnswer = index === answerAt;
+    const text = message.content.trim();
+    // A finished answer with no tool call stays on screen, including an earlier
+    // answer kept when the same prompt is run again.
+    if (names.length === 0 && text) {
+      if (reasoning) {
+        entries.push({ type: "thinking", messageId: message.id, text: reasoning });
+      }
+      visible.push({
+        message,
+        isAnswer,
+        suppressProcess: reasoning.length > 0,
+      });
+      return;
+    }
     if (reasoning) {
       entries.push({ type: "thinking", messageId: message.id, text: reasoning });
     }
@@ -332,22 +361,29 @@ function layoutTurn<T extends TranscriptMessage>(
       });
       return;
     }
-    const text = message.content.trim();
     if (text) entries.push({ type: "aside", messageId: message.id, text });
     artifactMessageIds.push(message.id);
   });
 
-  const items: TranscriptItem<T>[] = [
-    {
-      kind: "process",
+  const items: TranscriptItem<T>[] = [];
+  for (const message of quicks) {
+    items.push({
+      kind: "message",
+      message,
       userId,
-      hasAnswer: answerAt >= 0,
-      thinkingCount: entries.filter((entry) => entry.type === "thinking").length,
-      toolCount: toolCountOf(entries),
-      entries,
-      artifactMessageIds,
-    },
-  ];
+      isAnswer: false,
+      suppressProcess: false,
+    });
+  }
+  items.push({
+    kind: "process",
+    userId,
+    hasAnswer: answerAt >= 0,
+    thinkingCount: entries.filter((entry) => entry.type === "thinking").length,
+    toolCount: toolCountOf(entries),
+    entries,
+    artifactMessageIds,
+  });
   for (const row of visible) {
     items.push({
       kind: "message",

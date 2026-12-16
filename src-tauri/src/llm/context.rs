@@ -2497,7 +2497,9 @@ pub fn is_synthetic_user_turn(content: &str) -> bool {
 /// Past turns keep tool calls and tool results, and drop the reasoning channel.
 /// A tool message with an empty body is still a reply the server expects.
 pub(crate) fn message_is_replayed(message: &LlmMessageRow) -> bool {
-    if message.kind == crate::db::LLM_MESSAGE_NOTICE {
+    if message.kind == crate::db::LLM_MESSAGE_NOTICE
+        || message.kind == crate::db::LLM_MESSAGE_QUICK
+    {
         return false;
     }
     match message.role.as_str() {

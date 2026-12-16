@@ -32,6 +32,8 @@ const live = (threadId = "thread-a"): LiveGeneration => ({
   toolHint: "",
   status: "",
   steps: [],
+  quick: "",
+  instructions: [],
 });
 
 describe("search badge plan", () => {
@@ -249,6 +251,44 @@ describe("process disclosure", () => {
     );
     expect(answer.suppressProcess).toBe(true);
     expect(answer.message.content).toBe("回答です");
+  });
+
+  it("keeps the short reply and an earlier answer visible beside the tools", () => {
+    const items = layoutTranscript([
+      msg({ id: "u", role: "user", content: "質問" }),
+      msg({ id: "q", role: "assistant", kind: "quick", content: "確認します。" }),
+      msg({
+        id: "a1",
+        role: "assistant",
+        toolCalls: calls(["search_index"]),
+        content: "調べます。",
+      }),
+      msg({ id: "t1", role: "tool", toolName: "search_index", content: "ヒット" }),
+      msg({ id: "a2", role: "assistant", content: "一度目の答えです。" }),
+      msg({ id: "a3", role: "assistant", content: "二度目の答えです。" }),
+    ]);
+    expect(items.map((item) => item.kind)).toEqual([
+      "message",
+      "message",
+      "process",
+      "message",
+      "message",
+    ]);
+    expect(items[1]).toMatchObject({
+      kind: "message",
+      message: { content: "確認します。" },
+    });
+    const process = items[2];
+    if (process.kind !== "process") throw new Error("process missing");
+    expect(process.entries.some((entry) => entry.type === "aside" && entry.text.includes("一度目"))).toBe(
+      false,
+    );
+    expect(items[3]).toMatchObject({ kind: "message", message: { content: "一度目の答えです。" } });
+    expect(items[4]).toMatchObject({
+      kind: "message",
+      isAnswer: true,
+      message: { content: "二度目の答えです。" },
+    });
   });
 
   it("leaves a plain answer without a process row", () => {

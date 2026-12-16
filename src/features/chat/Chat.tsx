@@ -25,6 +25,8 @@ import PromptLibrary from "./PromptLibrary";
 import { applyComposerHeight } from "./composerSize";
 import { isImeEnter } from "./imeEnter";
 import { AssistantBody } from "./AssistantBody";
+import { shouldReusePrompt, shouldSteer } from "./chatSend";
+import { UserPromptBody } from "./UserPromptBody";
 import { ANSWER_DISCLOSURE_ATTR } from "./answerSections";
 import {
   foreignCharNoticeForAssistant,
@@ -1077,6 +1079,8 @@ export default function Chat() {
 
   const viewingLive = live && active?.id === live.threadId ? live : null;
   const stream = viewingLive?.stream ?? "";
+  const quick = viewingLive?.quick ?? "";
+  const instructions = viewingLive?.instructions ?? [];
   const streamNotice = stream
     ? foreignReplyNotice(foreignNoticeText(recentUserText(messages), stream))
     : null;
@@ -1090,6 +1094,8 @@ export default function Chat() {
     !!viewingLive &&
     (busy ||
       stream.length > 0 ||
+      quick.length > 0 ||
+      instructions.length > 0 ||
       thinking.length > 0 ||
       toolHint.length > 0 ||
       status.length > 0 ||
@@ -1128,7 +1134,13 @@ export default function Chat() {
   const lastAnswerId = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];
-      if (message.role === "assistant" && message.kind !== "notice") return message.id;
+      if (
+        message.role === "assistant" &&
+        message.kind !== "notice" &&
+        message.kind !== "quick"
+      ) {
+        return message.id;
+      }
     }
     return "";
   }, [messages]);
@@ -1937,7 +1949,37 @@ export default function Chat() {
 
   async function send(raw?: string, source: "draft" | "resend" = "draft") {
     const text = (source === "draft" ? draft : (raw ?? "")).trim();
-    if (!text || blocked) return;
+    if (!text) return;
+    if (shouldSteer(onGeneratingThread, source)) {
+      const threadId = active?.id;
+      if (!threadId) return;
+      setDraft("");
+      const current = liveRef.current;
+      if (current && current.threadId === threadId) {
+        const next = { ...current, instructions: [...current.instructions, text] };
+        liveRef.current = next;
+        setLive(next);
+      }
+      try {
+        await invoke("llm_steer", { threadId, content: text });
+      } catch (e) {
+        setError(formatInvokeError(e));
+        setDraft(text);
+        const latest = liveRef.current;
+        if (
+          latest &&
+          latest.threadId === threadId &&
+          latest.instructions[latest.instructions.length - 1] === text
+        ) {
+          const next = { ...latest, instructions: latest.instructions.slice(0, -1) };
+          liveRef.current = next;
+          setLive(next);
+        }
+      }
+      return;
+    }
+    if (blocked) return;
+    const reuse = shouldReusePrompt(source, text, messages);
     searchSeenRef.current.clear();
     busyRef.current = true;
     setBusy(true);
@@ -1970,6 +2012,8 @@ export default function Chat() {
       toolHint: "",
       status: "",
       steps: [],
+      quick: "",
+      instructions: [],
     };
     liveRef.current = started;
     setLive(started);
@@ -1983,17 +2027,20 @@ export default function Chat() {
     // The ref is written in an effect, so a click on the first painted frame can
     // still see null while `active` already names this thread.
     const viewingId = activeIdRef.current ?? active?.id ?? null;
-    if (viewingId === originId) {
+    if (viewingId === originId && !reuse) {
       if (activeIdRef.current == null) activeIdRef.current = originId;
       // Drop a thread load that is still in flight so it cannot erase this row.
       contentEpoch.current += 1;
       setMessages((prev) => [...prev, optimistic]);
+    } else if (viewingId === originId && activeIdRef.current == null) {
+      activeIdRef.current = originId;
     }
     try {
       const result = await invoke<LlmSendResult>("llm_send", {
         threadId: originId,
         content: text,
         webSearch: webSearch && !!searxngUrl,
+        reuse,
       });
       const finishedId = result.thread.id;
       setThreads((prev) => prev.map((x) => (x.id === finishedId ? result.thread : x)));
@@ -2577,6 +2624,31 @@ export default function Chat() {
                 );
               }
               const m = item.message;
+              if (m.kind === "quick") {
+                return (
+                  <Fragment key={m.id}>
+                    <article className="chat-msg assistant quick">
+                      <p className="chat-quick">{m.content}</p>
+                      <div className="chat-msg-actions">
+                        <button
+                          type="button"
+                          className="chat-tpl"
+                          aria-label="短い返事をコピー"
+                          onClick={() => void copyMessage(m.content)}
+                        >
+                          コピー
+                        </button>
+                      </div>
+                    </article>
+                    <SummaryAfterMessage
+                      messageId={m.id}
+                      throughId={active?.summaryThroughId ?? ""}
+                      summary={active?.summary ?? ""}
+                      onOpenNote={(noteId) => void openNote(noteId)}
+                    />
+                  </Fragment>
+                );
+              }
               const index = messages.findIndex((row) => row.id === m.id);
               const isNotice = m.kind === "notice";
               const cited =
@@ -2669,6 +2741,7 @@ export default function Chat() {
                           onChoice={applyTemplate}
                           choicesDisabled={blocked}
                           onLayout={scrollAfterLayout}
+                          onCopy={(text) => void copyMessage(text)}
                         />
                       ) : null}
                       {isNotice ? null : (
@@ -2693,7 +2766,7 @@ export default function Chat() {
                       />
                     </>
                   ) : (
-                    <div className="chat-msg-body">{m.content}</div>
+                    <UserPromptBody text={m.content} />
                   )}
                   {m.role === "user" ? (
                     <div className="chat-msg-actions">
@@ -2742,6 +2815,14 @@ export default function Chat() {
                   ) : null}
                   {m.role === "assistant" && !isNotice && m.content.trim() ? (
                     <div className="chat-msg-actions">
+                      <button
+                        type="button"
+                        className="chat-tpl"
+                        aria-label="回答をコピー"
+                        onClick={() => void copyMessage(m.content)}
+                      >
+                        コピー
+                      </button>
                       <NoteDestPicker
                         buttonClassName="chat-tpl"
                         title="ここまでの会話を要約してノートへ"
@@ -2773,6 +2854,7 @@ export default function Chat() {
                   entries={liveProcessEntries(liveSteps)}
                 />
               ) : null}
+              {quick ? <p className="chat-quick">{quick}</p> : null}
               {status ? <p className="chat-tool-hint">{status}</p> : null}
               {thinking.trim() ? (
                 <details className="chat-thinking">
@@ -2783,7 +2865,9 @@ export default function Chat() {
                 <p className="chat-tool-hint">{activityLabel}</p>
               ) : null}
               <AssistantBody
-                text={stream || (!thinking && !toolHint && !status ? "生成中…" : "")}
+                text={
+                  stream || (!thinking && !toolHint && !status && !quick ? "生成中…" : "")
+                }
                 citeNos={liveCiteInfo.nos}
                 onCite={(n) => {
                   const s = liveCiteInfo.byNo.get(n);
@@ -2793,9 +2877,27 @@ export default function Chat() {
                 onChoice={applyTemplate}
                 choicesDisabled
                 streaming={!!stream}
-                showCaret={!!stream || (!thinking && !toolHint && !status)}
+                showCaret={!!stream || (!thinking && !toolHint && !status && !quick)}
                 onLayout={scrollAfterLayout}
+                onCopy={(text) => void copyMessage(text)}
               />
+              {stream.trim() ? (
+                <div className="chat-msg-actions">
+                  <button
+                    type="button"
+                    className="chat-tpl"
+                    aria-label="回答をコピー"
+                    onClick={() => void copyMessage(stream)}
+                  >
+                    コピー
+                  </button>
+                </div>
+              ) : null}
+              {instructions.map((line, index) => (
+                <p key={`${index}:${line}`} className="chat-steer">
+                  追加の指示: {line}
+                </p>
+              ))}
               {streamNotice ? (
                 <p className="chat-foreign-notice">{streamNotice}</p>
               ) : null}
@@ -3043,7 +3145,11 @@ export default function Chat() {
               ref={textareaRef}
               rows={3}
               value={draft}
-              placeholder="メッセージを入力（Enter で送信、Shift+Enter で改行）"
+              placeholder={
+                onGeneratingThread
+                  ? "追加の指示（次の区切りで反映。Enter で送る）"
+                  : "メッセージを入力（Enter で送信、Shift+Enter で改行）"
+              }
               onChange={(e) => setDraft(e.target.value)}
               onPaste={(e) => {
                 void pasteClipboardImage(e);
@@ -3057,7 +3163,20 @@ export default function Chat() {
               }}
             />
             <div className="chat-composer-actions">
-              {ocrBusy || onGeneratingThread || summarizing ? (
+              {onGeneratingThread ? (
+                <>
+                  <button
+                    type="submit"
+                    className="chat-btn primary"
+                    disabled={!draft.trim() || attaching}
+                  >
+                    送信
+                  </button>
+                  <button type="button" className="chat-btn" onClick={() => void stop()}>
+                    停止
+                  </button>
+                </>
+              ) : ocrBusy || summarizing ? (
                 <button type="button" className="chat-btn" onClick={() => void stop()}>
                   停止
                 </button>

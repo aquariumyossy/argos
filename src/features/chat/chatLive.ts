@@ -11,6 +11,10 @@ export type LiveGeneration = {
   status: string;
   /** Completed rounds. The active thinking or tool stays in the fields above. */
   steps: LiveStep[];
+  /** Short reply shown before search and tools. Reset of the real answer keeps it. */
+  quick: string;
+  /** Instructions typed while this reply is still being generated. */
+  instructions: string[];
 };
 
 export type ChatDelta = {
@@ -32,6 +36,12 @@ export function applyChatDelta(live: LiveGeneration, delta: ChatDelta): LiveGene
   if (delta.threadId !== live.threadId) return live;
   const kind = delta.kind ?? "content";
   const steps = live.steps ?? [];
+  if (kind === "quick-reset") {
+    return { ...live, quick: "" };
+  }
+  if (kind === "quick") {
+    return { ...live, quick: live.quick + delta.text };
+  }
   if (kind === "reset") {
     return { ...live, stream: "", thinking: "", toolHint: "", status: "", steps };
   }
