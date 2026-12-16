@@ -1827,11 +1827,15 @@ async fn stream_quick_reply<R: Runtime>(
 }
 
 fn take_steers(state: &AppState) -> Vec<String> {
-    let job = state.llm_job.read();
-    let Some(job) = job.as_ref() else {
-        return Vec::new();
+    let steers = {
+        let job = state.llm_job.read();
+        let Some(job) = job.as_ref() else {
+            return Vec::new();
+        };
+        Arc::clone(&job.steers)
     };
-    std::mem::take(&mut *job.steers.lock())
+    let lines = std::mem::take(&mut *steers.lock());
+    lines
 }
 
 fn persist_steers(state: &AppState, thread_id: &str) -> Result<(), String> {
@@ -7779,10 +7783,12 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>>,
         impl FnOnce() + Send + 'static,
     ) {
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot: std::sync::Arc<
+            std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(None));
         let slot_for_server = std::sync::Arc::clone(&slot);
         let hook = move || {
-            let state = slot_for_server
+            let state: std::sync::Arc<crate::state::AppState> = slot_for_server
                 .lock()
                 .unwrap()
                 .clone()
