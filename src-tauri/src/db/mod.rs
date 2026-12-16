@@ -494,6 +494,7 @@ pub struct LlmMessageRow {
     #[serde(default)]
     pub tool_name: String,
     /// Empty for a normal turn. "notice" is an app message: shown in the chat, not sent to the model.
+    /// "quick" is the short reply before the real answer: shown, not sent back.
     /// "retried", "continued", and "incomplete" are normal answers with a completeness flag. They are sent again.
     #[serde(default)]
     pub kind: String,
@@ -511,6 +512,9 @@ pub struct LlmMessageRow {
 
 /// App-generated chat row. Saved and shown, but left out of later model context.
 pub const LLM_MESSAGE_NOTICE: &str = "notice";
+
+/// One short reply shown before search and tools. Saved and shown, not sent back to the model.
+pub const LLM_MESSAGE_QUICK: &str = "quick";
 
 /// A file `edit_office` wrote in one chat. Not sent to the model.
 #[derive(Debug, Clone)]

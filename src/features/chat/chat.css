@@ -687,6 +687,68 @@ body.md-col-resizing {
   margin: 0.15em 0 0.45em;
 }
 
+.chat-section-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.chat-section-head .chat-section-toggle {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-heading-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.chat-heading-row > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-inline-copy {
+  flex: none;
+  margin-top: 0.35em;
+}
+
+.chat-code-block {
+  position: relative;
+}
+
+.chat-code-block .chat-inline-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  margin-top: 0;
+}
+
+.chat-code-block pre {
+  padding-right: 4.8em;
+}
+
+.chat-msg.user .chat-user-prompt.is-collapsed {
+  max-height: 9.9em;
+  overflow: hidden;
+}
+
+.chat-quick {
+  margin: 0 0 8px;
+  color: var(--muted);
+}
+
+.chat-msg.assistant.quick {
+  color: var(--muted);
+}
+
+.chat-steer {
+  margin: 8px 0 0;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+
 .chat-section-toggle {
   display: flex;
   width: 100%;

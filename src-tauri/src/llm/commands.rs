@@ -1703,6 +1703,175 @@ fn blank_llm_thread() -> LlmThreadRow {
     }
 }
 
+const QUICK_REPLY_MARKER: &str = "argos-quick-reply";
+const QUICK_REPLY_CHARS: usize = 120;
+const QUICK_REPLY_QUESTION_CHARS: usize = 400;
+const STEER_MODEL_TAIL: &str =
+    "ここまでの回答とツールの結果は残し、この指示を反映して続けてください。";
+
+fn one_short_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    line.chars().take(QUICK_REPLY_CHARS).collect()
+}
+
+fn quick_reply_turns(question: &str) -> Vec<ChatTurn> {
+    let question: String = question.chars().take(QUICK_REPLY_QUESTION_CHARS).collect();
+    let system = format!(
+        "{QUICK_REPLY_MARKER}\n\
+         質問を受けた直後に、検索やツールを使う前の短い返事を一文だけ返してください。\n\
+         80字以内。結論、手順、出典、前置きのラベルは書かないでください。\n\
+         調べる必要がある質問なら、調べてから答えることを短く伝えてください。"
+    );
+    vec![
+        ChatTurn::text("system", system),
+        ChatTurn::text("user", question),
+    ]
+}
+
+/// Stream one short reply and store it. Connection failures and cancel are returned.
+/// Any other model error is ignored so the real answer can still run.
+async fn stream_quick_reply<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    settings: &crate::db::Settings,
+    thread_id: &str,
+    request_id: &str,
+    question: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let turns = quick_reply_turns(question);
+    let shown = Arc::new(parking_lot::Mutex::new(String::new()));
+    let app_emit = app.clone();
+    let req = request_id.to_string();
+    let tid = thread_id.to_string();
+    let shown_cb = Arc::clone(&shown);
+    let outcome = llm::stream_chat(
+        settings,
+        &turns,
+        cancel,
+        None,
+        llm::runaway_chars_for(&settings.llm_base_url),
+        Some(false),
+        Some(80),
+        move |kind, delta| {
+            let mut buf = shown_cb.lock();
+            let (emit_kind, emit_text) = match kind {
+                "reset" => {
+                    buf.clear();
+                    ("quick-reset", String::new())
+                }
+                "content" => {
+                    if buf.contains('\n') {
+                        return;
+                    }
+                    let room = QUICK_REPLY_CHARS.saturating_sub(buf.chars().count());
+                    if room == 0 {
+                        return;
+                    }
+                    let mut piece = String::new();
+                    for ch in delta.chars() {
+                        if ch == '\n' || piece.chars().count() >= room {
+                            break;
+                        }
+                        piece.push(ch);
+                    }
+                    if piece.is_empty() {
+                        return;
+                    }
+                    buf.push_str(&piece);
+                    ("quick", piece)
+                }
+                "status" => ("status", delta.to_string()),
+                _ => return,
+            };
+            let _ = app_emit.emit(
+                "llm-chat-delta",
+                LlmChatDelta {
+                    request_id: req.clone(),
+                    thread_id: tid.clone(),
+                    text: emit_text,
+                    kind: emit_kind.into(),
+                },
+            );
+        },
+    )
+    .await;
+    match outcome {
+        Err(error) if llm::is_cancelled_error(&error) => return Err(error),
+        Err(error) if crate::llm::http_error::is_connection_message(&error) => return Err(error),
+        Err(_) => return Ok(()),
+        Ok(_) => {}
+    }
+    let text = one_short_line(&shown.lock());
+    if text.is_empty() {
+        return Ok(());
+    }
+    state
+        .db
+        .insert_llm_message_full(
+            thread_id,
+            "assistant",
+            &text,
+            "",
+            "",
+            "",
+            "",
+            crate::db::LLM_MESSAGE_QUICK,
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+fn take_steers(state: &AppState) -> Vec<String> {
+    let job = state.llm_job.read();
+    let Some(job) = job.as_ref() else {
+        return Vec::new();
+    };
+    std::mem::take(&mut *job.steers.lock())
+}
+
+fn persist_steers(state: &AppState, thread_id: &str) -> Result<(), String> {
+    let lines = take_steers(state);
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let stored = ChatTurn::text("user", lines.join("\n"));
+    store_turn(&state.db, thread_id, &stored)?;
+    Ok(())
+}
+
+/// Store the user's words and append a model turn that keeps the work so far.
+/// `keep_answer` is the reply already produced, stored so it is not discarded.
+fn apply_steers(
+    state: &AppState,
+    thread_id: &str,
+    turns: &mut Vec<ChatTurn>,
+    keep_answer: Option<&str>,
+) -> Result<bool, String> {
+    let lines = take_steers(state);
+    if lines.is_empty() {
+        return Ok(false);
+    }
+    if let Some(answer) = keep_answer {
+        let answer = answer.trim();
+        if !answer.is_empty() {
+            let turn = ChatTurn::text("assistant", answer);
+            store_turn(&state.db, thread_id, &turn)?;
+            turns.push(turn);
+        }
+    }
+    let visible = lines.join("\n");
+    let stored = ChatTurn::text("user", &visible);
+    store_turn(&state.db, thread_id, &stored)?;
+    let model = format!("【追加の指示】\n{visible}\n{STEER_MODEL_TAIL}");
+    turns.push(ChatTurn::text("user", model));
+    Ok(true)
+}
+
 fn push_warning(warning: &mut Option<String>, line: &str) {
     *warning = Some(match warning.take() {
         Some(prev) if !prev.is_empty() => format!("{prev} {line}"),
@@ -1717,8 +1886,26 @@ pub async fn llm_send(
     thread_id: Option<String>,
     content: String,
     web_search: Option<bool>,
+    reuse: Option<bool>,
 ) -> Result<LlmSendResult, String> {
-    llm_send_inner(&app, state.inner(), thread_id, content, web_search).await
+    llm_send_inner(
+        &app,
+        state.inner(),
+        thread_id,
+        content,
+        web_search,
+        reuse.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn llm_steer(
+    state: State<'_, Arc<AppState>>,
+    thread_id: String,
+    content: String,
+) -> Result<(), String> {
+    state.push_llm_steer(&thread_id, &content)
 }
 
 async fn llm_send_inner<R: Runtime>(
@@ -1727,6 +1914,7 @@ async fn llm_send_inner<R: Runtime>(
     thread_id: Option<String>,
     content: String,
     web_search: Option<bool>,
+    reuse: bool,
 ) -> Result<LlmSendResult, String> {
     let web_search = web_search.unwrap_or(false);
     let content = content.trim().to_string();
@@ -1781,12 +1969,42 @@ async fn llm_send_inner<R: Runtime>(
         request_id.clone(),
     ));
 
-    let user_message = state
-        .db
-        .insert_llm_message(&thread.id, "user", &content)
-        .map_err(|e| e.to_string())?;
+    let mut reused_id = None;
+    let user_message = if reuse {
+        let existing = state
+            .db
+            .list_llm_messages(&thread.id)
+            .map_err(|e| e.to_string())?;
+        if let Some(row) = existing
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+        {
+            if row.content.trim() == content {
+                reused_id = Some(row.id.clone());
+                row.clone()
+            } else {
+                state
+                    .db
+                    .insert_llm_message(&thread.id, "user", &content)
+                    .map_err(|e| e.to_string())?
+            }
+        } else {
+            state
+                .db
+                .insert_llm_message(&thread.id, "user", &content)
+                .map_err(|e| e.to_string())?
+        }
+    } else {
+        state
+            .db
+            .insert_llm_message(&thread.id, "user", &content)
+            .map_err(|e| e.to_string())?
+    };
 
-    let paste = if crate::llm::fetch_url::message_may_contain_url(&content) {
+    let paste = if reused_id.is_some() {
+        crate::llm::fetch_url::PasteAttachResult::default()
+    } else if crate::llm::fetch_url::message_may_contain_url(&content) {
         let state_for_fetch = Arc::clone(state);
         let tid = thread.id.clone();
         let msg = content.clone();
@@ -1803,10 +2021,15 @@ async fn llm_send_inner<R: Runtime>(
     }
     let mut warning = paste.warning_line();
 
-    let history = state
+    let mut history = state
         .db
         .list_llm_messages(&thread.id)
         .map_err(|e| e.to_string())?;
+    if let Some(id) = reused_id.as_deref() {
+        if let Some(pos) = history.iter().position(|message| message.id == id) {
+            history.truncate(pos + 1);
+        }
+    }
     let sources = state
         .db
         .list_llm_sources(&thread.id)
@@ -1845,6 +2068,48 @@ async fn llm_send_inner<R: Runtime>(
                 &message,
             ));
         }
+    }
+    match stream_quick_reply(
+        app,
+        state,
+        &settings,
+        &thread.id,
+        &request_id,
+        &content,
+        cancel.clone(),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(error) if llm::is_cancelled_error(&error) => {
+            let _ = persist_steers(state, &thread.id);
+            return Ok(send_cancelled(
+                thread,
+                user_message,
+                &settings.llm_base_url,
+                warning,
+            ));
+        }
+        Err(error) if crate::llm::http_error::is_connection_message(&error) => {
+            let _ = app.emit(
+                "llm-chat-error",
+                LlmChatError {
+                    request_id: request_id.clone(),
+                    thread_id: thread.id.clone(),
+                    message: error.clone(),
+                },
+            );
+            let _ = persist_steers(state, &thread.id);
+            busy.take().map(|mut guard| guard.finish());
+            kick_pending_ocr(app, Arc::clone(state));
+            return Ok(send_error(
+                thread,
+                user_message,
+                &settings.llm_base_url,
+                &error,
+            ));
+        }
+        Err(_) => {}
     }
     let web_search_requested = web_search;
     start_context_probe(
@@ -1972,6 +2237,7 @@ async fn llm_send_inner<R: Runtime>(
                         .get_llm_thread(&thread.id)
                         .map_err(|err| err.to_string())?
                         .unwrap_or(thread);
+                    let _ = persist_steers(state, &thread.id);
                     return Ok(LlmSendResult {
                         thread,
                         user_message,
@@ -2128,6 +2394,7 @@ async fn llm_send_inner<R: Runtime>(
                 .get_llm_thread(&thread.id)
                 .map_err(|err| err.to_string())?
                 .unwrap_or(thread);
+            let _ = persist_steers(state, &thread.id);
             return Ok(LlmSendResult {
                 thread,
                 user_message,
@@ -2142,6 +2409,7 @@ async fn llm_send_inner<R: Runtime>(
                 note_writes: note_write_notices(state.as_ref(), &wrote_note_ids),
             });
         }
+        apply_steers(state, &thread.id, &mut current_turns, None)?;
         if cut_hold.tools_off {
             use_tools = false;
         }
@@ -2290,6 +2558,7 @@ async fn llm_send_inner<R: Runtime>(
                     .get_llm_thread(&thread.id)
                     .map_err(|e| e.to_string())?
                     .unwrap_or(thread);
+                let _ = persist_steers(state, &thread.id);
                 return Ok(LlmSendResult {
                     thread,
                     user_message,
@@ -2376,6 +2645,10 @@ async fn llm_send_inner<R: Runtime>(
                     result_text = finished.text;
                     round_limit_aside = finished.notice;
                 }
+                if apply_steers(state, &thread.id, &mut current_turns, Some(result_text.as_str()))?
+                {
+                    continue;
+                }
                 break;
             }
             Err(e)
@@ -2402,6 +2675,10 @@ async fn llm_send_inner<R: Runtime>(
                 } else {
                     final_reasoning = String::new();
                     result_text = String::new();
+                }
+                if apply_steers(state, &thread.id, &mut current_turns, Some(result_text.as_str()))?
+                {
+                    continue;
                 }
                 break;
             }
@@ -2534,6 +2811,14 @@ async fn llm_send_inner<R: Runtime>(
                         result_text = finished.text;
                         round_limit_aside = finished.notice;
                     }
+                    if apply_steers(
+                        state,
+                        &thread.id,
+                        &mut current_turns,
+                        Some(result_text.as_str()),
+                    )? {
+                        continue;
+                    }
                     break;
                 }
                 if stripped_without_tools {
@@ -2547,6 +2832,14 @@ async fn llm_send_inner<R: Runtime>(
                         final_reasoning = out.reasoning;
                         final_finish_reason = out.finish_reason.clone();
                         result_text = silent_end_notice(&out.finish_reason);
+                    }
+                    if apply_steers(
+                        state,
+                        &thread.id,
+                        &mut current_turns,
+                        Some(result_text.as_str()),
+                    )? {
+                        continue;
                     }
                     break;
                 }
@@ -3093,6 +3386,7 @@ async fn llm_send_inner<R: Runtime>(
                             .get_llm_thread(&thread.id)
                             .map_err(|err| err.to_string())?
                             .unwrap_or(thread);
+                        let _ = persist_steers(state, &thread.id);
                         return Ok(LlmSendResult {
                             thread,
                             user_message,
@@ -3228,11 +3522,16 @@ async fn llm_send_inner<R: Runtime>(
                         result_text = out.content;
                     }
                 }
+                if apply_steers(state, &thread.id, &mut current_turns, Some(result_text.as_str()))?
+                {
+                    continue;
+                }
                 break;
             }
         }
     }
 
+    apply_steers(state, &thread.id, &mut current_turns, None)?;
     let app_notice = (round_limit_final && round_limit_aside.is_none()) || empty_reply;
     let rewritten = rewrite_incomplete_answer(
         app,
@@ -7124,57 +7423,58 @@ mod tests {
         .into_bytes()
     }
 
+    fn http_body(buf: &[u8]) -> String {
+        buf.windows(4)
+            .position(|marker| marker == b"\r\n\r\n")
+            .map(|header_end| String::from_utf8_lossy(&buf[header_end + 4..]).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn is_quick_reply_request(body: &str) -> bool {
+        body.contains("argos-quick-reply")
+    }
+
+    fn write_quick_reply(sock: &mut std::net::TcpStream) {
+        let bytes = content_stop("確認します。");
+        let _ = std::io::Write::write_all(sock, &bytes);
+        let _ = std::io::Write::flush(sock);
+    }
+
     fn serve_script(script: Vec<Vec<u8>>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        serve_script_after_first(script, || {})
+    }
+
+    /// Like `serve_script`, but runs `on_first` once the first real request has been read
+    /// and before its scripted response is written. Quick replies are answered aside.
+    fn serve_script_after_first(
+        script: Vec<Vec<u8>>,
+        on_first: impl FnOnce() + Send + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = seen.clone();
         std::thread::spawn(move || {
+            let mut on_first = Some(on_first);
             for response in script {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    break;
-                };
-                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(20)));
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
                 loop {
-                    match std::io::Read::read(&mut sock, &mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                            {
-                                let headers = String::from_utf8_lossy(&buf[..header_end]);
-                                let len = headers
-                                    .lines()
-                                    .find_map(|line| {
-                                        let (name, value) = line.split_once(':')?;
-                                        if name.eq_ignore_ascii_case("content-length") {
-                                            value.trim().parse::<usize>().ok()
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .unwrap_or(0);
-                                if buf.len() - (header_end + 4) >= len {
-                                    break;
-                                }
-                            }
-                            if buf.len() > 4_000_000 {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                    let Ok((mut sock, _)) = listener.accept() else {
+                        return;
+                    };
+                    let buf = read_http_request(&mut sock);
+                    let body = http_body(&buf);
+                    if is_quick_reply_request(&body) {
+                        write_quick_reply(&mut sock);
+                        continue;
                     }
+                    record.lock().unwrap().push(body);
+                    if let Some(hook) = on_first.take() {
+                        hook();
+                    }
+                    let _ = std::io::Write::write_all(&mut sock, &response);
+                    let _ = std::io::Write::flush(&mut sock);
+                    break;
                 }
-                if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    record
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf[header_end + 4..]).into_owned());
-                }
-                let _ = std::io::Write::write_all(&mut sock, &response);
-                let _ = std::io::Write::flush(&mut sock);
             }
         });
         (port, seen)
@@ -7228,34 +7528,40 @@ mod tests {
         let record = seen.clone();
         std::thread::spawn(move || {
             for response in script {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept() else {
+                        return;
+                    };
+                    let buf = read_http_request(&mut sock);
+                    let body = http_body(&buf);
+                    if is_quick_reply_request(&body) {
+                        write_quick_reply(&mut sock);
+                        continue;
+                    }
+                    record.lock().unwrap().push(body);
+                    let _ = std::io::Write::write_all(&mut sock, &response);
+                    let _ = std::io::Write::flush(&mut sock);
+                    break;
+                }
+            }
+            loop {
                 let Ok((mut sock, _)) = listener.accept() else {
                     return;
                 };
                 let buf = read_http_request(&mut sock);
-                if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    record
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf[header_end + 4..]).into_owned());
+                let body = http_body(&buf);
+                if is_quick_reply_request(&body) {
+                    write_quick_reply(&mut sock);
+                    continue;
                 }
-                let _ = std::io::Write::write_all(&mut sock, &response);
-                let _ = std::io::Write::flush(&mut sock);
+                record.lock().unwrap().push(body);
+                // The client is now blocked in the stream. Stop it, and keep the
+                // socket up long enough for that stop to win over a dropped connection.
+                on_last();
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                drop(sock);
+                break;
             }
-            let Ok((mut sock, _)) = listener.accept() else {
-                return;
-            };
-            let buf = read_http_request(&mut sock);
-            if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                record
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buf[header_end + 4..]).into_owned());
-            }
-            // The client is now blocked in the stream. Stop it, and keep the
-            // socket up long enough for that stop to win over a dropped connection.
-            on_last();
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            drop(sock);
         });
         (port, seen)
     }
@@ -7369,8 +7675,228 @@ mod tests {
                 message.role == "assistant"
                     && message.tool_calls.trim().is_empty()
                     && message.kind != crate::db::LLM_MESSAGE_NOTICE
+                    && message.kind != crate::db::LLM_MESSAGE_QUICK
             })
             .expect("a final assistant answer")
+    }
+
+    #[test]
+    fn a_quick_reply_is_shown_and_not_replayed() {
+        let mut row = chat_message("q", "assistant", "確認します。");
+        row.kind = crate::db::LLM_MESSAGE_QUICK.into();
+        assert!(!crate::llm::context::message_is_replayed(&row));
+    }
+
+    #[tokio::test]
+    async fn llm_send_stores_a_short_reply_before_the_answer() {
+        let (dir, db, thread, result, requests) = send_question(
+            "quick-reply",
+            4,
+            vec![content_stop("本文です。")],
+            false,
+            "解除はできますか？",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].contains("\"tools\""));
+        assert!(!requests[0].contains("確認します。"));
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        let quick = messages
+            .iter()
+            .find(|message| message.kind == crate::db::LLM_MESSAGE_QUICK)
+            .expect("quick reply");
+        assert_eq!(quick.content, "確認します。");
+        let answer = final_answer(&messages);
+        assert_eq!(answer.content, "本文です。");
+        let quick_at = messages.iter().position(|message| message.id == quick.id).unwrap();
+        let answer_at = messages
+            .iter()
+            .position(|message| message.id == answer.id)
+            .unwrap();
+        assert!(quick_at < answer_at);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_reuses_the_same_prompt_without_a_second_user_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-send-reuse-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(vec![
+            content_stop("一度目の答えです。"),
+            content_stop("二度目の答えです。"),
+        ]);
+        let state = test_state(&dir, port, 4);
+        let app = tauri::test::mock_app();
+        let question = "解除はできますか？";
+        let first = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            question.into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("first");
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let second = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(first.thread.id.clone()),
+            question.into(),
+            Some(false),
+            true,
+        )
+        .await
+        .expect("reuse");
+        assert!(second.error.is_none(), "{:?}", second.error);
+        let messages = state.db.list_llm_messages(&first.thread.id).unwrap();
+        let users: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .collect();
+        assert_eq!(users.len(), 1, "{messages:?}");
+        assert_eq!(users[0].content, question);
+        let answers: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "assistant" && message.kind.is_empty())
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(answers, vec!["一度目の答えです。", "二度目の答えです。"]);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(!requests[1].contains("一度目の答えです。"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn steer_slot() -> (
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>>,
+        impl FnOnce() + Send + 'static,
+    ) {
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot_for_server = std::sync::Arc::clone(&slot);
+        let hook = move || {
+            let state = slot_for_server
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("state is installed before the model call");
+            let thread_id = state
+                .llm_job
+                .read()
+                .as_ref()
+                .expect("send is running")
+                .thread_id
+                .clone();
+            state
+                .push_llm_steer(&thread_id, "結論を先に書いて")
+                .expect("steer");
+        };
+        (slot, hook)
+    }
+
+    #[tokio::test]
+    async fn llm_send_applies_a_steer_at_the_next_tool_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-send-steer-tool-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (slot, hook) = steer_slot();
+        let (port, seen) = serve_script_after_first(
+            vec![
+                content_and_search("調べています。", "解除"),
+                content_stop("結論は解除できます。"),
+            ],
+            hook,
+        );
+        let state = test_state(&dir, port, 8);
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "解除はできますか？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(!requests[0].contains("【追加の指示】"));
+        assert!(requests[1].contains("【追加の指示】"), "{}", requests[1]);
+        assert!(requests[1].contains("結論を先に書いて"));
+        assert!(
+            requests[1].contains("調べています。"),
+            "the in-progress tool round stays: {}",
+            requests[1]
+        );
+        drop(requests);
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        assert_eq!(final_answer(&messages).content, "結論は解除できます。");
+        let prompts = messages
+            .iter()
+            .filter(|message| message.role == "user" && message.content == "解除はできますか？")
+            .count();
+        assert_eq!(prompts, 1);
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "user" && message.content == "結論を先に書いて"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_keeps_the_answer_when_a_steer_arrives_during_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-send-steer-answer-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (slot, hook) = steer_slot();
+        let (port, seen) = serve_script_after_first(
+            vec![
+                content_stop("途中の答えです。"),
+                content_stop("反映した答えです。"),
+            ],
+            hook,
+        );
+        let state = test_state(&dir, port, 4);
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "解除はできますか？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(!requests[0].contains("【追加の指示】"));
+        assert!(requests[1].contains("途中の答えです。"), "{}", requests[1]);
+        assert!(requests[1].contains("結論を先に書いて"));
+        drop(requests);
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message.content == "途中の答えです。"));
+        assert_eq!(final_answer(&messages).content, "反映した答えです。");
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn send_script(
@@ -7437,6 +7963,7 @@ mod tests {
             None,
             question.to_string(),
             Some(false),
+            false,
         )
         .await
         .expect("llm_send");
@@ -7727,6 +8254,7 @@ mod tests {
             None,
             "Wordでメモを作って".into(),
             Some(false),
+            false,
         )
         .await
         .expect("first send");
@@ -7737,6 +8265,7 @@ mod tests {
             Some(first.thread.id.clone()),
             "もう一つ作って".into(),
             Some(false),
+            false,
         )
         .await
         .expect("second send");
@@ -8739,7 +9268,14 @@ mod tests {
         let state = test_state(&dir, port, 8);
         *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
         let app = tauri::test::mock_app();
-        let result = llm_send_inner(app.handle(), &state, None, question.clone(), Some(false))
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            question.clone(),
+            Some(false),
+            false,
+        )
             .await
             .expect("llm_send");
         assert!(result.cancelled, "{:?}", result.error);
@@ -9483,6 +10019,7 @@ mod tests {
             Some(thread.id.clone()),
             "このノートを短く書き直して".into(),
             Some(false),
+            false,
         )
         .await
         .expect("llm_send");
@@ -9552,6 +10089,7 @@ mod tests {
             Some(thread.id.clone()),
             "この内容で新しいノートを作って".into(),
             Some(false),
+            false,
         )
         .await
         .expect("llm_send");
@@ -9648,20 +10186,24 @@ mod tests {
         let note_id = note.id.clone();
         std::thread::spawn(move || {
             for (i, response) in script.into_iter().enumerate() {
-                let Ok((mut sock, _)) = listener.accept() else {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept() else {
+                        return;
+                    };
+                    let buf = read_http_request(&mut sock);
+                    let body = http_body(&buf);
+                    if is_quick_reply_request(&body) {
+                        write_quick_reply(&mut sock);
+                        continue;
+                    }
+                    record.lock().unwrap().push(body);
+                    if i == 1 {
+                        db.update_note_memo(&note_id, edited).unwrap();
+                    }
+                    let _ = std::io::Write::write_all(&mut sock, &response);
+                    let _ = std::io::Write::flush(&mut sock);
                     break;
-                };
-                let buf = read_http_request(&mut sock);
-                if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    record.lock().unwrap().push(
-                        String::from_utf8_lossy(&buf[header_end + 4..]).into_owned(),
-                    );
                 }
-                if i == 1 {
-                    db.update_note_memo(&note_id, edited).unwrap();
-                }
-                let _ = std::io::Write::write_all(&mut sock, &response);
-                let _ = std::io::Write::flush(&mut sock);
             }
         });
         let app = tauri::test::mock_app();
@@ -9671,6 +10213,7 @@ mod tests {
             Some(thread.id.clone()),
             "このノートを短く書き直して".into(),
             Some(false),
+            false,
         )
         .await
         .expect("llm_send");

@@ -13,10 +13,13 @@ import {
   EXPAND_ALL_LABEL,
   SECTION_CLOSE_LABEL,
   SECTION_OPEN_LABEL,
+  headingSections,
+  matchHeading,
   planLongAnswer,
   sectionToggleName,
   type AnswerPart,
   type AnswerRegion,
+  type HeadingSection,
   type SectionRegion,
 } from "./answerSections";
 import {
@@ -232,6 +235,127 @@ function FenceFallback({ text }: { text: string }) {
   );
 }
 
+function plainTitle(title: string): string {
+  return title.replace(/\uE000([^\uE001]*)\uE001/g, "$1").trim();
+}
+
+type CopyCursor = { i: number };
+
+function takeSection(
+  sections: readonly HeadingSection[],
+  cursor: CopyCursor,
+  title: string,
+  level: number,
+): HeadingSection | null {
+  const next = sections[cursor.i];
+  if (!next) return null;
+  if (plainTitle(next.title) !== plainTitle(title) || next.level !== level) return null;
+  cursor.i += 1;
+  return next;
+}
+
+function CopyButton({
+  label,
+  text,
+  onCopy,
+}: {
+  label: string;
+  text: string;
+  onCopy: (text: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="chat-tpl chat-inline-copy"
+      aria-label={label}
+      onClick={() => onCopy(text)}
+    >
+      コピー
+    </button>
+  );
+}
+
+function codeCopyLabel(lang: string): string {
+  const name = lang.trim();
+  return name ? `${name}のコードをコピー` : "コードをコピー";
+}
+
+type CopyContext = {
+  sections: readonly HeadingSection[];
+  cursor: CopyCursor;
+  onCopy?: (text: string) => void;
+};
+
+function MdWithHeadingCopy({
+  text,
+  citeNos,
+  onCite,
+  onOpenNote,
+  copy,
+}: {
+  text: string;
+  citeNos: ReadonlySet<number>;
+  onCite: (n: number) => void;
+  onOpenNote?: (id: string) => void;
+  copy: CopyContext;
+}) {
+  if (!copy.onCopy) {
+    return <MdHtml text={text} citeNos={citeNos} onCite={onCite} onOpenNote={onOpenNote} />;
+  }
+  const lines = text.split("\n");
+  const pieces: Array<
+    | { kind: "prose"; text: string }
+    | { kind: "heading"; line: string; title: string; level: number }
+  > = [];
+  let prose: string[] = [];
+  const flush = () => {
+    if (prose.length === 0) return;
+    pieces.push({ kind: "prose", text: prose.join("\n") });
+    prose = [];
+  };
+  for (const line of lines) {
+    const heading = matchHeading(line);
+    if (heading) {
+      flush();
+      pieces.push({ kind: "heading", line, title: heading.title, level: heading.level });
+      continue;
+    }
+    prose.push(line);
+  }
+  flush();
+  return (
+    <>
+      {pieces.map((piece, index) => {
+        if (piece.kind === "prose") {
+          if (!piece.text) return null;
+          return (
+            <MdHtml
+              key={`p-${index}`}
+              text={piece.text}
+              citeNos={citeNos}
+              onCite={onCite}
+              onOpenNote={onOpenNote}
+            />
+          );
+        }
+        const section = takeSection(copy.sections, copy.cursor, piece.title, piece.level);
+        return (
+          <div key={`h-${index}`} className="chat-heading-row">
+            <MdHtml text={piece.line} citeNos={citeNos} onCite={onCite} onOpenNote={onOpenNote} />
+            {section ? (
+              <CopyButton
+                label={`${plainTitle(section.title)}をコピー`}
+                text={section.markdown}
+                onCopy={copy.onCopy!}
+              />
+            ) : null}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 function BlockView({
   block,
   citeNos,
@@ -240,6 +364,7 @@ function BlockView({
   onChoice,
   choicesDisabled,
   onLayout,
+  copy,
 }: {
   block: AssistantBlock;
   citeNos: ReadonlySet<number>;
@@ -248,10 +373,17 @@ function BlockView({
   onChoice: (text: string) => void;
   choicesDisabled?: boolean;
   onLayout?: () => void;
+  copy: CopyContext;
 }) {
   if (block.type === "md") {
     return (
-      <MdHtml text={block.text} citeNos={citeNos} onCite={onCite} onOpenNote={onOpenNote} />
+      <MdWithHeadingCopy
+        text={block.text}
+        citeNos={citeNos}
+        onCite={onCite}
+        onOpenNote={onOpenNote}
+        copy={copy}
+      />
     );
   }
   if (block.type === "mermaid") {
@@ -278,7 +410,14 @@ function BlockView({
       </div>
     );
   }
-  return <FenceFallback text={block.text} />;
+  const code = stripHanMarks(block.text);
+  if (!copy.onCopy) return <FenceFallback text={block.text} />;
+  return (
+    <div className="chat-code-block">
+      <CopyButton label={codeCopyLabel(block.lang)} text={code} onCopy={copy.onCopy} />
+      <FenceFallback text={block.text} />
+    </div>
+  );
 }
 
 type BlockHandlers = {
@@ -288,6 +427,7 @@ type BlockHandlers = {
   onChoice: (text: string) => void;
   choicesDisabled?: boolean;
   onLayout?: () => void;
+  copy: CopyContext;
 };
 
 function RegionParts({
@@ -299,6 +439,7 @@ function RegionParts({
   onChoice,
   choicesDisabled,
   onLayout,
+  copy,
 }: {
   parts: AnswerPart[];
   showProse: boolean;
@@ -317,6 +458,7 @@ function RegionParts({
               onChoice={onChoice}
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
+              copy={copy}
             />
           );
         }
@@ -333,6 +475,7 @@ function RegionParts({
                 onChoice={onChoice}
                 choicesDisabled={choicesDisabled}
                 onLayout={onLayout}
+                copy={copy}
               />
             ))}
           </div>
@@ -350,6 +493,7 @@ function CollapsibleAnswer({
   onChoice,
   choicesDisabled,
   onLayout,
+  copy,
 }: { regions: AnswerRegion[] } & BlockHandlers) {
   const sections = regions.filter((region): region is SectionRegion => region.kind === "section");
   const signature = sections.map((section) => `${section.level}\u0000${section.title}`).join("\n");
@@ -392,28 +536,46 @@ function CollapsibleAnswer({
               onChoice={onChoice}
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
+              copy={copy}
             />
           );
         }
         const sectionIndex = sections.indexOf(region);
         const open = isOpen(sectionIndex);
+        const sectionCopy = copy.onCopy
+          ? takeSection(copy.sections, copy.cursor, region.title, region.level)
+          : null;
+        if (sectionCopy && !open) {
+          for (const nested of headingSections(sectionCopy.markdown).slice(1)) {
+            if (!takeSection(copy.sections, copy.cursor, nested.title, nested.level)) break;
+          }
+        }
         const section = (
           <section className="chat-section">
-            <button
-              type="button"
-              className="chat-section-toggle"
-              {...{ [ANSWER_DISCLOSURE_ATTR]: "" }}
-              aria-expanded={open}
-              aria-label={sectionToggleName(region.title, open)}
-              onClick={() => toggle(sectionIndex)}
-            >
-              <span className="chat-section-title">
-                <HanMarked text={region.title} />
-              </span>{" "}
-              <span className="chat-section-state">
-                {open ? SECTION_CLOSE_LABEL : SECTION_OPEN_LABEL}
-              </span>
-            </button>
+            <div className="chat-section-head">
+              <button
+                type="button"
+                className="chat-section-toggle"
+                {...{ [ANSWER_DISCLOSURE_ATTR]: "" }}
+                aria-expanded={open}
+                aria-label={sectionToggleName(region.title, open)}
+                onClick={() => toggle(sectionIndex)}
+              >
+                <span className="chat-section-title">
+                  <HanMarked text={region.title} />
+                </span>{" "}
+                <span className="chat-section-state">
+                  {open ? SECTION_CLOSE_LABEL : SECTION_OPEN_LABEL}
+                </span>
+              </button>
+              {sectionCopy && copy.onCopy ? (
+                <CopyButton
+                  label={`${plainTitle(sectionCopy.title)}をコピー`}
+                  text={sectionCopy.markdown}
+                  onCopy={copy.onCopy}
+                />
+              ) : null}
+            </div>
             <RegionParts
               parts={region.parts}
               showProse={open}
@@ -423,6 +585,7 @@ function CollapsibleAnswer({
               onChoice={onChoice}
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
+              copy={copy}
             />
           </section>
         );
@@ -459,6 +622,7 @@ export function AssistantBody({
   showCaret,
   onLayout,
   hanFixes,
+  onCopy,
 }: {
   text: string;
   citeNos: ReadonlySet<number>;
@@ -470,6 +634,7 @@ export function AssistantBody({
   showCaret?: boolean;
   onLayout?: () => void;
   hanFixes?: HanFix[];
+  onCopy?: (text: string) => void;
 }) {
   const [shown, setShown] = useState(text);
 
@@ -500,6 +665,8 @@ export function AssistantBody({
     () => (plan.collapsible ? [] : splitAssistantBlocks(marked)),
     [marked, plan.collapsible],
   );
+  const copySections = useMemo(() => headingSections(shown), [shown]);
+  const copy: CopyContext = { sections: copySections, cursor: { i: 0 }, onCopy };
 
   return (
     <div className="chat-msg-body md-body md-body--hierarchy">
@@ -512,6 +679,7 @@ export function AssistantBody({
           onChoice={onChoice}
           choicesDisabled={choicesDisabled}
           onLayout={onLayout}
+          copy={copy}
         />
       ) : (
         blocks.map((block, i) => (
@@ -524,6 +692,7 @@ export function AssistantBody({
             onChoice={onChoice}
             choicesDisabled={choicesDisabled}
             onLayout={onLayout}
+            copy={copy}
           />
         ))
       )}

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantBody } from "./AssistantBody";
 import {
   ANSWER_DISCLOSURE_ATTR,
+  headingSections,
   planLongAnswer,
   type LongAnswerPlan,
   type SectionRegion,
@@ -428,5 +429,52 @@ describe("AssistantBody progressive disclosure", () => {
     for (const name of ["結論 たたむ", "理由 開く", "すべて開く"]) {
       expect(screen.getByRole("button", { name }).hasAttribute(ANSWER_DISCLOSURE_ATTR)).toBe(true);
     }
+  });
+});
+
+describe("heading sections for copy", () => {
+  it("copies each heading through the next same-or-higher heading and ignores fences", () => {
+    const sections = headingSections(`# 回答
+結論です。
+
+## 検討
+検討本文
+### 細目
+細目の本文
+
+\`\`\`
+# これは見出しではない
+\`\`\`
+
+## 根拠
+根拠本文
+`);
+    expect(sections.map((section) => section.title)).toEqual(["回答", "検討", "細目", "根拠"]);
+    expect(sections[0]?.markdown).toContain("## 検討");
+    expect(sections[0]?.markdown).toContain("## 根拠");
+    expect(sections[1]?.markdown).toContain("### 細目");
+    expect(sections[1]?.markdown).not.toContain("## 根拠");
+    expect(sections[2]?.markdown).toContain("細目の本文");
+    expect(sections[2]?.markdown).toContain("# これは見出しではない");
+    expect(sections[3]?.markdown).toBe("## 根拠\n根拠本文");
+  });
+});
+
+describe("copy controls on an answer", () => {
+  it("copies a heading section and a code block", () => {
+    const onCopy = vi.fn();
+    render(
+      <AssistantBody
+        text={"## 結論\n解除できます。\n\n```ts\nprint(1)\n```\n"}
+        citeNos={new Set()}
+        onCite={() => {}}
+        onChoice={() => {}}
+        onCopy={onCopy}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "結論をコピー" }));
+    expect(onCopy).toHaveBeenCalledWith("## 結論\n解除できます。\n\n```ts\nprint(1)\n```");
+    fireEvent.click(screen.getByRole("button", { name: "tsのコードをコピー" }));
+    expect(onCopy).toHaveBeenCalledWith("print(1)");
   });
 });

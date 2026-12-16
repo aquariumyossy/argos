@@ -19,6 +19,8 @@ pub struct LlmJob {
     pub thread_id: String,
     pub kind: String,
     pub cancel: Arc<AtomicBool>,
+    /// Instructions typed while this send is running. Drained at the next step boundary.
+    pub steers: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,8 +209,27 @@ impl AppState {
             thread_id,
             kind: kind.to_string(),
             cancel,
+            steers: Arc::new(parking_lot::Mutex::new(Vec::new())),
         });
         true
+    }
+
+    /// Queue an instruction for the send already running on `thread_id`.
+    /// The running answer is not cancelled. The text is applied at the next step boundary.
+    pub fn push_llm_steer(&self, thread_id: &str, content: &str) -> Result<(), String> {
+        let content = content.trim();
+        if content.is_empty() {
+            return Err("メッセージが空です。".into());
+        }
+        let job = self.llm_job.read();
+        let Some(job) = job.as_ref() else {
+            return Err("生成中ではありません。".into());
+        };
+        if job.kind != "send" || job.thread_id != thread_id {
+            return Err("この会話は生成中ではありません。".into());
+        }
+        job.steers.lock().push(content.to_string());
+        Ok(())
     }
 
     pub fn finish_llm(&self, request_id: &str) {

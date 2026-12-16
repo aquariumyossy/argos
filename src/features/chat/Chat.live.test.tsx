@@ -302,17 +302,19 @@ beforeEach(() => {
         return pastedAttachResult;
       case "llm_send": {
         const content = String(args?.content ?? "");
+        const reuse = Boolean(args?.reuse);
         return new Promise((resolve) => {
           releaseSend = () => {
+            const sent = {
+              id: "m-user-2",
+              threadId: threadA.id,
+              role: "user",
+              content,
+              createdAt: 2,
+            };
             messagesA = [
               originalUser,
-              {
-                id: "m-user-2",
-                threadId: threadA.id,
-                role: "user",
-                content,
-                createdAt: 2,
-              },
+              ...(reuse ? [] : [sent]),
               {
                 id: "m-asst",
                 threadId: threadA.id,
@@ -351,7 +353,7 @@ describe("user message actions", () => {
     });
   });
 
-  it("resends the same text as a new message and disables resend while generating", async () => {
+  it("reuses the shown prompt on resend and disables resend while generating", async () => {
     await renderChat();
     const resend = screen.getByRole("button", { name: "再送" }) as HTMLButtonElement;
     expect(resend.disabled).toBe(false);
@@ -360,16 +362,60 @@ describe("user message actions", () => {
     expect(sendCalls()).toEqual([
       [
         "llm_send",
-        { threadId: "thread-a", content: "最初の質問", webSearch: false },
+        { threadId: "thread-a", content: "最初の質問", webSearch: false, reuse: true },
       ],
     ]);
-    expect(screen.getAllByText("最初の質問").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("最初の質問")).toHaveLength(1);
     const during = screen.getAllByRole("button", { name: "再送" }) as HTMLButtonElement[];
-    expect(during.length).toBeGreaterThanOrEqual(2);
+    expect(during).toHaveLength(1);
     expect(during.every((button) => button.disabled)).toBe(true);
     const copies = screen.getAllByRole("button", { name: "コピー" }) as HTMLButtonElement[];
     expect(copies.length).toBeGreaterThanOrEqual(1);
     expect(copies.every((button) => button.disabled)).toBe(false);
+  });
+
+  it("copies the whole answer, a heading section, and a code block", async () => {
+    messagesA = [
+      originalUser,
+      {
+        id: "a-copy",
+        threadId: "thread-a",
+        role: "assistant",
+        content: "## 結論\n解除できます。\n\n```\nprint(1)\n```\n",
+        createdAt: 2,
+      },
+    ];
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "回答をコピー" }));
+    fireEvent.click(screen.getByRole("button", { name: "結論をコピー" }));
+    fireEvent.click(screen.getByRole("button", { name: "コードをコピー" }));
+    expect(mockWriteText).toHaveBeenCalledWith("## 結論\n解除できます。\n\n```\nprint(1)\n```\n");
+    expect(mockWriteText).toHaveBeenCalledWith("## 結論\n解除できます。\n\n```\nprint(1)\n```");
+    expect(mockWriteText).toHaveBeenCalledWith("print(1)");
+    fireEvent.click(screen.getByRole("button", { name: "コピー" }));
+    expect(mockWriteText).toHaveBeenCalledWith("最初の質問");
+  });
+
+  it("collapses a long prompt and still copies the full text", async () => {
+    const long = Array.from({ length: 7 }, (_, index) => `行${index}`).join("\n");
+    messagesA = [{ ...originalUser, content: long }];
+    await renderChat();
+    expect(screen.getByRole("button", { name: "全部表示" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "短く表示" })).toBeNull();
+    expect(document.querySelector(".chat-user-prompt.is-collapsed")?.textContent).toBe(long);
+    fireEvent.click(screen.getByRole("button", { name: "全部表示" }));
+    expect(screen.getByRole("button", { name: "短く表示" })).toBeTruthy();
+    expect(document.querySelector(".chat-user-prompt.is-collapsed")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "コピー" }));
+    expect(mockWriteText).toHaveBeenCalledWith(long);
+    fireEvent.click(screen.getByRole("button", { name: "短く表示" }));
+    expect(screen.getByRole("button", { name: "全部表示" })).toBeTruthy();
+  });
+
+  it("leaves a short prompt without the toggle", async () => {
+    await renderChat();
+    expect(screen.queryByRole("button", { name: "全部表示" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "短く表示" })).toBeNull();
   });
 });
 
@@ -434,10 +480,42 @@ describe("background generation", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "契約の相談" }));
     await screen.findByText("完成した回答");
-    expect(screen.getAllByText("最初の質問").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("最初の質問")).toHaveLength(1);
     expect(screen.queryByText("別スレッドの発言")).toBeNull();
     expect(screen.queryByText("生成中…")).toBeNull();
   }, 15000);
+});
+
+describe("quick reply and instructions", () => {
+  it("shows the short reply before the streamed answer", async () => {
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    await emitDelta("thread-a", "確認します。", "quick");
+    expect(await screen.findByText("確認します。")).toBeTruthy();
+    await emitDelta("thread-a", "解除できます。");
+    expect(await screen.findByText("解除できます。")).toBeTruthy();
+    expect(screen.getByText("確認します。")).toBeTruthy();
+  });
+
+  it("queues an instruction from the composer without a second send", async () => {
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    const box = screen.getByPlaceholderText(
+      "追加の指示（次の区切りで反映。Enter で送る）",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "結論を先に書いて" } });
+    fireEvent.click(screen.getByRole("button", { name: "送信" }));
+    expect(sendCalls()).toHaveLength(1);
+    expect(mockInvoke).toHaveBeenCalledWith("llm_steer", {
+      threadId: "thread-a",
+      content: "結論を先に書いて",
+    });
+    expect(screen.getByText("追加の指示: 結論を先に書いて")).toBeTruthy();
+    expect(screen.getAllByText("最初の質問")).toHaveLength(1);
+    expect(box.value).toBe("");
+  });
 });
 
 describe("foreign character notice", () => {
@@ -1428,7 +1506,7 @@ describe("Ctrl+Alt+C", () => {
       fireEvent.click(screen.getByRole("button", { name: "再送" }));
       await screen.findByText("生成中…");
       const during = screen.getByPlaceholderText(
-        COMPOSER_PLACEHOLDER,
+        "追加の指示（次の区切りで反映。Enter で送る）",
       ) as HTMLTextAreaElement;
       expect(during.disabled).toBe(false);
       const handler = await shortcutHandler();
@@ -1506,7 +1584,7 @@ describe("IME composition Enter", () => {
     expect(sendCalls()).toEqual([
       [
         "llm_send",
-        { threadId: "thread-a", content: "変換中の文章", webSearch: false },
+        { threadId: "thread-a", content: "変換中の文章", webSearch: false, reuse: false },
       ],
     ]);
   });
@@ -1713,7 +1791,9 @@ describe("Ctrl+V image paste", () => {
     await renderChat();
     fireEvent.click(screen.getByRole("button", { name: "再送" }));
     await screen.findByText("生成中…");
-    const box = screen.getByPlaceholderText(COMPOSER_PLACEHOLDER) as HTMLTextAreaElement;
+    const box = screen.getByPlaceholderText(
+      "追加の指示（次の区切りで反映。Enter で送る）",
+    ) as HTMLTextAreaElement;
     expect(box.disabled).toBe(false);
     const pasted = fireEvent.paste(box, {
       clipboardData: { files: [screenshot()], items: [], getData: () => "" },
@@ -1726,12 +1806,19 @@ describe("Ctrl+V image paste", () => {
     );
     const sends = sendCalls().length;
     fireEvent.change(box, { target: { value: "生成中の下書き" } });
+    expect((screen.getByRole("button", { name: "送信" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
     fireEvent.keyDown(box, { key: "Enter" });
     expect(box.disabled).toBe(false);
-    expect(box.value).toBe("生成中の下書き");
+    expect(box.value).toBe("");
     expect(sendCalls()).toHaveLength(sends);
-    const sendButton = screen.queryByRole("button", { name: "送信" }) as HTMLButtonElement | null;
-    expect(sendButton === null || sendButton.disabled).toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith("llm_steer", {
+      threadId: "thread-a",
+      content: "生成中の下書き",
+    });
+    expect(screen.getByText("追加の指示: 生成中の下書き")).toBeTruthy();
   });
 
   it("rejects an image over 8MB before calling the backend", async () => {

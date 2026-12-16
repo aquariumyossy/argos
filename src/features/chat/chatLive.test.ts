@@ -15,6 +15,8 @@ const live = (threadId: string, stream = ""): LiveGeneration => ({
   toolHint: "",
   status: "",
   steps: [],
+  quick: "",
+  instructions: [],
 });
 
 describe("stream routing", () => {
@@ -141,6 +143,30 @@ describe("stream routing", () => {
     expect(state.toolHint).toBe("");
     expect(state.stream).toBe("保存しました [1]");
     expect(state.steps[state.steps.length - 1]).toEqual({ kind: "tool", text: "edit_office…" });
+  });
+
+  it("shows a short reply immediately and keeps it when the real answer resets", () => {
+    const started = applyChatDelta(live("thread-a"), {
+      threadId: "thread-a",
+      kind: "quick",
+      text: "確認します。",
+    });
+    expect(started.quick).toBe("確認します。");
+    expect(started.stream).toBe("");
+    const reset = applyChatDelta(
+      { ...started, stream: "途中", instructions: ["結論を先に"] },
+      { threadId: "thread-a", kind: "reset", text: "" },
+    );
+    expect(reset.stream).toBe("");
+    expect(reset.quick).toBe("確認します。");
+    expect(reset.instructions).toEqual(["結論を先に"]);
+    const cleared = applyChatDelta(reset, {
+      threadId: "thread-a",
+      kind: "quick-reset",
+      text: "",
+    });
+    expect(cleared.quick).toBe("");
+    expect(cleared.instructions).toEqual(["結論を先に"]);
   });
 
   it("keeps a summary status out of the answer stream", () => {

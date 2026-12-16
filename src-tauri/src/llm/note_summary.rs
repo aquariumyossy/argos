@@ -19,7 +19,9 @@ pub fn transcript_lines(
     let mut lines = Vec::new();
     let mut saw = through_id.is_none();
     for message in messages {
-        if message.kind == crate::db::LLM_MESSAGE_NOTICE {
+        if message.kind == crate::db::LLM_MESSAGE_NOTICE
+            || message.kind == crate::db::LLM_MESSAGE_QUICK
+        {
             continue;
         }
         if message.role != "user" && message.role != "assistant" {
