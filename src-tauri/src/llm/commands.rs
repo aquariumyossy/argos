@@ -1863,6 +1863,38 @@ fn store_steer_line(state: &AppState, thread_id: &str, lines: &[String]) -> Resu
     Ok(())
 }
 
+/// Drop a steer turn that was added for a call whose text we are not keeping.
+fn pop_unsent_steer(turns: &mut Vec<ChatTurn>) {
+    if turns
+        .last()
+        .is_some_and(|turn| turn.content.contains("【追加の指示】"))
+    {
+        turns.pop();
+    }
+}
+
+/// Record the instruction only when this call's prompt still contained it.
+/// A dropped prompt leaves the queue for a later call or for the job end.
+fn commit_steer_if_model_saw_it(
+    state: &AppState,
+    thread_id: &str,
+    turns: &[ChatTurn],
+    steered: &[String],
+) {
+    if steered.is_empty() {
+        return;
+    }
+    if !turns
+        .iter()
+        .any(|turn| turn.content.contains("【追加の指示】"))
+    {
+        return;
+    }
+    if state.take_matching_llm_steers(steered) {
+        let _ = store_steer_line(state, thread_id, steered);
+    }
+}
+
 fn persist_steers(state: &AppState, thread_id: &str) -> Result<(), String> {
     let lines = take_steers(state);
     if lines.is_empty() {
@@ -5742,6 +5774,8 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     )
     .await;
     if let Err(error) = &streamed {
+        // The call failed, so the instruction stays queued for a later call or the job end.
+        pop_unsent_steer(turns);
         return kept_original(
             content,
             reasoning,
@@ -5752,21 +5786,14 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     let out = match streamed {
         Ok(out) if !out.content.trim().is_empty() => out,
         _ => {
-            if turns
-                .last()
-                .is_some_and(|turn| turn.content.contains("【追加の指示】"))
-            {
-                turns.pop();
-            }
+            pop_unsent_steer(turns);
             return kept_original(content, reasoning, empty_reply, false);
         }
     };
-    if !steered.is_empty() && state.take_matching_llm_steers(&steered) {
-        let _ = store_steer_line(state, thread_id, &steered);
-    }
     // A cut-off answer stays as written. The continuation is appended under it.
     // length / max_tokens, or a continuation that still stops midway, is incomplete.
     if continue_answer {
+        commit_steer_if_model_saw_it(state, thread_id, turns, &steered);
         let appended = llm::completeness::append_continuation(&content, &out.content);
         // The saved text closes an open fence and may open it again. Judge the
         // cut on that combined body, not on the continuation's fence lines alone.
@@ -5797,8 +5824,12 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     );
     let second_bad = problem.is_some();
     if second_bad || gate.observe(second_bad) != llm::completeness::CompletenessStep::Keep {
+        // This rewrite is discarded. Leave the instruction queued so the following
+        // call can apply it, instead of storing it under an answer that ignored it.
+        pop_unsent_steer(turns);
         return kept_original(content, reasoning, empty_reply, false);
     }
+    commit_steer_if_model_saw_it(state, thread_id, turns, &steered);
     Rewrite::Done(RewrittenAnswer {
         cited_body: content,
         content: out.content,
