@@ -284,6 +284,11 @@ type CopyContext = {
   sections: readonly HeadingSection[];
   cursor: CopyCursor;
   onCopy?: (text: string) => void;
+  /**
+   * Headings in this block, in order. An open collapsible section passes these
+   * so the body does not read the cursor the section headers already advanced.
+   */
+  assigned?: readonly (HeadingSection | null)[];
 };
 
 function MdWithHeadingCopy({
@@ -323,6 +328,7 @@ function MdWithHeadingCopy({
     prose.push(line);
   }
   flush();
+  let assignedIndex = 0;
   return (
     <>
       {pieces.map((piece, index) => {
@@ -338,14 +344,22 @@ function MdWithHeadingCopy({
             />
           );
         }
-        const section = takeSection(copy.sections, copy.cursor, piece.title, piece.level);
+        const section = copy.assigned
+          ? (copy.assigned[assignedIndex++] ?? null)
+          : takeSection(copy.sections, copy.cursor, piece.title, piece.level);
+        const matched =
+          section &&
+          plainTitle(section.title) === plainTitle(piece.title) &&
+          section.level === piece.level
+            ? section
+            : null;
         return (
           <div key={`h-${index}`} className="chat-heading-row">
             <MdHtml text={piece.line} citeNos={citeNos} onCite={onCite} onOpenNote={onOpenNote} />
-            {section ? (
+            {matched ? (
               <CopyButton
-                label={`${plainTitle(section.title)}をコピー`}
-                text={section.markdown}
+                label={`${plainTitle(matched.title)}をコピー`}
+                text={matched.markdown}
                 onCopy={copy.onCopy!}
               />
             ) : null}
@@ -430,6 +444,31 @@ type BlockHandlers = {
   copy: CopyContext;
 };
 
+/** Pair heading lines in one block with the nested sections reserved for it. */
+function assignBlockHeadings(
+  text: string,
+  pool: readonly HeadingSection[],
+  at: { i: number },
+): (HeadingSection | null)[] {
+  const assigned: (HeadingSection | null)[] = [];
+  for (const line of text.split("\n")) {
+    const heading = matchHeading(line);
+    if (!heading) continue;
+    const next = pool[at.i];
+    if (
+      next &&
+      plainTitle(next.title) === plainTitle(heading.title) &&
+      next.level === heading.level
+    ) {
+      assigned.push(next);
+      at.i += 1;
+    } else {
+      assigned.push(null);
+    }
+  }
+  return assigned;
+}
+
 function RegionParts({
   parts,
   showProse,
@@ -440,10 +479,14 @@ function RegionParts({
   choicesDisabled,
   onLayout,
   copy,
+  nestedHeadings,
 }: {
   parts: AnswerPart[];
   showProse: boolean;
+  /** Nested headings already taken for an open section. Omit to use `copy.cursor`. */
+  nestedHeadings?: readonly HeadingSection[];
 } & BlockHandlers) {
+  const nestedAt = { i: 0 };
   return (
     <>
       {parts.map((part, index) => {
@@ -465,19 +508,30 @@ function RegionParts({
         if (!showProse) return null;
         return (
           <div key={`p-${index}`} className="chat-section-prose">
-            {part.blocks.map((block, blockIndex) => (
-              <BlockView
-                key={blockIndex}
-                block={block}
-                citeNos={citeNos}
-                onCite={onCite}
-                onOpenNote={onOpenNote}
-                onChoice={onChoice}
-                choicesDisabled={choicesDisabled}
-                onLayout={onLayout}
-                copy={copy}
-              />
-            ))}
+            {part.blocks.map((block, blockIndex) => {
+              const blockCopy: CopyContext =
+                nestedHeadings && block.type === "md"
+                  ? {
+                      sections: nestedHeadings,
+                      cursor: { i: 0 },
+                      onCopy: copy.onCopy,
+                      assigned: assignBlockHeadings(block.text, nestedHeadings, nestedAt),
+                    }
+                  : copy;
+              return (
+                <BlockView
+                  key={blockIndex}
+                  block={block}
+                  citeNos={citeNos}
+                  onCite={onCite}
+                  onOpenNote={onOpenNote}
+                  onChoice={onChoice}
+                  choicesDisabled={choicesDisabled}
+                  onLayout={onLayout}
+                  copy={blockCopy}
+                />
+              );
+            })}
           </div>
         );
       })}
@@ -553,11 +607,20 @@ function CollapsibleAnswer({
         const copied = sectionCopy.onCopy
           ? takeSection(sectionCopy.sections, sectionCopy.cursor, region.title, region.level)
           : null;
-        if (copied && !open) {
-          for (const nested of headingSections(copied.markdown).slice(1)) {
-            if (!takeSection(sectionCopy.sections, sectionCopy.cursor, nested.title, nested.level)) {
-              break;
-            }
+        // Nested headings sit between this section and the next one in the flat
+        // copy list. Take them here, before the next section header, because
+        // the open body renders only after every header has been walked.
+        const nested: HeadingSection[] = [];
+        if (copied) {
+          for (const item of headingSections(copied.markdown).slice(1)) {
+            const taken = takeSection(
+              sectionCopy.sections,
+              sectionCopy.cursor,
+              item.title,
+              item.level,
+            );
+            if (!taken) break;
+            nested.push(taken);
           }
         }
         const section = (
@@ -596,6 +659,7 @@ function CollapsibleAnswer({
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
               copy={sectionCopy}
+              nestedHeadings={open ? nested : undefined}
             />
           </section>
         );

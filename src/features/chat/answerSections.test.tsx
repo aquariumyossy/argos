@@ -482,6 +482,99 @@ describe("heading copy buttons survive section toggles", () => {
   });
 });
 
+describe("heading copy buttons with a nested heading", () => {
+  const answer = withLength(
+    `## 結論
+### 要点
+要点の本文です。
+
+## 根拠
+### 詳細
+詳細の本文です。
+
+## 補足
+補足の本文です。
+`,
+    400,
+  );
+
+  function renderLongAnswer() {
+    const onCopy = vi.fn();
+    render(
+      <AssistantBody
+        text={answer}
+        citeNos={new Set()}
+        onCite={() => {}}
+        onChoice={() => {}}
+        onCopy={onCopy}
+      />,
+    );
+    return onCopy;
+  }
+
+  function expectTopLevelCopies() {
+    for (const title of ["結論", "根拠", "補足"]) {
+      expect(screen.getByRole("button", { name: `${title}をコピー` })).toBeTruthy();
+    }
+  }
+
+  it("keeps top-level and visible nested copy buttons while sections open and close", () => {
+    const onCopy = renderLongAnswer();
+    expect(screen.getByText(/要点の本文です/)).toBeTruthy();
+    expect(screen.queryByText(/詳細の本文です/)).toBeNull();
+    expectTopLevelCopies();
+    expect(screen.getByRole("button", { name: "要点をコピー" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "詳細をコピー" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "結論 たたむ" }));
+    expectTopLevelCopies();
+    expect(screen.queryByRole("button", { name: "要点をコピー" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "結論 開く" }));
+    expectTopLevelCopies();
+    expect(screen.getByRole("button", { name: "要点をコピー" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "根拠 開く" }));
+    expectTopLevelCopies();
+    expect(screen.getByRole("button", { name: "要点をコピー" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "詳細をコピー" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "根拠 たたむ" }));
+    expectTopLevelCopies();
+    expect(screen.getByRole("button", { name: "要点をコピー" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "詳細をコピー" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "すべて開く" }));
+    expectTopLevelCopies();
+    expect(screen.getByRole("button", { name: "要点をコピー" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "詳細をコピー" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "すべてたたむ" }));
+    expectTopLevelCopies();
+    expect(screen.queryByRole("button", { name: "要点をコピー" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "詳細をコピー" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "すべて開く" }));
+    expectTopLevelCopies();
+    expect(screen.getByRole("button", { name: "要点をコピー" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "詳細をコピー" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "要点をコピー" }));
+    expect(onCopy).toHaveBeenCalledWith("### 要点\n要点の本文です。");
+    fireEvent.click(screen.getByRole("button", { name: "詳細をコピー" }));
+    expect(onCopy).toHaveBeenCalledWith("### 詳細\n詳細の本文です。");
+    fireEvent.click(screen.getByRole("button", { name: "根拠をコピー" }));
+    const grounds = onCopy.mock.calls[onCopy.mock.calls.length - 1]?.[0] as string;
+    expect(grounds).toContain("### 詳細");
+    expect(grounds).toContain("詳細の本文です。");
+    expect(grounds).not.toContain("要点の本文です。");
+    fireEvent.click(screen.getByRole("button", { name: "結論をコピー" }));
+    const conclusion = onCopy.mock.calls[onCopy.mock.calls.length - 1]?.[0] as string;
+    expect(conclusion).toContain("### 要点");
+    expect(conclusion).toContain("要点の本文です。");
+    expect(conclusion).not.toContain("## 根拠");
+  });
+});
+
 describe("heading sections for copy", () => {
   it("copies each heading through the next same-or-higher heading and ignores fences", () => {
     const sections = headingSections(`# 回答
