@@ -854,6 +854,15 @@ fn discard_refused_user_message(db: &crate::db::Db, message_id: &str) {
     let _ = db.delete_llm_message(message_id);
 }
 
+/// A question that does not fit is removed only when this send just inserted it.
+/// Resend reuses the row already on screen, and that row must stay.
+fn discard_unfitted_question(db: &crate::db::Db, message_id: &str, reused: bool) {
+    if reused {
+        return;
+    }
+    discard_refused_user_message(db, message_id);
+}
+
 #[tauri::command]
 pub async fn show_chat_window(app: AppHandle) {
     // Off the WebView2 IPC callback. Recreating the chat window on that
@@ -1838,6 +1847,22 @@ fn take_steers(state: &AppState) -> Vec<String> {
     lines
 }
 
+fn steer_model_text(lines: &[String]) -> String {
+    format!(
+        "【追加の指示】\n{}\n{STEER_MODEL_TAIL}",
+        lines.join("\n")
+    )
+}
+
+fn store_steer_line(state: &AppState, thread_id: &str, lines: &[String]) -> Result<(), String> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let stored = ChatTurn::text("user", lines.join("\n"));
+    store_turn(&state.db, thread_id, &stored)?;
+    Ok(())
+}
+
 fn persist_steers(state: &AppState, thread_id: &str) -> Result<(), String> {
     let lines = take_steers(state);
     if lines.is_empty() {
@@ -1868,12 +1893,84 @@ fn apply_steers(
             turns.push(turn);
         }
     }
-    let visible = lines.join("\n");
-    let stored = ChatTurn::text("user", &visible);
-    store_turn(&state.db, thread_id, &stored)?;
-    let model = format!("【追加の指示】\n{visible}\n{STEER_MODEL_TAIL}");
-    turns.push(ChatTurn::text("user", model));
+    store_steer_line(state, thread_id, &lines)?;
+    turns.push(ChatTurn::text("user", steer_model_text(&lines)));
     Ok(true)
+}
+
+/// One model call per queued batch, until a call finishes with nothing new waiting.
+/// A failed call leaves the instruction queued so the job end can keep it.
+/// `Ok(Some)` is the revised answer. `Ok(None)` means the queued text was not applied.
+async fn revise_with_pending_steers<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    settings: &crate::db::Settings,
+    thread_id: &str,
+    request_id: &str,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    turns: &mut Vec<ChatTurn>,
+    inject_budget: usize,
+    answer: &str,
+) -> Result<Option<String>, String> {
+    let mut current = answer.to_string();
+    let mut changed = false;
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(if changed { Some(current) } else { None });
+        }
+        let pending = state.peek_llm_steers();
+        if pending.is_empty() {
+            return Ok(if changed { Some(current) } else { None });
+        }
+        let mut call_turns = turns.clone();
+        if !current.trim().is_empty() {
+            call_turns.push(ChatTurn::text("assistant", &current));
+        }
+        call_turns.push(ChatTurn::text("user", steer_model_text(&pending)));
+        crate::llm::context::fit_followup_request(&mut call_turns, inject_budget);
+        emit_chat_reset(app, request_id, thread_id);
+        let mut thinking_off = settings.clone();
+        thinking_off.llm_thinking = "off".into();
+        let app_emit = app.clone();
+        let req = request_id.to_string();
+        let tid = thread_id.to_string();
+        let streamed = llm::stream_chat(
+            &thinking_off,
+            &call_turns,
+            Arc::clone(&cancel),
+            None,
+            llm::runaway_chars_for(&settings.llm_base_url),
+            Some(false),
+            None,
+            move |kind, delta| {
+                let _ = app_emit.emit(
+                    "llm-chat-delta",
+                    LlmChatDelta {
+                        request_id: req.clone(),
+                        thread_id: tid.clone(),
+                        text: delta.to_string(),
+                        kind: kind.to_string(),
+                    },
+                );
+            },
+        )
+        .await;
+        let Ok(out) = streamed else {
+            return Ok(if changed { Some(current) } else { None });
+        };
+        if out.content.trim().is_empty() || !state.take_matching_llm_steers(&pending) {
+            return Ok(if changed { Some(current) } else { None });
+        }
+        store_steer_line(state, thread_id, &pending)?;
+        if !current.trim().is_empty() {
+            let previous = ChatTurn::text("assistant", &current);
+            store_turn(&state.db, thread_id, &previous)?;
+            turns.push(previous);
+        }
+        turns.push(ChatTurn::text("user", steer_model_text(&pending)));
+        current = out.content;
+        changed = true;
+    }
 }
 
 fn push_warning(warning: &mut Option<String>, line: &str) {
@@ -2139,7 +2236,7 @@ async fn llm_send_inner<R: Runtime>(
     let tools_schema = plan.tools_schema;
     let write_note_schema = tools::write_note_only_schema();
     let Some(split) = plan.split else {
-        discard_refused_user_message(&state.db, &user_message.id);
+        discard_unfitted_question(&state.db, &user_message.id, reused_id.is_some());
         return Ok(send_error(
             thread,
             user_message,
@@ -2295,7 +2392,7 @@ async fn llm_send_inner<R: Runtime>(
     let (assembled, stats) = assemble_turns(&system, &sources, &folded.messages, prompt_budget);
     // A long question may clip the summary inside this request. That clip is not stored.
     if stats.question_exceeds {
-        discard_refused_user_message(&state.db, &user_message.id);
+        discard_unfitted_question(&state.db, &user_message.id, reused_id.is_some());
         return Ok(send_error(
             thread,
             user_message,
@@ -3535,10 +3632,10 @@ async fn llm_send_inner<R: Runtime>(
         }
     }
 
-    apply_steers(state, &thread.id, &mut current_turns, None)?;
     let app_notice = (round_limit_final && round_limit_aside.is_none()) || empty_reply;
     let rewritten = rewrite_incomplete_answer(
         app,
+        state,
         &settings,
         &mut current_turns,
         inject_budget,
@@ -3574,6 +3671,24 @@ async fn llm_send_inner<R: Runtime>(
             next.cited_body,
         ),
     };
+    if !send_cancelled {
+        if let Some(revised) = revise_with_pending_steers(
+            app,
+            state,
+            &settings,
+            &thread.id,
+            &request_id,
+            Arc::clone(&cancel),
+            &mut current_turns,
+            inject_budget,
+            &result_text,
+        )
+        .await?
+        {
+            result_text = revised;
+            empty_reply = false;
+        }
+    }
 
     // App notices are instructions, not a model reply. Leave them unchanged.
     let app_notice = answer_flag != llm::completeness::KIND_RETRIED
@@ -3633,9 +3748,24 @@ async fn llm_send_inner<R: Runtime>(
         result_text = marked;
         (original_content, script_fix)
     };
-
-    busy.finish();
-    kick_pending_ocr(&app, state_arc.clone());
+    if !send_cancelled {
+        if let Some(revised) = revise_with_pending_steers(
+            app,
+            state,
+            &settings,
+            &thread.id,
+            &request_id,
+            Arc::clone(&cancel),
+            &mut current_turns,
+            inject_budget,
+            &result_text,
+        )
+        .await?
+        {
+            result_text = revised;
+            empty_reply = false;
+        }
+    }
 
     let result_kind = if answer_flag == llm::completeness::KIND_RETRIED
         || answer_flag == llm::completeness::KIND_CONTINUED
@@ -3733,6 +3863,10 @@ async fn llm_send_inner<R: Runtime>(
         .get_llm_thread(&thread.id)
         .map_err(|e| e.to_string())?
         .unwrap_or(thread);
+    // After the answer row, so an instruction that arrived too late to apply
+    // stays in history and a resend still sees it.
+    busy.finish();
+    kick_pending_ocr(&app, state_arc.clone());
     Ok(LlmSendResult {
         thread,
         user_message,
@@ -5509,6 +5643,7 @@ fn kept_original(
 /// rewritten. A failed or cancelled second call keeps the first answer.
 async fn rewrite_incomplete_answer<R: Runtime>(
     app: &AppHandle<R>,
+    state: &AppState,
     settings: &crate::db::Settings,
     turns: &mut Vec<ChatTurn>,
     inject_budget: usize,
@@ -5557,6 +5692,10 @@ async fn rewrite_incomplete_answer<R: Runtime>(
         turns.push(ChatTurn::text("assistant", content.clone()));
     }
     turns.push(ChatTurn::text("user", prompt));
+    let steered = state.peek_llm_steers();
+    if !steered.is_empty() {
+        turns.push(ChatTurn::text("user", steer_model_text(&steered)));
+    }
     crate::llm::context::fit_followup_request(turns, inject_budget);
     emit_chat_reset(app, request_id, thread_id);
     let _ = app.emit(
@@ -5612,8 +5751,19 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     }
     let out = match streamed {
         Ok(out) if !out.content.trim().is_empty() => out,
-        _ => return kept_original(content, reasoning, empty_reply, false),
+        _ => {
+            if turns
+                .last()
+                .is_some_and(|turn| turn.content.contains("【追加の指示】"))
+            {
+                turns.pop();
+            }
+            return kept_original(content, reasoning, empty_reply, false);
+        }
     };
+    if !steered.is_empty() && state.take_matching_llm_steers(&steered) {
+        let _ = store_steer_line(state, thread_id, &steered);
+    }
     // A cut-off answer stays as written. The continuation is appended under it.
     // length / max_tokens, or a continuation that still stops midway, is incomplete.
     if continue_answer {
@@ -7450,6 +7600,45 @@ mod tests {
 
     /// Like `serve_script`, but runs `on_first` once the first real request has been read
     /// and before its scripted response is written. Quick replies are answered aside.
+    fn serve_script_on_index(
+        script: Vec<Vec<u8>>,
+        index: usize,
+        on_index: impl FnOnce() + Send + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            let mut on_index = Some(on_index);
+            let mut real = 0usize;
+            for response in script {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept() else {
+                        return;
+                    };
+                    let buf = read_http_request(&mut sock);
+                    let body = http_body(&buf);
+                    if is_quick_reply_request(&body) {
+                        write_quick_reply(&mut sock);
+                        continue;
+                    }
+                    record.lock().unwrap().push(body);
+                    if real == index {
+                        if let Some(hook) = on_index.take() {
+                            hook();
+                        }
+                    }
+                    real += 1;
+                    let _ = std::io::Write::write_all(&mut sock, &response);
+                    let _ = std::io::Write::flush(&mut sock);
+                    break;
+                }
+            }
+        });
+        (port, seen)
+    }
+
     fn serve_script_after_first(
         script: Vec<Vec<u8>>,
         on_first: impl FnOnce() + Send + 'static,
@@ -7901,6 +8090,232 @@ mod tests {
             .iter()
             .any(|message| message.content == "途中の答えです。"));
         assert_eq!(final_answer(&messages).content, "反映した答えです。");
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stopping_during_the_connection_check_keeps_the_instruction() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-steer-cancel-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 9, 4);
+        let thread = state.db.create_llm_thread("接続", true).unwrap();
+        state
+            .db
+            .insert_llm_message(&thread.id, "user", "最初の質問")
+            .unwrap();
+        assert!(state.start_llm(
+            "req-cancel".into(),
+            thread.id.clone(),
+            "send",
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+        state
+            .push_llm_steer(&thread.id, "結論を先に書いて")
+            .unwrap();
+        let job = state.cancel_llm().expect("job");
+        assert!(job.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().any(|message| message.content == "最初の質問"));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "user" && message.content == "結論を先に書いて"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finishing_the_send_keeps_an_instruction_the_model_never_saw() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-steer-finish-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 9, 4);
+        let thread = state.db.create_llm_thread("終了", true).unwrap();
+        state
+            .db
+            .insert_llm_message(&thread.id, "user", "最初の質問")
+            .unwrap();
+        assert!(state.start_llm(
+            "req-finish".into(),
+            thread.id.clone(),
+            "send",
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+        state
+            .push_llm_steer(&thread.id, "短くして")
+            .unwrap();
+        state.finish_llm("req-finish");
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "user" && message.content == "短くして"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_http_error_during_the_answer_keeps_the_instruction() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-steer-http-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (slot, hook) = steer_slot();
+        let (port, _seen) = serve_script_after_first(
+            vec![http_status(500, "Internal Server Error", r#"{"error":"failed"}"#)],
+            hook,
+        );
+        let state = test_state(&dir, port, 4);
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "解除はできますか？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_some(), "the answer request failed");
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "user" && message.content == "解除はできますか？")
+                .count(),
+            1
+        );
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "user" && message.content == "結論を先に書いて"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn resend_keeps_the_shown_question_when_it_does_not_fit() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-resend-fit-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 1, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 64;
+        }
+        let question = "あ".repeat(4_000);
+        let app = tauri::test::mock_app();
+        let first = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            question.clone(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("first");
+        assert!(first.error.is_some(), "{:?}", first.error);
+        let kept = state.db.list_llm_messages(&first.thread.id).unwrap();
+        assert_eq!(
+            kept.iter()
+                .filter(|message| message.role == "user" && message.content == question)
+                .count(),
+            1,
+            "a failed first send leaves the question on screen"
+        );
+        let (port, _seen) = serve_script(vec![content_stop("使わない")]);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_base_url = format!("http://127.0.0.1:{port}/v1");
+        }
+        let second = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(first.thread.id.clone()),
+            question.clone(),
+            Some(false),
+            true,
+        )
+        .await
+        .expect("resend");
+        assert_eq!(
+            second.error.as_deref(),
+            Some(crate::llm::http_error::QUESTION_DOES_NOT_FIT_ERROR)
+        );
+        let messages = state.db.list_llm_messages(&first.thread.id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "user" && message.content == question)
+                .count(),
+            1,
+            "resend must not delete the question already shown"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_steer_during_continuation_is_applied_to_the_saved_answer() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-steer-late-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (slot, hook) = steer_slot();
+        let (port, seen) = serve_script_on_index(
+            vec![
+                content_finish("途中です。", "length"),
+                content_stop("続きです。"),
+                content_stop("反映した続きです。"),
+            ],
+            1,
+            hook,
+        );
+        let state = test_state(&dir, port, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+        }
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "解除はできますか？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let requests = seen.lock().unwrap();
+        assert!(
+            requests.len() >= 3,
+            "continuation then a call that sees the instruction: {}",
+            requests.len()
+        );
+        assert!(
+            requests[2].contains("結論を先に書いて"),
+            "the late instruction is sent to the model: {}",
+            requests[2]
+        );
+        drop(requests);
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "user" && message.content == "結論を先に書いて"));
+        assert_eq!(final_answer(&messages).content, "反映した続きです。");
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

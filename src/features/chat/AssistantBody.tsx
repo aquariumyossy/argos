@@ -520,6 +520,14 @@ function CollapsibleAnswer({
     setStored({ signature, overrides: next });
   };
 
+  // Rebuilt on every render, including a section toggle that does not rerender
+  // AssistantBody. A cursor left at the end would remove every heading button.
+  const sectionCopy: CopyContext = {
+    sections: copy.sections,
+    cursor: { i: 0 },
+    onCopy: copy.onCopy,
+  };
+
   let toolsPlaced = false;
   return (
     <>
@@ -536,18 +544,20 @@ function CollapsibleAnswer({
               onChoice={onChoice}
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
-              copy={copy}
+              copy={sectionCopy}
             />
           );
         }
         const sectionIndex = sections.indexOf(region);
         const open = isOpen(sectionIndex);
-        const sectionCopy = copy.onCopy
-          ? takeSection(copy.sections, copy.cursor, region.title, region.level)
+        const copied = sectionCopy.onCopy
+          ? takeSection(sectionCopy.sections, sectionCopy.cursor, region.title, region.level)
           : null;
-        if (sectionCopy && !open) {
-          for (const nested of headingSections(sectionCopy.markdown).slice(1)) {
-            if (!takeSection(copy.sections, copy.cursor, nested.title, nested.level)) break;
+        if (copied && !open) {
+          for (const nested of headingSections(copied.markdown).slice(1)) {
+            if (!takeSection(sectionCopy.sections, sectionCopy.cursor, nested.title, nested.level)) {
+              break;
+            }
           }
         }
         const section = (
@@ -568,11 +578,11 @@ function CollapsibleAnswer({
                   {open ? SECTION_CLOSE_LABEL : SECTION_OPEN_LABEL}
                 </span>
               </button>
-              {sectionCopy && copy.onCopy ? (
+              {copied && sectionCopy.onCopy ? (
                 <CopyButton
-                  label={`${plainTitle(sectionCopy.title)}をコピー`}
-                  text={sectionCopy.markdown}
-                  onCopy={copy.onCopy}
+                  label={`${plainTitle(copied.title)}をコピー`}
+                  text={copied.markdown}
+                  onCopy={sectionCopy.onCopy}
                 />
               ) : null}
             </div>
@@ -585,7 +595,7 @@ function CollapsibleAnswer({
               onChoice={onChoice}
               choicesDisabled={choicesDisabled}
               onLayout={onLayout}
-              copy={copy}
+              copy={sectionCopy}
             />
           </section>
         );

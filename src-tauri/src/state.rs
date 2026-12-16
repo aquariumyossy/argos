@@ -232,19 +232,67 @@ impl AppState {
         Ok(())
     }
 
+    /// Instructions queued on the running send, in arrival order. Empty when nothing is waiting.
+    pub fn peek_llm_steers(&self) -> Vec<String> {
+        let job = self.llm_job.read();
+        let Some(job) = job.as_ref().filter(|job| job.kind == "send") else {
+            return Vec::new();
+        };
+        let lines = job.steers.lock().clone();
+        lines
+    }
+
+    /// Remove `expected` only when it is still the front of the queue.
+    /// Lines that arrived later stay queued.
+    pub fn take_matching_llm_steers(&self, expected: &[String]) -> bool {
+        if expected.is_empty() {
+            return false;
+        }
+        let job = self.llm_job.read();
+        let Some(job) = job.as_ref().filter(|job| job.kind == "send") else {
+            return false;
+        };
+        let mut queued = job.steers.lock();
+        if queued.len() < expected.len() || queued[..expected.len()] != expected[..] {
+            return false;
+        }
+        queued.drain(0..expected.len());
+        true
+    }
+
     pub fn finish_llm(&self, request_id: &str) {
-        let mut job = self.llm_job.write();
-        if job.as_ref().is_some_and(|j| j.request_id == request_id) {
-            *job = None;
+        let job = {
+            let mut slot = self.llm_job.write();
+            if !slot.as_ref().is_some_and(|job| job.request_id == request_id) {
+                return;
+            }
+            slot.take()
+        };
+        if let Some(job) = job {
+            keep_unapplied_send_steers(&self.db, &job);
         }
     }
 
     pub fn cancel_llm(&self) -> Option<LlmJob> {
-        if let Some(job) = self.llm_job.write().take() {
-            job.cancel.store(true, Ordering::SeqCst);
-            Some(job)
-        } else {
-            None
-        }
+        let job = self.llm_job.write().take()?;
+        job.cancel.store(true, Ordering::SeqCst);
+        keep_unapplied_send_steers(&self.db, &job);
+        Some(job)
     }
+}
+
+/// An instruction accepted during this send must survive the job ending.
+/// The row is the user's words, so a later resend still has them.
+fn keep_unapplied_send_steers(db: &crate::db::Db, job: &LlmJob) {
+    if job.kind != "send" {
+        return;
+    }
+    let lines = {
+        let mut queued = job.steers.lock();
+        std::mem::take(&mut *queued)
+    };
+    if lines.is_empty() {
+        return;
+    }
+    let _ = db.insert_llm_message(&job.thread_id, "user", &lines.join("\n"));
 }

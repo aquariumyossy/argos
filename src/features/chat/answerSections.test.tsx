@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantBody } from "./AssistantBody";
@@ -429,6 +430,55 @@ describe("AssistantBody progressive disclosure", () => {
     for (const name of ["結論 たたむ", "理由 開く", "すべて開く"]) {
       expect(screen.getByRole("button", { name }).hasAttribute(ANSWER_DISCLOSURE_ATTR)).toBe(true);
     }
+  });
+});
+
+describe("heading copy buttons survive section toggles", () => {
+  const headings = ["検討", "根拠", "結論"];
+
+  function renderLongAnswer() {
+    render(
+      <StrictMode>
+        <AssistantBody
+          text={withLength(
+            `## 検討
+検討の本文です。
+
+## 根拠
+根拠の本文です。
+
+## 結論
+結論の本文です。
+`,
+            400,
+          )}
+          citeNos={new Set()}
+          onCite={() => {}}
+          onChoice={() => {}}
+          onCopy={() => {}}
+        />
+      </StrictMode>,
+    );
+  }
+
+  function expectHeadingCopies() {
+    for (const title of headings) {
+      expect(screen.getByRole("button", { name: `${title}をコピー` })).toBeTruthy();
+    }
+  }
+
+  it("keeps every heading copy after opening and closing a section", () => {
+    renderLongAnswer();
+    expectHeadingCopies();
+    fireEvent.click(screen.getByRole("button", { name: "根拠 開く" }));
+    expectHeadingCopies();
+    expect(screen.getByText(/根拠の本文です/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "根拠 たたむ" }));
+    expectHeadingCopies();
+    fireEvent.click(screen.getByRole("button", { name: "すべて開く" }));
+    expectHeadingCopies();
+    fireEvent.click(screen.getByRole("button", { name: "すべてたたむ" }));
+    expectHeadingCopies();
   });
 });
 
