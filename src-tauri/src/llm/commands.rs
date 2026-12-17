@@ -10030,6 +10030,305 @@ mod tests {
         )
     }
 
+    fn note_read_grant(
+        state: &std::sync::Arc<crate::state::AppState>,
+        thread_id: &str,
+        call_id: &str,
+    ) -> (
+        tools::ToolExec,
+        std::collections::HashMap<String, tools::NoteReadGrant>,
+    ) {
+        let none = std::collections::HashMap::new();
+        let read = tools::execute_tool(
+            state,
+            thread_id,
+            tools::TOOL_READ_NOTE,
+            "{}",
+            None,
+            false,
+            "req",
+            &none,
+        );
+        let note_id = tools::note_id_in_read_result(&read.content).expect("note id");
+        let fresh = state.db.get_note(&note_id).unwrap().unwrap();
+        let recorded = ThisSendRead {
+            tool_call_id: call_id.into(),
+            note_id,
+            stamp: tools::note_content_stamp(&fresh.memo, &fresh.title),
+            badge_ids: Vec::new(),
+            badge_now: Vec::new(),
+            content_chars: read.content.chars().count(),
+        };
+        let stamps = stamps_granted_for_write(
+            std::slice::from_ref(&read_turn(&read.content, call_id)),
+            std::slice::from_ref(&recorded),
+        );
+        (read, stamps)
+    }
+
+    #[test]
+    fn create_html_copies_a_note_template_and_write_back_waits_for_ok() {
+        let dir =
+            std::env::temp_dir().join(format!("argos-html-template-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 9, 8);
+        let thread = state.db.create_llm_thread("図", true).unwrap();
+        let fence = "<p id=\"chart\"></p>\n<script>const data = /*ARGOS_DATA*/;</script>\n";
+        let memo = format!("説明です。\n```html\n{fence}```\n以上。\n");
+        let note = state.db.create_note("関係図").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let none = std::collections::HashMap::new();
+        let html_names = || {
+            let output = dir.join("output");
+            if !output.exists() {
+                return Vec::new();
+            }
+            let mut names = std::fs::read_dir(&output)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.to_ascii_lowercase().ends_with(".html"))
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+
+        let cut = format!(
+            r#"{{"filename":"関係図","template_note_id":"{}","data":{{"name":"山田""#,
+            note.id
+        );
+        let bad = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_CREATE_HTML,
+            &cut,
+            None,
+            false,
+            "req",
+            &none,
+        );
+        assert!(bad.saved_file.is_none(), "{:?}", bad.content);
+        assert!(bad.content.contains("もう一度"), "{}", bad.content);
+        assert!(html_names().is_empty(), "{:?}", html_names());
+        assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, memo);
+
+        let good_args = serde_json::json!({
+            "filename": "関係図",
+            "template_note_id": note.id,
+            "data": {"name": "山田<太郎>", "note": "a\u{2028}b"}
+        })
+        .to_string();
+        let good = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_CREATE_HTML,
+            &good_args,
+            None,
+            false,
+            "req",
+            &none,
+        );
+        let saved = good.saved_file.expect(&good.content);
+        assert_eq!(saved.name, "関係図.html");
+        let written = std::fs::read_to_string(&saved.path).unwrap();
+        assert!(written.contains("\\u003c"), "{written}");
+        assert!(written.contains("\\u2028"), "{written}");
+        assert!(written.contains("山田"));
+        assert!(!written.contains("説明です"));
+        assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, memo);
+
+        let plain = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_CREATE_HTML,
+            &serde_json::json!({"filename": "計算", "html": "<p>そのまま</p>"}).to_string(),
+            None,
+            false,
+            "req",
+            &none,
+        );
+        let plain_file = plain.saved_file.expect(&plain.content);
+        assert_eq!(
+            std::fs::read_to_string(&plain_file.path).unwrap(),
+            "<p>そのまま</p>"
+        );
+
+        let missing = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_CREATE_HTML,
+            &serde_json::json!({
+                "filename": "無い",
+                "template_note_id": "missing-note",
+                "data": {"a": 1}
+            })
+            .to_string(),
+            None,
+            false,
+            "req",
+            &none,
+        );
+        assert!(missing.saved_file.is_none(), "{}", missing.content);
+        assert!(
+            missing.content.contains("見つかりません"),
+            "{}",
+            missing.content
+        );
+        assert!(!html_names().iter().any(|name| name.starts_with("無い")));
+
+        state
+            .db
+            .insert_llm_message(&thread.id, "user", "説明を直して")
+            .unwrap();
+        let (_read, stamps) = note_read_grant(&state, &thread.id, "read-prose");
+        let prose = format!("説明を直した。\n```html\n{fence}```\n以上。\n");
+        let wrote_prose = write_note(&state, &thread.id, &prose, &stamps);
+        assert!(
+            wrote_prose.wrote_note_id.is_some(),
+            "{}",
+            wrote_prose.content
+        );
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            prose.trim_end()
+        );
+
+        let (_reread, stamps) = note_read_grant(&state, &thread.id, "read-fence");
+        let fixed = "説明を直した。\n```html\n<p id=\"chart\"></p>\n<script>const data = /*ARGOS_DATA*/; /*fixed*/</script>\n```\n以上。\n";
+        let blocked = write_note(&state, &thread.id, fixed, &stamps);
+        assert!(blocked.wrote_note_id.is_none(), "{}", blocked.content);
+        assert!(
+            blocked.content.contains("OK と返信"),
+            "{}",
+            blocked.content
+        );
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            prose.trim_end()
+        );
+
+        state
+            .db
+            .insert_llm_message(&thread.id, "user", "OK")
+            .unwrap();
+        let wrote_fix = write_note(&state, &thread.id, fixed, &stamps);
+        assert!(wrote_fix.wrote_note_id.is_some(), "{}", wrote_fix.content);
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            fixed.trim_end()
+        );
+        let (_read_filled, stamps) = note_read_grant(&state, &thread.id, "read-filled");
+        let filled = "説明を直した。\n```html\n<p id=\"chart\"></p>\n<script>const data = {\"name\":\"山田\"};</script>\n```\n以上。\n";
+        let kept_out = write_note(&state, &thread.id, filled, &stamps);
+        assert!(kept_out.wrote_note_id.is_none(), "{}", kept_out.content);
+        assert!(kept_out.content.contains("/*ARGOS_DATA*/"), "{}", kept_out.content);
+        assert!(kept_out.content.contains("名前"), "{}", kept_out.content);
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            fixed.trim_end()
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_default_is_refused_for_ai_create_and_fill_but_not_a_manual_edit() {
+        let dir =
+            std::env::temp_dir().join(format!("argos-marker-default-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 11, 8);
+        let thread = state.db.create_llm_thread("図", true).unwrap();
+        let none = std::collections::HashMap::new();
+        let bad = "```html\n<script>const d = /*ARGOS_DATA*/ void 0;</script>\n```\n";
+        let refused = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_CREATE_NOTE,
+            &serde_json::json!({"title": "ひな形", "memo": bad}).to_string(),
+            None,
+            false,
+            "req-create",
+            &none,
+        );
+        assert!(refused.wrote_note_id.is_none(), "{}", refused.content);
+        assert!(refused.content.contains("初期値"), "{}", refused.content);
+        assert!(
+            refused.content.contains("const d = /*ARGOS_DATA*/;"),
+            "{}",
+            refused.content
+        );
+        assert!(
+            refused.content.contains("利用者はノートを手で直す"),
+            "{}",
+            refused.content
+        );
+        assert!(!refused.content.contains("秀平") && !refused.content.contains("吉田"));
+        assert!(state.db.list_notes().unwrap().is_empty());
+
+        let note = state.db.create_note("手入力").unwrap();
+        state.db.update_note_memo(&note.id, bad).unwrap();
+        assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, bad);
+
+        let filled = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_CREATE_HTML,
+            &serde_json::json!({
+                "filename": "図",
+                "template_note_id": note.id,
+                "data": {"people": []}
+            })
+            .to_string(),
+            None,
+            false,
+            "req-fill",
+            &none,
+        );
+        assert!(filled.saved_file.is_none(), "{}", filled.content);
+        assert!(filled.content.contains("初期値"), "{}", filled.content);
+        assert!(
+            filled.content.contains("保存しません"),
+            "{}",
+            filled.content
+        );
+        assert!(
+            filled.content.contains("利用者はノートを手で直す"),
+            "{}",
+            filled.content
+        );
+        assert!(!dir.join("output").join("図.html").exists());
+        assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, bad);
+
+        let good = "```html\n<script>const d = /*ARGOS_DATA*/;</script>\n```\n";
+        let wrote = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_CREATE_NOTE,
+            &serde_json::json!({"title": "良いひな形", "memo": good}).to_string(),
+            None,
+            false,
+            "req-good",
+            &none,
+        );
+        assert!(wrote.wrote_note_id.is_some(), "{}", wrote.content);
+        let js = "```js\nconst d = /*ARGOS_DATA*/ undefined;\n```\n";
+        let js_note = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_CREATE_NOTE,
+            &serde_json::json!({"title": "計算", "memo": js}).to_string(),
+            None,
+            false,
+            "req-js",
+            &none,
+        );
+        assert!(js_note.wrote_note_id.is_some(), "{}", js_note.content);
+        assert_eq!(state.db.list_notes().unwrap().len(), 3);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn note_write_uses_only_a_full_read_from_an_earlier_call_this_send() {
         let dir = std::env::temp_dir().join(format!(

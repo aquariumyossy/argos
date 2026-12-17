@@ -474,7 +474,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_WRITE_NOTE,
-            "description": "読んだノートのメモ全体を memo で置き換える。この送信で read_note の全文を受け取ったノートだけ。同じ応答の read_note や、前の送信の読み取りでは書けない。読んだ後にノートが変わっていたら、もう一度 read_note してから書く。memo は新しい全文で、残す箇所もそのまま書く。同じ送信で再度書くと、直前の全文を新しい全文で上書きする。見出しだけの追記はできない。keeps で出典バッジを足し、remove_keeps で外す。",
+            "description": "読んだノートのメモ全体を memo で置き換える。この送信で read_note の全文を受け取ったノートだけ。同じ応答の read_note や、前の送信の読み取りでは書けない。読んだ後にノートが変わっていたら、もう一度 read_note してから書く。memo は新しい全文で、残す箇所もそのまま書く。同じ送信で再度書くと、直前の全文を新しい全文で上書きする。見出しだけの追記はできない。keeps で出典バッジを足し、remove_keeps で外す。```html を変えるのは OK のあとだけ。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2598,6 +2598,9 @@ fn tool_create_note(state: &AppState, thread_id: &str, args: &Value) -> ToolExec
     if memo.trim().is_empty() {
         return ToolExec::text("memo が空です。ノートは作りません。");
     }
+    if let Some(message) = crate::llm::create_html::template_marker_value_block(memo) {
+        return ToolExec::text(message);
+    }
     let title = args
         .get("title")
         .and_then(|v| v.as_str())
@@ -2663,6 +2666,18 @@ fn tool_write_note(
         .trim_end();
     if memo.trim().is_empty() {
         return ToolExec::text("memo が空です。書き込みません。");
+    }
+    if crate::llm::create_html::html_fences_differ(&note.memo, memo)
+        && !crate::llm::create_html::user_approved_template_writeback(&latest_user_text(
+            state, thread_id,
+        ))
+    {
+        return ToolExec::text(
+            "```html のひな形は、利用者の送信全体が OK のときだけノートに書けます。ノートは変更していません。利用者に OK と返信するよう聞いてください。OK と返信されたあとで write_note してください。",
+        );
+    }
+    if let Some(message) = crate::llm::create_html::template_writeback_block(&note.memo, memo) {
+        return ToolExec::text(message);
     }
     let title = args
         .get("title")
@@ -3688,6 +3703,47 @@ fn output_file_alias(state: &AppState, args: &Value, action: &str) -> String {
     output_file_tool(state, &args)
 }
 
+fn latest_user_text(state: &AppState, thread_id: &str) -> String {
+    state
+        .db
+        .list_llm_messages(thread_id)
+        .ok()
+        .and_then(|rows| {
+            rows.into_iter()
+                .rev()
+                .find(|row| row.role == "user")
+                .map(|row| row.content)
+        })
+        .unwrap_or_default()
+}
+
+fn dispatch_create_html(
+    state: &AppState,
+    args: &Value,
+) -> Result<crate::llm::create_office::OfficeToolResult, String> {
+    let Some(id) = crate::llm::create_html::template_note_id(args) else {
+        return Ok(crate::llm::create_html::exec_create(&state.data_dir, args));
+    };
+    let note = match state.db.get_note(id) {
+        Ok(Some(note)) => note,
+        Ok(None) => {
+            return Err(format!(
+                "テンプレートのノートが見つかりません（id={id}）。保存しません。"
+            ));
+        }
+        Err(err) => {
+            return Err(format!(
+                "テンプレートのノートを読めませんでした（{err}）。保存しません。"
+            ));
+        }
+    };
+    Ok(crate::llm::create_html::exec_create_with_template(
+        &state.data_dir,
+        args,
+        Some(note.memo.as_str()),
+    ))
+}
+
 fn execute_tool_inner(
     state: &AppState,
     thread_id: &str,
@@ -3698,7 +3754,15 @@ fn execute_tool_inner(
     _request_id: &str,
     read_stamps: &HashMap<String, NoteReadGrant>,
 ) -> Result<ToolExec, String> {
-    let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+    // A cut-off create_html call must not become {} and save an empty chart.
+    let args: Value = if name == TOOL_CREATE_HTML {
+        match crate::llm::create_html::parse_create_html_arguments(arguments) {
+            Ok(value) => value,
+            Err(message) => return Ok(ToolExec::text(message)),
+        }
+    } else {
+        serde_json::from_str(arguments).unwrap_or_else(|_| json!({}))
+    };
     if let Some(message) = crate::llm::japanese_han::foreign_char_tool_error(name, &args) {
         return Ok(ToolExec::text(format!("エラー: {message}")));
     }
@@ -4192,10 +4256,10 @@ fn execute_tool_inner(
         TOOL_CREATE_XLSX => Ok(office_tool_exec(crate::llm::create_office::exec_xlsx(
             state, &args,
         ))),
-        TOOL_CREATE_HTML => Ok(office_tool_exec(crate::llm::create_html::exec_create(
-            &state.data_dir,
-            &args,
-        ))),
+        TOOL_CREATE_HTML => match dispatch_create_html(state, &args) {
+            Ok(result) => Ok(office_tool_exec(result)),
+            Err(message) => Ok(ToolExec::text(message)),
+        },
         TOOL_EDIT_HTML => Ok(ToolExec::text(crate::llm::create_html::exec_edit(
             &state.data_dir,
             &args,
@@ -4203,7 +4267,8 @@ fn execute_tool_inner(
         TOOL_READ_USAGE => Ok(ToolExec::text(read_usage_text(&args))),
         TOOL_UPDATE_SETTING => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            let value = match crate::llm::chat_settings::json_setting_value(key, args.get("value")) {
+            let value = match crate::llm::chat_settings::json_setting_value(key, args.get("value"))
+            {
                 Ok(value) => value,
                 Err(err) => return Ok(ToolExec::text(err)),
             };
@@ -6424,8 +6489,9 @@ mod tests {
             .to_string()
             .chars()
             .count();
+        // create_html のひな形引数と、壊れた図の直し方の説明分。1字の余裕にはしない。
         assert!(
-            fullest < 19_500,
+            fullest < 20_000,
             "tool definitions grew to {fullest} characters"
         );
     }

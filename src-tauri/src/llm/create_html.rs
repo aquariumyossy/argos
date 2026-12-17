@@ -1,8 +1,10 @@
 //! HTML files from chat tools, saved in the same output folder as Word and Excel.
 //!
-//! `create_html` writes a new file. `edit_html` reads an HTML file that is already
-//! in that folder and writes a new file beside it. The original is left as it is.
-//! Paths are bare file names; containment is `create_office::output_file_path`.
+//! `create_html` writes a new file. Passing `template_note_id` copies the single
+//! fenced html block in that note and replaces one `/*ARGOS_DATA*/` with the model's
+//! JSON. `edit_html` reads an HTML file that is already in that folder and writes
+//! a new file beside it. The original is left as it is. Paths are bare file names;
+//! containment is `create_office::output_file_path`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,16 +22,32 @@ pub const TOOL_CREATE_HTML: &str = "create_html";
 pub const TOOL_EDIT_HTML: &str = "edit_html";
 pub const LLM_HTML_SENTINEL: &str = "新しい HTML を作るツールがあります";
 pub const LLM_HTML_HINT: &str = "\
-新しい HTML を作るツールがあります。画面の小さな計算を求められたときだけ create_html を使います。";
+新しい HTML を作るツールがあります。画面の小さな計算を求められたときだけ create_html を使います。\n\
+ノートに ```html のひな形が1つあるときは、create_html に template_note_id と data だけを渡し、HTML は書き写しません。\n\
+マーカーは const d = /*ARGOS_DATA*/; と書き、直後に初期値を置かない。";
 
 const MAX_HTML_BYTES: usize = 512 * 1024;
+/// One slot in a template. The note's JavaScript reads the JSON that replaces it.
+pub const ARGOS_DATA_MARKER: &str = "/*ARGOS_DATA*/";
+const DATA_REJECTED: &str = "\
+data が無い、途中で切れている、または JSON ではありません。保存しません。create_html を、data を正しい JSON にしてもう一度呼んでください。";
+const ARGS_REJECTED: &str = "\
+引数の JSON が欠けているか途中で切れています。保存しません。create_html を、引数を正しい JSON にしてもう一度呼んでください。";
 
 pub fn tool_schemas() -> Vec<Value> {
     vec![create_schema(), edit_schema()]
 }
 
 pub fn exec_create(data_dir: &Path, args: &Value) -> OfficeToolResult {
-    match write_html(data_dir, args) {
+    exec_create_with_template(data_dir, args, None)
+}
+
+pub fn exec_create_with_template(
+    data_dir: &Path,
+    args: &Value,
+    template_memo: Option<&str>,
+) -> OfficeToolResult {
+    match write_html_with_template(data_dir, args, template_memo) {
         Ok(file) => OfficeToolResult {
             message: html_tool_message(&file),
             saved: Some(file),
@@ -57,8 +75,16 @@ pub struct HtmlEdit {
 }
 
 pub fn write_html(data_dir: &Path, args: &Value) -> Result<SavedOfficeFile, String> {
+    write_html_with_template(data_dir, args, None)
+}
+
+pub fn write_html_with_template(
+    data_dir: &Path,
+    args: &Value,
+    template_memo: Option<&str>,
+) -> Result<SavedOfficeFile, String> {
     let stem = file_stem(args, "ページ")?;
-    let html = require_html(args)?;
+    let html = html_to_write(args, template_memo)?;
     let dir = output_dir(data_dir);
     fs::create_dir_all(&dir).map_err(|err| format!("出力フォルダを作れませんでした（{err}）。"))?;
     let dest = unique_path(&dir, &stem, "html");
@@ -215,19 +241,566 @@ fn write_contained(dir: &Path, dest: &Path, html: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Note id for template mode. Blank is the same as omitting it.
+pub(crate) fn template_note_id(args: &Value) -> Option<&str> {
+    args.get("template_note_id")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// `create_html` arguments. Invalid or cut-off JSON is an error, never `{}`.
+pub(crate) fn parse_create_html_arguments(arguments: &str) -> Result<Value, String> {
+    let trimmed = arguments.trim();
+    if trimmed.is_empty() {
+        return Err(ARGS_REJECTED.into());
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => Ok(Value::Object(map)),
+        _ => Err(ARGS_REJECTED.into()),
+    }
+}
+
+fn html_to_write(args: &Value, template_memo: Option<&str>) -> Result<String, String> {
+    let Some(id) = template_note_id(args) else {
+        return require_html(args);
+    };
+    if html_argument_present(args) {
+        return Err(
+            "template_note_id を渡すときは html は渡さないでください。保存しません。create_html を、どちらか一方でもう一度呼んでください。"
+                .into(),
+        );
+    }
+    let Some(memo) = template_memo else {
+        return Err(format!(
+            "テンプレートのノートが見つかりません（id={id}）。保存しません。"
+        ));
+    };
+    fill_note_template(id, memo, args)
+}
+
+fn html_argument_present(args: &Value) -> bool {
+    match args.get("html") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(html)) => !html.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn fill_note_template(note_id: &str, memo: &str, args: &Value) -> Result<String, String> {
+    let template = one_html_template(note_id, memo)?;
+    if template.len() > MAX_HTML_BYTES {
+        return Err(template_problem(note_id, "ひな形が大きすぎます。"));
+    }
+    let markers = template.matches(ARGOS_DATA_MARKER).count();
+    if markers == 0 {
+        return Err(template_problem(
+            note_id,
+            "ひな形に /*ARGOS_DATA*/ がありません。",
+        ));
+    }
+    if markers > 1 {
+        return Err(template_problem(
+            note_id,
+            "ひな形に /*ARGOS_DATA*/ が2つ以上あります。",
+        ));
+    }
+    if marker_has_default_value(&template) {
+        return Err(template_problem(note_id, TEMPLATE_MARKER_VALUE_REFUSAL));
+    }
+    let data = template_data(args)?;
+    let json_text = serde_json::to_string(&data).map_err(|_| DATA_REJECTED.to_string())?;
+    let html = template.replacen(ARGOS_DATA_MARKER, &escape_json_for_script(&json_text), 1);
+    validate_filled(note_id, &template, &html)?;
+    Ok(html)
+}
+
+fn validate_filled(note_id: &str, template: &str, html: &str) -> Result<(), String> {
+    if template.contains('\0') || html.contains('\0') {
+        return Err(template_problem(
+            note_id,
+            "ひな形に使えない文字があります。",
+        ));
+    }
+    if html.trim().is_empty() || !html.contains('<') || !html.contains('>') {
+        return Err(template_problem(
+            note_id,
+            "ひな形から作った HTML にタグがありません。",
+        ));
+    }
+    if html.len() > MAX_HTML_BYTES {
+        return Err(
+            "data を入れると HTML が大きすぎます。保存しません。data を小さくして create_html をもう一度呼んでください。"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn template_problem(note_id: &str, reason: &str) -> String {
+    format!(
+        "{reason}保存しません。ひな形が原因です（note_id:{note_id}）。read_note でこのノートの ```html を読み、何が悪いかと直し方をチャットで説明してください。直した HTML は create_html の html で別ファイルとして保存し、利用者に確認してもらいます。利用者が OK と言うまで write_note でノートを上書きしないでください。"
+    )
+}
+
+fn template_data(args: &Value) -> Result<Value, String> {
+    let Some(value) = args.get("data") else {
+        return Err(DATA_REJECTED.into());
+    };
+    let value = match value {
+        Value::Null => return Err(DATA_REJECTED.into()),
+        Value::String(text) => parse_data_string(text)?,
+        other => other.clone(),
+    };
+    if value.is_null() || value_is_cut(&value) {
+        return Err(DATA_REJECTED.into());
+    }
+    Ok(value)
+}
+
+fn parse_data_string(text: &str) -> Result<Value, String> {
+    let text = text.trim();
+    if text.is_empty() || text_is_cut(text) {
+        return Err(DATA_REJECTED.into());
+    }
+    serde_json::from_str(text).map_err(|_| DATA_REJECTED.into())
+}
+
+fn value_is_cut(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text_is_cut(text),
+        Value::Array(items) => items.iter().any(value_is_cut),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| text_is_cut(key) || value_is_cut(item)),
+        _ => false,
+    }
+}
+
+fn text_is_cut(text: &str) -> bool {
+    text.contains("…（長いので省略しました）")
+        || text.contains("（文脈の上限に達したため")
+        || text.contains("（以降は省略しました")
+}
+
+/// `<`, `>`, `&`, and the two line separators become JSON escapes so a name
+/// cannot close the surrounding script or break a JavaScript string.
+fn escape_json_for_script(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HtmlFence {
+    body: String,
+    closed: bool,
+}
+
+/// Closed and unclosed ```html fences, in order. Other languages are ignored.
+fn html_fences(memo: &str) -> Vec<HtmlFence> {
+    let mut fences = Vec::new();
+    let mut offset = 0;
+    while offset < memo.len() {
+        let (line, next) = line_at(memo, offset);
+        if let Some(ticks) = opening_html_fence(line) {
+            let body_start = next;
+            let mut scan = body_start;
+            let mut close_at = None;
+            let mut after_close = memo.len();
+            while scan < memo.len() {
+                let (candidate, after) = line_at(memo, scan);
+                if closing_fence(candidate, ticks) {
+                    close_at = Some(scan);
+                    after_close = after;
+                    break;
+                }
+                if after == scan {
+                    break;
+                }
+                scan = after;
+            }
+            if let Some(close_at) = close_at {
+                fences.push(HtmlFence {
+                    body: memo[body_start..close_at].to_string(),
+                    closed: true,
+                });
+                offset = after_close;
+            } else {
+                fences.push(HtmlFence {
+                    body: memo[body_start..].to_string(),
+                    closed: false,
+                });
+                break;
+            }
+        } else if next == offset {
+            break;
+        } else {
+            offset = next;
+        }
+    }
+    fences
+}
+
+/// True when a `write_note` would add, remove, or change a ```html fence.
+pub(crate) fn html_fences_differ(before: &str, after: &str) -> bool {
+    html_fences(before) != html_fences(after)
+}
+
+pub(crate) const TEMPLATE_MARKER_REFUSAL: &str = "\
+ひな形の ```html には /*ARGOS_DATA*/ を1つだけ残してください。依頼者の名前などを入れたデータはひな形に保存しません。ノートは変更していません。利用者はノートを手で直すこともできます。";
+
+pub(crate) const TEMPLATE_MARKER_VALUE_REFUSAL: &str = "\
+/*ARGOS_DATA*/ の直後に初期値があります。例として const d = /*ARGOS_DATA*/; と書いてください。ノートは変更していません。利用者はノートを手で直すこともできます。";
+
+/// Changing ```html fences keeps a marked template as one closed fence and one marker.
+///
+/// The guard runs when the old memo has the marker inside any ```html fence
+/// (several fences, an unclosed fence, or any marker count), or when the new
+/// memo itself contains the marker. A marker whose tail is not an expression
+/// boundary is refused. Notes with no marker stay editable. Only `write_note`
+/// calls this. The user's own edit does not.
+pub(crate) fn template_writeback_block(before: &str, after: &str) -> Option<&'static str> {
+    if !html_fences_differ(before, after) {
+        return None;
+    }
+    let old_marked = html_fences(before)
+        .iter()
+        .any(|fence| fence.body.contains(ARGOS_DATA_MARKER));
+    let new_marked = after.contains(ARGOS_DATA_MARKER);
+    if !old_marked && !new_marked {
+        return None;
+    }
+    let Some(body) = sole_closed_html_body(after) else {
+        return Some(TEMPLATE_MARKER_REFUSAL);
+    };
+    if body.matches(ARGOS_DATA_MARKER).count() != 1 {
+        return Some(TEMPLATE_MARKER_REFUSAL);
+    }
+    if marker_has_default_value(&body) {
+        return Some(TEMPLATE_MARKER_VALUE_REFUSAL);
+    }
+    None
+}
+
+/// `create_note` refuses a marker inside an ```html fence when a value follows it.
+/// A marker outside those fences is left alone. The user's own edit does not call this.
+pub(crate) fn template_marker_value_block(memo: &str) -> Option<&'static str> {
+    let bad = html_fences(memo)
+        .iter()
+        .any(|fence| marker_has_default_value(&fence.body));
+    if bad {
+        Some(TEMPLATE_MARKER_VALUE_REFUSAL)
+    } else {
+        None
+    }
+}
+
+/// True when any `/*ARGOS_DATA*/` is not at an expression boundary.
+fn marker_has_default_value(body: &str) -> bool {
+    let mut rest = body;
+    while let Some(at) = rest.find(ARGOS_DATA_MARKER) {
+        let after = &rest[at + ARGOS_DATA_MARKER.len()..];
+        if !marker_tail_allowed(after) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// After the marker, whitespace and comments may precede `;` `,` `)` `]` `}`
+/// `.` (not a numeric literal), `</script`, or the end of the fence.
+/// A line break may also be followed by a new statement (`const`, `draw`).
+/// `in` / `instanceof` and a value word on that next line still continue the
+/// expression, and an identifier on the same line is still a default value.
+fn marker_tail_allowed(after: &str) -> bool {
+    let (rest, crossed_line) = skip_ws_and_comments(after);
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(first) = rest.chars().next() else {
+        return true;
+    };
+    match first {
+        ';' | ',' | ')' | ']' | '}' => true,
+        '.' => !rest[first.len_utf8()..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit()),
+        '<' => starts_with_ignore_ascii(rest, "</script"),
+        ch if crossed_line && ident_start(ch) => !next_line_value_word(rest),
+        _ => false,
+    }
+}
+
+fn ident_start(ch: char) -> bool {
+    ch == '_' || ch == '$' || ch.is_alphabetic()
+}
+
+fn ident_continue(ch: char) -> bool {
+    ch == '_' || ch == '$' || ch.is_alphanumeric()
+}
+
+fn ident_word(text: &str) -> &str {
+    let mut end = 0;
+    for (index, ch) in text.chars().enumerate() {
+        let ok = if index == 0 {
+            ident_start(ch)
+        } else {
+            ident_continue(ch)
+        };
+        if !ok {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    &text[..end]
+}
+
+/// Words that keep the expression going, or that are a value of their own.
+fn next_line_value_word(text: &str) -> bool {
+    matches!(
+        ident_word(text),
+        "in" | "instanceof" | "true" | "false" | "null" | "undefined" | "NaN" | "void"
+    )
+}
+
+fn skip_ws_and_comments(input: &str) -> (&str, bool) {
+    let mut rest = input;
+    let mut crossed = false;
+    loop {
+        let (trimmed, broke) = skip_space(rest);
+        crossed |= broke;
+        if let Some(after) = trimmed.strip_prefix("/*") {
+            if let Some(end) = after.find("*/") {
+                let comment = &after[..end];
+                crossed |= comment.contains('\n') || comment.contains('\r');
+                rest = &after[end + 2..];
+                continue;
+            }
+            return (trimmed, crossed);
+        }
+        if let Some(after) = trimmed.strip_prefix("//") {
+            let (next, broke) = take_line_comment(after);
+            crossed |= broke;
+            rest = next;
+            continue;
+        }
+        return (trimmed, crossed);
+    }
+}
+
+fn skip_space(input: &str) -> (&str, bool) {
+    let mut rest = input;
+    let mut crossed = false;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '\n' || ch == '\r' {
+            crossed = true;
+        } else if !ch.is_whitespace() && ch != '\u{200B}' {
+            break;
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    (rest, crossed)
+}
+
+fn take_line_comment(after: &str) -> (&str, bool) {
+    let bytes = after.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return ("", false);
+    }
+    if bytes[index] == b'\r' {
+        index += 1;
+    }
+    if index < bytes.len() && bytes[index] == b'\n' {
+        index += 1;
+    }
+    (&after[index..], true)
+}
+
+fn starts_with_ignore_ascii(text: &str, prefix: &str) -> bool {
+    let mut chars = text.chars();
+    for expected in prefix.chars() {
+        match chars.next() {
+            Some(ch) if ch.eq_ignore_ascii_case(&expected) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn sole_closed_html_body(memo: &str) -> Option<String> {
+    let fences = html_fences(memo);
+    if fences.len() == 1 && fences[0].closed {
+        Some(fences[0].body.clone())
+    } else {
+        None
+    }
+}
+
+fn one_html_template(note_id: &str, memo: &str) -> Result<String, String> {
+    let fences = html_fences(memo);
+    let closed: Vec<&HtmlFence> = fences.iter().filter(|fence| fence.closed).collect();
+    let unclosed = fences.iter().any(|fence| !fence.closed);
+    if closed.is_empty() && unclosed {
+        return Err(template_problem(
+            note_id,
+            "ノートの ```html が閉じられていません。",
+        ));
+    }
+    if closed.is_empty() {
+        return Err(template_problem(
+            note_id,
+            "ノートに ```html のブロックがありません。",
+        ));
+    }
+    if closed.len() > 1 || unclosed {
+        return Err(template_problem(
+            note_id,
+            "ノートに ```html のブロックが2つ以上あります。",
+        ));
+    }
+    Ok(closed[0].body.clone())
+}
+
+fn line_at(text: &str, offset: usize) -> (&str, usize) {
+    let rest = &text[offset..];
+    match rest.find('\n') {
+        Some(index) => {
+            let end = offset + index;
+            let raw = &text[offset..end];
+            (raw.strip_suffix('\r').unwrap_or(raw), end + 1)
+        }
+        None => (rest.strip_suffix('\r').unwrap_or(rest), text.len()),
+    }
+}
+
+/// 0–3 spaces, then at least three backticks, then an info string of exactly `html`.
+fn opening_html_fence(line: &str) -> Option<usize> {
+    let line = line.trim_end();
+    let spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if spaces > 3 {
+        return None;
+    }
+    let after = &line[spaces..];
+    let ticks = after.bytes().take_while(|byte| *byte == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    let info = after[ticks..].trim();
+    if info.eq_ignore_ascii_case("html") {
+        Some(ticks)
+    } else {
+        None
+    }
+}
+
+fn closing_fence(line: &str, open_ticks: usize) -> bool {
+    let line = line.trim_end();
+    let spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if spaces > 3 {
+        return false;
+    }
+    let after = &line[spaces..];
+    let ticks = after.bytes().take_while(|byte| *byte == b'`').count();
+    ticks >= open_ticks && after[ticks..].trim().is_empty()
+}
+
+/// The whole latest user message is one explicit approval to write the template back.
+///
+/// Trailing `。` `！` `!` and whitespace are ignored. A `?` or `？` anywhere is not
+/// approval. A longer sentence that merely ends with 了解 or 承認 is not approval.
+pub(crate) fn user_approved_template_writeback(text: &str) -> bool {
+    if text.contains('?') || text.contains('？') {
+        return false;
+    }
+    const EXPLICIT: &[&str] = &[
+        "ok",
+        "okay",
+        "オーケー",
+        "オッケー",
+        "了解",
+        "了解です",
+        "了解しました",
+        "りょうかい",
+        "承知",
+        "承知しました",
+        "反映して",
+        "反映してください",
+        "書き戻して",
+        "書き戻してください",
+        "ノートに反映して",
+        "ノートに反映してください",
+        "ノートへ反映して",
+        "ノートへ反映してください",
+        "ノートを更新して",
+        "ノートを更新してください",
+        "ノートに書き戻して",
+        "ノートに書き戻してください",
+        "okです",
+        "ok.",
+        "わかりました",
+        "分かりました",
+    ];
+    let normalized = normalize_explicit_approval(text);
+    EXPLICIT.contains(&normalized.as_str())
+}
+
+/// Trim, drop trailing `。` `！` `!`, and fold fullwidth Latin so `ＯＫ` matches `ok`.
+fn normalize_explicit_approval(text: &str) -> String {
+    let mut trimmed = text.trim();
+    loop {
+        let next = trimmed.trim_end_matches(|ch: char| matches!(ch, '。' | '！' | '!'));
+        let next = next.trim_end();
+        if next.len() == trimmed.len() {
+            trimmed = next;
+            break;
+        }
+        trimmed = next;
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        let folded = match ch {
+            'Ａ'..='Ｚ' => char::from_u32('A' as u32 + (ch as u32 - 'Ａ' as u32)).unwrap_or(ch),
+            'ａ'..='ｚ' => char::from_u32('a' as u32 + (ch as u32 - 'ａ' as u32)).unwrap_or(ch),
+            _ => ch,
+        };
+        for lower in folded.to_lowercase() {
+            out.push(lower);
+        }
+    }
+    out
+}
+
 fn create_schema() -> Value {
     json!({
         "type": "function",
         "function": {
             "name": TOOL_CREATE_HTML,
-            "description": "新しい HTML を作り、Argos の出力フォルダに保存する。手数料・歩合・日数・利息などの小さな計算アプリに使う。CSS と JavaScript を含めてよい。html は完全な文書。プレビューは外部サイト・画像・フォント・スクリプト・通信を読み込まない。既存ファイルは上書きしない。保存したファイル名を回答に書く。",
+            "description": "新しい HTML を作り、Argos の出力フォルダに保存する。手数料・歩合・日数・利息などの小さな計算アプリに使う。CSS と JavaScript を含めてよい。html は完全な文書。プレビューは外部サイト・画像・フォント・スクリプト・通信を読み込まない。既存ファイルは上書きしない。保存したファイル名を回答に書く。ひな形は template_note_id と data だけ。図が崩れたときやひな形が壊れているときは、read_note で読み、直し方を説明し、直した HTML は別ファイルに保存する。ノートへ戻すのは OK のあと write_note。マーカーは const d = /*ARGOS_DATA*/; と書き、直後に初期値を置かない。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 手数料計算" },
-                    "html": { "type": "string", "description": "完全な HTML。style と script を含めてよい。" }
+                    "html": { "type": "string", "description": "完全な HTML。style と script を含めてよい。" },
+                    "template_note_id": { "type": "string", "description": "ひな形ノートの id。```html が1つ、/*ARGOS_DATA*/ が1つ。" },
+                    "data": { "description": "/*ARGOS_DATA*/ に入れる JSON。無い・不正なら保存しない。" }
                 },
-                "required": ["filename", "html"]
+                "required": ["filename"]
             }
         }
     })
@@ -255,6 +828,8 @@ fn edit_schema() -> Value {
 mod tests {
     use super::*;
     use crate::llm::create_office::{output_dir, output_file_path, OUTPUT_DIR_NAME};
+    use serde_json::Value;
+    use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Tmp(PathBuf);
@@ -534,10 +1109,607 @@ mod tests {
         ]));
         let sys = super::super::system_for_request(&crate::db::Settings::default());
         assert_eq!(sys.matches(LLM_HTML_SENTINEL).count(), 1, "{sys}");
+        assert_eq!(sys.matches("template_note_id").count(), 1, "{sys}");
+        assert!(sys.contains("画面の小さな計算を求められたときだけ"));
+        assert!(sys.contains("const d = /*ARGOS_DATA*/;"));
+        assert!(sys.contains("直後に初期値を置かない"));
+        assert!(!sys.contains("秀平"), "{sys}");
+        assert!(!sys.contains("吉田"), "{sys}");
         let again = super::super::system_for_request(&crate::db::Settings {
             llm_system_prompt: sys,
             ..crate::db::Settings::default()
         });
         assert_eq!(again.matches(LLM_HTML_SENTINEL).count(), 1);
+        let own = create_schema();
+        let required = own["function"]["parameters"]["required"]
+            .as_array()
+            .unwrap();
+        assert!(required.iter().any(|item| item == "filename"));
+        assert!(!required.iter().any(|item| item == "html"));
+        let text = own.to_string();
+        assert!(text.contains("template_note_id"));
+        assert!(text.contains(ARGOS_DATA_MARKER));
+        assert!(text.contains("write_note"));
+        assert!(text.contains("小さな計算アプリ"));
+        assert!(text.contains("read_note"));
+        assert!(text.contains("別ファイル"));
+        assert!(text.contains("const d = /*ARGOS_DATA*/;"));
+        assert!(text.contains("直後に初期値を置かない"));
+        assert!(!text.contains("秀平"), "{text}");
+        assert!(!text.contains("吉田"), "{text}");
+    }
+
+    fn chart_template(body: &str) -> String {
+        format!("説明\n```html\n{body}\n```\n終わり\n")
+    }
+
+    fn slot_page() -> String {
+        format!("<p id=\"chart\"></p>\n<script>const data = {ARGOS_DATA_MARKER};</script>")
+    }
+
+    fn template_args(filename: &str, data: Value) -> Value {
+        json!({
+            "filename": filename,
+            "template_note_id": "note-1",
+            "data": data
+        })
+    }
+
+    fn assert_nothing_saved(dir: &Path, err: &str) {
+        assert!(
+            !output_dir(dir).exists()
+                || fs::read_dir(output_dir(dir))
+                    .unwrap()
+                    .filter_map(|entry| entry.ok())
+                    .all(|entry| entry.file_name().to_string_lossy().starts_with('.')),
+            "a failed template call must not leave an html file: {err}"
+        );
+    }
+
+    #[test]
+    fn template_copies_one_html_fence_and_leaves_the_note_text_out() {
+        let tmp = Tmp::new();
+        let body = slot_page();
+        let memo = chart_template(&body);
+        let saved = write_html_with_template(
+            &tmp.0,
+            &template_args("関係図", json!({"name": "山田"})),
+            Some(&memo),
+        )
+        .unwrap();
+        let written = fs::read_to_string(&saved.path).unwrap();
+        assert_eq!(
+            written,
+            format!("<p id=\"chart\"></p>\n<script>const data = {{\"name\":\"山田\"}};</script>\n")
+        );
+        assert!(!written.contains("説明"));
+        assert!(!written.contains("終わり"));
+        assert!(!written.contains("```"));
+        assert_eq!(saved.name, "関係図.html");
+        let again = write_html_with_template(
+            &tmp.0,
+            &template_args("関係図", json!({"name": "佐藤"})),
+            Some(&memo),
+        )
+        .unwrap();
+        assert_eq!(again.name, "関係図 (2).html");
+        assert_eq!(
+            fs::read_to_string(&saved.path).unwrap(),
+            format!("<p id=\"chart\"></p>\n<script>const data = {{\"name\":\"山田\"}};</script>\n")
+        );
+    }
+
+    #[test]
+    fn template_keeps_crlf_and_ignores_other_fences() {
+        let tmp = Tmp::new();
+        let memo = "```js\nconst x = /*ARGOS_DATA*/;\n```\r\n```HTML\r\n<script>\r\n  /*ARGOS_DATA*/\r\n</script>\r\n```\r\n";
+        let saved =
+            write_html_with_template(&tmp.0, &template_args("図", json!({"n": 1})), Some(memo))
+                .unwrap();
+        assert_eq!(
+            fs::read_to_string(&saved.path).unwrap(),
+            "<script>\r\n  {\"n\":1}\r\n</script>\r\n"
+        );
+    }
+
+    #[test]
+    fn template_accepts_a_three_space_fence_and_a_json_string() {
+        let tmp = Tmp::new();
+        let memo = "   ```html\n<script>/*ARGOS_DATA*/</script>\n   ```\n";
+        let saved = write_html_with_template(
+            &tmp.0,
+            &json!({
+                "filename": "図",
+                "template_note_id": "note-1",
+                "data": "[{\"id\":1}]"
+            }),
+            Some(memo),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&saved.path).unwrap(),
+            "<script>[{\"id\":1}]</script>\n"
+        );
+    }
+
+    #[test]
+    fn escaping_keeps_symbols_inside_the_script() {
+        let tmp = Tmp::new();
+        let memo = chart_template(&slot_page());
+        let saved = write_html_with_template(
+            &tmp.0,
+            &template_args(
+                "図",
+                json!({
+                    "name": "山田<太郎>",
+                    "note": "a\u{2028}b\u{2029}c",
+                    "amp": "A&B>C",
+                    "keep": "/*ARGOS_DATA*/"
+                }),
+            ),
+            Some(&memo),
+        )
+        .unwrap();
+        let written = fs::read_to_string(&saved.path).unwrap();
+        let json_text = written
+            .split("const data = ")
+            .nth(1)
+            .unwrap()
+            .split(";</script>")
+            .next()
+            .unwrap();
+        assert!(json_text.contains("\\u003c"), "{json_text}");
+        assert!(json_text.contains("\\u003e"), "{json_text}");
+        assert!(json_text.contains("\\u0026"), "{json_text}");
+        assert!(json_text.contains("\\u2028"), "{json_text}");
+        assert!(json_text.contains("\\u2029"), "{json_text}");
+        assert!(!json_text.contains('\u{2028}'), "{json_text}");
+        assert!(!json_text.contains('\u{2029}'), "{json_text}");
+        assert!(!json_text.contains('<'), "{json_text}");
+        let value: Value = serde_json::from_str(json_text).unwrap();
+        assert_eq!(value["name"], "山田<太郎>");
+        assert_eq!(value["note"], "a\u{2028}b\u{2029}c");
+        assert_eq!(value["amp"], "A&B>C");
+        assert_eq!(value["keep"], "/*ARGOS_DATA*/");
+        assert!(written.contains("<script>"));
+        assert!(written.contains("</script>"));
+    }
+
+    #[test]
+    fn missing_or_extra_fences_save_nothing() {
+        let tmp = Tmp::new();
+        let cases = [
+            ("ただの文章", "ありません"),
+            (
+                "    ```html\n<p>/*ARGOS_DATA*/</p>\n    ```\n",
+                "ありません",
+            ),
+            ("~~~html\n<p>/*ARGOS_DATA*/</p>\n~~~\n", "ありません"),
+            ("```html extra\n<p>/*ARGOS_DATA*/</p>\n```\n", "ありません"),
+            ("```html\n<p>/*ARGOS_DATA*/</p>\n", "閉じられていません"),
+            (
+                "```html\n<p>/*ARGOS_DATA*/</p>\n```\n```html\n<p>二</p>\n```\n",
+                "2つ以上",
+            ),
+            (
+                "```html\n<p>/*ARGOS_DATA*/</p>\n```\n```HTML\n<p>open",
+                "2つ以上",
+            ),
+        ];
+        for (memo, needle) in cases {
+            let err =
+                write_html_with_template(&tmp.0, &template_args("図", json!({"a": 1})), Some(memo))
+                    .unwrap_err();
+            assert!(err.contains(needle), "{memo}: {err}");
+            assert!(err.contains("ひな形が原因"), "{err}");
+            assert!(err.contains("read_note"), "{err}");
+            assert!(err.contains("write_note"), "{err}");
+            assert!(err.contains("OK"), "{err}");
+            assert!(err.contains("note_id:note-1"), "{err}");
+            assert_nothing_saved(&tmp.0, &err);
+        }
+    }
+
+    #[test]
+    fn missing_or_duplicate_markers_save_nothing() {
+        let tmp = Tmp::new();
+        let missing = chart_template("<p>マーカーなし</p>");
+        let err = write_html_with_template(
+            &tmp.0,
+            &template_args("図", json!({"a": 1})),
+            Some(&missing),
+        )
+        .unwrap_err();
+        assert!(err.contains("/*ARGOS_DATA*/ がありません"), "{err}");
+        assert!(err.contains("ひな形が原因"), "{err}");
+        assert_nothing_saved(&tmp.0, &err);
+        let twice = chart_template("<p>/*ARGOS_DATA*/</p><p>/*ARGOS_DATA*/</p>");
+        let err =
+            write_html_with_template(&tmp.0, &template_args("図", json!({"a": 1})), Some(&twice))
+                .unwrap_err();
+        assert!(err.contains("2つ以上"), "{err}");
+        assert_nothing_saved(&tmp.0, &err);
+        let outside = format!("先に {ARGOS_DATA_MARKER}\n```html\n<p>本文だけ</p>\n```\n");
+        let err = write_html_with_template(
+            &tmp.0,
+            &template_args("図", json!({"a": 1})),
+            Some(&outside),
+        )
+        .unwrap_err();
+        assert!(err.contains("ありません"), "{err}");
+        assert_nothing_saved(&tmp.0, &err);
+    }
+
+    #[test]
+    fn invalid_or_cut_off_data_is_refused_and_empty_object_is_kept() {
+        let tmp = Tmp::new();
+        let memo = chart_template(&slot_page());
+        let rejected = [
+            json!({"filename": "図", "template_note_id": "note-1"}),
+            json!({"filename": "図", "template_note_id": "note-1", "data": null}),
+            json!({"filename": "図", "template_note_id": "note-1", "data": ""}),
+            json!({"filename": "図", "template_note_id": "note-1", "data": "null"}),
+            json!({"filename": "図", "template_note_id": "note-1", "data": "{\"name\":"}),
+            json!({"filename": "図", "template_note_id": "note-1", "data": "山田"}),
+            json!({
+                "filename": "図",
+                "template_note_id": "note-1",
+                "data": "{\"note\":\"…（長いので省略しました）\"}"
+            }),
+            json!({
+                "filename": "図",
+                "template_note_id": "note-1",
+                "data": {"note": "（文脈の上限に達したためここまで）"}
+            }),
+        ];
+        for args in rejected {
+            let err = write_html_with_template(&tmp.0, &args, Some(&memo)).unwrap_err();
+            assert!(err.contains("data"), "{err}");
+            assert!(err.contains("もう一度"), "{err}");
+            assert!(!err.contains("ひな形が原因"), "{err}");
+            assert_nothing_saved(&tmp.0, &err);
+        }
+        let saved =
+            write_html_with_template(&tmp.0, &template_args("空", json!({})), Some(&memo)).unwrap();
+        assert!(fs::read_to_string(&saved.path)
+            .unwrap()
+            .contains("const data = {};"));
+        let listed = write_html_with_template(
+            &tmp.0,
+            &template_args("列", json!(["甲", "乙"])),
+            Some(&memo),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&listed.path)
+            .unwrap()
+            .contains("[\"甲\",\"乙\"]"));
+    }
+
+    #[test]
+    fn cut_off_tool_arguments_are_not_an_empty_object() {
+        let cut = r#"{"filename":"図","template_note_id":"note-1","data":{"name":"山田""#;
+        let err = parse_create_html_arguments(cut).unwrap_err();
+        assert!(err.contains("JSON"), "{err}");
+        assert!(err.contains("もう一度"), "{err}");
+        assert!(parse_create_html_arguments("").is_err());
+        assert!(parse_create_html_arguments("null").is_err());
+        assert!(parse_create_html_arguments("[1]").is_err());
+        let html = r#"{"filename":"a","html":"<p>…（長いので省略しました）</p>"}"#;
+        let parsed = parse_create_html_arguments(html).unwrap();
+        assert!(parsed["html"].as_str().unwrap().contains('<'));
+        let tmp = Tmp::new();
+        let err = write_html(
+            &tmp.0,
+            &json!({"filename": "図", "template_note_id": "missing"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("見つかりません"), "{err}");
+        assert_nothing_saved(&tmp.0, &err);
+    }
+
+    #[test]
+    fn full_html_path_is_unchanged_when_no_template_is_requested() {
+        let tmp = Tmp::new();
+        let html = page("<p>山田<太郎></p>");
+        let saved = write_html(
+            &tmp.0,
+            &json!({"filename": "手数料", "html": html, "data": {"ignored": true}}),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&saved.path).unwrap(), html);
+        let blank_id = write_html(
+            &tmp.0,
+            &json!({"filename": "次", "template_note_id": "  ", "html": page("<p>b</p>")}),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&blank_id.path).unwrap(),
+            page("<p>b</p>")
+        );
+        let both = write_html_with_template(
+            &tmp.0,
+            &json!({
+                "filename": "両方",
+                "template_note_id": "note-1",
+                "html": page("<p>c</p>"),
+                "data": {"a": 1}
+            }),
+            Some(&chart_template(&slot_page())),
+        )
+        .unwrap_err();
+        assert!(both.contains("html は渡さない"), "{both}");
+        assert!(!output_dir(&tmp.0).join("両方.html").exists());
+    }
+
+    #[test]
+    fn oversized_template_or_filled_page_saves_nothing() {
+        let tmp = Tmp::new();
+        let huge = format!(
+            "<script>{}{ARGOS_DATA_MARKER}</script>",
+            "あ".repeat(MAX_HTML_BYTES)
+        );
+        let err = write_html_with_template(
+            &tmp.0,
+            &template_args("大", json!({"a": 1})),
+            Some(&chart_template(&huge)),
+        )
+        .unwrap_err();
+        assert!(err.contains("大きすぎ"), "{err}");
+        assert!(err.contains("ひな形が原因"), "{err}");
+        assert_nothing_saved(&tmp.0, &err);
+        let room = MAX_HTML_BYTES - 80;
+        let tight = format!("<script>{}{ARGOS_DATA_MARKER}</script>", "a".repeat(room));
+        let err = write_html_with_template(
+            &tmp.0,
+            &template_args("大", json!({"text": "b".repeat(200)})),
+            Some(&chart_template(&tight)),
+        )
+        .unwrap_err();
+        assert!(err.contains("data を入れると"), "{err}");
+        assert!(!err.contains("ひな形が原因"), "{err}");
+        assert_nothing_saved(&tmp.0, &err);
+    }
+
+    #[test]
+    fn fence_changes_need_an_explicit_ok() {
+        let fence = "<p>/*ARGOS_DATA*/</p>\n";
+        let before = format!("前\n```html\n{fence}```\n後");
+        let prose = format!("前を直した\n```html\n{fence}```\n後");
+        assert!(!html_fences_differ(&before, &prose));
+        let changed = format!("前\n```html\n<p>直した</p>\n```\n後");
+        assert!(html_fences_differ(&before, &changed));
+        assert!(html_fences_differ(&before, "前\n後"));
+        assert!(!html_fences_differ("前", "後"));
+        for text in [
+            "OK",
+            "ok",
+            "ＯＫ",
+            "okay",
+            "了解",
+            "了解です",
+            "了解しました",
+            "承知しました",
+            "オッケー",
+            "オーケー",
+            "反映して",
+            "反映してください",
+            "書き戻して",
+            "ノートに反映して",
+            "了解。",
+            "OK！",
+            "  反映してください  ",
+            "OKです",
+            "ＯＫです",
+            "okです",
+            "OK.",
+            "わかりました",
+            "分かりました",
+        ] {
+            assert!(
+                user_approved_template_writeback(text),
+                "{text} should allow write-back"
+            );
+        }
+        for text in [
+            "",
+            "大丈夫？",
+            "了解？",
+            "OK?",
+            "OKです？",
+            "はい？",
+            "相続人全員の了解",
+            "裁判所の承認",
+            "民法を適用して",
+            "名前は直さないで了解",
+            "はい",
+            "うん",
+            "それで",
+            "お願いします",
+            "この内容で了解",
+            "OK、ノートに書き戻してください",
+            "相続関係図を作って",
+            "notebook",
+        ] {
+            assert!(
+                !user_approved_template_writeback(text),
+                "{text} should not allow write-back"
+            );
+        }
+    }
+
+    #[test]
+    fn template_writeback_keeps_exactly_one_marker() {
+        let template = "説明\n```html\n<p>/*ARGOS_DATA*/</p>\n```\n";
+        let filled = "説明\n```html\n<p>{\"name\":\"山田\"}</p>\n```\n";
+        let two = "説明\n```html\n<p>/*ARGOS_DATA*/ /*ARGOS_DATA*/</p>\n```\n";
+        let removed = "説明だけ。データは入れない。";
+        let fixed =
+            "説明\n```html\n<p class=\"x\"></p>\n<script>const d = /*ARGOS_DATA*/;</script>\n```\n";
+        let filled_msg = template_writeback_block(template, filled).unwrap();
+        assert!(filled_msg.contains("/*ARGOS_DATA*/"), "{filled_msg}");
+        assert!(filled_msg.contains("名前"), "{filled_msg}");
+        assert!(filled_msg.contains("保存しません"), "{filled_msg}");
+        assert!(filled_msg.contains("手で直す"), "{filled_msg}");
+        assert!(template_writeback_block(template, two).is_some());
+        assert!(template_writeback_block(template, removed).is_some());
+        assert!(template_writeback_block(template, fixed).is_none());
+        assert!(user_approved_template_writeback("OK"));
+        let two_fences =
+            "```html\n<p>/*ARGOS_DATA*/</p>\n```\n```html\n<p>/*ARGOS_DATA*/</p>\n```\n";
+        assert!(template_writeback_block(two_fences, filled).is_some());
+        let unclosed = "```html\n<p>/*ARGOS_DATA*/</p>\n";
+        assert!(template_writeback_block(unclosed, filled).is_some());
+        assert!(template_writeback_block(two_fences, fixed).is_none());
+        assert!(template_writeback_block(unclosed, fixed).is_none());
+        let plain = "ただのメモです。";
+        assert!(template_writeback_block(plain, "直したメモです。").is_none());
+        let calculator = "```html\n<p>計算</p>\n```\n";
+        assert!(template_writeback_block(calculator, "```html\n<p>計算2</p>\n```\n").is_none());
+        assert!(template_writeback_block(calculator, "計算アプリの説明だけ").is_none());
+        let forgotten = "```html\n<p>図</p>\n```\n";
+        assert!(template_writeback_block(forgotten, fixed).is_none());
+        assert!(template_writeback_block(forgotten, two).is_some());
+    }
+
+    fn script_fence(tail: &str) -> String {
+        format!("```html\n<script>const d = /*ARGOS_DATA*/{tail}</script>\n```\n")
+    }
+
+    #[test]
+    fn template_writeback_rejects_a_literal_after_the_marker() {
+        let before = "```html\n<p>old</p>\n```\n";
+        let rejected = [
+            script_fence(" {\"people\": []}"),
+            script_fence("[]"),
+            script_fence(" \"\""),
+            script_fence(" ''"),
+            script_fence(" 0"),
+            script_fence("-2"),
+            script_fence(" true"),
+            script_fence("false"),
+            script_fence("\nnull"),
+            script_fence(" undefined"),
+            script_fence(" void 0"),
+            script_fence(" NaN"),
+            script_fence(" `[]`"),
+            script_fence(" people"),
+            script_fence(".5"),
+            script_fence(" +1"),
+            script_fence(" /*c*/ {}"),
+            script_fence(" //c\n{}"),
+            script_fence(" || {}"),
+            script_fence(" ?? {}"),
+            script_fence(" sample"),
+            script_fence("\n("),
+            script_fence("\n["),
+            script_fence("\n`"),
+            script_fence("\n+"),
+            script_fence("\n-"),
+            script_fence("\n/"),
+            script_fence("\n.5"),
+            script_fence("\n{"),
+            script_fence("\n\""),
+            script_fence("\n'"),
+            script_fence("\n1"),
+            script_fence("\ntrue"),
+            script_fence("\nfalse"),
+            script_fence("\nundefined"),
+            script_fence("\nNaN"),
+            script_fence("\nvoid 0"),
+            script_fence("\nin "),
+            script_fence("\ninstanceof "),
+        ];
+        for after in &rejected {
+            let msg = template_writeback_block(before, after).expect(after);
+            assert!(msg.contains("初期値"), "{after}\n{msg}");
+            assert!(msg.contains("const d = /*ARGOS_DATA*/;"), "{msg}");
+            assert!(msg.contains("ノートは変更していません"), "{msg}");
+            assert!(msg.contains("利用者はノートを手で直す"), "{msg}");
+            assert!(!msg.contains("秀平") && !msg.contains("吉田"), "{msg}");
+            assert!(template_marker_value_block(after).is_some(), "{after}");
+        }
+        let accepted = [
+            script_fence(";"),
+            script_fence(","),
+            script_fence(")"),
+            script_fence("]"),
+            script_fence("}"),
+            script_fence(".people"),
+            script_fence(""),
+            script_fence("</SCRIPT>"),
+            script_fence(" /* keep */ ;"),
+            script_fence(" // keep\r\n;"),
+            script_fence("\r\n;"),
+            script_fence("\u{3000};"),
+            script_fence("\u{00A0};"),
+            script_fence("\u{200B};"),
+            "```html\n<script>const d = /*ARGOS_DATA*/\n```\n".to_string(),
+            script_fence("\nconst title = '関係図'"),
+            script_fence("\ndraw(d)"),
+            script_fence("\r\nconst title = '関係図'"),
+            script_fence("\r\ndraw(d)"),
+            script_fence(" // データ\nconst title = '関係図'"),
+            script_fence(" // データ\r\ndraw(d)"),
+            script_fence("\n_hidden"),
+            script_fence("\n$el"),
+            script_fence("\n関係"),
+            script_fence("\ninput"),
+        ];
+        for after in &accepted {
+            assert!(template_writeback_block(before, after).is_none(), "{after}");
+            assert!(template_marker_value_block(after).is_none(), "{after}");
+        }
+        let js = "```js\nconst d = /*ARGOS_DATA*/ undefined;\n```\n";
+        assert!(template_marker_value_block(js).is_none(), "{js}");
+    }
+
+    #[test]
+    fn fill_refuses_a_value_after_the_marker_and_saves_nothing() {
+        let tmp = Tmp::new();
+        let leaks = [
+            "<script>const d = /*ARGOS_DATA*/ undefined;</script>",
+            "<script>const d = /*ARGOS_DATA*/.5;</script>",
+            "<script>const d = /*ARGOS_DATA*/ +1;</script>",
+            "<script>const d = /*ARGOS_DATA*/ `[]`;</script>",
+            "<script>const d = /*ARGOS_DATA*/ || {};</script>",
+            "<script>const d = /*ARGOS_DATA*/ ?? {};</script>",
+            "<script>const d = /*ARGOS_DATA*/ /*c*/ {};</script>",
+            "<script>const d = /*ARGOS_DATA*/\nundefined;</script>",
+            "<script>const d = /*ARGOS_DATA*/\n{ };</script>",
+        ];
+        for body in leaks {
+            let err = write_html_with_template(
+                &tmp.0,
+                &template_args("図", json!({"people": []})),
+                Some(&chart_template(body)),
+            )
+            .unwrap_err();
+            assert!(err.contains("初期値"), "{body}\n{err}");
+            assert!(err.contains("const d = /*ARGOS_DATA*/;"), "{err}");
+            assert!(err.contains("利用者はノートを手で直す"), "{err}");
+            assert!(err.contains("保存しません"), "{err}");
+            assert!(!err.contains("秀平") && !err.contains("吉田"), "{err}");
+            assert_nothing_saved(&tmp.0, &err);
+        }
+        let saved = write_html_with_template(
+            &tmp.0,
+            &template_args("図", json!({"people": []})),
+            Some(&chart_template(
+                "<script>const d = /*ARGOS_DATA*/.people;</script>",
+            )),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&saved.path).unwrap().contains(".people"));
+        let statement = write_html_with_template(
+            &tmp.0,
+            &template_args("文", json!({"people": []})),
+            Some(&chart_template(
+                "<script>const d = /*ARGOS_DATA*/\nconst title = '関係図';</script>",
+            )),
+        )
+        .unwrap();
+        let written = fs::read_to_string(&statement.path).unwrap();
+        assert!(written.contains("const title"), "{written}");
+        assert!(written.contains("関係図"), "{written}");
     }
 }
