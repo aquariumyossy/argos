@@ -2670,7 +2670,7 @@ fn tool_write_note(
         ))
     {
         return ToolExec::text(
-            "```html のひな形は、利用者がこの送信で OK と言ったときだけノートに書けます。ノートは変更していません。直した HTML は create_html の html で別ファイルに保存し、確認してもらってから、OK のあとに write_note してください。",
+            "```html のひな形は、利用者の送信全体が OK のときだけノートに書けます。ノートは変更していません。利用者に OK と返信するよう聞いてください。OK と返信されたあとで write_note してください。",
         );
     }
     let title = args

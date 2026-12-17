@@ -10198,7 +10198,11 @@ mod tests {
         let fixed = "説明を直した。\n```html\n<p id=\"chart\"></p>\n<script>const data = /*ARGOS_DATA*/; /*fixed*/</script>\n```\n以上。\n";
         let blocked = write_note(&state, &thread.id, fixed, &stamps);
         assert!(blocked.wrote_note_id.is_none(), "{}", blocked.content);
-        assert!(blocked.content.contains("OK"), "{}", blocked.content);
+        assert!(
+            blocked.content.contains("OK と返信"),
+            "{}",
+            blocked.content
+        );
         assert_eq!(
             state.db.get_note(&note.id).unwrap().unwrap().memo,
             prose.trim_end()

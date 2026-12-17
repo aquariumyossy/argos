@@ -520,247 +520,66 @@ fn closing_fence(line: &str, open_ticks: usize) -> bool {
     ticks >= open_ticks && after[ticks..].trim().is_empty()
 }
 
-/// The latest user message allows writing a template back into the note.
+/// The whole latest user message is one explicit approval to write the template back.
 ///
-/// A whole message that is only an approval counts (`OK`, `了解`, `反映して`).
-/// A longer message counts when it ends in that approval and is not itself a
-/// request to create or rewrite the chart. `OK` inside a longer task does not.
+/// Trailing `。` `！` `!` and whitespace are ignored. A `?` or `？` anywhere is not
+/// approval. A longer sentence that merely ends with 了解 or 承認 is not approval.
 pub(crate) fn user_approved_template_writeback(text: &str) -> bool {
-    let folded = fold_approval_text(text);
-    if folded.is_empty() {
+    if text.contains('?') || text.contains('？') {
         return false;
     }
-    if exact_approval(&folded) || lead_and_tail(&folded) {
-        return true;
-    }
-    if folded.chars().count() > 80 || contains_task_verb(&folded) {
-        return false;
-    }
-    ends_with_approval(&folded)
+    const EXPLICIT: &[&str] = &[
+        "ok",
+        "okay",
+        "オーケー",
+        "オッケー",
+        "了解",
+        "了解です",
+        "了解しました",
+        "りょうかい",
+        "承知",
+        "承知しました",
+        "反映して",
+        "反映してください",
+        "書き戻して",
+        "書き戻してください",
+        "ノートに反映して",
+        "ノートに反映してください",
+        "ノートへ反映して",
+        "ノートへ反映してください",
+        "ノートを更新して",
+        "ノートを更新してください",
+        "ノートに書き戻して",
+        "ノートに書き戻してください",
+    ];
+    let normalized = normalize_explicit_approval(text);
+    EXPLICIT.contains(&normalized.as_str())
 }
 
-fn fold_approval_text(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if ch.is_whitespace() || is_approval_punct(ch) {
-            continue;
+/// Trim, drop trailing `。` `！` `!`, and fold fullwidth Latin so `ＯＫ` matches `ok`.
+fn normalize_explicit_approval(text: &str) -> String {
+    let mut trimmed = text.trim();
+    loop {
+        let next = trimmed.trim_end_matches(|ch: char| matches!(ch, '。' | '！' | '!'));
+        let next = next.trim_end();
+        if next.len() == trimmed.len() {
+            trimmed = next;
+            break;
         }
-        for lower in fold_width(ch).to_lowercase() {
+        trimmed = next;
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        let folded = match ch {
+            'Ａ'..='Ｚ' => char::from_u32('A' as u32 + (ch as u32 - 'Ａ' as u32)).unwrap_or(ch),
+            'ａ'..='ｚ' => char::from_u32('a' as u32 + (ch as u32 - 'ａ' as u32)).unwrap_or(ch),
+            _ => ch,
+        };
+        for lower in folded.to_lowercase() {
             out.push(lower);
         }
     }
     out
-}
-
-fn fold_width(ch: char) -> char {
-    match ch {
-        'Ａ'..='Ｚ' => char::from_u32('A' as u32 + (ch as u32 - 'Ａ' as u32)).unwrap_or(ch),
-        'ａ'..='ｚ' => char::from_u32('a' as u32 + (ch as u32 - 'ａ' as u32)).unwrap_or(ch),
-        _ => ch,
-    }
-}
-
-fn is_approval_punct(ch: char) -> bool {
-    matches!(
-        ch,
-        '。' | '、'
-            | '！'
-            | '!'
-            | '？'
-            | '?'
-            | '．'
-            | '.'
-            | '，'
-            | ','
-            | '・'
-            | '…'
-            | '「'
-            | '」'
-            | '『'
-            | '』'
-            | '（'
-            | '）'
-            | '('
-            | ')'
-            | '['
-            | ']'
-            | '【'
-            | '】'
-            | '：'
-            | ':'
-            | '；'
-            | ';'
-            | '"'
-            | '\''
-            | '〜'
-            | '~'
-    )
-}
-
-fn exact_approval(text: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "ok",
-        "okay",
-        "yes",
-        "オーケー",
-        "オッケー",
-        "おk",
-        "おけ",
-        "はい",
-        "うん",
-        "いいよ",
-        "いいです",
-        "よい",
-        "良い",
-        "よいです",
-        "良いです",
-        "大丈夫",
-        "大丈夫です",
-        "了解",
-        "了解です",
-        "りょうかい",
-        "承知",
-        "承知しました",
-        "承認",
-        "承認します",
-        "お願いします",
-        "お願い",
-        "それで",
-        "それにして",
-        "その通り",
-        "そのままで",
-        "反映して",
-        "反映してください",
-        "書き戻して",
-        "書き戻してください",
-        "適用して",
-        "適用してください",
-        "ノートに反映して",
-        "ノートに反映してください",
-        "ノートへ反映して",
-        "ノートへ反映してください",
-        "ノートを更新して",
-        "ノートを更新してください",
-        "ノートに書き戻して",
-        "ノートに書き戻してください",
-    ];
-    EXACT.contains(&text)
-}
-
-fn lead_and_tail(text: &str) -> bool {
-    const LEADS: &[&str] = &[
-        "okay",
-        "ok",
-        "yes",
-        "オーケー",
-        "オッケー",
-        "おk",
-        "おけ",
-        "りょうかい",
-        "了解です",
-        "了解",
-        "承知しました",
-        "承知",
-        "承認します",
-        "承認",
-        "いいです",
-        "いいよ",
-        "はい",
-        "うん",
-        "大丈夫です",
-        "大丈夫",
-        "それで",
-    ];
-    let Some(lead) = LEADS
-        .iter()
-        .copied()
-        .filter(|lead| text.starts_with(lead))
-        .max_by_key(|lead| lead.len())
-    else {
-        return false;
-    };
-    const TAILS: &[&str] = &[
-        "",
-        "です",
-        "ました",
-        "お願いします",
-        "お願い",
-        "ください",
-        "よろしく",
-        "ノートに反映してください",
-        "ノートに反映して",
-        "ノートに書き戻してください",
-        "ノートに書き戻して",
-        "ノートへ反映してください",
-        "ノートへ反映して",
-        "ノートを更新してください",
-        "ノートを更新して",
-        "反映してください",
-        "反映して",
-        "書き戻してください",
-        "書き戻して",
-        "適用してください",
-        "適用して",
-    ];
-    let tail = &text[lead.len()..];
-    TAILS.contains(&tail)
-}
-
-fn contains_task_verb(text: &str) -> bool {
-    const VERBS: &[&str] = &[
-        "作って",
-        "作る",
-        "作成",
-        "直して",
-        "修正",
-        "変えて",
-        "変更して",
-        "追加",
-        "削除",
-        "生成",
-        "書いて",
-    ];
-    VERBS.iter().any(|verb| text.contains(verb))
-}
-
-fn ends_with_approval(text: &str) -> bool {
-    const ENDS: &[&str] = &[
-        "okay",
-        "ok",
-        "yes",
-        "オーケー",
-        "オッケー",
-        "了解です",
-        "了解",
-        "りょうかい",
-        "承知しました",
-        "承知",
-        "承認します",
-        "承認",
-        "いいです",
-        "いいよ",
-        "大丈夫です",
-        "大丈夫",
-        "書き戻してください",
-        "書き戻して",
-        "反映してください",
-        "反映して",
-        "適用してください",
-        "適用して",
-        "ノートを更新してください",
-        "ノートを更新して",
-    ];
-    ENDS.iter().any(|token| ends_with_boundary(text, token))
-}
-
-fn ends_with_boundary(text: &str, token: &str) -> bool {
-    let Some(rest) = text.strip_suffix(token) else {
-        return false;
-    };
-    !rest
-        .chars()
-        .next_back()
-        .is_some_and(|ch| ch.is_ascii_alphanumeric())
 }
 
 fn create_schema() -> Value {
@@ -1448,13 +1267,20 @@ mod tests {
             "OK",
             "ok",
             "ＯＫ",
+            "okay",
             "了解",
             "了解です",
-            "OK、ノートに書き戻してください",
-            "この内容で了解",
+            "了解しました",
+            "承知しました",
+            "オッケー",
+            "オーケー",
             "反映して",
-            "お願いします",
-            "yes",
+            "反映してください",
+            "書き戻して",
+            "ノートに反映して",
+            "了解。",
+            "OK！",
+            "  反映してください  ",
         ] {
             assert!(
                 user_approved_template_writeback(text),
@@ -1463,11 +1289,21 @@ mod tests {
         }
         for text in [
             "",
+            "大丈夫？",
+            "了解？",
+            "OK?",
+            "はい？",
+            "相続人全員の了解",
+            "裁判所の承認",
+            "民法を適用して",
+            "名前は直さないで了解",
+            "はい",
+            "うん",
+            "それで",
+            "お願いします",
+            "この内容で了解",
+            "OK、ノートに書き戻してください",
             "相続関係図を作って",
-            "はい、父の名前を直して",
-            "計算アプリを作ってお願いします",
-            "図を作って了解",
-            "名前を直してOK",
             "notebook",
         ] {
             assert!(
