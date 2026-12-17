@@ -31,7 +31,7 @@
 | ID | 内容 | 影響 | メモ |
 |----|------|------|------|
 | I5 | Settings の `busyFolderId` が progress 遅延で sticky | フォルダ行が「処理中」のまま残る可能性 | `finally` 後の遅延 progress 対策、または完了イベント |
-| I6 | `listen().then(unlisten=)` の cleanup レース | StrictMode 等で二重リスナ | ready/focus 系は改善済み。他リスナは旧パターン残 |
+| I6 | `listen().then(unlisten=)` の cleanup レース | StrictMode 等で二重リスナ | チャットのリスナは修正済み。ready/focus 系は改善済み。他リスナは旧パターン残 |
 | I3 | 重い `search_query` 等が同期 IPC | 大きな索引で固まり感 | `async` + `spawn_blocking` 化 |
 | — | ショートカット正規化の FE/BE 不一致 | FE は重複を黙って差し替え、BE は Err | ポリシー統一 |
 | — | Popup `parentDir` vs バックエンド `pathutil` | UNC / `\\?\` でスコープ親がズレうる | 親パス計算を BE に寄せる |

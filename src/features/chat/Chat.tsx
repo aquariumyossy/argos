@@ -1012,6 +1012,7 @@ export default function Chat() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     let unlistenDelta: (() => void) | undefined;
     let unlistenError: (() => void) | undefined;
     let unlistenSources: (() => void) | undefined;
@@ -1024,7 +1025,8 @@ export default function Chat() {
       liveRef.current = next;
       setLive(next);
     }).then((fn) => {
-      unlistenDelta = fn;
+      if (cancelled) fn();
+      else unlistenDelta = fn;
     });
     void listen<{ threadId: string; message: string }>("llm-chat-error", (event) => {
       const tid = event.payload.threadId;
@@ -1042,7 +1044,8 @@ export default function Chat() {
         restoreDraft: prev?.restoreDraft ?? null,
       });
     }).then((fn) => {
-      unlistenError = fn;
+      if (cancelled) fn();
+      else unlistenError = fn;
     });
     void listen<{ threadId: string }>("llm-sources-updated", (event) => {
       const tid = event.payload.threadId;
@@ -1071,14 +1074,17 @@ export default function Chat() {
         })
         .catch((e) => setError(formatInvokeError(e)));
     }).then((fn) => {
-      unlistenSources = fn;
+      if (cancelled) fn();
+      else unlistenSources = fn;
     });
     void listen<{ threadId: string; active: boolean }>("llm-ocr-status", (event) => {
       setOcrBusy(event.payload.active);
     }).then((fn) => {
-      unlistenOcr = fn;
+      if (cancelled) fn();
+      else unlistenOcr = fn;
     });
     return () => {
+      cancelled = true;
       unlistenDelta?.();
       unlistenError?.();
       unlistenSources?.();
