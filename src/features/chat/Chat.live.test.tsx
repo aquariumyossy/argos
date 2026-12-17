@@ -104,6 +104,8 @@ let messagesA: Array<
     originalContent?: string;
     scriptFix?: string;
     kind?: string;
+    toolCalls?: string;
+    toolName?: string;
   }
 > = [originalUser];
 let finishMessages: typeof messagesA | null = null;
@@ -723,7 +725,13 @@ describe("quick reply and instructions", () => {
     expect(saved[3]).toBeLessThan(saved[4]);
   });
 
-  it("pins a steer after a tool-round aside and streams the next answer below", async () => {
+  function visibleAnswerTexts() {
+    return [...document.querySelectorAll(".chat-log-content article.chat-msg.assistant")]
+      .filter((article) => !article.classList.contains("process"))
+      .map((article) => article.querySelector(".chat-msg-body")?.textContent ?? "");
+  }
+
+  it("shows a tool round's saved text as a visible answer before the steer", async () => {
     await renderChat();
     fireEvent.click(screen.getByRole("button", { name: "再送" }));
     await screen.findByText("生成中…");
@@ -738,12 +746,93 @@ describe("quick reply and instructions", () => {
     await emitDelta("thread-a", "結論を先に書いて", "steer-applied");
     await emitDelta("thread-a", "結論は解除できます。");
     await screen.findByText("結論は解除できます。");
-    const aside = atInLog("調べています。");
-    const steer = atInLog("結論を先に書いて");
-    const answer = atInLog("結論は解除できます。");
-    expect(aside).toBeGreaterThan(-1);
-    expect(aside).toBeLessThan(steer);
-    expect(steer).toBeLessThan(answer);
+    const liveAnswers = visibleAnswerTexts();
+    const liveBefore = liveAnswers.findIndex((text) => text.includes("調べています。"));
+    const liveAfter = liveAnswers.findIndex((text) => text.includes("結論は解除できます。"));
+    expect(liveBefore).toBeGreaterThan(-1);
+    expect(liveBefore).toBeLessThan(liveAfter);
+    expect(document.querySelector(".chat-process-aside")?.textContent ?? "").not.toContain(
+      "調べています。",
+    );
+    const steerAt = atInLog("結論を先に書いて");
+    expect(atInLog("調べています。")).toBeLessThan(steerAt);
+    expect(steerAt).toBeLessThan(atInLog("結論は解除できます。"));
+    finishMessages = [
+      originalUser,
+      {
+        id: "m-tool-answer",
+        threadId: "thread-a",
+        role: "assistant",
+        content: "調べています。",
+        toolCalls: JSON.stringify([{ function: { name: "search_index" } }]),
+        createdAt: 2,
+      },
+      {
+        id: "m-tool",
+        threadId: "thread-a",
+        role: "tool",
+        content: "見つかった条文",
+        toolName: "search_index",
+        createdAt: 3,
+      },
+      {
+        id: "m-steer",
+        threadId: "thread-a",
+        role: "user",
+        content: "結論を先に書いて",
+        createdAt: 4,
+      },
+      {
+        id: "m-after",
+        threadId: "thread-a",
+        role: "assistant",
+        content: "結論は解除できます。",
+        createdAt: 5,
+      },
+    ];
+    await act(async () => {
+      releaseSend();
+    });
+    await screen.findByText("結論は解除できます。");
+    const savedAnswers = visibleAnswerTexts();
+    const savedBefore = savedAnswers.findIndex((text) => text.includes("調べています。"));
+    const savedAfter = savedAnswers.findIndex((text) => text.includes("結論は解除できます。"));
+    expect(savedBefore).toBeGreaterThan(-1);
+    expect(savedBefore).toBeLessThan(savedAfter);
+    const savedSteer = atInLog("結論を先に書いて");
+    expect(atInLog("調べています。")).toBeLessThan(savedSteer);
+    expect(savedSteer).toBeLessThan(atInLog("結論は解除できます。"));
+  });
+
+  it("shows two revision steers as one row, with both answers below", async () => {
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    await emitDelta("thread-a", "最初の答え");
+    await screen.findByText("最初の答え");
+    const box = screen.getByPlaceholderText(
+      "追加の指示（次の区切りで反映。Enter で送る）",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "一つ目" } });
+    fireEvent.click(screen.getByRole("button", { name: "送信" }));
+    fireEvent.change(box, { target: { value: "二つ目" } });
+    fireEvent.click(screen.getByRole("button", { name: "送信" }));
+    await emitDelta("thread-a", "最初の答え", "steer-hold");
+    await emitDelta("thread-a", "", "reset");
+    await emitDelta("thread-a", "書き直した答え");
+    await screen.findByText("書き直した答え");
+    expect(atInLog("一つ目")).toBeLessThan(atInLog("書き直した答え"));
+    await emitDelta("thread-a", "最初の答え", "steer-after");
+    await emitDelta("thread-a", "一つ目", "steer-applied");
+    await emitDelta("thread-a", "二つ目", "steer-applied");
+    const steer = [...document.querySelectorAll("article.chat-msg.user")].find((article) => {
+      const body = article.querySelector(".chat-msg-body")?.textContent ?? "";
+      return body.includes("一つ目") && body.includes("二つ目");
+    });
+    expect(steer?.classList.contains("user")).toBe(true);
+    expect(atInLog("一つ目")).toBeLessThan(atInLog("最初の答え"));
+    expect(atInLog("最初の答え")).toBeLessThan(atInLog("書き直した答え"));
+    expect(steer?.textContent).toContain("二つ目");
   });
 
   it("shows a revision under the steer, with the earlier answer between them", async () => {

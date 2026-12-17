@@ -35,6 +35,8 @@ const live = (threadId = "thread-a"): LiveGeneration => ({
   quick: "",
   instructions: [],
   answerAfterSteer: "",
+  joining: false,
+  batch: 0,
 });
 
 describe("search badge plan", () => {

@@ -1865,6 +1865,29 @@ fn store_steer_line(state: &AppState, thread_id: &str, lines: &[String]) -> Resu
 
 /// Tell the open chat that these lines were included in a model call.
 /// This does not change when the queue is drained.
+fn emit_steer_hold<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    thread_id: &str,
+    text: &str,
+) {
+    let request_id = state
+        .llm_job
+        .read()
+        .as_ref()
+        .map(|job| job.request_id.clone())
+        .unwrap_or_default();
+    let _ = app.emit(
+        "llm-chat-delta",
+        LlmChatDelta {
+            request_id,
+            thread_id: thread_id.to_string(),
+            text: text.trim().to_string(),
+            kind: "steer-hold".into(),
+        },
+    );
+}
+
 fn emit_steer_answer_after<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
@@ -1983,6 +2006,7 @@ fn apply_steers<R: Runtime>(
     thread_id: &str,
     turns: &mut Vec<ChatTurn>,
     keep_answer: Option<&str>,
+    keep_reasoning: Option<&str>,
 ) -> Result<bool, String> {
     let lines = take_steers(state);
     if lines.is_empty() {
@@ -1991,7 +2015,10 @@ fn apply_steers<R: Runtime>(
     if let Some(answer) = keep_answer {
         let answer = answer.trim();
         if !answer.is_empty() {
-            let turn = ChatTurn::text("assistant", answer);
+            let mut turn = ChatTurn::text("assistant", answer);
+            if let Some(reasoning) = keep_reasoning.map(str::trim).filter(|text| !text.is_empty()) {
+                turn.reasoning = Some(reasoning.to_string());
+            }
             store_turn(&state.db, thread_id, &turn)?;
             turns.push(turn);
         }
@@ -2032,6 +2059,7 @@ async fn revise_with_pending_steers<R: Runtime>(
         }
         call_turns.push(ChatTurn::text("user", steer_model_text(&pending)));
         crate::llm::context::fit_followup_request(&mut call_turns, inject_budget);
+        emit_steer_hold(app, state, thread_id, &current);
         emit_chat_reset(app, request_id, thread_id);
         let mut thinking_off = settings.clone();
         thinking_off.llm_thinking = "off".into();
@@ -2626,7 +2654,7 @@ async fn llm_send_inner<R: Runtime>(
                 note_writes: note_write_notices(state.as_ref(), &wrote_note_ids),
             });
         }
-        apply_steers(app, state, &thread.id, &mut current_turns, None)?;
+        apply_steers(app, state, &thread.id, &mut current_turns, None, None)?;
         if cut_hold.tools_off {
             use_tools = false;
         }
@@ -2868,6 +2896,7 @@ async fn llm_send_inner<R: Runtime>(
                     &thread.id,
                     &mut current_turns,
                     Some(result_text.as_str()),
+                    Some(final_reasoning.as_str()),
                 )?
                 {
                     continue;
@@ -2905,6 +2934,7 @@ async fn llm_send_inner<R: Runtime>(
                     &thread.id,
                     &mut current_turns,
                     Some(result_text.as_str()),
+                    Some(final_reasoning.as_str()),
                 )?
                 {
                     continue;
@@ -3046,6 +3076,7 @@ async fn llm_send_inner<R: Runtime>(
                         &thread.id,
                         &mut current_turns,
                         Some(result_text.as_str()),
+                    Some(final_reasoning.as_str()),
                     )? {
                         continue;
                     }
@@ -3069,6 +3100,7 @@ async fn llm_send_inner<R: Runtime>(
                         &thread.id,
                         &mut current_turns,
                         Some(result_text.as_str()),
+                    Some(final_reasoning.as_str()),
                     )? {
                         continue;
                     }
@@ -3759,6 +3791,7 @@ async fn llm_send_inner<R: Runtime>(
                     &thread.id,
                     &mut current_turns,
                     Some(result_text.as_str()),
+                    Some(final_reasoning.as_str()),
                 )?
                 {
                     continue;

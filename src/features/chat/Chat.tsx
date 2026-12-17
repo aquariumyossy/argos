@@ -2035,6 +2035,8 @@ export default function Chat() {
       quick: "",
       instructions: [],
       answerAfterSteer: "",
+      joining: false,
+      batch: 0,
     };
     liveRef.current = started;
     setLive(started);
