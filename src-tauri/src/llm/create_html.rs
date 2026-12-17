@@ -452,6 +452,37 @@ pub(crate) fn html_fences_differ(before: &str, after: &str) -> bool {
     html_fences(before) != html_fences(after)
 }
 
+pub(crate) const TEMPLATE_MARKER_REFUSAL: &str = "\
+ひな形の ```html には /*ARGOS_DATA*/ を1つだけ残してください。依頼者の名前などを入れたデータはひな形に保存しません。ノートは変更していません。";
+
+/// A template note has one closed ```html fence that contains the marker.
+/// Changing that fence must leave exactly one such fence and exactly one marker.
+/// Notes that are not templates are left to the approval gate alone.
+pub(crate) fn template_writeback_block(before: &str, after: &str) -> Option<&'static str> {
+    let Some(old) = sole_closed_html_body(before) else {
+        return None;
+    };
+    if !old.contains(ARGOS_DATA_MARKER) || !html_fences_differ(before, after) {
+        return None;
+    }
+    let keeps_one = sole_closed_html_body(after)
+        .is_some_and(|body| body.matches(ARGOS_DATA_MARKER).count() == 1);
+    if keeps_one {
+        None
+    } else {
+        Some(TEMPLATE_MARKER_REFUSAL)
+    }
+}
+
+fn sole_closed_html_body(memo: &str) -> Option<String> {
+    let fences = html_fences(memo);
+    if fences.len() == 1 && fences[0].closed {
+        Some(fences[0].body.clone())
+    } else {
+        None
+    }
+}
+
 fn one_html_template(note_id: &str, memo: &str) -> Result<String, String> {
     let fences = html_fences(memo);
     let closed: Vec<&HtmlFence> = fences.iter().filter(|fence| fence.closed).collect();
@@ -587,7 +618,7 @@ fn create_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_HTML,
-            "description": "新しい HTML を作り、Argos の出力フォルダに保存する。手数料・歩合・日数・利息などの小さな計算アプリに使う。CSS と JavaScript を含めてよい。html は完全な文書。プレビューは外部サイト・画像・フォント・スクリプト・通信を読み込まない。既存ファイルは上書きしない。保存したファイル名を回答に書く。ひな形は template_note_id と data だけ。失敗や図の崩れは別ファイルにし、ノートへ戻すのは OK のあと write_note。",
+            "description": "新しい HTML を作り、Argos の出力フォルダに保存する。手数料・歩合・日数・利息などの小さな計算アプリに使う。CSS と JavaScript を含めてよい。html は完全な文書。プレビューは外部サイト・画像・フォント・スクリプト・通信を読み込まない。既存ファイルは上書きしない。保存したファイル名を回答に書く。ひな形は template_note_id と data だけ。図が崩れたときやひな形が壊れているときは、read_note で読み、直し方を説明し、直した HTML は別ファイルに保存する。ノートへ戻すのは OK のあと write_note。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -923,6 +954,8 @@ mod tests {
         assert!(text.contains(ARGOS_DATA_MARKER));
         assert!(text.contains("write_note"));
         assert!(text.contains("小さな計算アプリ"));
+        assert!(text.contains("read_note"));
+        assert!(text.contains("別ファイル"));
     }
 
     fn chart_template(body: &str) -> String {
@@ -1311,5 +1344,27 @@ mod tests {
                 "{text} should not allow write-back"
             );
         }
+    }
+
+    #[test]
+    fn template_writeback_keeps_exactly_one_marker() {
+        let template = "説明\n```html\n<p>/*ARGOS_DATA*/</p>\n```\n";
+        let filled = "説明\n```html\n<p>{\"name\":\"山田\"}</p>\n```\n";
+        let two = "説明\n```html\n<p>/*ARGOS_DATA*/ /*ARGOS_DATA*/</p>\n```\n";
+        let removed = "説明だけ。データは入れない。";
+        let fixed = "説明\n```html\n<p class=\"x\">/*ARGOS_DATA*/</p>\n```\n";
+        let filled_msg = template_writeback_block(template, filled).unwrap();
+        assert!(filled_msg.contains("/*ARGOS_DATA*/"), "{filled_msg}");
+        assert!(filled_msg.contains("名前"), "{filled_msg}");
+        assert!(filled_msg.contains("保存しません"), "{filled_msg}");
+        assert!(template_writeback_block(template, two).is_some());
+        assert!(template_writeback_block(template, removed).is_some());
+        assert!(template_writeback_block(template, fixed).is_none());
+        assert!(user_approved_template_writeback("OK"));
+        let plain = "ただのメモです。";
+        assert!(template_writeback_block(plain, "直したメモです。").is_none());
+        let calculator = "```html\n<p>計算</p>\n```\n";
+        assert!(template_writeback_block(calculator, "```html\n<p>計算2</p>\n```\n").is_none());
+        assert!(template_writeback_block(calculator, "計算アプリの説明だけ").is_none());
     }
 }

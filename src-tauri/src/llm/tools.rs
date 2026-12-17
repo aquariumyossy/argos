@@ -2673,6 +2673,9 @@ fn tool_write_note(
             "```html のひな形は、利用者の送信全体が OK のときだけノートに書けます。ノートは変更していません。利用者に OK と返信するよう聞いてください。OK と返信されたあとで write_note してください。",
         );
     }
+    if let Some(message) = crate::llm::create_html::template_writeback_block(&note.memo, memo) {
+        return ToolExec::text(message);
+    }
     let title = args
         .get("title")
         .and_then(|v| v.as_str())
@@ -6483,8 +6486,9 @@ mod tests {
             .to_string()
             .chars()
             .count();
+        // create_html のひな形引数と、壊れた図の直し方の説明分。1字の余裕にはしない。
         assert!(
-            fullest < 19_752,
+            fullest < 20_000,
             "tool definitions grew to {fullest} characters"
         );
     }

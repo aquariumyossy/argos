@@ -10218,6 +10218,16 @@ mod tests {
             state.db.get_note(&note.id).unwrap().unwrap().memo,
             fixed.trim_end()
         );
+        let (_read_filled, stamps) = note_read_grant(&state, &thread.id, "read-filled");
+        let filled = "説明を直した。\n```html\n<p id=\"chart\"></p>\n<script>const data = {\"name\":\"山田\"};</script>\n```\n以上。\n";
+        let kept_out = write_note(&state, &thread.id, filled, &stamps);
+        assert!(kept_out.wrote_note_id.is_none(), "{}", kept_out.content);
+        assert!(kept_out.content.contains("/*ARGOS_DATA*/"), "{}", kept_out.content);
+        assert!(kept_out.content.contains("名前"), "{}", kept_out.content);
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            fixed.trim_end()
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
