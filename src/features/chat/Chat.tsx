@@ -48,10 +48,15 @@ import { parseSettingConfirm } from "./settingConfirm";
 import { contextMeterLabel, fileGrainConfirmMessage } from "./contextEstimate";
 import {
   applyChatDelta,
+  dropLastLiveInstruction,
   followAfterUserScroll,
   isAtBottom,
   messageListKey,
+  planLiveTail,
+  queueLiveInstruction,
   shouldFollowScrollToBottom,
+  UNAPPLIED_INSTRUCTION_KIND,
+  UNAPPLIED_INSTRUCTION_LABEL,
   type LiveGeneration,
 } from "./chatLive";
 import {
@@ -139,6 +144,7 @@ type LlmMessageRow = {
   toolCallId?: string;
   toolName?: string;
   /** "notice" is shown in the chat and left out of the token estimate.
+   *  "unapplied" is an instruction the generation ended without taking in.
    *  "retried" / "continued" / "incomplete" stay in the transcript and carry a small label. */
   kind?: string;
   /** Reply text before foreign-script correction. Empty when nothing was changed. */
@@ -725,6 +731,9 @@ export default function Chat() {
   const ocrBusyRef = useRef(false);
   const attachingRef = useRef(false);
   const liveRef = useRef<LiveGeneration | null>(null);
+  /** Message ids already on screen when this generation started. */
+  const generationMessageIds = useRef<Set<string>>(new Set());
+  const generationPromptRef = useRef("");
   const searchSeenRef = useRef(new Map<string, Map<string, LlmSourceRow>>());
   const pendingThreadId = useRef<string | null>(null);
   const contentEpoch = useRef(0);
@@ -1081,6 +1090,15 @@ export default function Chat() {
   const stream = viewingLive?.stream ?? "";
   const quick = viewingLive?.quick ?? "";
   const instructions = viewingLive?.instructions ?? [];
+  const liveTail = viewingLive
+    ? planLiveTail(
+        messages,
+        generationMessageIds.current,
+        instructions,
+        stream,
+        generationPromptRef.current,
+      )
+    : [];
   const streamNotice = stream
     ? foreignReplyNotice(foreignNoticeText(recentUserText(messages), stream))
     : null;
@@ -1956,7 +1974,7 @@ export default function Chat() {
       setDraft("");
       const current = liveRef.current;
       if (current && current.threadId === threadId) {
-        const next = { ...current, instructions: [...current.instructions, text] };
+        const next = queueLiveInstruction(current, text);
         liveRef.current = next;
         setLive(next);
       }
@@ -1966,14 +1984,12 @@ export default function Chat() {
         setError(formatInvokeError(e));
         setDraft(text);
         const latest = liveRef.current;
-        if (
-          latest &&
-          latest.threadId === threadId &&
-          latest.instructions[latest.instructions.length - 1] === text
-        ) {
-          const next = { ...latest, instructions: latest.instructions.slice(0, -1) };
-          liveRef.current = next;
-          setLive(next);
+        if (latest && latest.threadId === threadId) {
+          const next = dropLastLiveInstruction(latest, text);
+          if (next !== latest) {
+            liveRef.current = next;
+            setLive(next);
+          }
         }
       }
       return;
@@ -2005,6 +2021,10 @@ export default function Chat() {
       return;
     }
     const originId = thread.id;
+    generationPromptRef.current = text;
+    generationMessageIds.current = new Set(messages.map((row) => row.id));
+    const optimisticId = `tmp-${Date.now()}`;
+    if (!reuse) generationMessageIds.current.add(optimisticId);
     const started: LiveGeneration = {
       threadId: originId,
       stream: "",
@@ -2014,11 +2034,14 @@ export default function Chat() {
       steps: [],
       quick: "",
       instructions: [],
+      answerAfterSteer: "",
+      joining: false,
+      batch: 0,
     };
     liveRef.current = started;
     setLive(started);
     const optimistic: LlmMessageRow = {
-      id: `tmp-${Date.now()}`,
+      id: optimisticId,
       threadId: originId,
       role: "user",
       content: text,
@@ -2768,6 +2791,9 @@ export default function Chat() {
                   ) : (
                     <UserPromptBody text={m.content} />
                   )}
+                  {m.role === "user" && m.kind === UNAPPLIED_INSTRUCTION_KIND ? (
+                    <p className="chat-unapplied">{UNAPPLIED_INSTRUCTION_LABEL}</p>
+                  ) : null}
                   {m.role === "user" ? (
                     <div className="chat-msg-actions">
                       <button
@@ -2845,90 +2871,163 @@ export default function Chat() {
               );
             })
           )}
-          {showLive ? (
-            <article className="chat-msg assistant streaming" ref={setLiveMessageEl}>
-              {liveSteps.length > 0 ? (
-                <ProcessDisclosure
-                  thinkingCount={liveStepCounts.thinking}
-                  toolCount={liveStepCounts.tools}
-                  entries={liveProcessEntries(liveSteps)}
-                />
-              ) : null}
-              {quick ? <p className="chat-quick">{quick}</p> : null}
-              {status ? <p className="chat-tool-hint">{status}</p> : null}
-              {thinking.trim() ? (
-                <details className="chat-thinking">
-                  <summary>{activityLabel || (busy ? "思考中（表示する）" : "思考")}</summary>
-                  <div className="chat-thinking-body">{thinking}</div>
-                </details>
-              ) : activityLabel && !status ? (
-                <p className="chat-tool-hint">{activityLabel}</p>
-              ) : null}
-              <AssistantBody
-                text={
-                  stream || (!thinking && !toolHint && !status && !quick ? "生成中…" : "")
+          {showLive
+            ? liveTail.map((piece, index) => {
+                if (piece.kind === "quick") {
+                  return (
+                    <p key={`quick-${index}`} className="chat-quick">
+                      {piece.text}
+                    </p>
+                  );
                 }
-                citeNos={liveCiteInfo.nos}
-                onCite={(n) => {
-                  const s = liveCiteInfo.byNo.get(n);
-                  if (s) void openSource(s);
-                }}
-                onOpenNote={(id) => void openNote(id)}
-                onChoice={applyTemplate}
-                choicesDisabled
-                streaming={!!stream}
-                showCaret={!!stream || (!thinking && !toolHint && !status && !quick)}
-                onLayout={scrollAfterLayout}
-                onCopy={(text) => void copyMessage(text)}
-              />
-              {stream.trim() ? (
-                <div className="chat-msg-actions">
-                  <button
-                    type="button"
-                    className="chat-tpl"
-                    aria-label="回答をコピー"
-                    onClick={() => void copyMessage(stream)}
+                if (piece.kind === "process") {
+                  const counts = countLiveSteps(piece.steps);
+                  return (
+                    <article key={`process-${index}`} className="chat-msg process">
+                      <ProcessDisclosure
+                        thinkingCount={counts.thinking}
+                        toolCount={counts.tools}
+                        entries={liveProcessEntries(piece.steps)}
+                      />
+                    </article>
+                  );
+                }
+                if (piece.kind === "answer") {
+                  return (
+                    <article key={`above-${index}`} className="chat-msg assistant">
+                      <AssistantBody
+                        text={piece.text}
+                        citeNos={liveCiteInfo.nos}
+                        onCite={(n) => {
+                          const s = liveCiteInfo.byNo.get(n);
+                          if (s) void openSource(s);
+                        }}
+                        onOpenNote={(id) => void openNote(id)}
+                        onChoice={applyTemplate}
+                        choicesDisabled
+                        onLayout={scrollAfterLayout}
+                        onCopy={(text) => void copyMessage(text)}
+                      />
+                    </article>
+                  );
+                }
+                if (piece.kind === "instruction") {
+                  return (
+                    <article
+                      key={`steer-${index}:${piece.text}`}
+                      className={
+                        piece.applied ? "chat-msg user" : "chat-msg user is-pending"
+                      }
+                    >
+                      <UserPromptBody text={piece.text} />
+                      <div className="chat-msg-actions">
+                        <button
+                          type="button"
+                          className="chat-tpl"
+                          disabled={blocked}
+                          onClick={() => void send(piece.text, "resend")}
+                        >
+                          再送
+                        </button>
+                        <button
+                          type="button"
+                          className="chat-tpl"
+                          onClick={() => void copyMessage(piece.text)}
+                        >
+                          コピー
+                        </button>
+                      </div>
+                    </article>
+                  );
+                }
+                return (
+                  <article
+                    key="stream"
+                    className="chat-msg assistant streaming"
+                    ref={setLiveMessageEl}
                   >
-                    コピー
-                  </button>
-                </div>
-              ) : null}
-              {instructions.map((line, index) => (
-                <p key={`${index}:${line}`} className="chat-steer">
-                  追加の指示: {line}
-                </p>
-              ))}
-              {streamNotice ? (
-                <p className="chat-foreign-notice">{streamNotice}</p>
-              ) : null}
-              {liveVisibleGroups.length > 0 ? (
-                <div className="chat-msg-cites" aria-label="今回の出典">
-                  {liveVisibleGroups.map((g) => (
-                    <CiteChip
-                      key={g.key}
-                      source={g.representative}
-                      citeNo={g.citeNo}
-                      label={chipLabel(g.representative)}
-                      onOpen={(s) => void openSource(s)}
+                    {liveSteps.length > 0 ? (
+                      <ProcessDisclosure
+                        thinkingCount={liveStepCounts.thinking}
+                        toolCount={liveStepCounts.tools}
+                        entries={liveProcessEntries(liveSteps)}
+                      />
+                    ) : null}
+                    {quick ? <p className="chat-quick">{quick}</p> : null}
+                    {status ? <p className="chat-tool-hint">{status}</p> : null}
+                    {thinking.trim() ? (
+                      <details className="chat-thinking">
+                        <summary>
+                          {activityLabel || (busy ? "思考中（表示する）" : "思考")}
+                        </summary>
+                        <div className="chat-thinking-body">{thinking}</div>
+                      </details>
+                    ) : activityLabel && !status ? (
+                      <p className="chat-tool-hint">{activityLabel}</p>
+                    ) : null}
+                    <AssistantBody
+                      text={
+                        stream ||
+                        (!thinking && !toolHint && !status && !quick ? "生成中…" : "")
+                      }
+                      citeNos={liveCiteInfo.nos}
+                      onCite={(n) => {
+                        const s = liveCiteInfo.byNo.get(n);
+                        if (s) void openSource(s);
+                      }}
+                      onOpenNote={(id) => void openNote(id)}
+                      onChoice={applyTemplate}
+                      choicesDisabled
+                      streaming={!!stream}
+                      showCaret={!!stream || (!thinking && !toolHint && !status && !quick)}
+                      onLayout={scrollAfterLayout}
+                      onCopy={(text) => void copyMessage(text)}
                     />
-                  ))}
-                </div>
-              ) : null}
-              {liveCollapsedGroups.length > 0 ? (
-                <SearchResultDisclosure count={liveCollapsedGroups.length}>
-                  {liveCollapsedGroups.map((g) => (
-                    <CiteChip
-                      key={g.key}
-                      source={g.representative}
-                      citeNo={g.citeNo}
-                      label={chipLabel(g.representative)}
-                      onOpen={(s) => void openSource(s)}
-                    />
-                  ))}
-                </SearchResultDisclosure>
-              ) : null}
-            </article>
-          ) : null}
+                    {stream.trim() ? (
+                      <div className="chat-msg-actions">
+                        <button
+                          type="button"
+                          className="chat-tpl"
+                          aria-label="回答をコピー"
+                          onClick={() => void copyMessage(stream)}
+                        >
+                          コピー
+                        </button>
+                      </div>
+                    ) : null}
+                    {streamNotice ? (
+                      <p className="chat-foreign-notice">{streamNotice}</p>
+                    ) : null}
+                    {liveVisibleGroups.length > 0 ? (
+                      <div className="chat-msg-cites" aria-label="今回の出典">
+                        {liveVisibleGroups.map((g) => (
+                          <CiteChip
+                            key={g.key}
+                            source={g.representative}
+                            citeNo={g.citeNo}
+                            label={chipLabel(g.representative)}
+                            onOpen={(s) => void openSource(s)}
+                          />
+                        ))}
+                      </div>
+                    ) : null}
+                    {liveCollapsedGroups.length > 0 ? (
+                      <SearchResultDisclosure count={liveCollapsedGroups.length}>
+                        {liveCollapsedGroups.map((g) => (
+                          <CiteChip
+                            key={g.key}
+                            source={g.representative}
+                            citeNo={g.citeNo}
+                            label={chipLabel(g.representative)}
+                            onOpen={(s) => void openSource(s)}
+                          />
+                        ))}
+                      </SearchResultDisclosure>
+                    ) : null}
+                  </article>
+                );
+              })
+            : null}
           {ocrBusy && !busy ? (
             <p className="chat-tool-hint">画像を読み取っています…</p>
           ) : null}

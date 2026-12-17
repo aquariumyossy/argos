@@ -668,7 +668,7 @@ function CollapsibleAnswer({
                 <span className="chat-section-title">
                   <HanMarked text={region.title} />
                 </span>{" "}
-                <span className="chat-section-state">
+                <span className="chat-section-state chat-tpl">
                   {open ? SECTION_CLOSE_LABEL : SECTION_OPEN_LABEL}
                 </span>
               </button>

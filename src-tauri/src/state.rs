@@ -294,5 +294,14 @@ fn keep_unapplied_send_steers(db: &crate::db::Db, job: &LlmJob) {
     if lines.is_empty() {
         return;
     }
-    let _ = db.insert_llm_message(&job.thread_id, "user", &lines.join("\n"));
+    let _ = db.insert_llm_message_full(
+        &job.thread_id,
+        "user",
+        &lines.join("\n"),
+        "",
+        "",
+        "",
+        "",
+        crate::db::LLM_MESSAGE_UNAPPLIED,
+    );
 }

@@ -2,8 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   applyChatDelta,
   distanceFromBottom,
+  dropLastLiveInstruction,
   followAfterUserScroll,
+  markSteersApplied,
   messageListKey,
+  planLiveTail,
+  queueLiveInstruction,
   shouldFollowScrollToBottom,
   type LiveGeneration,
 } from "./chatLive";
@@ -17,6 +21,9 @@ const live = (threadId: string, stream = ""): LiveGeneration => ({
   steps: [],
   quick: "",
   instructions: [],
+  answerAfterSteer: "",
+  joining: false,
+  batch: 0,
 });
 
 describe("stream routing", () => {
@@ -154,19 +161,291 @@ describe("stream routing", () => {
     expect(started.quick).toBe("確認します。");
     expect(started.stream).toBe("");
     const reset = applyChatDelta(
-      { ...started, stream: "途中", instructions: ["結論を先に"] },
+      {
+        ...started,
+        stream: "途中",
+        instructions: [{ text: "結論を先に", applied: false, before: null, answerBelow: "", batch: 0, held: false }],
+      },
       { threadId: "thread-a", kind: "reset", text: "" },
     );
     expect(reset.stream).toBe("");
     expect(reset.quick).toBe("確認します。");
-    expect(reset.instructions).toEqual(["結論を先に"]);
+    expect(reset.instructions).toEqual([
+      { text: "結論を先に", applied: false, before: null, answerBelow: "", batch: 0, held: false },
+    ]);
     const cleared = applyChatDelta(reset, {
       threadId: "thread-a",
       kind: "quick-reset",
       text: "",
     });
     expect(cleared.quick).toBe("");
-    expect(cleared.instructions).toEqual(["結論を先に"]);
+    expect(cleared.instructions).toEqual([
+      { text: "結論を先に", applied: false, before: null, answerBelow: "", batch: 0, held: false },
+    ]);
+  });
+
+  it("marks a queued instruction taken in without writing it into the answer", () => {
+    const queued = queueLiveInstruction(
+      queueLiveInstruction(live("thread-a", "途中"), "結論を先に"),
+      "短くして",
+    );
+    expect(queued.instructions).toEqual([
+      { text: "結論を先に", applied: false, before: null, answerBelow: "", batch: 0, held: false },
+      { text: "短くして", applied: false, before: null, answerBelow: "", batch: 0, held: false },
+    ]);
+    const applied = applyChatDelta(queued, {
+      threadId: "thread-a",
+      kind: "steer-applied",
+      text: "結論を先に",
+    });
+    expect(applied.stream).toBe("");
+    expect(applied.instructions).toEqual([
+      { text: "結論を先に", applied: true, before: { quick: "", steps: [], answer: "途中" }, answerBelow: "", batch: 1, held: false },
+      { text: "短くして", applied: false, before: null, answerBelow: "", batch: 0, held: false },
+    ]);
+    const followed = applyChatDelta(applied, {
+      threadId: "thread-a",
+      text: "反映",
+    });
+    expect(followed.stream).toBe("反映");
+    expect(followed.instructions[0]?.before?.answer).toBe("途中");
+    const resetAfter = applyChatDelta(followed, {
+      threadId: "thread-a",
+      kind: "reset",
+      text: "",
+    });
+    expect(resetAfter.stream).toBe("");
+    expect(resetAfter.instructions[0]?.before?.answer).toBe("途中");
+    const again = markSteersApplied(resetAfter, ["短くして"]);
+    expect(again.stream).toBe("");
+    expect(again.instructions).toEqual([
+      { text: "結論を先に", applied: true, before: { quick: "", steps: [], answer: "途中" }, answerBelow: "", batch: 1, held: false },
+      { text: "短くして", applied: true, before: { quick: "", steps: [], answer: "" }, answerBelow: "", batch: 2, held: false },
+    ]);
+    const twins = queueLiveInstruction(
+      queueLiveInstruction(live("thread-a"), "同じ"),
+      "同じ",
+    );
+    const one = markSteersApplied(twins, ["同じ"]);
+    expect(one.instructions.map((item) => item.applied)).toEqual([true, false]);
+    expect(markSteersApplied(one, ["知らない指示"])).toBe(one);
+    const dropped = dropLastLiveInstruction(one, "同じ");
+    expect(dropped.instructions).toEqual([
+      { text: "同じ", applied: true, before: { quick: "", steps: [], answer: "" }, answerBelow: "", batch: 1, held: false },
+    ]);
+    expect(dropLastLiveInstruction(dropped, "別の文")).toBe(dropped);
+  });
+
+  it("keeps a taken-in instruction between the answer above it and the answer below", () => {
+    const waiting = queueLiveInstruction(live("thread-a", "途中の答え"), "結論を先に書いて");
+    expect(planLiveTail([], new Set(), waiting.instructions, waiting.stream)).toEqual([
+      { kind: "stream", text: "途中の答え" },
+      { kind: "instruction", text: "結論を先に書いて", applied: false },
+    ]);
+    const taken = markSteersApplied(waiting, ["結論を先に書いて"]);
+    const followed = { ...taken, stream: "反映した答え" };
+    expect(planLiveTail([], new Set(), followed.instructions, followed.stream)).toEqual([
+      { kind: "answer", text: "途中の答え" },
+      { kind: "instruction", text: "結論を先に書いて", applied: true },
+      { kind: "stream", text: "反映した答え" },
+    ]);
+    const second = queueLiveInstruction(followed, "短くして");
+    expect(
+      planLiveTail([], new Set(), second.instructions, second.stream).map((piece) =>
+        piece.kind === "instruction" ? `${piece.applied ? "done" : "wait"}:${piece.text}` : piece.kind,
+      ),
+    ).toEqual(["answer", "done:結論を先に書いて", "stream", "wait:短くして"]);
+  });
+
+  it("drops a reloaded instruction and the answer already saved above it", () => {
+    const taken = markSteersApplied(
+      queueLiveInstruction(live("thread-a", "途中の答え"), "結論を先に書いて"),
+      ["結論を先に書いて"],
+    );
+    const messages = [
+      { id: "old-user", role: "user", content: "最初の質問" },
+      { id: "old-answer", role: "assistant", content: "前の回答" },
+      { id: "saved-answer", role: "assistant", content: "途中の答え" },
+      { id: "saved-steer", role: "user", content: "結論を先に書いて" },
+    ];
+    expect(
+      planLiveTail(messages, new Set(["old-user", "old-answer"]), taken.instructions, "反映した答え"),
+    ).toEqual([{ kind: "stream", text: "反映した答え" }]);
+    expect(
+      planLiveTail(
+        [
+          { id: "old-user", role: "user", content: "結論を先に書いて" },
+          { id: "old-answer", role: "assistant", content: "途中の答え" },
+        ],
+        new Set(["old-user", "old-answer"]),
+        taken.instructions,
+        "反映した答え",
+      ),
+    ).toEqual([
+      { kind: "answer", text: "途中の答え" },
+      { kind: "instruction", text: "結論を先に書いて", applied: true },
+      { kind: "stream", text: "反映した答え" },
+    ]);
+    const batch = markSteersApplied(
+      queueLiveInstruction(
+        queueLiveInstruction(live("thread-a", "途中の答え"), "一つ目"),
+        "二つ目",
+      ),
+      ["一つ目", "二つ目"],
+    );
+    expect(
+      planLiveTail(
+        [{ id: "joined", role: "user", content: "一つ目\n二つ目" }],
+        new Set(),
+        batch.instructions,
+        "",
+      ).filter((piece) => piece.kind === "instruction"),
+    ).toEqual([]);
+  });
+
+  it("parks the short reply and process above a taken-in instruction", () => {
+    let state = applyChatDelta(live("thread-a"), {
+      threadId: "thread-a",
+      kind: "quick",
+      text: "確認します。",
+    });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "reasoning",
+      text: "考え",
+    });
+    state = applyChatDelta(state, { threadId: "thread-a", text: "途中の答え" });
+    state = queueLiveInstruction(state, "結論を先に書いて");
+    state = markSteersApplied(state, ["結論を先に書いて"]);
+    state = { ...state, stream: "反映した答え" };
+    expect(planLiveTail([], new Set(), state.instructions, state.stream)).toEqual([
+      { kind: "quick", text: "確認します。" },
+      { kind: "process", steps: [{ kind: "thinking", text: "考え" }] },
+      { kind: "answer", text: "途中の答え" },
+      { kind: "instruction", text: "結論を先に書いて", applied: true },
+      { kind: "stream", text: "反映した答え" },
+    ]);
+  });
+
+  it("shows the text saved before a tool steer as a visible answer", () => {
+    let state = applyChatDelta(live("thread-a"), {
+      threadId: "thread-a",
+      text: "調べています。",
+    });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "tool",
+      text: "search_index…",
+    });
+    state = queueLiveInstruction(state, "結論を先に書いて");
+    state = markSteersApplied(state, ["結論を先に書いて"]);
+    state = { ...state, stream: "結論は解除できます。" };
+    const pieces = planLiveTail([], new Set(), state.instructions, state.stream);
+    expect(pieces.map((piece) => piece.kind)).toEqual([
+      "process",
+      "answer",
+      "instruction",
+      "stream",
+    ]);
+    const process = pieces[0];
+    expect(
+      process?.kind === "process" && process.steps.some((step) => step.kind === "aside"),
+    ).toBe(false);
+    expect(pieces[1]).toEqual({ kind: "answer", text: "調べています。" });
+    expect(pieces[3]).toEqual({ kind: "stream", text: "結論は解除できます。" });
+  });
+
+  it("joins two steers taken in by one revision and keeps both answers below them", () => {
+    let state = queueLiveInstruction(queueLiveInstruction(live("thread-a"), "一つ目"), "二つ目");
+    state = { ...state, stream: "最初の答え" };
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "steer-hold",
+      text: "最初の答え",
+    });
+    state = applyChatDelta(state, { threadId: "thread-a", kind: "reset", text: "" });
+    state = applyChatDelta(state, { threadId: "thread-a", text: "書き直した答え" });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "steer-after",
+      text: "最初の答え",
+    });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "steer-applied",
+      text: "一つ目",
+    });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "steer-applied",
+      text: "二つ目",
+    });
+    expect(planLiveTail([], new Set(), state.instructions, state.stream)).toEqual([
+      { kind: "instruction", text: "一つ目\n二つ目", applied: true },
+      { kind: "answer", text: "最初の答え" },
+      { kind: "stream", text: "書き直した答え" },
+    ]);
+    const saved = planLiveTail(
+      [
+        { id: "steer", role: "user", content: "一つ目\n二つ目" },
+        { id: "a1", role: "assistant", content: "最初の答え" },
+      ],
+      new Set(),
+      state.instructions,
+      "書き直した答え",
+    );
+    expect(saved).toEqual([{ kind: "stream", text: "書き直した答え" }]);
+  });
+
+  it("places a revised answer below the steer and keeps the earlier answer under it", () => {
+    let state = applyChatDelta(live("thread-a"), {
+      threadId: "thread-a",
+      kind: "quick",
+      text: "確認します。",
+    });
+    state = applyChatDelta(state, { threadId: "thread-a", text: "最初の答え" });
+    state = applyChatDelta(state, { threadId: "thread-a", kind: "reset", text: "" });
+    state = applyChatDelta(state, { threadId: "thread-a", text: "書き直した答え" });
+    state = queueLiveInstruction(state, "結論を先に書いて");
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "steer-after",
+      text: "最初の答え",
+    });
+    state = applyChatDelta(state, {
+      threadId: "thread-a",
+      kind: "steer-applied",
+      text: "結論を先に書いて",
+    });
+    expect(planLiveTail([], new Set(), state.instructions, state.stream)).toEqual([
+      { kind: "quick", text: "確認します。" },
+      { kind: "instruction", text: "結論を先に書いて", applied: true },
+      { kind: "answer", text: "最初の答え" },
+      { kind: "stream", text: "書き直した答え" },
+    ]);
+  });
+
+  it("does not treat the question row as the steer when the words match", () => {
+    const taken = markSteersApplied(
+      queueLiveInstruction(live("thread-a", "途中"), "同じ文"),
+      ["同じ文"],
+    );
+    const hidden = planLiveTail(
+      [{ id: "tmp-q", role: "user", content: "同じ文" }],
+      new Set(),
+      taken.instructions,
+      "",
+      "",
+    );
+    expect(hidden.some((piece) => piece.kind === "instruction")).toBe(false);
+    const shown = planLiveTail(
+      [{ id: "tmp-q", role: "user", content: "同じ文" }],
+      new Set(),
+      taken.instructions,
+      "",
+      "同じ文",
+    );
+    expect(shown.some((piece) => piece.kind === "instruction")).toBe(true);
   });
 
   it("keeps a summary status out of the answer stream", () => {
