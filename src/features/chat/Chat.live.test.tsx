@@ -835,6 +835,76 @@ describe("quick reply and instructions", () => {
     expect(steer?.textContent).toContain("二つ目");
   });
 
+  it("keeps the question and steers in the order they were sent", async () => {
+    function promptTexts() {
+      return [...document.querySelectorAll("article.chat-msg.user .chat-msg-body")].map(
+        (node) => node.textContent ?? "",
+      );
+    }
+    function promptOrder(texts: string[]) {
+      const flat = promptTexts().join("\n");
+      let cursor = -1;
+      for (const text of texts) {
+        const at = flat.indexOf(text, cursor + 1);
+        expect(at).toBeGreaterThan(cursor);
+        cursor = at;
+      }
+    }
+
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    const box = screen.getByPlaceholderText(
+      "追加の指示（次の区切りで反映。Enter で送る）",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "一つ目" } });
+    fireEvent.click(screen.getByRole("button", { name: "送信" }));
+    fireEvent.change(box, { target: { value: "二つ目" } });
+    fireEvent.click(screen.getByRole("button", { name: "送信" }));
+    promptOrder(["最初の質問", "一つ目", "二つ目"]);
+
+    await emitDelta("thread-a", "最初の答え", "steer-hold");
+    await emitDelta("thread-a", "", "reset");
+    await emitDelta("thread-a", "書き直した答え");
+    await screen.findByText("書き直した答え");
+    await emitDelta("thread-a", "最初の答え", "steer-after");
+    await emitDelta("thread-a", "一つ目", "steer-applied");
+    await emitDelta("thread-a", "二つ目", "steer-applied");
+    promptOrder(["最初の質問", "一つ目", "二つ目"]);
+
+    finishMessages = [
+      originalUser,
+      {
+        id: "m-steers",
+        threadId: "thread-a",
+        role: "user",
+        content: "一つ目\n二つ目",
+        createdAt: 2,
+      },
+      {
+        id: "m-a1",
+        threadId: "thread-a",
+        role: "assistant",
+        content: "最初の答え",
+        createdAt: 3,
+      },
+      {
+        id: "m-a2",
+        threadId: "thread-a",
+        role: "assistant",
+        content: "書き直した答え",
+        createdAt: 4,
+      },
+    ];
+    await act(async () => {
+      releaseSend();
+    });
+    await screen.findByText("書き直した答え");
+    promptOrder(["最初の質問", "一つ目", "二つ目"]);
+    expect(screen.getAllByText("最初の質問")).toHaveLength(1);
+    expect(screen.getAllByText((_, node) => node?.textContent === "一つ目\n二つ目")).toHaveLength(1);
+  });
+
   it("shows a revision under the steer, with the earlier answer between them", async () => {
     await renderChat();
     fireEvent.click(screen.getByRole("button", { name: "再送" }));
