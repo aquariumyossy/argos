@@ -80,17 +80,24 @@ const userMessage = {
   createdAt: 1,
 };
 
+const strictListeners = [
+  "llm-chat-delta",
+  "llm-chat-error",
+  "llm-sources-updated",
+  "llm-ocr-status",
+] as const;
+
 function streamingText(): string {
   const body = document.querySelector(".chat-msg.assistant.streaming .chat-msg-body");
   return (body?.textContent ?? "").replace(/\s+/g, "");
 }
 
-function deltaHandlers(): Handler[] {
-  return listeners.get("llm-chat-delta") ?? [];
+function listenerCount(name: (typeof strictListeners)[number]): number {
+  return listeners.get(name)?.length ?? 0;
 }
 
 async function emitDelta(text: string) {
-  const handlers = [...deltaHandlers()];
+  const handlers = [...(listeners.get("llm-chat-delta") ?? [])];
   if (handlers.length === 0) throw new Error("llm-chat-delta is not listening");
   await act(async () => {
     for (const handler of handlers) {
@@ -142,16 +149,18 @@ afterEach(() => {
 });
 
 describe("StrictMode streaming", () => {
-  it("applies each chat token once while only one delta listener stays active", async () => {
-    render(
+  it("keeps one listener per chat event and applies each token once", async () => {
+    const view = render(
       <StrictMode>
         <Chat />
       </StrictMode>,
     );
     await screen.findByRole("button", { name: "再送" });
-    await waitFor(() => {
-      expect(deltaHandlers().length).toBeGreaterThan(0);
-    });
+    for (const name of strictListeners) {
+      await waitFor(() => {
+        expect([name, listenerCount(name)]).toEqual([name, 1]);
+      });
+    }
 
     fireEvent.click(screen.getByRole("button", { name: "再送" }));
     await screen.findByText("生成中…");
@@ -161,6 +170,10 @@ describe("StrictMode streaming", () => {
     await waitFor(() => {
       expect(streamingText()).toBe("テストメッセージ");
     });
-    expect(deltaHandlers()).toHaveLength(1);
+
+    view.unmount();
+    for (const name of strictListeners) {
+      expect([name, listenerCount(name)]).toEqual([name, 0]);
+    }
   });
 });
