@@ -453,16 +453,22 @@ pub(crate) fn html_fences_differ(before: &str, after: &str) -> bool {
 }
 
 pub(crate) const TEMPLATE_MARKER_REFUSAL: &str = "\
-ひな形の ```html には /*ARGOS_DATA*/ を1つだけ残してください。依頼者の名前などを入れたデータはひな形に保存しません。ノートは変更していません。";
+ひな形の ```html には /*ARGOS_DATA*/ を1つだけ残してください。依頼者の名前などを入れたデータはひな形に保存しません。ノートは変更していません。利用者はノートを手で直すこともできます。";
 
-/// A template note has one closed ```html fence that contains the marker.
-/// Changing that fence must leave exactly one such fence and exactly one marker.
-/// Notes that are not templates are left to the approval gate alone.
+/// Changing ```html fences keeps a marked template as one closed fence and one marker.
+///
+/// The guard runs when the old memo has the marker inside any ```html fence
+/// (several fences, an unclosed fence, or any marker count), or when the new
+/// memo itself contains the marker. Notes with no marker stay editable.
 pub(crate) fn template_writeback_block(before: &str, after: &str) -> Option<&'static str> {
-    let Some(old) = sole_closed_html_body(before) else {
+    if !html_fences_differ(before, after) {
         return None;
-    };
-    if !old.contains(ARGOS_DATA_MARKER) || !html_fences_differ(before, after) {
+    }
+    let old_marked = html_fences(before)
+        .iter()
+        .any(|fence| fence.body.contains(ARGOS_DATA_MARKER));
+    let new_marked = after.contains(ARGOS_DATA_MARKER);
+    if !old_marked && !new_marked {
         return None;
     }
     let keeps_one = sole_closed_html_body(after)
@@ -582,6 +588,10 @@ pub(crate) fn user_approved_template_writeback(text: &str) -> bool {
         "ノートを更新してください",
         "ノートに書き戻して",
         "ノートに書き戻してください",
+        "okです",
+        "ok.",
+        "わかりました",
+        "分かりました",
     ];
     let normalized = normalize_explicit_approval(text);
     EXPLICIT.contains(&normalized.as_str())
@@ -1314,6 +1324,12 @@ mod tests {
             "了解。",
             "OK！",
             "  反映してください  ",
+            "OKです",
+            "ＯＫです",
+            "okです",
+            "OK.",
+            "わかりました",
+            "分かりました",
         ] {
             assert!(
                 user_approved_template_writeback(text),
@@ -1325,6 +1341,7 @@ mod tests {
             "大丈夫？",
             "了解？",
             "OK?",
+            "OKです？",
             "はい？",
             "相続人全員の了解",
             "裁判所の承認",
@@ -1357,14 +1374,24 @@ mod tests {
         assert!(filled_msg.contains("/*ARGOS_DATA*/"), "{filled_msg}");
         assert!(filled_msg.contains("名前"), "{filled_msg}");
         assert!(filled_msg.contains("保存しません"), "{filled_msg}");
+        assert!(filled_msg.contains("手で直す"), "{filled_msg}");
         assert!(template_writeback_block(template, two).is_some());
         assert!(template_writeback_block(template, removed).is_some());
         assert!(template_writeback_block(template, fixed).is_none());
         assert!(user_approved_template_writeback("OK"));
+        let two_fences = "```html\n<p>/*ARGOS_DATA*/</p>\n```\n```html\n<p>/*ARGOS_DATA*/</p>\n```\n";
+        assert!(template_writeback_block(two_fences, filled).is_some());
+        let unclosed = "```html\n<p>/*ARGOS_DATA*/</p>\n";
+        assert!(template_writeback_block(unclosed, filled).is_some());
+        assert!(template_writeback_block(two_fences, fixed).is_none());
+        assert!(template_writeback_block(unclosed, fixed).is_none());
         let plain = "ただのメモです。";
         assert!(template_writeback_block(plain, "直したメモです。").is_none());
         let calculator = "```html\n<p>計算</p>\n```\n";
         assert!(template_writeback_block(calculator, "```html\n<p>計算2</p>\n```\n").is_none());
         assert!(template_writeback_block(calculator, "計算アプリの説明だけ").is_none());
+        let forgotten = "```html\n<p>図</p>\n```\n";
+        assert!(template_writeback_block(forgotten, fixed).is_none());
+        assert!(template_writeback_block(forgotten, two).is_some());
     }
 }
