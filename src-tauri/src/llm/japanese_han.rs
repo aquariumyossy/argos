@@ -144,7 +144,16 @@ pub fn authored_tool_texts(name: &str, args: &Value) -> Vec<String> {
         "edit_office" => edit_office_authored(args),
         "create_docx" => docx_authored(args),
         "create_xlsx" => xlsx_authored(args),
-        "create_html" | "edit_html" => string_field(args, "html").into_iter().collect(),
+        "create_html" => {
+            let mut out = string_field(args, "html").into_iter().collect::<Vec<_>>();
+            if crate::llm::create_html::template_note_id(args).is_some() {
+                if let Some(data) = args.get("data") {
+                    push_json_strings(&mut out, data);
+                }
+            }
+            out
+        }
+        "edit_html" => string_field(args, "html").into_iter().collect(),
         "create_note" | "write_note" => {
             let mut out = Vec::new();
             push_field(&mut out, args, "title");
@@ -283,6 +292,30 @@ fn push_string(out: &mut Vec<String>, value: &Value) {
         if !text.is_empty() {
             out.push(text.to_string());
         }
+    }
+}
+
+fn push_json_strings(out: &mut Vec<String>, value: &Value) {
+    match value {
+        Value::String(text) => {
+            if !text.is_empty() {
+                out.push(text.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                push_json_strings(out, item);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                if !key.is_empty() {
+                    out.push(key.clone());
+                }
+                push_json_strings(out, item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -459,6 +492,17 @@ mod tests {
             .contains('这'));
         let html = json!({"filename": "这个", "html": "<p>計算</p>"});
         assert!(foreign_char_tool_error("create_html", &html).is_none());
+        assert!(foreign_char_tool_error(
+            "create_html",
+            &json!({"html": "<p>計算</p>", "data": {"name": "这个"}})
+        )
+        .is_none());
+        assert!(foreign_char_tool_error(
+            "create_html",
+            &json!({"template_note_id": "n1", "data": {"name": "这个"}})
+        )
+        .unwrap()
+        .contains('这'));
         assert!(
             foreign_char_tool_error("edit_html", &json!({"html": "<p>这个</p>"}))
                 .unwrap()
