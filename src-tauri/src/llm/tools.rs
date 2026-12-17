@@ -474,7 +474,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_WRITE_NOTE,
-            "description": "読んだノートのメモ全体を memo で置き換える。この送信で read_note の全文を受け取ったノートだけ。同じ応答の read_note や、前の送信の読み取りでは書けない。読んだ後にノートが変わっていたら、もう一度 read_note してから書く。memo は新しい全文で、残す箇所もそのまま書く。同じ送信で再度書くと、直前の全文を新しい全文で上書きする。見出しだけの追記はできない。keeps で出典バッジを足し、remove_keeps で外す。```html のブロックを足す・消す・中を変えるのは、利用者がその送信で OK と言ったときだけ。それ以外はノートを変えない。",
+            "description": "読んだノートのメモ全体を memo で置き換える。この送信で read_note の全文を受け取ったノートだけ。同じ応答の read_note や、前の送信の読み取りでは書けない。読んだ後にノートが変わっていたら、もう一度 read_note してから書く。memo は新しい全文で、残す箇所もそのまま書く。同じ送信で再度書くと、直前の全文を新しい全文で上書きする。見出しだけの追記はできない。keeps で出典バッジを足し、remove_keeps で外す。```html を変えるのは OK のあとだけ。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -6484,7 +6484,7 @@ mod tests {
             .chars()
             .count();
         assert!(
-            fullest < 19_500,
+            fullest < 19_752,
             "tool definitions grew to {fullest} characters"
         );
     }

@@ -587,14 +587,14 @@ fn create_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_HTML,
-            "description": "新しい HTML を作り、Argos の出力フォルダに保存する。手数料・歩合・日数・利息などの小さな計算アプリに使う。CSS と JavaScript を含めてよい。html は完全な文書。プレビューは外部サイト・画像・フォント・スクリプト・通信を読み込まない。既存ファイルは上書きしない。保存したファイル名を回答に書く。ノートのひな形を使うときは template_note_id と data だけを渡し、html は渡さない。ひな形はノート内の ```html が1つで、その中の /*ARGOS_DATA*/ が1つ。値の位置にそのマーカーを置く。ひな形が原因で失敗したときや、できた図が崩れたときは、read_note でひな形を読んで直し方を説明し、直した HTML は html で別ファイルに保存する。ノートへ戻すのは利用者が OK と言ったあと write_note で行う。",
+            "description": "新しい HTML を作り、Argos の出力フォルダに保存する。手数料・歩合・日数・利息などの小さな計算アプリに使う。CSS と JavaScript を含めてよい。html は完全な文書。プレビューは外部サイト・画像・フォント・スクリプト・通信を読み込まない。既存ファイルは上書きしない。保存したファイル名を回答に書く。ひな形は template_note_id と data だけ。失敗や図の崩れは別ファイルにし、ノートへ戻すのは OK のあと write_note。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 手数料計算" },
-                    "html": { "type": "string", "description": "完全な HTML。style と script を含めてよい。template_note_id を使うときは渡さない。" },
-                    "template_note_id": { "type": "string", "description": "ひな形のノート id。そのノートの ```html を1つだけ、そのまま使う。" },
-                    "data": { "description": "/*ARGOS_DATA*/ に入れる JSON 値。オブジェクトでも配列でもよい。文字列で渡したときはその文字列を JSON として読む。無い、途中で切れている、JSON でないときは保存しない。" }
+                    "html": { "type": "string", "description": "完全な HTML。style と script を含めてよい。" },
+                    "template_note_id": { "type": "string", "description": "ひな形ノートの id。```html が1つ、/*ARGOS_DATA*/ が1つ。" },
+                    "data": { "description": "/*ARGOS_DATA*/ に入れる JSON。無い・不正なら保存しない。" }
                 },
                 "required": ["filename"]
             }
