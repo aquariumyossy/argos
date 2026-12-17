@@ -467,6 +467,21 @@ describe("heading copy buttons survive section toggles", () => {
     }
   }
 
+  it("styles 開く and たたむ like the copy pill", () => {
+    renderLongAnswer();
+    const closed = screen.getByRole("button", { name: "根拠 開く" }).querySelector(".chat-section-state");
+    expect(closed?.classList.contains("chat-tpl")).toBe(true);
+    expect(closed?.textContent).toBe("開く");
+    const opened = screen
+      .getByRole("button", { name: "検討 たたむ" })
+      .querySelector(".chat-section-state");
+    expect(opened?.classList.contains("chat-tpl")).toBe(true);
+    expect(opened?.textContent).toBe("たたむ");
+    expect(screen.getByRole("button", { name: "検討をコピー" }).classList.contains("chat-tpl")).toBe(
+      true,
+    );
+  });
+
   it("keeps every heading copy after opening and closing a section", () => {
     renderLongAnswer();
     expectHeadingCopies();

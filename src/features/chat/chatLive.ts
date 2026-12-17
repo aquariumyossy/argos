@@ -3,6 +3,18 @@ export type LiveStep = {
   text: string;
 };
 
+/** One instruction typed while a reply is still being generated. */
+export type LiveInstruction = {
+  text: string;
+  /** Included in a model call at a boundary. False while it is still queued. */
+  applied: boolean;
+};
+
+/** Saved on a user row when generation ended before the instruction was applied. */
+export const UNAPPLIED_INSTRUCTION_KIND = "unapplied";
+
+export const UNAPPLIED_INSTRUCTION_LABEL = "未反映";
+
 export type LiveGeneration = {
   threadId: string;
   stream: string;
@@ -14,8 +26,47 @@ export type LiveGeneration = {
   /** Short reply shown before search and tools. Reset of the real answer keeps it. */
   quick: string;
   /** Instructions typed while this reply is still being generated. */
-  instructions: string[];
+  instructions: LiveInstruction[];
 };
+
+export function queueLiveInstruction(live: LiveGeneration, text: string): LiveGeneration {
+  return {
+    ...live,
+    instructions: [...live.instructions, { text, applied: false }],
+  };
+}
+
+/** Drop the instruction just appended when the queue itself rejected it. */
+export function dropLastLiveInstruction(live: LiveGeneration, text: string): LiveGeneration {
+  const last = live.instructions[live.instructions.length - 1];
+  if (!last || last.text !== text) return live;
+  return { ...live, instructions: live.instructions.slice(0, -1) };
+}
+
+/**
+ * Mark queued lines taken in, earliest first. A line that is not still waiting
+ * is left alone, so a repeat of the same words does not light an older row.
+ */
+export function markSteersApplied(
+  live: LiveGeneration,
+  lines: readonly string[],
+): LiveGeneration {
+  if (lines.length === 0) return live;
+  let cursor = 0;
+  let changed = false;
+  const instructions = live.instructions.map((item) => ({ ...item }));
+  for (const line of lines) {
+    const index = instructions.findIndex(
+      (item, at) => at >= cursor && !item.applied && item.text === line,
+    );
+    if (index < 0) continue;
+    instructions[index] = { ...instructions[index], applied: true };
+    cursor = index + 1;
+    changed = true;
+  }
+  if (!changed) return live;
+  return { ...live, instructions };
+}
 
 export type ChatDelta = {
   threadId: string;
@@ -36,6 +87,9 @@ export function applyChatDelta(live: LiveGeneration, delta: ChatDelta): LiveGene
   if (delta.threadId !== live.threadId) return live;
   const kind = delta.kind ?? "content";
   const steps = live.steps ?? [];
+  if (kind === "steer-applied") {
+    return markSteersApplied(live, delta.text ? [delta.text] : []);
+  }
   if (kind === "quick-reset") {
     return { ...live, quick: "" };
   }

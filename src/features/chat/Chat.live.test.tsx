@@ -103,8 +103,10 @@ let messagesA: Array<
     reasoning?: string;
     originalContent?: string;
     scriptFix?: string;
+    kind?: string;
   }
 > = [originalUser];
+let finishMessages: typeof messagesA | null = null;
 let sourcesA: Array<Record<string, unknown>> = [];
 let pastedAttachResult: Record<string, unknown> | null = null;
 let releaseSend: () => void = () => {};
@@ -244,6 +246,7 @@ beforeEach(() => {
   focusHandlers.length = 0;
   vi.stubGlobal("ResizeObserver", ContentResizeObserver);
   messagesA = [originalUser];
+  finishMessages = null;
   sourcesA = [];
   pastedAttachResult = null;
   releaseSend = () => {};
@@ -312,7 +315,7 @@ beforeEach(() => {
               content,
               createdAt: 2,
             };
-            messagesA = [
+            messagesA = finishMessages ?? [
               originalUser,
               ...(reuse ? [] : [sent]),
               {
@@ -512,9 +515,81 @@ describe("quick reply and instructions", () => {
       threadId: "thread-a",
       content: "結論を先に書いて",
     });
-    expect(screen.getByText("追加の指示: 結論を先に書いて")).toBeTruthy();
+    const bubble = screen.getByText("結論を先に書いて").closest("article");
+    expect(bubble?.classList.contains("chat-msg")).toBe(true);
+    expect(bubble?.classList.contains("user")).toBe(true);
+    expect(bubble?.classList.contains("is-pending")).toBe(true);
+    expect(screen.queryByText(/追加の指示/)).toBeNull();
+    expect(screen.queryByText("未反映")).toBeNull();
+    expect(screen.queryByText("次の区切りで反映")).toBeNull();
     expect(screen.getAllByText("最初の質問")).toHaveLength(1);
     expect(box.value).toBe("");
+    const resends = screen.getAllByRole("button", { name: "再送" }) as HTMLButtonElement[];
+    expect(resends).toHaveLength(2);
+    expect(resends.every((button) => button.disabled)).toBe(true);
+  });
+
+  it("shows an instruction at full opacity once the model takes it in", async () => {
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    const box = screen.getByPlaceholderText(
+      "追加の指示（次の区切りで反映。Enter で送る）",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "結論を先に書いて" } });
+    fireEvent.click(screen.getByRole("button", { name: "送信" }));
+    fireEvent.change(box, { target: { value: "短くして" } });
+    fireEvent.click(screen.getByRole("button", { name: "送信" }));
+    await emitDelta("thread-a", "結論を先に書いて", "steer-applied");
+    const taken = screen.getByText("結論を先に書いて").closest("article");
+    const waiting = screen.getByText("短くして").closest("article");
+    expect(taken?.classList.contains("is-pending")).toBe(false);
+    expect(taken?.classList.contains("user")).toBe(true);
+    expect(waiting?.classList.contains("is-pending")).toBe(true);
+    expect(screen.queryByText("未反映")).toBeNull();
+    expect(screen.getByText("生成中…")).toBeTruthy();
+  });
+
+  it("labels an instruction the generation ended without applying", async () => {
+    finishMessages = [
+      originalUser,
+      {
+        id: "m-miss",
+        threadId: "thread-a",
+        role: "user",
+        content: "結論を先に書いて",
+        createdAt: 4,
+        kind: "unapplied",
+      },
+    ];
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    const box = screen.getByPlaceholderText(
+      "追加の指示（次の区切りで反映。Enter で送る）",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "結論を先に書いて" } });
+    fireEvent.click(screen.getByRole("button", { name: "送信" }));
+    expect(screen.getByText("結論を先に書いて").closest("article")?.classList.contains("is-pending")).toBe(
+      true,
+    );
+    await act(async () => {
+      releaseSend();
+    });
+    const kept = await screen.findByText("未反映");
+    const bubble = screen.getByText("結論を先に書いて").closest("article");
+    expect(bubble?.contains(kept)).toBe(true);
+    expect(bubble?.classList.contains("is-pending")).toBe(false);
+    expect(screen.queryByText("生成中…")).toBeNull();
+    const resends = screen.getAllByRole("button", { name: "再送" }) as HTMLButtonElement[];
+    const resend = resends[resends.length - 1];
+    expect(resend.disabled).toBe(false);
+    fireEvent.click(resend);
+    const calls = sendCalls();
+    expect(calls[calls.length - 1]).toEqual([
+      "llm_send",
+      { threadId: "thread-a", content: "結論を先に書いて", webSearch: false, reuse: true },
+    ]);
   });
 });
 
@@ -1818,7 +1893,10 @@ describe("Ctrl+V image paste", () => {
       threadId: "thread-a",
       content: "生成中の下書き",
     });
-    expect(screen.getByText("追加の指示: 生成中の下書き")).toBeTruthy();
+    const bubble = screen.getByText("生成中の下書き").closest("article");
+    expect(bubble?.classList.contains("user")).toBe(true);
+    expect(bubble?.classList.contains("is-pending")).toBe(true);
+    expect(screen.queryByText(/追加の指示/)).toBeNull();
   });
 
   it("rejects an image over 8MB before calling the backend", async () => {

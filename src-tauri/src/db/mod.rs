@@ -495,6 +495,7 @@ pub struct LlmMessageRow {
     pub tool_name: String,
     /// Empty for a normal turn. "notice" is an app message: shown in the chat, not sent to the model.
     /// "quick" is the short reply before the real answer: shown, not sent back.
+    /// "unapplied" is a user steer the generation ended without taking in. Shown, and sent again.
     /// "retried", "continued", and "incomplete" are normal answers with a completeness flag. They are sent again.
     #[serde(default)]
     pub kind: String,
@@ -515,6 +516,10 @@ pub const LLM_MESSAGE_NOTICE: &str = "notice";
 
 /// One short reply shown before search and tools. Saved and shown, not sent back to the model.
 pub const LLM_MESSAGE_QUICK: &str = "quick";
+
+/// A steer the running generation never took in. Shown with 「未反映」.
+/// Still a user turn, so a later send sees the same words as before this mark existed.
+pub const LLM_MESSAGE_UNAPPLIED: &str = "unapplied";
 
 /// A file `edit_office` wrote in one chat. Not sent to the model.
 #[derive(Debug, Clone)]
@@ -5773,6 +5778,18 @@ impl Db {
         conn.execute(
             "UPDATE llm_messages SET content=?1 WHERE id=?2",
             rusqlite::params![content, id],
+        )
+    }
+
+    /// Clear or set the display mark on one row. The words in `content` stay.
+    pub fn set_llm_message_kind(&self, id: &str, kind: &str) -> Result<usize, rusqlite::Error> {
+        if id.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE llm_messages SET kind=?1 WHERE id=?2",
+            rusqlite::params![kind, id],
         )
     }
 

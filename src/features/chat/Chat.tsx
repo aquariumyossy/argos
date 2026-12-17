@@ -48,10 +48,14 @@ import { parseSettingConfirm } from "./settingConfirm";
 import { contextMeterLabel, fileGrainConfirmMessage } from "./contextEstimate";
 import {
   applyChatDelta,
+  dropLastLiveInstruction,
   followAfterUserScroll,
   isAtBottom,
   messageListKey,
+  queueLiveInstruction,
   shouldFollowScrollToBottom,
+  UNAPPLIED_INSTRUCTION_KIND,
+  UNAPPLIED_INSTRUCTION_LABEL,
   type LiveGeneration,
 } from "./chatLive";
 import {
@@ -139,6 +143,7 @@ type LlmMessageRow = {
   toolCallId?: string;
   toolName?: string;
   /** "notice" is shown in the chat and left out of the token estimate.
+   *  "unapplied" is an instruction the generation ended without taking in.
    *  "retried" / "continued" / "incomplete" stay in the transcript and carry a small label. */
   kind?: string;
   /** Reply text before foreign-script correction. Empty when nothing was changed. */
@@ -1956,7 +1961,7 @@ export default function Chat() {
       setDraft("");
       const current = liveRef.current;
       if (current && current.threadId === threadId) {
-        const next = { ...current, instructions: [...current.instructions, text] };
+        const next = queueLiveInstruction(current, text);
         liveRef.current = next;
         setLive(next);
       }
@@ -1966,14 +1971,12 @@ export default function Chat() {
         setError(formatInvokeError(e));
         setDraft(text);
         const latest = liveRef.current;
-        if (
-          latest &&
-          latest.threadId === threadId &&
-          latest.instructions[latest.instructions.length - 1] === text
-        ) {
-          const next = { ...latest, instructions: latest.instructions.slice(0, -1) };
-          liveRef.current = next;
-          setLive(next);
+        if (latest && latest.threadId === threadId) {
+          const next = dropLastLiveInstruction(latest, text);
+          if (next !== latest) {
+            liveRef.current = next;
+            setLive(next);
+          }
         }
       }
       return;
@@ -2768,6 +2771,9 @@ export default function Chat() {
                   ) : (
                     <UserPromptBody text={m.content} />
                   )}
+                  {m.role === "user" && m.kind === UNAPPLIED_INSTRUCTION_KIND ? (
+                    <p className="chat-unapplied">{UNAPPLIED_INSTRUCTION_LABEL}</p>
+                  ) : null}
                   {m.role === "user" ? (
                     <div className="chat-msg-actions">
                       <button
@@ -2893,11 +2899,6 @@ export default function Chat() {
                   </button>
                 </div>
               ) : null}
-              {instructions.map((line, index) => (
-                <p key={`${index}:${line}`} className="chat-steer">
-                  追加の指示: {line}
-                </p>
-              ))}
               {streamNotice ? (
                 <p className="chat-foreign-notice">{streamNotice}</p>
               ) : null}
@@ -2929,6 +2930,33 @@ export default function Chat() {
               ) : null}
             </article>
           ) : null}
+          {viewingLive
+            ? instructions.map((item, index) => (
+                <article
+                  key={`${index}:${item.text}`}
+                  className={item.applied ? "chat-msg user" : "chat-msg user is-pending"}
+                >
+                  <UserPromptBody text={item.text} />
+                  <div className="chat-msg-actions">
+                    <button
+                      type="button"
+                      className="chat-tpl"
+                      disabled={blocked}
+                      onClick={() => void send(item.text, "resend")}
+                    >
+                      再送
+                    </button>
+                    <button
+                      type="button"
+                      className="chat-tpl"
+                      onClick={() => void copyMessage(item.text)}
+                    >
+                      コピー
+                    </button>
+                  </div>
+                </article>
+              ))
+            : null}
           {ocrBusy && !busy ? (
             <p className="chat-tool-hint">画像を読み取っています…</p>
           ) : null}

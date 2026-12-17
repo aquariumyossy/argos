@@ -1863,6 +1863,36 @@ fn store_steer_line(state: &AppState, thread_id: &str, lines: &[String]) -> Resu
     Ok(())
 }
 
+/// Tell the open chat that these lines were included in a model call.
+/// This does not change when the queue is drained.
+fn emit_steers_applied<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    thread_id: &str,
+    lines: &[String],
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let request_id = state
+        .llm_job
+        .read()
+        .as_ref()
+        .map(|job| job.request_id.clone())
+        .unwrap_or_default();
+    for line in lines {
+        let _ = app.emit(
+            "llm-chat-delta",
+            LlmChatDelta {
+                request_id: request_id.clone(),
+                thread_id: thread_id.to_string(),
+                text: line.clone(),
+                kind: "steer-applied".into(),
+            },
+        );
+    }
+}
+
 /// Drop a steer turn that was added for a call whose text we are not keeping.
 fn pop_unsent_steer(turns: &mut Vec<ChatTurn>) {
     if turns
@@ -1875,7 +1905,8 @@ fn pop_unsent_steer(turns: &mut Vec<ChatTurn>) {
 
 /// Record the instruction only when this call's prompt still contained it.
 /// A dropped prompt leaves the queue for a later call or for the job end.
-fn commit_steer_if_model_saw_it(
+fn commit_steer_if_model_saw_it<R: Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
     thread_id: &str,
     turns: &[ChatTurn],
@@ -1892,6 +1923,7 @@ fn commit_steer_if_model_saw_it(
     }
     if state.take_matching_llm_steers(steered) {
         let _ = store_steer_line(state, thread_id, steered);
+        emit_steers_applied(app, state, thread_id, steered);
     }
 }
 
@@ -1900,14 +1932,26 @@ fn persist_steers(state: &AppState, thread_id: &str) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
-    let stored = ChatTurn::text("user", lines.join("\n"));
-    store_turn(&state.db, thread_id, &stored)?;
-    Ok(())
+    state
+        .db
+        .insert_llm_message_full(
+            thread_id,
+            "user",
+            &lines.join("\n"),
+            "",
+            "",
+            "",
+            "",
+            crate::db::LLM_MESSAGE_UNAPPLIED,
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 /// Store the user's words and append a model turn that keeps the work so far.
 /// `keep_answer` is the reply already produced, stored so it is not discarded.
-fn apply_steers(
+fn apply_steers<R: Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
     thread_id: &str,
     turns: &mut Vec<ChatTurn>,
@@ -1927,6 +1971,7 @@ fn apply_steers(
     }
     store_steer_line(state, thread_id, &lines)?;
     turns.push(ChatTurn::text("user", steer_model_text(&lines)));
+    emit_steers_applied(app, state, thread_id, &lines);
     Ok(true)
 }
 
@@ -1994,6 +2039,7 @@ async fn revise_with_pending_steers<R: Runtime>(
             return Ok(if changed { Some(current) } else { None });
         }
         store_steer_line(state, thread_id, &pending)?;
+        emit_steers_applied(app, state, thread_id, &pending);
         if !current.trim().is_empty() {
             let previous = ChatTurn::text("assistant", &current);
             store_turn(&state.db, thread_id, &previous)?;
@@ -2114,8 +2160,16 @@ async fn llm_send_inner<R: Runtime>(
             .find(|message| message.role == "user")
         {
             if row.content.trim() == content {
-                reused_id = Some(row.id.clone());
-                row.clone()
+                let mut cleared = row.clone();
+                if cleared.kind == crate::db::LLM_MESSAGE_UNAPPLIED {
+                    state
+                        .db
+                        .set_llm_message_kind(&cleared.id, "")
+                        .map_err(|e| e.to_string())?;
+                    cleared.kind.clear();
+                }
+                reused_id = Some(cleared.id.clone());
+                cleared
             } else {
                 state
                     .db
@@ -2542,7 +2596,7 @@ async fn llm_send_inner<R: Runtime>(
                 note_writes: note_write_notices(state.as_ref(), &wrote_note_ids),
             });
         }
-        apply_steers(state, &thread.id, &mut current_turns, None)?;
+        apply_steers(app, state, &thread.id, &mut current_turns, None)?;
         if cut_hold.tools_off {
             use_tools = false;
         }
@@ -2778,7 +2832,13 @@ async fn llm_send_inner<R: Runtime>(
                     result_text = finished.text;
                     round_limit_aside = finished.notice;
                 }
-                if apply_steers(state, &thread.id, &mut current_turns, Some(result_text.as_str()))?
+                if apply_steers(
+                    app,
+                    state,
+                    &thread.id,
+                    &mut current_turns,
+                    Some(result_text.as_str()),
+                )?
                 {
                     continue;
                 }
@@ -2809,7 +2869,13 @@ async fn llm_send_inner<R: Runtime>(
                     final_reasoning = String::new();
                     result_text = String::new();
                 }
-                if apply_steers(state, &thread.id, &mut current_turns, Some(result_text.as_str()))?
+                if apply_steers(
+                    app,
+                    state,
+                    &thread.id,
+                    &mut current_turns,
+                    Some(result_text.as_str()),
+                )?
                 {
                     continue;
                 }
@@ -2945,6 +3011,7 @@ async fn llm_send_inner<R: Runtime>(
                         round_limit_aside = finished.notice;
                     }
                     if apply_steers(
+                        app,
                         state,
                         &thread.id,
                         &mut current_turns,
@@ -2967,6 +3034,7 @@ async fn llm_send_inner<R: Runtime>(
                         result_text = silent_end_notice(&out.finish_reason);
                     }
                     if apply_steers(
+                        app,
                         state,
                         &thread.id,
                         &mut current_turns,
@@ -3655,7 +3723,13 @@ async fn llm_send_inner<R: Runtime>(
                         result_text = out.content;
                     }
                 }
-                if apply_steers(state, &thread.id, &mut current_turns, Some(result_text.as_str()))?
+                if apply_steers(
+                    app,
+                    state,
+                    &thread.id,
+                    &mut current_turns,
+                    Some(result_text.as_str()),
+                )?
                 {
                     continue;
                 }
@@ -5793,7 +5867,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     // A cut-off answer stays as written. The continuation is appended under it.
     // length / max_tokens, or a continuation that still stops midway, is incomplete.
     if continue_answer {
-        commit_steer_if_model_saw_it(state, thread_id, turns, &steered);
+        commit_steer_if_model_saw_it(app, state, thread_id, turns, &steered);
         let appended = llm::completeness::append_continuation(&content, &out.content);
         // The saved text closes an open fence and may open it again. Judge the
         // cut on that combined body, not on the continuation's fence lines alone.
@@ -5829,7 +5903,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
         pop_unsent_steer(turns);
         return kept_original(content, reasoning, empty_reply, false);
     }
-    commit_steer_if_model_saw_it(state, thread_id, turns, &steered);
+    commit_steer_if_model_saw_it(app, state, thread_id, turns, &steered);
     Rewrite::Done(RewrittenAnswer {
         cited_body: content,
         content: out.content,
@@ -8074,9 +8148,14 @@ mod tests {
             .filter(|message| message.role == "user" && message.content == "解除はできますか？")
             .count();
         assert_eq!(prompts, 1);
-        assert!(messages
+        let steer = messages
             .iter()
-            .any(|message| message.role == "user" && message.content == "結論を先に書いて"));
+            .find(|message| message.role == "user" && message.content == "結論を先に書いて")
+            .expect("applied instruction");
+        assert!(
+            steer.kind.is_empty(),
+            "an instruction the model received is a normal user turn"
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -8151,9 +8230,11 @@ mod tests {
         assert!(job.cancel.load(std::sync::atomic::Ordering::SeqCst));
         let messages = state.db.list_llm_messages(&thread.id).unwrap();
         assert!(messages.iter().any(|message| message.content == "最初の質問"));
-        assert!(messages
+        let steer = messages
             .iter()
-            .any(|message| message.role == "user" && message.content == "結論を先に書いて"));
+            .find(|message| message.role == "user" && message.content == "結論を先に書いて")
+            .expect("kept instruction");
+        assert_eq!(steer.kind, crate::db::LLM_MESSAGE_UNAPPLIED);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -8182,9 +8263,11 @@ mod tests {
             .unwrap();
         state.finish_llm("req-finish");
         let messages = state.db.list_llm_messages(&thread.id).unwrap();
-        assert!(messages
+        let steer = messages
             .iter()
-            .any(|message| message.role == "user" && message.content == "短くして"));
+            .find(|message| message.role == "user" && message.content == "短くして")
+            .expect("kept instruction");
+        assert_eq!(steer.kind, crate::db::LLM_MESSAGE_UNAPPLIED);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -8223,9 +8306,69 @@ mod tests {
                 .count(),
             1
         );
-        assert!(messages
+        let steer = messages
             .iter()
-            .any(|message| message.role == "user" && message.content == "結論を先に書いて"));
+            .find(|message| message.role == "user" && message.content == "結論を先に書いて")
+            .expect("kept instruction");
+        assert_eq!(steer.kind, crate::db::LLM_MESSAGE_UNAPPLIED);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn resend_clears_the_unapplied_mark() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-steer-resend-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, _seen) = serve_script(vec![content_stop("送り直した答えです。")]);
+        let state = test_state(&dir, port, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("再送", true).unwrap();
+        state
+            .db
+            .insert_llm_message(&thread.id, "user", "最初の質問")
+            .unwrap();
+        state
+            .db
+            .insert_llm_message_full(
+                &thread.id,
+                "user",
+                "結論を先に書いて",
+                "",
+                "",
+                "",
+                "",
+                crate::db::LLM_MESSAGE_UNAPPLIED,
+            )
+            .unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "結論を先に書いて".into(),
+            Some(false),
+            true,
+        )
+        .await
+        .expect("resend");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let kept: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "user" && message.content == "結論を先に書いて")
+            .collect();
+        assert_eq!(kept.len(), 1, "{messages:?}");
+        assert!(
+            kept[0].kind.is_empty(),
+            "再送 uses the row as a normal prompt"
+        );
+        assert_eq!(final_answer(&messages).content, "送り直した答えです。");
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

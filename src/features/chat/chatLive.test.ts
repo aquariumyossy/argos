@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   applyChatDelta,
   distanceFromBottom,
+  dropLastLiveInstruction,
   followAfterUserScroll,
+  markSteersApplied,
   messageListKey,
+  queueLiveInstruction,
   shouldFollowScrollToBottom,
   type LiveGeneration,
 } from "./chatLive";
@@ -154,19 +157,59 @@ describe("stream routing", () => {
     expect(started.quick).toBe("確認します。");
     expect(started.stream).toBe("");
     const reset = applyChatDelta(
-      { ...started, stream: "途中", instructions: ["結論を先に"] },
+      {
+        ...started,
+        stream: "途中",
+        instructions: [{ text: "結論を先に", applied: false }],
+      },
       { threadId: "thread-a", kind: "reset", text: "" },
     );
     expect(reset.stream).toBe("");
     expect(reset.quick).toBe("確認します。");
-    expect(reset.instructions).toEqual(["結論を先に"]);
+    expect(reset.instructions).toEqual([{ text: "結論を先に", applied: false }]);
     const cleared = applyChatDelta(reset, {
       threadId: "thread-a",
       kind: "quick-reset",
       text: "",
     });
     expect(cleared.quick).toBe("");
-    expect(cleared.instructions).toEqual(["結論を先に"]);
+    expect(cleared.instructions).toEqual([{ text: "結論を先に", applied: false }]);
+  });
+
+  it("marks a queued instruction taken in without writing it into the answer", () => {
+    const queued = queueLiveInstruction(
+      queueLiveInstruction(live("thread-a", "途中"), "結論を先に"),
+      "短くして",
+    );
+    expect(queued.instructions).toEqual([
+      { text: "結論を先に", applied: false },
+      { text: "短くして", applied: false },
+    ]);
+    const applied = applyChatDelta(queued, {
+      threadId: "thread-a",
+      kind: "steer-applied",
+      text: "結論を先に",
+    });
+    expect(applied.stream).toBe("途中");
+    expect(applied.instructions).toEqual([
+      { text: "結論を先に", applied: true },
+      { text: "短くして", applied: false },
+    ]);
+    const again = markSteersApplied(applied, ["結論を先に", "短くして"]);
+    expect(again.instructions).toEqual([
+      { text: "結論を先に", applied: true },
+      { text: "短くして", applied: true },
+    ]);
+    const twins = queueLiveInstruction(
+      queueLiveInstruction(live("thread-a"), "同じ"),
+      "同じ",
+    );
+    const one = markSteersApplied(twins, ["同じ"]);
+    expect(one.instructions.map((item) => item.applied)).toEqual([true, false]);
+    expect(markSteersApplied(one, ["知らない指示"])).toBe(one);
+    const dropped = dropLastLiveInstruction(one, "同じ");
+    expect(dropped.instructions).toEqual([{ text: "同じ", applied: true }]);
+    expect(dropLastLiveInstruction(dropped, "別の文")).toBe(dropped);
   });
 
   it("keeps a summary status out of the answer stream", () => {
