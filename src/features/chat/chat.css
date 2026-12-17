@@ -794,9 +794,13 @@ body.md-col-resizing {
   flex: none;
   align-self: flex-start;
   font-weight: 400;
-  line-height: 1.4;
-  /* The heading button is 1.05em, so this keeps the pill the same size as コピー. */
+  /* コピー inherits line-height 1.85 from .chat-msg.assistant .md-body.
+     The heading button is 1.05em, so the font-size keeps the pill at 0.85em.
+     Its 0.85em top margin is then 0.2em of this pill larger than コピー's,
+     so the negative margin puts the two top edges on the same line. */
+  line-height: 1.85;
   font-size: calc(0.85em / 1.05);
+  margin-top: -0.2em;
 }
 
 .chat-section-toggle:hover .chat-section-state,

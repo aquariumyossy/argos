@@ -8,6 +8,12 @@ export type LiveInstruction = {
   text: string;
   /** Included in a model call at a boundary. False while it is still queued. */
   applied: boolean;
+  /**
+   * Answer that was on screen when this instruction was taken in.
+   * Empty while it is still waiting, and empty for a later line taken in
+   * at the same boundary. The following answer streams below the instruction.
+   */
+  answerAbove: string;
 };
 
 /** Saved on a user row when generation ended before the instruction was applied. */
@@ -32,7 +38,7 @@ export type LiveGeneration = {
 export function queueLiveInstruction(live: LiveGeneration, text: string): LiveGeneration {
   return {
     ...live,
-    instructions: [...live.instructions, { text, applied: false }],
+    instructions: [...live.instructions, { text, applied: false, answerAbove: "" }],
   };
 }
 
@@ -54,18 +60,122 @@ export function markSteersApplied(
   if (lines.length === 0) return live;
   let cursor = 0;
   let changed = false;
+  let parked = false;
+  let stream = live.stream;
   const instructions = live.instructions.map((item) => ({ ...item }));
   for (const line of lines) {
     const index = instructions.findIndex(
       (item, at) => at >= cursor && !item.applied && item.text === line,
     );
     if (index < 0) continue;
-    instructions[index] = { ...instructions[index], applied: true };
+    const answerAbove = parked ? "" : stream;
+    parked = true;
+    stream = "";
+    instructions[index] = { ...instructions[index], applied: true, answerAbove };
     cursor = index + 1;
     changed = true;
   }
   if (!changed) return live;
-  return { ...live, instructions };
+  return { ...live, instructions, stream };
+}
+
+export type LiveTailPiece =
+  | { kind: "answer"; text: string }
+  | { kind: "instruction"; text: string; applied: boolean }
+  | { kind: "stream"; text: string };
+
+type TailMessage = {
+  id?: string;
+  role: string;
+  content: string;
+  kind?: string;
+};
+
+function isFreshRow(message: TailMessage, knownIds: ReadonlySet<string>): boolean {
+  return !message.id || !knownIds.has(message.id);
+}
+
+/**
+ * User rows saved for this generation. A batch stored as one joined message
+ * covers each line in that batch. Older rows are ignored.
+ */
+function coveredInstructionIndexes(
+  instructions: readonly LiveInstruction[],
+  messages: readonly TailMessage[],
+  knownIds: ReadonlySet<string>,
+): Set<number> {
+  const covered = new Set<number>();
+  let cursor = 0;
+  for (const message of messages) {
+    if (message.role !== "user" || !isFreshRow(message, knownIds)) continue;
+    if (cursor >= instructions.length) break;
+    let best = 0;
+    for (let count = 1; cursor + count <= instructions.length; count += 1) {
+      const slice = instructions.slice(cursor, cursor + count);
+      if (slice.some((item) => !item.applied)) break;
+      if (slice.map((item) => item.text).join("\n") === message.content) best = count;
+    }
+    if (best === 0) continue;
+    for (let offset = 0; offset < best; offset += 1) covered.add(cursor + offset);
+    cursor += best;
+  }
+  return covered;
+}
+
+function freshAnswerContents(
+  messages: readonly TailMessage[],
+  knownIds: ReadonlySet<string>,
+): string[] {
+  return messages
+    .filter(
+      (message) =>
+        isFreshRow(message, knownIds) &&
+        message.role === "assistant" &&
+        message.kind !== "notice" &&
+        message.kind !== "quick",
+    )
+    .map((message) => message.content.trim());
+}
+
+/**
+ * Pieces still shown under the saved transcript.
+ * A pending instruction stays below the streaming answer.
+ * Once it is taken in, that answer stays above it and later text streams below.
+ * Rows already reloaded from the thread are left to the transcript, so a
+ * switch away and back does not show the same instruction twice.
+ */
+export function planLiveTail(
+  messages: readonly TailMessage[],
+  knownIds: ReadonlySet<string>,
+  instructions: readonly LiveInstruction[],
+  stream: string,
+): LiveTailPiece[] {
+  const covered = coveredInstructionIndexes(instructions, messages, knownIds);
+  const answers = freshAnswerContents(messages, knownIds);
+  const usedAnswers = new Set<number>();
+  const pieces: LiveTailPiece[] = [];
+  for (let index = 0; index < instructions.length; index += 1) {
+    const item = instructions[index];
+    if (!item?.applied) continue;
+    const above = item.answerAbove.trim();
+    if (above) {
+      const found = answers.findIndex(
+        (text, at) => text === above && !usedAnswers.has(at),
+      );
+      if (found >= 0) usedAnswers.add(found);
+      else pieces.push({ kind: "answer", text: item.answerAbove });
+    }
+    if (!covered.has(index)) {
+      pieces.push({ kind: "instruction", text: item.text, applied: true });
+    }
+  }
+  pieces.push({ kind: "stream", text: stream });
+  for (let index = 0; index < instructions.length; index += 1) {
+    const item = instructions[index];
+    if (!item || item.applied || covered.has(index)) continue;
+    pieces.push({ kind: "instruction", text: item.text, applied: false });
+  }
+  return pieces;
 }
 
 export type ChatDelta = {
