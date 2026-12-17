@@ -23,7 +23,8 @@ pub const TOOL_EDIT_HTML: &str = "edit_html";
 pub const LLM_HTML_SENTINEL: &str = "新しい HTML を作るツールがあります";
 pub const LLM_HTML_HINT: &str = "\
 新しい HTML を作るツールがあります。画面の小さな計算を求められたときだけ create_html を使います。\n\
-ノートに ```html のひな形が1つあるときは、create_html に template_note_id と data だけを渡し、HTML は書き写しません。";
+ノートに ```html のひな形が1つあるときは、create_html に template_note_id と data だけを渡し、HTML は書き写しません。\n\
+マーカーは const d = /*ARGOS_DATA*/; と書き、直後に初期値を置かない。";
 
 const MAX_HTML_BYTES: usize = 512 * 1024;
 /// One slot in a template. The note's JavaScript reads the JSON that replaces it.
@@ -455,11 +456,18 @@ pub(crate) fn html_fences_differ(before: &str, after: &str) -> bool {
 pub(crate) const TEMPLATE_MARKER_REFUSAL: &str = "\
 ひな形の ```html には /*ARGOS_DATA*/ を1つだけ残してください。依頼者の名前などを入れたデータはひな形に保存しません。ノートは変更していません。利用者はノートを手で直すこともできます。";
 
+pub(crate) const TEMPLATE_MARKER_VALUE_REFUSAL: &str = "\
+/*ARGOS_DATA*/ の直後にある初期値を消して、const d = /*ARGOS_DATA*/; と書いてください。ノートは変更していません。";
+
 /// Changing ```html fences keeps a marked template as one closed fence and one marker.
 ///
 /// The guard runs when the old memo has the marker inside any ```html fence
 /// (several fences, an unclosed fence, or any marker count), or when the new
-/// memo itself contains the marker. Notes with no marker stay editable.
+/// memo itself contains the marker. A marker that is immediately followed by a
+/// JSON literal is refused, so replacement cannot turn
+/// `const d = /*ARGOS_DATA*/ {"people": []};` into two expressions. Notes with
+/// no marker stay editable. Only `write_note` calls this; the user's own edit
+/// does not.
 pub(crate) fn template_writeback_block(before: &str, after: &str) -> Option<&'static str> {
     if !html_fences_differ(before, after) {
         return None;
@@ -471,13 +479,53 @@ pub(crate) fn template_writeback_block(before: &str, after: &str) -> Option<&'st
     if !old_marked && !new_marked {
         return None;
     }
-    let keeps_one = sole_closed_html_body(after)
-        .is_some_and(|body| body.matches(ARGOS_DATA_MARKER).count() == 1);
-    if keeps_one {
-        None
-    } else {
-        Some(TEMPLATE_MARKER_REFUSAL)
+    let Some(body) = sole_closed_html_body(after) else {
+        return Some(TEMPLATE_MARKER_REFUSAL);
+    };
+    if body.matches(ARGOS_DATA_MARKER).count() != 1 {
+        return Some(TEMPLATE_MARKER_REFUSAL);
     }
+    if marker_followed_by_literal(&body) {
+        return Some(TEMPLATE_MARKER_VALUE_REFUSAL);
+    }
+    None
+}
+
+/// True when `/*ARGOS_DATA*/` is followed, after whitespace, by `{`, `[`, a
+/// quote, a number, or the words `true` / `false` / `null`.
+fn marker_followed_by_literal(body: &str) -> bool {
+    let mut rest = body;
+    while let Some(at) = rest.find(ARGOS_DATA_MARKER) {
+        let after = rest[at + ARGOS_DATA_MARKER.len()..].trim_start();
+        if json_literal_follows(after) {
+            return true;
+        }
+        rest = &rest[at + ARGOS_DATA_MARKER.len()..];
+    }
+    false
+}
+
+fn json_literal_follows(after: &str) -> bool {
+    let Some(first) = after.chars().next() else {
+        return false;
+    };
+    match first {
+        '{' | '[' | '"' | '\'' | '-' | '0'..='9' => true,
+        't' => json_word_follows(after, "true"),
+        'f' => json_word_follows(after, "false"),
+        'n' => json_word_follows(after, "null"),
+        _ => false,
+    }
+}
+
+fn json_word_follows(after: &str, word: &str) -> bool {
+    let Some(rest) = after.strip_prefix(word) else {
+        return false;
+    };
+    !rest
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn sole_closed_html_body(memo: &str) -> Option<String> {
@@ -628,7 +676,7 @@ fn create_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_HTML,
-            "description": "新しい HTML を作り、Argos の出力フォルダに保存する。手数料・歩合・日数・利息などの小さな計算アプリに使う。CSS と JavaScript を含めてよい。html は完全な文書。プレビューは外部サイト・画像・フォント・スクリプト・通信を読み込まない。既存ファイルは上書きしない。保存したファイル名を回答に書く。ひな形は template_note_id と data だけ。図が崩れたときやひな形が壊れているときは、read_note で読み、直し方を説明し、直した HTML は別ファイルに保存する。ノートへ戻すのは OK のあと write_note。",
+            "description": "新しい HTML を作り、Argos の出力フォルダに保存する。手数料・歩合・日数・利息などの小さな計算アプリに使う。CSS と JavaScript を含めてよい。html は完全な文書。プレビューは外部サイト・画像・フォント・スクリプト・通信を読み込まない。既存ファイルは上書きしない。保存したファイル名を回答に書く。ひな形は template_note_id と data だけ。図が崩れたときやひな形が壊れているときは、read_note で読み、直し方を説明し、直した HTML は別ファイルに保存する。ノートへ戻すのは OK のあと write_note。マーカーは const d = /*ARGOS_DATA*/; と書き、直後に初期値を置かない。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -948,6 +996,10 @@ mod tests {
         assert_eq!(sys.matches(LLM_HTML_SENTINEL).count(), 1, "{sys}");
         assert_eq!(sys.matches("template_note_id").count(), 1, "{sys}");
         assert!(sys.contains("画面の小さな計算を求められたときだけ"));
+        assert!(sys.contains("const d = /*ARGOS_DATA*/;"));
+        assert!(sys.contains("直後に初期値を置かない"));
+        assert!(!sys.contains("秀平"), "{sys}");
+        assert!(!sys.contains("吉田"), "{sys}");
         let again = super::super::system_for_request(&crate::db::Settings {
             llm_system_prompt: sys,
             ..crate::db::Settings::default()
@@ -966,6 +1018,10 @@ mod tests {
         assert!(text.contains("小さな計算アプリ"));
         assert!(text.contains("read_note"));
         assert!(text.contains("別ファイル"));
+        assert!(text.contains("const d = /*ARGOS_DATA*/;"));
+        assert!(text.contains("直後に初期値を置かない"));
+        assert!(!text.contains("秀平"), "{text}");
+        assert!(!text.contains("吉田"), "{text}");
     }
 
     fn chart_template(body: &str) -> String {
@@ -1393,5 +1449,38 @@ mod tests {
         let forgotten = "```html\n<p>図</p>\n```\n";
         assert!(template_writeback_block(forgotten, fixed).is_none());
         assert!(template_writeback_block(forgotten, two).is_some());
+    }
+
+    #[test]
+    fn template_writeback_rejects_a_literal_after_the_marker() {
+        let before = "```html\n<script>const d = /*ARGOS_DATA*/;</script>\n```\n";
+        let rejected = [
+            "```html\n<script>const d = /*ARGOS_DATA*/ {\"people\": []};</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/[];</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/ \"\";</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/ '';</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/ 0;</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/-2;</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/ true;</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/false;</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/\nnull;</script>\n```\n",
+        ];
+        for after in rejected {
+            let msg = template_writeback_block(before, after).expect(after);
+            assert!(msg.contains("初期値"), "{after}\n{msg}");
+            assert!(msg.contains("const d = /*ARGOS_DATA*/;"), "{msg}");
+            assert!(msg.contains("ノートは変更していません"), "{msg}");
+            assert!(!msg.contains("秀平") && !msg.contains("吉田"), "{msg}");
+        }
+        let accepted = [
+            "```html\n<script>const d = /*ARGOS_DATA*/; /*ok*/</script>\n```\n",
+            "```html\n<script>draw(/*ARGOS_DATA*/)</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/, n = 1;</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/\n;</script>\n```\n",
+            "```html\n<script>const d = /*ARGOS_DATA*/;\nconst people = [];</script>\n```\n",
+        ];
+        for after in accepted {
+            assert!(template_writeback_block(before, after).is_none(), "{after}");
+        }
     }
 }
