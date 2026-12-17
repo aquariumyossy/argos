@@ -305,6 +305,9 @@ fn fill_note_template(note_id: &str, memo: &str, args: &Value) -> Result<String,
             "ひな形に /*ARGOS_DATA*/ が2つ以上あります。",
         ));
     }
+    if marker_has_default_value(&template) {
+        return Err(template_problem(note_id, TEMPLATE_MARKER_VALUE_REFUSAL));
+    }
     let data = template_data(args)?;
     let json_text = serde_json::to_string(&data).map_err(|_| DATA_REJECTED.to_string())?;
     let html = template.replacen(ARGOS_DATA_MARKER, &escape_json_for_script(&json_text), 1);
@@ -457,17 +460,15 @@ pub(crate) const TEMPLATE_MARKER_REFUSAL: &str = "\
 ひな形の ```html には /*ARGOS_DATA*/ を1つだけ残してください。依頼者の名前などを入れたデータはひな形に保存しません。ノートは変更していません。利用者はノートを手で直すこともできます。";
 
 pub(crate) const TEMPLATE_MARKER_VALUE_REFUSAL: &str = "\
-/*ARGOS_DATA*/ の直後にある初期値を消して、const d = /*ARGOS_DATA*/; と書いてください。ノートは変更していません。";
+/*ARGOS_DATA*/ の直後に初期値があります。例として const d = /*ARGOS_DATA*/; と書いてください。ノートは変更していません。利用者はノートを手で直すこともできます。";
 
 /// Changing ```html fences keeps a marked template as one closed fence and one marker.
 ///
 /// The guard runs when the old memo has the marker inside any ```html fence
 /// (several fences, an unclosed fence, or any marker count), or when the new
-/// memo itself contains the marker. A marker that is immediately followed by a
-/// JSON literal is refused, so replacement cannot turn
-/// `const d = /*ARGOS_DATA*/ {"people": []};` into two expressions. Notes with
-/// no marker stay editable. Only `write_note` calls this; the user's own edit
-/// does not.
+/// memo itself contains the marker. A marker whose tail is not an expression
+/// boundary is refused. Notes with no marker stay editable. Only `write_note`
+/// calls this. The user's own edit does not.
 pub(crate) fn template_writeback_block(before: &str, after: &str) -> Option<&'static str> {
     if !html_fences_differ(before, after) {
         return None;
@@ -485,47 +486,117 @@ pub(crate) fn template_writeback_block(before: &str, after: &str) -> Option<&'st
     if body.matches(ARGOS_DATA_MARKER).count() != 1 {
         return Some(TEMPLATE_MARKER_REFUSAL);
     }
-    if marker_followed_by_literal(&body) {
+    if marker_has_default_value(&body) {
         return Some(TEMPLATE_MARKER_VALUE_REFUSAL);
     }
     None
 }
 
-/// True when `/*ARGOS_DATA*/` is followed, after whitespace, by `{`, `[`, a
-/// quote, a number, or the words `true` / `false` / `null`.
-fn marker_followed_by_literal(body: &str) -> bool {
+/// `create_note` refuses a marker inside an ```html fence when a value follows it.
+/// A marker outside those fences is left alone. The user's own edit does not call this.
+pub(crate) fn template_marker_value_block(memo: &str) -> Option<&'static str> {
+    let bad = html_fences(memo)
+        .iter()
+        .any(|fence| marker_has_default_value(&fence.body));
+    if bad {
+        Some(TEMPLATE_MARKER_VALUE_REFUSAL)
+    } else {
+        None
+    }
+}
+
+/// True when any `/*ARGOS_DATA*/` is not at an expression boundary.
+fn marker_has_default_value(body: &str) -> bool {
     let mut rest = body;
     while let Some(at) = rest.find(ARGOS_DATA_MARKER) {
-        let after = rest[at + ARGOS_DATA_MARKER.len()..].trim_start();
-        if json_literal_follows(after) {
+        let after = &rest[at + ARGOS_DATA_MARKER.len()..];
+        if !marker_tail_allowed(after) {
             return true;
         }
-        rest = &rest[at + ARGOS_DATA_MARKER.len()..];
+        rest = after;
     }
     false
 }
 
-fn json_literal_follows(after: &str) -> bool {
-    let Some(first) = after.chars().next() else {
-        return false;
+/// After the marker, whitespace and comments may precede `;` `,` `)` `]` `}`
+/// `.` (not a numeric literal), `</script`, or the end of the fence.
+fn marker_tail_allowed(after: &str) -> bool {
+    let rest = skip_ws_and_comments(after);
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(first) = rest.chars().next() else {
+        return true;
     };
     match first {
-        '{' | '[' | '"' | '\'' | '-' | '0'..='9' => true,
-        't' => json_word_follows(after, "true"),
-        'f' => json_word_follows(after, "false"),
-        'n' => json_word_follows(after, "null"),
+        ';' | ',' | ')' | ']' | '}' => true,
+        '.' => !rest[first.len_utf8()..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit()),
+        '<' => starts_with_ignore_ascii(rest, "</script"),
         _ => false,
     }
 }
 
-fn json_word_follows(after: &str, word: &str) -> bool {
-    let Some(rest) = after.strip_prefix(word) else {
-        return false;
-    };
-    !rest
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+fn skip_ws_and_comments(input: &str) -> &str {
+    let mut rest = input;
+    loop {
+        let trimmed = skip_space(rest);
+        if let Some(after) = trimmed.strip_prefix("/*") {
+            if let Some(end) = after.find("*/") {
+                rest = &after[end + 2..];
+                continue;
+            }
+            return trimmed;
+        }
+        if let Some(after) = trimmed.strip_prefix("//") {
+            rest = skip_to_next_line(after);
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn skip_space(input: &str) -> &str {
+    let mut rest = input;
+    while let Some(ch) = rest.chars().next() {
+        if ch.is_whitespace() || ch == '\u{200B}' {
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn skip_to_next_line(after: &str) -> &str {
+    let bytes = after.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return "";
+    }
+    if bytes[index] == b'\r' {
+        index += 1;
+    }
+    if index < bytes.len() && bytes[index] == b'\n' {
+        index += 1;
+    }
+    &after[index..]
+}
+
+fn starts_with_ignore_ascii(text: &str, prefix: &str) -> bool {
+    let mut chars = text.chars();
+    for expected in prefix.chars() {
+        match chars.next() {
+            Some(ch) if ch.eq_ignore_ascii_case(&expected) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn sole_closed_html_body(memo: &str) -> Option<String> {
@@ -1087,20 +1158,20 @@ mod tests {
     #[test]
     fn template_keeps_crlf_and_ignores_other_fences() {
         let tmp = Tmp::new();
-        let memo = "```js\nconst x = /*ARGOS_DATA*/;\n```\r\n```HTML\r\n<p>\r\n  /*ARGOS_DATA*/\r\n</p>\r\n```\r\n";
+        let memo = "```js\nconst x = /*ARGOS_DATA*/;\n```\r\n```HTML\r\n<script>\r\n  /*ARGOS_DATA*/\r\n</script>\r\n```\r\n";
         let saved =
             write_html_with_template(&tmp.0, &template_args("図", json!({"n": 1})), Some(memo))
                 .unwrap();
         assert_eq!(
             fs::read_to_string(&saved.path).unwrap(),
-            "<p>\r\n  {\"n\":1}\r\n</p>\r\n"
+            "<script>\r\n  {\"n\":1}\r\n</script>\r\n"
         );
     }
 
     #[test]
     fn template_accepts_a_three_space_fence_and_a_json_string() {
         let tmp = Tmp::new();
-        let memo = "   ```html\n<p>/*ARGOS_DATA*/</p>\n   ```\n";
+        let memo = "   ```html\n<script>/*ARGOS_DATA*/</script>\n   ```\n";
         let saved = write_html_with_template(
             &tmp.0,
             &json!({
@@ -1113,7 +1184,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             fs::read_to_string(&saved.path).unwrap(),
-            "<p>[{\"id\":1}]</p>\n"
+            "<script>[{\"id\":1}]</script>\n"
         );
     }
 
@@ -1329,7 +1400,10 @@ mod tests {
     #[test]
     fn oversized_template_or_filled_page_saves_nothing() {
         let tmp = Tmp::new();
-        let huge = format!("<p>{}{ARGOS_DATA_MARKER}</p>", "あ".repeat(MAX_HTML_BYTES));
+        let huge = format!(
+            "<script>{}{ARGOS_DATA_MARKER}</script>",
+            "あ".repeat(MAX_HTML_BYTES)
+        );
         let err = write_html_with_template(
             &tmp.0,
             &template_args("大", json!({"a": 1})),
@@ -1340,7 +1414,7 @@ mod tests {
         assert!(err.contains("ひな形が原因"), "{err}");
         assert_nothing_saved(&tmp.0, &err);
         let room = MAX_HTML_BYTES - 80;
-        let tight = format!("<p>{}{ARGOS_DATA_MARKER}</p>", "a".repeat(room));
+        let tight = format!("<script>{}{ARGOS_DATA_MARKER}</script>", "a".repeat(room));
         let err = write_html_with_template(
             &tmp.0,
             &template_args("大", json!({"text": "b".repeat(200)})),
@@ -1425,7 +1499,8 @@ mod tests {
         let filled = "説明\n```html\n<p>{\"name\":\"山田\"}</p>\n```\n";
         let two = "説明\n```html\n<p>/*ARGOS_DATA*/ /*ARGOS_DATA*/</p>\n```\n";
         let removed = "説明だけ。データは入れない。";
-        let fixed = "説明\n```html\n<p class=\"x\">/*ARGOS_DATA*/</p>\n```\n";
+        let fixed =
+            "説明\n```html\n<p class=\"x\"></p>\n<script>const d = /*ARGOS_DATA*/;</script>\n```\n";
         let filled_msg = template_writeback_block(template, filled).unwrap();
         assert!(filled_msg.contains("/*ARGOS_DATA*/"), "{filled_msg}");
         assert!(filled_msg.contains("名前"), "{filled_msg}");
@@ -1435,7 +1510,8 @@ mod tests {
         assert!(template_writeback_block(template, removed).is_some());
         assert!(template_writeback_block(template, fixed).is_none());
         assert!(user_approved_template_writeback("OK"));
-        let two_fences = "```html\n<p>/*ARGOS_DATA*/</p>\n```\n```html\n<p>/*ARGOS_DATA*/</p>\n```\n";
+        let two_fences =
+            "```html\n<p>/*ARGOS_DATA*/</p>\n```\n```html\n<p>/*ARGOS_DATA*/</p>\n```\n";
         assert!(template_writeback_block(two_fences, filled).is_some());
         let unclosed = "```html\n<p>/*ARGOS_DATA*/</p>\n";
         assert!(template_writeback_block(unclosed, filled).is_some());
@@ -1451,36 +1527,103 @@ mod tests {
         assert!(template_writeback_block(forgotten, two).is_some());
     }
 
+    fn script_fence(tail: &str) -> String {
+        format!("```html\n<script>const d = /*ARGOS_DATA*/{tail}</script>\n```\n")
+    }
+
     #[test]
     fn template_writeback_rejects_a_literal_after_the_marker() {
-        let before = "```html\n<script>const d = /*ARGOS_DATA*/;</script>\n```\n";
+        let before = "```html\n<p>old</p>\n```\n";
         let rejected = [
-            "```html\n<script>const d = /*ARGOS_DATA*/ {\"people\": []};</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/[];</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/ \"\";</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/ '';</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/ 0;</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/-2;</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/ true;</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/false;</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/\nnull;</script>\n```\n",
+            script_fence(" {\"people\": []}"),
+            script_fence("[]"),
+            script_fence(" \"\""),
+            script_fence(" ''"),
+            script_fence(" 0"),
+            script_fence("-2"),
+            script_fence(" true"),
+            script_fence("false"),
+            script_fence("\nnull"),
+            script_fence(" undefined"),
+            script_fence(" void 0"),
+            script_fence(" NaN"),
+            script_fence(" `[]`"),
+            script_fence(" people"),
+            script_fence(".5"),
+            script_fence(" +1"),
+            script_fence(" /*c*/ {}"),
+            script_fence(" //c\n{}"),
+            script_fence(" || {}"),
+            script_fence(" ?? {}"),
         ];
-        for after in rejected {
+        for after in &rejected {
             let msg = template_writeback_block(before, after).expect(after);
             assert!(msg.contains("初期値"), "{after}\n{msg}");
             assert!(msg.contains("const d = /*ARGOS_DATA*/;"), "{msg}");
             assert!(msg.contains("ノートは変更していません"), "{msg}");
+            assert!(msg.contains("利用者はノートを手で直す"), "{msg}");
             assert!(!msg.contains("秀平") && !msg.contains("吉田"), "{msg}");
+            assert!(template_marker_value_block(after).is_some(), "{after}");
         }
         let accepted = [
-            "```html\n<script>const d = /*ARGOS_DATA*/; /*ok*/</script>\n```\n",
-            "```html\n<script>draw(/*ARGOS_DATA*/)</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/, n = 1;</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/\n;</script>\n```\n",
-            "```html\n<script>const d = /*ARGOS_DATA*/;\nconst people = [];</script>\n```\n",
+            script_fence(";"),
+            script_fence(","),
+            script_fence(")"),
+            script_fence("]"),
+            script_fence("}"),
+            script_fence(".people"),
+            script_fence(""),
+            script_fence("</SCRIPT>"),
+            script_fence(" /* keep */ ;"),
+            script_fence(" // keep\r\n;"),
+            script_fence("\r\n;"),
+            script_fence("\u{3000};"),
+            script_fence("\u{00A0};"),
+            script_fence("\u{200B};"),
+            "```html\n<script>const d = /*ARGOS_DATA*/\n```\n".to_string(),
         ];
-        for after in accepted {
+        for after in &accepted {
             assert!(template_writeback_block(before, after).is_none(), "{after}");
+            assert!(template_marker_value_block(after).is_none(), "{after}");
         }
+        let js = "```js\nconst d = /*ARGOS_DATA*/ undefined;\n```\n";
+        assert!(template_marker_value_block(js).is_none(), "{js}");
+    }
+
+    #[test]
+    fn fill_refuses_a_value_after_the_marker_and_saves_nothing() {
+        let tmp = Tmp::new();
+        let leaks = [
+            "<script>const d = /*ARGOS_DATA*/ undefined;</script>",
+            "<script>const d = /*ARGOS_DATA*/.5;</script>",
+            "<script>const d = /*ARGOS_DATA*/ +1;</script>",
+            "<script>const d = /*ARGOS_DATA*/ `[]`;</script>",
+            "<script>const d = /*ARGOS_DATA*/ || {};</script>",
+            "<script>const d = /*ARGOS_DATA*/ ?? {};</script>",
+            "<script>const d = /*ARGOS_DATA*/ /*c*/ {};</script>",
+        ];
+        for body in leaks {
+            let err = write_html_with_template(
+                &tmp.0,
+                &template_args("図", json!({"people": []})),
+                Some(&chart_template(body)),
+            )
+            .unwrap_err();
+            assert!(err.contains("初期値"), "{body}\n{err}");
+            assert!(err.contains("const d = /*ARGOS_DATA*/;"), "{err}");
+            assert!(err.contains("利用者はノートを手で直す"), "{err}");
+            assert!(err.contains("保存しません"), "{err}");
+            assert!(!err.contains("秀平") && !err.contains("吉田"), "{err}");
+            assert_nothing_saved(&tmp.0, &err);
+        }
+        let saved = write_html_with_template(
+            &tmp.0,
+            &template_args("図", json!({"people": []})),
+            Some(&chart_template(
+                "<script>const d = /*ARGOS_DATA*/.people;</script>",
+            )),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&saved.path).unwrap().contains(".people"));
     }
 }

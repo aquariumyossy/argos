@@ -2598,6 +2598,9 @@ fn tool_create_note(state: &AppState, thread_id: &str, args: &Value) -> ToolExec
     if memo.trim().is_empty() {
         return ToolExec::text("memo が空です。ノートは作りません。");
     }
+    if let Some(message) = crate::llm::create_html::template_marker_value_block(memo) {
+        return ToolExec::text(message);
+    }
     let title = args
         .get("title")
         .and_then(|v| v.as_str())
