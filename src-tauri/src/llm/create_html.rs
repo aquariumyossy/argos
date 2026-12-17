@@ -520,8 +520,11 @@ fn marker_has_default_value(body: &str) -> bool {
 
 /// After the marker, whitespace and comments may precede `;` `,` `)` `]` `}`
 /// `.` (not a numeric literal), `</script`, or the end of the fence.
+/// A line break may also be followed by a new statement (`const`, `draw`).
+/// `in` / `instanceof` and a value word on that next line still continue the
+/// expression, and an identifier on the same line is still a default value.
 fn marker_tail_allowed(after: &str) -> bool {
-    let rest = skip_ws_and_comments(after);
+    let (rest, crossed_line) = skip_ws_and_comments(after);
     if rest.is_empty() {
         return true;
     }
@@ -535,49 +538,90 @@ fn marker_tail_allowed(after: &str) -> bool {
             .next()
             .is_some_and(|ch| ch.is_ascii_digit()),
         '<' => starts_with_ignore_ascii(rest, "</script"),
+        ch if crossed_line && ident_start(ch) => !next_line_value_word(rest),
         _ => false,
     }
 }
 
-fn skip_ws_and_comments(input: &str) -> &str {
+fn ident_start(ch: char) -> bool {
+    ch == '_' || ch == '$' || ch.is_alphabetic()
+}
+
+fn ident_continue(ch: char) -> bool {
+    ch == '_' || ch == '$' || ch.is_alphanumeric()
+}
+
+fn ident_word(text: &str) -> &str {
+    let mut end = 0;
+    for (index, ch) in text.chars().enumerate() {
+        let ok = if index == 0 {
+            ident_start(ch)
+        } else {
+            ident_continue(ch)
+        };
+        if !ok {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    &text[..end]
+}
+
+/// Words that keep the expression going, or that are a value of their own.
+fn next_line_value_word(text: &str) -> bool {
+    matches!(
+        ident_word(text),
+        "in" | "instanceof" | "true" | "false" | "null" | "undefined" | "NaN" | "void"
+    )
+}
+
+fn skip_ws_and_comments(input: &str) -> (&str, bool) {
     let mut rest = input;
+    let mut crossed = false;
     loop {
-        let trimmed = skip_space(rest);
+        let (trimmed, broke) = skip_space(rest);
+        crossed |= broke;
         if let Some(after) = trimmed.strip_prefix("/*") {
             if let Some(end) = after.find("*/") {
+                let comment = &after[..end];
+                crossed |= comment.contains('\n') || comment.contains('\r');
                 rest = &after[end + 2..];
                 continue;
             }
-            return trimmed;
+            return (trimmed, crossed);
         }
         if let Some(after) = trimmed.strip_prefix("//") {
-            rest = skip_to_next_line(after);
+            let (next, broke) = take_line_comment(after);
+            crossed |= broke;
+            rest = next;
             continue;
         }
-        return trimmed;
+        return (trimmed, crossed);
     }
 }
 
-fn skip_space(input: &str) -> &str {
+fn skip_space(input: &str) -> (&str, bool) {
     let mut rest = input;
+    let mut crossed = false;
     while let Some(ch) = rest.chars().next() {
-        if ch.is_whitespace() || ch == '\u{200B}' {
-            rest = &rest[ch.len_utf8()..];
-        } else {
+        if ch == '\n' || ch == '\r' {
+            crossed = true;
+        } else if !ch.is_whitespace() && ch != '\u{200B}' {
             break;
         }
+        rest = &rest[ch.len_utf8()..];
     }
-    rest
+    (rest, crossed)
 }
 
-fn skip_to_next_line(after: &str) -> &str {
+fn take_line_comment(after: &str) -> (&str, bool) {
     let bytes = after.as_bytes();
     let mut index = 0;
     while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
         index += 1;
     }
     if index >= bytes.len() {
-        return "";
+        return ("", false);
     }
     if bytes[index] == b'\r' {
         index += 1;
@@ -585,7 +629,7 @@ fn skip_to_next_line(after: &str) -> &str {
     if index < bytes.len() && bytes[index] == b'\n' {
         index += 1;
     }
-    &after[index..]
+    (&after[index..], true)
 }
 
 fn starts_with_ignore_ascii(text: &str, prefix: &str) -> bool {
@@ -1555,6 +1599,25 @@ mod tests {
             script_fence(" //c\n{}"),
             script_fence(" || {}"),
             script_fence(" ?? {}"),
+            script_fence(" sample"),
+            script_fence("\n("),
+            script_fence("\n["),
+            script_fence("\n`"),
+            script_fence("\n+"),
+            script_fence("\n-"),
+            script_fence("\n/"),
+            script_fence("\n.5"),
+            script_fence("\n{"),
+            script_fence("\n\""),
+            script_fence("\n'"),
+            script_fence("\n1"),
+            script_fence("\ntrue"),
+            script_fence("\nfalse"),
+            script_fence("\nundefined"),
+            script_fence("\nNaN"),
+            script_fence("\nvoid 0"),
+            script_fence("\nin "),
+            script_fence("\ninstanceof "),
         ];
         for after in &rejected {
             let msg = template_writeback_block(before, after).expect(after);
@@ -1581,6 +1644,16 @@ mod tests {
             script_fence("\u{00A0};"),
             script_fence("\u{200B};"),
             "```html\n<script>const d = /*ARGOS_DATA*/\n```\n".to_string(),
+            script_fence("\nconst title = '関係図'"),
+            script_fence("\ndraw(d)"),
+            script_fence("\r\nconst title = '関係図'"),
+            script_fence("\r\ndraw(d)"),
+            script_fence(" // データ\nconst title = '関係図'"),
+            script_fence(" // データ\r\ndraw(d)"),
+            script_fence("\n_hidden"),
+            script_fence("\n$el"),
+            script_fence("\n関係"),
+            script_fence("\ninput"),
         ];
         for after in &accepted {
             assert!(template_writeback_block(before, after).is_none(), "{after}");
@@ -1601,6 +1674,8 @@ mod tests {
             "<script>const d = /*ARGOS_DATA*/ || {};</script>",
             "<script>const d = /*ARGOS_DATA*/ ?? {};</script>",
             "<script>const d = /*ARGOS_DATA*/ /*c*/ {};</script>",
+            "<script>const d = /*ARGOS_DATA*/\nundefined;</script>",
+            "<script>const d = /*ARGOS_DATA*/\n{ };</script>",
         ];
         for body in leaks {
             let err = write_html_with_template(
@@ -1625,5 +1700,16 @@ mod tests {
         )
         .unwrap();
         assert!(fs::read_to_string(&saved.path).unwrap().contains(".people"));
+        let statement = write_html_with_template(
+            &tmp.0,
+            &template_args("文", json!({"people": []})),
+            Some(&chart_template(
+                "<script>const d = /*ARGOS_DATA*/\nconst title = '関係図';</script>",
+            )),
+        )
+        .unwrap();
+        let written = fs::read_to_string(&statement.path).unwrap();
+        assert!(written.contains("const title"), "{written}");
+        assert!(written.contains("関係図"), "{written}");
     }
 }
