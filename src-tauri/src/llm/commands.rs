@@ -1865,6 +1865,33 @@ fn store_steer_line(state: &AppState, thread_id: &str, lines: &[String]) -> Resu
 
 /// Tell the open chat that these lines were included in a model call.
 /// This does not change when the queue is drained.
+fn emit_steer_answer_after<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    thread_id: &str,
+    text: &str,
+) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let request_id = state
+        .llm_job
+        .read()
+        .as_ref()
+        .map(|job| job.request_id.clone())
+        .unwrap_or_default();
+    let _ = app.emit(
+        "llm-chat-delta",
+        LlmChatDelta {
+            request_id,
+            thread_id: thread_id.to_string(),
+            text: text.to_string(),
+            kind: "steer-after".into(),
+        },
+    );
+}
+
 fn emit_steers_applied<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
@@ -2039,6 +2066,9 @@ async fn revise_with_pending_steers<R: Runtime>(
             return Ok(if changed { Some(current) } else { None });
         }
         store_steer_line(state, thread_id, &pending)?;
+        // A1 is stored after the steer. Tell the screen before the applied event
+        // so the rewritten stream stays below the steer instead of above it.
+        emit_steer_answer_after(app, state, thread_id, &current);
         emit_steers_applied(app, state, thread_id, &pending);
         if !current.trim().is_empty() {
             let previous = ChatTurn::text("assistant", &current);

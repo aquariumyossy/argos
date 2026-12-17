@@ -733,6 +733,7 @@ export default function Chat() {
   const liveRef = useRef<LiveGeneration | null>(null);
   /** Message ids already on screen when this generation started. */
   const generationMessageIds = useRef<Set<string>>(new Set());
+  const generationPromptRef = useRef("");
   const searchSeenRef = useRef(new Map<string, Map<string, LlmSourceRow>>());
   const pendingThreadId = useRef<string | null>(null);
   const contentEpoch = useRef(0);
@@ -1090,7 +1091,13 @@ export default function Chat() {
   const quick = viewingLive?.quick ?? "";
   const instructions = viewingLive?.instructions ?? [];
   const liveTail = viewingLive
-    ? planLiveTail(messages, generationMessageIds.current, instructions, stream)
+    ? planLiveTail(
+        messages,
+        generationMessageIds.current,
+        instructions,
+        stream,
+        generationPromptRef.current,
+      )
     : [];
   const streamNotice = stream
     ? foreignReplyNotice(foreignNoticeText(recentUserText(messages), stream))
@@ -2014,7 +2021,10 @@ export default function Chat() {
       return;
     }
     const originId = thread.id;
+    generationPromptRef.current = text;
     generationMessageIds.current = new Set(messages.map((row) => row.id));
+    const optimisticId = `tmp-${Date.now()}`;
+    if (!reuse) generationMessageIds.current.add(optimisticId);
     const started: LiveGeneration = {
       threadId: originId,
       stream: "",
@@ -2024,11 +2034,12 @@ export default function Chat() {
       steps: [],
       quick: "",
       instructions: [],
+      answerAfterSteer: "",
     };
     liveRef.current = started;
     setLive(started);
     const optimistic: LlmMessageRow = {
-      id: `tmp-${Date.now()}`,
+      id: optimisticId,
       threadId: originId,
       role: "user",
       content: text,
@@ -2860,6 +2871,25 @@ export default function Chat() {
           )}
           {showLive
             ? liveTail.map((piece, index) => {
+                if (piece.kind === "quick") {
+                  return (
+                    <p key={`quick-${index}`} className="chat-quick">
+                      {piece.text}
+                    </p>
+                  );
+                }
+                if (piece.kind === "process") {
+                  const counts = countLiveSteps(piece.steps);
+                  return (
+                    <article key={`process-${index}`} className="chat-msg process">
+                      <ProcessDisclosure
+                        thinkingCount={counts.thinking}
+                        toolCount={counts.tools}
+                        entries={liveProcessEntries(piece.steps)}
+                      />
+                    </article>
+                  );
+                }
                 if (piece.kind === "answer") {
                   return (
                     <article key={`above-${index}`} className="chat-msg assistant">

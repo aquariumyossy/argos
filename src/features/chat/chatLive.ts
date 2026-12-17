@@ -3,17 +3,26 @@ export type LiveStep = {
   text: string;
 };
 
+/** Short reply, process, and answer that stay above an instruction once it is taken in. */
+export type LivePrelude = {
+  quick: string;
+  steps: LiveStep[];
+  /** Answer saved before this instruction. Empty when the boundary kept none. */
+  answer: string;
+};
+
 /** One instruction typed while a reply is still being generated. */
 export type LiveInstruction = {
   text: string;
   /** Included in a model call at a boundary. False while it is still queued. */
   applied: boolean;
+  /** Null until the instruction is taken in. */
+  before: LivePrelude | null;
   /**
-   * Answer that was on screen when this instruction was taken in.
-   * Empty while it is still waiting, and empty for a later line taken in
-   * at the same boundary. The following answer streams below the instruction.
+   * Answer saved after this instruction. A revision keeps the earlier answer
+   * here and streams the rewritten one below it.
    */
-  answerAbove: string;
+  answerBelow: string;
 };
 
 /** Saved on a user row when generation ended before the instruction was applied. */
@@ -33,12 +42,17 @@ export type LiveGeneration = {
   quick: string;
   /** Instructions typed while this reply is still being generated. */
   instructions: LiveInstruction[];
+  /**
+   * Answer a revision will save after the steer. Set just before `steer-applied`.
+   * Empty on an ordinary boundary, where the on-screen answer is saved before the steer.
+   */
+  answerAfterSteer: string;
 };
 
 export function queueLiveInstruction(live: LiveGeneration, text: string): LiveGeneration {
   return {
     ...live,
-    instructions: [...live.instructions, { text, applied: false, answerAbove: "" }],
+    instructions: [...live.instructions, { text, applied: false, before: null, answerBelow: "" }],
   };
 }
 
@@ -53,6 +67,18 @@ export function dropLastLiveInstruction(live: LiveGeneration, text: string): Liv
  * Mark queued lines taken in, earliest first. A line that is not still waiting
  * is left alone, so a repeat of the same words does not light an older row.
  */
+function emptyPrelude(): LivePrelude {
+  return { quick: "", steps: [], answer: "" };
+}
+
+/** Fold the active thought or tool into the parked process, matching a finished turn. */
+function parkedSteps(live: LiveGeneration): LiveStep[] {
+  const steps = [...(live.steps ?? [])];
+  if (live.thinking.trim()) steps.push({ kind: "thinking", text: live.thinking });
+  if (live.toolHint.trim()) steps.push({ kind: "tool", text: live.toolHint });
+  return steps;
+}
+
 export function markSteersApplied(
   live: LiveGeneration,
   lines: readonly string[],
@@ -60,26 +86,44 @@ export function markSteersApplied(
   if (lines.length === 0) return live;
   let cursor = 0;
   let changed = false;
-  let parked = false;
-  let stream = live.stream;
+  let captured = false;
+  const keptAfter = (live.answerAfterSteer ?? "").trim();
   const instructions = live.instructions.map((item) => ({ ...item }));
   for (const line of lines) {
     const index = instructions.findIndex(
       (item, at) => at >= cursor && !item.applied && item.text === line,
     );
     if (index < 0) continue;
-    const answerAbove = parked ? "" : stream;
-    parked = true;
-    stream = "";
-    instructions[index] = { ...instructions[index], applied: true, answerAbove };
+    const before = captured
+      ? emptyPrelude()
+      : {
+          quick: live.quick,
+          steps: parkedSteps(live),
+          answer: keptAfter ? "" : live.stream,
+        };
+    const answerBelow = captured ? "" : keptAfter ? live.answerAfterSteer : "";
+    captured = true;
+    instructions[index] = { ...instructions[index], applied: true, before, answerBelow };
     cursor = index + 1;
     changed = true;
   }
   if (!changed) return live;
-  return { ...live, instructions, stream };
+  return {
+    ...live,
+    instructions,
+    quick: "",
+    steps: [],
+    thinking: "",
+    toolHint: "",
+    status: "",
+    stream: keptAfter ? live.stream : "",
+    answerAfterSteer: "",
+  };
 }
 
 export type LiveTailPiece =
+  | { kind: "quick"; text: string }
+  | { kind: "process"; steps: LiveStep[] }
   | { kind: "answer"; text: string }
   | { kind: "instruction"; text: string; applied: boolean }
   | { kind: "stream"; text: string };
@@ -103,11 +147,27 @@ function coveredInstructionIndexes(
   instructions: readonly LiveInstruction[],
   messages: readonly TailMessage[],
   knownIds: ReadonlySet<string>,
+  prompt: string,
 ): Set<number> {
   const covered = new Set<number>();
+  const promptText = prompt.trim();
+  const promptIsKnown =
+    !promptText ||
+    messages.some(
+      (message) =>
+        message.role === "user" &&
+        !!message.id &&
+        knownIds.has(message.id) &&
+        message.content.trim() === promptText,
+    );
+  let skippedPrompt = promptIsKnown;
   let cursor = 0;
   for (const message of messages) {
     if (message.role !== "user" || !isFreshRow(message, knownIds)) continue;
+    if (!skippedPrompt && message.content.trim() === promptText) {
+      skippedPrompt = true;
+      continue;
+    }
     if (cursor >= instructions.length) break;
     let best = 0;
     for (let count = 1; cursor + count <= instructions.length; count += 1) {
@@ -144,30 +204,49 @@ function freshAnswerContents(
  * Rows already reloaded from the thread are left to the transcript, so a
  * switch away and back does not show the same instruction twice.
  */
+function pushAnswer(
+  pieces: LiveTailPiece[],
+  text: string,
+  answers: readonly string[],
+  usedAnswers: Set<number>,
+) {
+  const above = text.trim();
+  if (!above) return;
+  const found = answers.findIndex((row, at) => row === above && !usedAnswers.has(at));
+  if (found >= 0) usedAnswers.add(found);
+  else pieces.push({ kind: "answer", text });
+}
+
 export function planLiveTail(
   messages: readonly TailMessage[],
   knownIds: ReadonlySet<string>,
   instructions: readonly LiveInstruction[],
   stream: string,
+  prompt = "",
 ): LiveTailPiece[] {
-  const covered = coveredInstructionIndexes(instructions, messages, knownIds);
+  const covered = coveredInstructionIndexes(instructions, messages, knownIds, prompt);
   const answers = freshAnswerContents(messages, knownIds);
   const usedAnswers = new Set<number>();
   const pieces: LiveTailPiece[] = [];
   for (let index = 0; index < instructions.length; index += 1) {
     const item = instructions[index];
     if (!item?.applied) continue;
-    const above = item.answerAbove.trim();
-    if (above) {
-      const found = answers.findIndex(
-        (text, at) => text === above && !usedAnswers.has(at),
+    const saved = covered.has(index);
+    const before = item.before;
+    if (!saved && before) {
+      const quick = before.quick.trim();
+      const quickShown = messages.some(
+        (message) =>
+          isFreshRow(message, knownIds) &&
+          message.kind === "quick" &&
+          message.content.trim() === quick,
       );
-      if (found >= 0) usedAnswers.add(found);
-      else pieces.push({ kind: "answer", text: item.answerAbove });
+      if (quick && !quickShown) pieces.push({ kind: "quick", text: before.quick });
+      if (before.steps.length > 0) pieces.push({ kind: "process", steps: before.steps });
+      pushAnswer(pieces, before.answer, answers, usedAnswers);
     }
-    if (!covered.has(index)) {
-      pieces.push({ kind: "instruction", text: item.text, applied: true });
-    }
+    if (!saved) pieces.push({ kind: "instruction", text: item.text, applied: true });
+    pushAnswer(pieces, item.answerBelow, answers, usedAnswers);
   }
   pieces.push({ kind: "stream", text: stream });
   for (let index = 0; index < instructions.length; index += 1) {
@@ -197,6 +276,9 @@ export function applyChatDelta(live: LiveGeneration, delta: ChatDelta): LiveGene
   if (delta.threadId !== live.threadId) return live;
   const kind = delta.kind ?? "content";
   const steps = live.steps ?? [];
+  if (kind === "steer-after") {
+    return { ...live, answerAfterSteer: delta.text };
+  }
   if (kind === "steer-applied") {
     return markSteersApplied(live, delta.text ? [delta.text] : []);
   }
