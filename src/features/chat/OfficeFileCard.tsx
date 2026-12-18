@@ -3,9 +3,11 @@ import type { OfficeCardFile } from "./officeCards";
 export function OfficeFileCards({
   files,
   onOpen,
+  onPreview,
 }: {
   files: readonly OfficeCardFile[];
   onOpen: (name: string) => void;
+  onPreview: (file: OfficeCardFile) => void;
 }) {
   if (files.length === 0) return null;
   return (
@@ -15,6 +17,7 @@ export function OfficeFileCards({
           key={`${index}:${file.kind}:${file.name}`}
           file={file}
           onOpen={onOpen}
+          onPreview={onPreview}
         />
       ))}
     </div>
@@ -24,9 +27,11 @@ export function OfficeFileCards({
 function OfficeFileCard({
   file,
   onOpen,
+  onPreview,
 }: {
   file: OfficeCardFile;
   onOpen: (name: string) => void;
+  onPreview: (file: OfficeCardFile) => void;
 }) {
   return (
     <div
@@ -34,13 +39,20 @@ function OfficeFileCard({
       data-office-card
       data-office-kind={file.kind}
     >
-      <OfficeKindIcon kind={file.kind} />
-      <div className="chat-office-card-main">
-        <div className="chat-office-card-name">{file.name}</div>
-        {file.sourceName ? (
-          <div className="chat-office-card-source">元：{file.sourceName}</div>
-        ) : null}
-      </div>
+      <button
+        type="button"
+        className="chat-office-card-body"
+        aria-label={`${file.name} をプレビュー`}
+        onClick={() => onPreview(file)}
+      >
+        <OfficeKindIcon kind={file.kind} />
+        <span className="chat-office-card-main">
+          <span className="chat-office-card-name">{file.name}</span>
+          {file.sourceName ? (
+            <span className="chat-office-card-source">元：{file.sourceName}</span>
+          ) : null}
+        </span>
+      </button>
       <button
         type="button"
         className="chat-office-open"

@@ -189,6 +189,17 @@ pub fn output_file_path(data_dir: &Path, name: &str) -> Result<PathBuf, String> 
     Ok(canon_file)
 }
 
+/// Read-only Word or Excel layout for one bare name in the output folder.
+///
+/// The caller never supplies a filesystem path. Containment is [`output_file_path`].
+pub fn output_office_layout(
+    data_dir: &Path,
+    name: &str,
+) -> Result<crate::office_preview::OfficePreview, String> {
+    let path = output_file_path(data_dir, name)?;
+    crate::office_preview::load(&path)
+}
+
 /// `canonicalize` on Windows returns `\\?\C:\...` or `\\?\UNC\server\...`.
 /// `ShellExecuteExW` rejects that verbatim form, so drop the prefix after the
 /// containment check. Other paths are unchanged.
@@ -4315,6 +4326,44 @@ mod tests {
             resolved.file_name().and_then(|n| n.to_str()),
             Some(saved.name.as_str())
         );
+    }
+
+    #[test]
+    fn output_office_layout_reads_only_a_bare_name_in_the_output_folder() {
+        let tmp = Tmp::new();
+        let saved = write_docx(
+            &tmp.0,
+            &json!({"filename": "契約メモ", "blocks": [{"type": "paragraph", "text": "本文です"}]}),
+        )
+        .unwrap();
+        let doc = output_office_layout(&tmp.0, &saved.name).unwrap();
+        assert_eq!(doc.kind, "docx");
+        let mut text = String::new();
+        for block in &doc.blocks {
+            if let crate::office_preview::DocBlock::Paragraph { runs, .. } = block {
+                for run in runs {
+                    text.push_str(&run.text);
+                }
+            }
+        }
+        assert!(text.contains("本文です"), "{text}");
+
+        fs::write(tmp.0.join("outside.docx"), b"secret-outside").unwrap();
+        fs::write(output_dir(&tmp.0).join("手数料.html"), b"<p>html</p>").unwrap();
+        let abs = output_file_path(&tmp.0, &saved.name).unwrap();
+        for name in [
+            abs.to_str().unwrap_or("missing"),
+            r"C:\Windows\system32\cmd.exe",
+            r"..\outside.docx",
+            "../outside.docx",
+            "outside.docx",
+            r"output\契約メモ.docx",
+            "手数料.html",
+            "",
+        ] {
+            let err = output_office_layout(&tmp.0, name).unwrap_err();
+            assert!(!err.contains("secret-outside"), "{name}: {err}");
+        }
     }
 
     #[test]

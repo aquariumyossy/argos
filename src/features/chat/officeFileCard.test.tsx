@@ -1,7 +1,6 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Chat from "./Chat";
-import { HTML_PREVIEW_MIN_HEIGHT } from "./HtmlPreview";
 
 const thread = {
   id: "thread-a",
@@ -44,7 +43,24 @@ type Row = {
 };
 
 let rows: Row[] = [];
+let sources: Record<string, unknown>[] = [];
+let threads = [thread];
 let openError: Error | null = null;
+
+const officePreview = {
+  kind: "docx",
+  partial: false,
+  notice: null,
+  blocks: [
+    {
+      type: "paragraph",
+      heading: 0,
+      align: "left",
+      runs: [{ text: "本文", bold: false, italic: false }],
+    },
+  ],
+  sheets: [],
+};
 
 const { mockInvoke, focusHandlers, closeHandlers } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
@@ -115,12 +131,18 @@ async function renderChat() {
 
 beforeEach(() => {
   rows = [];
+  sources = [];
+  threads = [thread];
   openError = null;
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    value: 1024,
+  });
   focusHandlers.length = 0;
   closeHandlers.length = 0;
   document.querySelectorAll("[data-preview-drag-overlay]").forEach((node) => node.remove());
   mockInvoke.mockReset();
-  mockInvoke.mockImplementation(async (cmd: string) => {
+  mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; threadId?: string; name?: string }) => {
     switch (cmd) {
       case "is_app_ready":
         return true;
@@ -134,13 +156,20 @@ beforeEach(() => {
       case "llm_thinking_budget":
         return { state: "unset" };
       case "llm_list_threads":
-        return [thread];
+        return threads;
       case "llm_get_active_thread":
-        return thread;
+        return threads[0] ?? null;
+      case "llm_delete_thread":
+        threads = threads.filter((item) => item.id !== args?.id);
+        return null;
+      case "llm_set_active_thread":
+        return threads.find((item) => item.id === args?.id) ?? threads[0];
       case "llm_list_messages":
-        return rows;
+        return rows.filter((row) => !args?.threadId || row.threadId === args.threadId);
       case "llm_list_sources":
-        return [];
+        return sources;
+      case "output_office_layout_preview":
+        return officePreview;
       case "llm_context_meter":
         return 10;
       case "consume_chat_shortcut_focus":
@@ -159,24 +188,9 @@ afterEach(() => {
   document.querySelectorAll("[data-preview-drag-overlay]").forEach((node) => node.remove());
 });
 
-function previewFrame(name: string): HTMLIFrameElement {
-  const root = document.querySelector(
-    `[data-html-preview="${CSS.escape(name)}"]`,
-  );
-  const frame = root?.querySelector("iframe");
-  if (!(frame instanceof HTMLIFrameElement)) {
-    throw new Error(`missing preview frame: ${name}`);
-  }
-  return frame;
-}
-
-function setChatViewHeight(px: number) {
-  const view = document.querySelector(".chat-log-wrap");
-  if (!view) throw new Error("missing chat view");
-  Object.defineProperty(view, "clientHeight", {
-    configurable: true,
-    get: () => px,
-  });
+function pane(): HTMLElement | null {
+  const node = document.querySelector("[data-chat-preview-pane]");
+  return node instanceof HTMLElement ? node : null;
 }
 
 function openButtons() {
@@ -288,7 +302,8 @@ describe("office file cards", () => {
     expect(mockInvoke).toHaveBeenCalledWith("open_output_file", { name: editName });
   });
 
-  it("shows an HTML card, a sandboxed preview, and opens the large view", async () => {
+
+  it("opens an HTML file in the right pane and keeps 開く on the OS app", async () => {
     const edited = "手数料_編集済み（2026-11-13 02-50-00）.html";
     const htmlNotice = [
       "HTMLファイルを保存しました（Argos の出力フォルダ）",
@@ -312,176 +327,310 @@ describe("office file cards", () => {
     expect(reply?.querySelectorAll("[data-office-card]")).toHaveLength(2);
     expect(reply?.querySelector("[data-office-kind='html']")).toBeTruthy();
     expect(screen.getByText("元：手数料.html").closest("article")).toBe(reply);
-    const frames = reply?.querySelectorAll("iframe") ?? [];
-    expect(frames).toHaveLength(2);
-    for (const frame of frames) {
-      expect(frame.getAttribute("sandbox")).toBeNull();
-      expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
-      expect(frame.getAttribute("src")).toContain("/shell?name=");
-    }
-    expect(frames[0]?.getAttribute("src")).toContain(
-      "shell?name=%E6%89%8B%E6%95%B0%E6%96%99.html",
-    );
-    expect(screen.getAllByRole("button", { name: "大きく表示" })).toHaveLength(2);
+    expect(reply?.querySelector("iframe")).toBeNull();
+    expect(screen.queryByRole("button", { name: "大きく表示" })).toBeNull();
+    expect(pane()).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "手数料.html をプレビュー" }));
+    const frame = pane()?.querySelector("iframe");
+    expect(frame).toBeTruthy();
+    expect(frame?.getAttribute("sandbox")).toBeNull();
+    expect(frame?.getAttribute("referrerpolicy")).toBe("no-referrer");
+    expect(frame?.getAttribute("src")).toContain("shell?name=%E6%89%8B%E6%95%B0%E6%96%99.html");
+    expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("手数料.html");
+    expect(mockInvoke).not.toHaveBeenCalledWith("show_html_preview", expect.anything());
+    expect(mockInvoke).not.toHaveBeenCalledWith("output_office_layout_preview", expect.anything());
 
     fireEvent.click(open);
     expect(mockInvoke).toHaveBeenCalledWith("open_output_file", { name: "手数料.html" });
-    expect(mockInvoke).not.toHaveBeenCalledWith("show_html_preview", {
-      name: "手数料.html",
-    });
-    fireEvent.click(screen.getAllByRole("button", { name: "大きく表示" })[1]!);
-    expect(mockInvoke).toHaveBeenCalledWith("show_html_preview", { name: edited });
+    fireEvent.click(screen.getByRole("button", { name: `${edited} をプレビュー` }));
+    expect(pane()?.querySelector("iframe")?.getAttribute("src")).toContain(
+      encodeURIComponent(edited),
+    );
     fireEvent.click(openEdited);
     expect(mockInvoke).toHaveBeenCalledWith("open_output_file", { name: edited });
-    const editedCalls = mockInvoke.mock.calls.filter(
-      (args) => args[1] && (args[1] as { name?: string }).name === edited,
-    );
-    expect(editedCalls.map((args) => args[0])).toEqual([
-      "show_html_preview",
-      "open_output_file",
-    ]);
   });
 
-  it("shows the same open failure as before", async () => {
+  it("previews Word from the output folder by file name and leaves 開く on the OS app", async () => {
     rows = [
       row("u", "user", "作って"),
       row("n1", "assistant", docxNotice, { kind: "notice" }),
       row("reply", "assistant", "できました。"),
     ];
-    openError = new Error("ファイルが見つかりません。");
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1400 });
     await renderChat();
-    fireEvent.click(await screen.findByRole("button", { name: "契約メモ.docx を開く" }));
-    expect(await screen.findByText("ファイルが見つかりません。")).toBeTruthy();
+    await screen.findByRole("button", { name: "契約メモ.docx を開く" });
+    expect(pane()).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "契約メモ.docx をプレビュー" }));
+    expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("契約メモ.docx");
+    expect(await screen.findByText("本文")).toBeTruthy();
+    expect(mockInvoke).toHaveBeenCalledWith("output_office_layout_preview", {
+      name: "契約メモ.docx",
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("office_layout_preview", expect.anything());
+    const previewCall = mockInvoke.mock.calls.find(
+      (args) => args[0] === "output_office_layout_preview",
+    );
+    expect(previewCall?.[1]).toEqual({ name: "契約メモ.docx" });
+
+    fireEvent.click(screen.getByRole("button", { name: "契約メモ.docx を開く" }));
+    expect(mockInvoke).toHaveBeenCalledWith("open_output_file", { name: "契約メモ.docx" });
+    fireEvent.click(pane()!.querySelector(".chat-preview-open")!);
+    expect(mockInvoke).toHaveBeenCalledWith("open_output_file", { name: "契約メモ.docx" });
   });
 
-  it("opens the output folder from the top of the chat and does not take a path", async () => {
-    await renderChat();
-    const button = await screen.findByRole("button", { name: "出力フォルダ" });
-    expect(button.closest(".chat-main-bar")).toBeTruthy();
-    expect(button.closest(".chat-main")).toBeTruthy();
-    expect(button.closest("[data-office-card]")).toBeNull();
-    expect(button.closest("article")).toBeNull();
-    fireEvent.click(button);
-    expect(mockInvoke).toHaveBeenCalledWith("open_output_folder");
-    const call = mockInvoke.mock.calls.find((args) => args[0] === "open_output_folder");
-    expect(call).toEqual(["open_output_folder"]);
-  });
-
-  it("drags one html preview taller without changing its width or the other preview", async () => {
-    const edited = "手数料_編集済み（2026-11-13 02-50-00）.html";
+  it("does not auto-open on a narrow window, and a manual open collapses the conversation list", async () => {
     rows = [
-      row("u", "user", "計算して"),
-      row(
-        "n1",
-        "assistant",
-        ["HTMLファイルを保存しました（Argos の出力フォルダ）", "[[argos-office]]\thtml\t手数料.html"].join(
-          "\n",
-        ),
-        { kind: "notice" },
-      ),
-      row(
-        "tool",
-        "tool",
-        [`出力ファイル: ${edited}`, `[[argos-office]]\thtml\t${edited}`, "元ファイル: 手数料.html"].join(
-          "\n",
-        ),
-        { toolName: "edit_html" },
-      ),
+      row("u", "user", "作って"),
+      row("n1", "assistant", docxNotice, { kind: "notice" }),
       row("reply", "assistant", "できました。"),
     ];
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
     await renderChat();
-    await screen.findByRole("button", { name: "手数料.html を開く" });
-    setChatViewHeight(640);
-    const bars = screen.getAllByRole("separator", { name: "プレビューの高さを変更" });
-    expect(bars).toHaveLength(2);
-    const first = previewFrame("手数料.html");
-    const second = previewFrame(edited);
-    expect(first.style.height).toBe(`${HTML_PREVIEW_MIN_HEIGHT}px`);
-    expect(second.style.height).toBe(`${HTML_PREVIEW_MIN_HEIGHT}px`);
-    expect(first.style.width).toBe("");
-    expect(second.style.width).toBe("");
+    await screen.findByRole("button", { name: "契約メモ.docx を開く" });
+    expect(pane()).toBeNull();
+    expect(document.querySelector(".chat")?.classList.contains("chat--sidebar-collapsed")).toBe(
+      false,
+    );
 
-    fireEvent.pointerDown(bars[1]!, { pointerId: 1, clientY: 100 });
-    const overlay = document.querySelector("[data-preview-drag-overlay]");
-    expect(overlay).toBeTruthy();
-    fireEvent.pointerMove(overlay!, { pointerId: 1, clientY: 40 });
-    expect(second.style.height).toBe(`${HTML_PREVIEW_MIN_HEIGHT}px`);
-    fireEvent.pointerMove(overlay!, { pointerId: 1, clientY: 180 });
-    expect(second.style.height).toBe(`${HTML_PREVIEW_MIN_HEIGHT + 80}px`);
-    expect(first.style.height).toBe(`${HTML_PREVIEW_MIN_HEIGHT}px`);
-    fireEvent.pointerMove(overlay!, { pointerId: 1, clientY: 4000 });
-    expect(second.style.height).toBe("640px");
-    expect(second.style.width).toBe("");
-    fireEvent.pointerUp(overlay!, { pointerId: 1, clientY: 4000 });
-    expect(document.querySelector("[data-preview-drag-overlay]")).toBeNull();
-    expect(first.getAttribute("sandbox")).toBeNull();
-    expect(second.getAttribute("sandbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "契約メモ.docx をプレビュー" }));
+    expect(pane()).toBeTruthy();
+    expect(document.querySelector(".chat")?.classList.contains("chat--sidebar-collapsed")).toBe(
+      true,
+    );
+    expect(document.querySelector(".chat")?.getAttribute("style")).toContain("0px 0px");
   });
 
-  it("resets that preview height when the chat window is opened again", async () => {
+  it("auto-opens a newly generated file only when the chat window is wide enough", async () => {
     rows = [
-      row("u", "user", "計算して"),
-      row(
-        "n1",
-        "assistant",
-        ["HTMLファイルを保存しました（Argos の出力フォルダ）", "[[argos-office]]\thtml\t手数料.html"].join(
-          "\n",
-        ),
-        { kind: "notice" },
-      ),
+      row("u", "user", "作って"),
+      row("n1", "assistant", docxNotice, { kind: "notice" }),
       row("reply", "assistant", "できました。"),
     ];
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
     await renderChat();
-    await screen.findByRole("button", { name: "手数料.html を開く" });
-    setChatViewHeight(640);
-    const bar = screen.getByRole("separator", { name: "プレビューの高さを変更" });
-    fireEvent.pointerDown(bar, { pointerId: 1, clientY: 100 });
-    const overlay = document.querySelector("[data-preview-drag-overlay]");
-    expect(overlay).toBeTruthy();
-    fireEvent.pointerMove(overlay!, { pointerId: 1, clientY: 200 });
-    fireEvent.pointerUp(overlay!, { pointerId: 1, clientY: 200 });
-    expect(previewFrame("手数料.html").style.height).toBe(`${HTML_PREVIEW_MIN_HEIGHT + 100}px`);
+    await screen.findByRole("button", { name: "契約メモ.docx を開く" });
+    expect(pane()).toBeNull();
 
-    expect(closeHandlers.length).toBeGreaterThan(0);
+    rows = [
+      ...rows,
+      row("n2", "assistant", xlsxNotice, { kind: "notice" }),
+    ];
     expect(focusHandlers.length).toBeGreaterThan(0);
-    const preventDefault = vi.fn();
     await act(async () => {
-      closeHandlers[0]!({ preventDefault });
       focusHandlers[0]!({ payload: true });
     });
-    expect(preventDefault).toHaveBeenCalled();
-    expect(previewFrame("手数料.html").style.height).toBe(`${HTML_PREVIEW_MIN_HEIGHT}px`);
+    await waitFor(() => {
+      expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("売上集計.xlsx");
+    });
+
+    cleanup();
+    rows = [
+      row("u", "user", "作って"),
+      row("n1", "assistant", docxNotice, { kind: "notice" }),
+      row("reply", "assistant", "できました。"),
+    ];
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
+    render(<Chat />);
+    await screen.findByRole("button", { name: "契約メモ.docx を開く" });
+    rows = [...rows, row("n2", "assistant", xlsxNotice, { kind: "notice" })];
+    await act(async () => {
+      focusHandlers[0]!({ payload: true });
+    });
+    await screen.findByRole("button", { name: "売上集計.xlsx をプレビュー" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(pane()).toBeNull();
   });
 
-  it("ends a preview drag on blur and on lost pointer capture", async () => {
+  it("closes the right pane when the conversation changes", async () => {
+    const other = { ...thread, id: "thread-b", title: "別の会話" };
+    threads = [thread, other];
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1400 });
     rows = [
-      row("u", "user", "計算して"),
-      row(
-        "n1",
-        "assistant",
-        ["HTMLファイルを保存しました（Argos の出力フォルダ）", "[[argos-office]]\thtml\t手数料.html"].join(
-          "\n",
-        ),
-        { kind: "notice" },
-      ),
+      row("u", "user", "作って"),
+      row("n1", "assistant", docxNotice, { kind: "notice" }),
       row("reply", "assistant", "できました。"),
     ];
     await renderChat();
-    await screen.findByRole("button", { name: "手数料.html を開く" });
-    setChatViewHeight(640);
-    const bar = screen.getByRole("separator", { name: "プレビューの高さを変更" });
+    fireEvent.click(await screen.findByRole("button", { name: "契約メモ.docx をプレビュー" }));
+    expect(pane()).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "別の会話" }));
+    expect(await screen.findByRole("button", { name: "別の会話" })).toBeTruthy();
+    expect(pane()).toBeNull();
+    expect(mockInvoke).toHaveBeenCalledWith("llm_set_active_thread", { id: "thread-b" });
+  });
 
-    fireEvent.pointerDown(bar, { pointerId: 1, clientY: 100 });
-    expect(document.querySelector("[data-preview-drag-overlay]")).toBeTruthy();
-    fireEvent.blur(window);
-    expect(document.querySelector("[data-preview-drag-overlay]")).toBeNull();
+  it("closes the right pane when the active thread changes without selecting it", async () => {
+    const other = { ...thread, id: "thread-b", title: "別の会話" };
+    threads = [thread, other];
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1400 });
+    rows = [
+      row("u", "user", "作って"),
+      row("n1", "assistant", docxNotice, { kind: "notice" }),
+      row("reply", "assistant", "できました。"),
+    ];
+    await renderChat();
+    fireEvent.click(await screen.findByRole("button", { name: "契約メモ.docx をプレビュー" }));
+    expect(pane()).toBeTruthy();
 
-    fireEvent.pointerDown(bar, { pointerId: 2, clientY: 100 });
-    const overlay = document.querySelector("[data-preview-drag-overlay]");
-    expect(overlay).toBeTruthy();
-    fireEvent.pointerMove(overlay!, { pointerId: 2, clientY: 160 });
-    expect(previewFrame("手数料.html").style.height).toBe(`${HTML_PREVIEW_MIN_HEIGHT + 60}px`);
-    fireEvent.lostPointerCapture(bar, { pointerId: 2 });
-    expect(document.querySelector("[data-preview-drag-overlay]")).toBeNull();
+    const otherRow = document.querySelector('[data-thread-id="thread-b"]');
+    fireEvent.click(otherRow!.querySelector('[aria-label="会話を削除"]')!);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(pane()).toBeTruthy();
+
+    const currentRow = document.querySelector('[data-thread-id="thread-a"]');
+    fireEvent.click(currentRow!.querySelector('[aria-label="会話を削除"]')!);
+    await waitFor(() => expect(pane()).toBeNull());
+  });
+
+  it("opens an outlook citation with open_hit and does not ask for a file path", async () => {
+    rows = [row("u", "user", "メールは"), row("reply", "assistant", "これです [1]")];
+    sources = [
+      {
+        id: "mail-1",
+        threadId: thread.id,
+        sortOrder: 0,
+        origin: "tool",
+        path: "outlook:store/entry",
+        title: "受信メール",
+        paragraphId: "outlook:store/entry#1",
+        body: "本文",
+        query: "メール",
+        createdAt: 1,
+        kind: "email",
+        citedAssistantMessageId: "reply",
+        citeNo: 1,
+      },
+    ];
+    await renderChat();
+    fireEvent.click(await screen.findByRole("button", { name: "[1] 受信メール" }));
+    expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("受信メール");
+    fireEvent.click(pane()!.querySelector(".chat-preview-open")!);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_hit", { path: "outlook:store/entry" });
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "llm_attached_file_path",
+      expect.anything(),
+    );
+  });
+
+  it("opens a citation in the right pane and leaves notes and web links outside it", async () => {
+    rows = [
+      row("u", "user", "調べて"),
+      row("reply", "assistant", "回答です [1]"),
+    ];
+    sources = [
+      {
+        id: "s1",
+        threadId: thread.id,
+        sortOrder: 0,
+        origin: "tool",
+        path: "C:/docs/契約書.txt",
+        title: "契約書",
+        paragraphId: "p1",
+        body: "抜粋本文",
+        query: "契約",
+        createdAt: 1,
+        citedAssistantMessageId: "reply",
+        citeNo: 1,
+      },
+    ];
+    await renderChat();
+    fireEvent.click(await screen.findByRole("button", { name: "[1] 契約書" }));
+    expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("契約書");
+    expect(mockInvoke).not.toHaveBeenCalledWith("show_preview_window", expect.anything());
+    fireEvent.click(pane()!.querySelector(".chat-preview-close")!);
+    expect(pane()).toBeNull();
+
+    const cite = document.querySelector("button.md-cite");
+    expect(cite).toBeTruthy();
+    fireEvent.click(cite!);
+    expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("契約書");
+  });
+
+  it("keeps a note link and a web link out of the right pane", async () => {
+    rows = [row("u", "user", "調べて"), row("reply", "assistant", "回答です [1]")];
+    sources = [
+      {
+        id: "note",
+        threadId: thread.id,
+        sortOrder: 0,
+        origin: "tool",
+        path: "note:note-1",
+        title: "相談メモ",
+        paragraphId: "",
+        body: "",
+        query: "",
+        createdAt: 1,
+        kind: "note",
+        citedAssistantMessageId: "reply",
+        citeNo: 1,
+      },
+    ];
+    await renderChat();
+    fireEvent.click(await screen.findByRole("button", { name: "[1] 相談メモ" }));
+    expect(pane()).toBeNull();
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("set_active_note", { id: "note-1" });
+      expect(mockInvoke).toHaveBeenCalledWith("show_notes_window");
+    });
+
+    cleanup();
+    sources = [
+      {
+        id: "web",
+        threadId: thread.id,
+        sortOrder: 0,
+        origin: "tool",
+        path: "https://example.com/a",
+        title: "参考サイト",
+        paragraphId: "",
+        body: "",
+        query: "",
+        createdAt: 1,
+        kind: "web",
+        citedAssistantMessageId: "reply",
+        citeNo: 1,
+      },
+    ];
+    render(<Chat />);
+    fireEvent.click(await screen.findByRole("button", { name: "[1] 参考サイト" }));
+    expect(pane()).toBeNull();
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_web_url", { url: "https://example.com/a" });
+    });
+  });
+
+  it("opens the composer preview button in the pane and leaves the chip body as the grain toggle", async () => {
+    sources = [
+      {
+        id: "s1",
+        threadId: thread.id,
+        sortOrder: 0,
+        origin: "attach",
+        path: "C:/docs/契約書.txt",
+        title: "契約書",
+        paragraphId: "p1",
+        body: "段落",
+        query: "",
+        createdAt: 1,
+      },
+    ];
+    await renderChat();
+    const preview = await screen.findByRole("button", { name: "プレビュー" });
+    fireEvent.click(screen.getByRole("button", { name: "契約書" }));
+    expect(pane()).toBeNull();
+    expect(mockInvoke).toHaveBeenCalledWith("llm_preview_source_file", { id: "s1" });
+    expect(mockInvoke).not.toHaveBeenCalledWith("show_preview_window", expect.anything());
+
+    fireEvent.click(preview);
+    expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("契約書");
+    expect(mockInvoke).not.toHaveBeenCalledWith("show_preview_window", expect.anything());
   });
 });

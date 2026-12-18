@@ -1509,21 +1509,18 @@ pub async fn open_output_folder(
     .map_err(|err| format!("出力フォルダを開けません（{err}）。"))?
 }
 
-/// Open the large HTML preview.
+/// Read-only layout for a `.docx` or `.xlsx` already in the output folder.
 ///
-/// Async so the body is not the WebView2 IPC callback. `spawn_blocking` then
-/// builds the window off the UI thread; wry posts creation to the event loop.
-/// A synchronous command deadlocks WebView2 on Windows: the window is blank,
-/// its close button does nothing, and the chat and tray quit freeze with it.
+/// `name` is a bare file name. A filesystem path is rejected by the same check
+/// as `open_output_file`.
 #[tauri::command]
-pub async fn show_html_preview(
-    app: AppHandle,
+pub async fn output_office_layout_preview(
     state: State<'_, Arc<AppState>>,
     name: String,
-) -> Result<(), String> {
+) -> Result<crate::office_preview::OfficePreview, String> {
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::html_preview::show_window(&app, &data_dir, &name)
+        crate::llm::create_office::output_office_layout(&data_dir, &name)
     })
     .await
     .map_err(|err| format!("プレビューを開けません（{err}）。"))?

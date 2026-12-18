@@ -8,6 +8,17 @@ export function isOutlookHit(hit: SearchHit): boolean {
   );
 }
 
+/** First `outlook:` path among the candidates, or null. Mail is not a file path. */
+export function outlookOpenPath(
+  ...paths: Array<string | null | undefined>
+): string | null {
+  for (const path of paths) {
+    const trimmed = (path ?? "").trim();
+    if (trimmed.toLowerCase().startsWith("outlook:")) return trimmed;
+  }
+  return null;
+}
+
 export function parentDir(path: string): string | null {
   if (path.startsWith("outlook:") || path.startsWith("mailfolder:")) {
     return null;

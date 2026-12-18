@@ -1,9 +1,9 @@
 //! Isolated HTML preview.
 //!
 //! The file is read from the office output folder and served by the `htmlpreview`
-//! protocol. Chat embeds that URL in a sandboxed iframe. 「大きく表示」 opens a
-//! separate window whose top document is a shell we control; the calculator runs
-//! only inside the same sandboxed frame.
+//! protocol. Chat embeds that URL in an iframe in the right pane. Indexed HTML
+//! uses the same protocol with a token. The calculator runs only inside the
+//! sandboxed frame of the shell document.
 //!
 //! Network is refused by one Content-Security-Policy (response header, iframe
 //! `csp` attribute, and a meta tag). The frame's sandbox does not include
@@ -12,23 +12,17 @@
 //! On Windows, WebView2 runs Tauri's IPC script in every frame. A document-start
 //! script therefore drops `chrome.webview.postMessage` in child frames and on
 //! this preview origin, before the page's own script runs.
-//!
-//! The large window must be created off the UI thread. A synchronous command
-//! runs inside WebView2's IPC callback; building a webview there deadlocks the
-//! UI thread, so the window stays blank and close, chat, and tray quit stop.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 
-use tauri::webview::WebviewWindowBuilder;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Manager};
 
 use crate::llm::create_office::output_file_path;
 use crate::state::AppState;
 
-pub const WINDOW_LABEL: &str = "html-preview";
 pub const PREVIEW_SANDBOX: &str = "allow-scripts";
 
 /// Kept in step with `PREVIEW_CSP` in `src/features/chat/htmlPreviewPolicy.ts`.
@@ -161,59 +155,6 @@ pub fn respond(app: &AppHandle, uri: &http::Uri) -> http::Response<Vec<u8>> {
             "<!DOCTYPE html><meta charset=\"utf-8\"><p>表示できません。</p>".into(),
         ),
     }
-}
-
-/// Show the large preview.
-///
-/// Must run off the UI thread. `WebviewWindowBuilder::build` posts creation to
-/// the event loop when called from another thread. On the UI thread, inside the
-/// IPC callback that invoked a synchronous command, WebView2 waits on itself:
-/// the HWND appears with the title set, the document never paints, and the
-/// event loop no longer runs.
-pub fn show_window(app: &AppHandle, data_dir: &Path, name: &str) -> Result<(), String> {
-    let _ = read_html(data_dir, name)?;
-    let url = shell_url(name)?;
-    let title = format!("Argos　{name}");
-    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-        let _ = window.set_title(&title);
-        window
-            .navigate(url)
-            .map_err(|err| format!("プレビューを開けません（{err}）。"))?;
-        let _ = window.unminimize();
-        window
-            .show()
-            .map_err(|err| format!("プレビューを開けません（{err}）。"))?;
-        let _ = window.set_focus();
-        return Ok(());
-    }
-    let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(url))
-        .title(&title)
-        .inner_size(960.0, 720.0)
-        .min_inner_size(480.0, 360.0)
-        .center()
-        .resizable(true)
-        .focused(true)
-        .disable_drag_drop_handler()
-        .on_navigation(|url| preview_navigation_allowed(url))
-        .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
-        .build()
-        .map_err(|err| format!("プレビューを開けません（{err}）。"))?;
-    hide_on_close(&window);
-    Ok(())
-}
-
-fn hide_on_close(window: &WebviewWindow) {
-    let handle = window.clone();
-    window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            // Hide does not wait on the page. The UI thread stays free, so this
-            // still runs when the document never paints.
-            if let Err(err) = handle.hide() {
-                eprintln!("argos: hide html preview failed: {err}");
-            }
-        }
-    });
 }
 
 const DEV_SERVER_PORT: u16 = 1420;
@@ -829,10 +770,9 @@ mod tests {
     }
 
     #[test]
-    fn large_window_shell_url_is_allowed_by_the_navigation_guard() {
-        // The blank window is not the guard rejecting its own URL. Both forms
-        // the large window can load, including the Japanese file from the report,
-        // stay on the preview origin. External sites still do not.
+    fn shell_url_stays_on_the_preview_origin() {
+        // The chat iframe loads this shell. Both origin forms, including a
+        // Japanese file name, stay on the preview origin. External sites do not.
         let shell = shell_url("弁護士報酬計算.html").unwrap();
         assert!(
             shell.path() == "/shell" && shell.query().unwrap_or("").contains("name="),
