@@ -874,7 +874,10 @@ export default function Chat() {
     const next = active?.id ?? null;
     const prev = previewThreadRef.current;
     previewThreadRef.current = next;
-    if (prev === undefined || prev === next) return;
+    // undefined on mount and null before the first thread are not a prior
+    // conversation, so they have no preview to close. A real thread id
+    // changing, including back to null, still closes the pane.
+    if (prev == null || prev === next) return;
     closeChatPreview();
   }, [active?.id]);
 
