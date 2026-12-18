@@ -1249,15 +1249,12 @@ export default function Chat() {
     if (!latest) return;
     const file = findOutputFile(officeCards, latest);
     if (!file) return;
-    // A closed pane, or one already showing an output file, follows the new
-    // file only on a wide window. An open timeline yields at any width.
-    const showingTimeline = chatPreviewRef.current?.kind === "timeline";
-    if (!showingTimeline && !shouldAutoOpenPreview(readChatWindowWidth(rootRef.current))) {
-      return;
-    }
-    // A citation the user opened stays up. Anything else follows the new file.
+    // Read the width before the update. The open pane is read from `current`,
+    // not a render-time ref, so a narrow window still replaces a timeline.
+    const wideEnough = shouldAutoOpenPreview(readChatWindowWidth(rootRef.current));
     setChatPreview((current) => {
       if (current?.kind === "source") return current;
+      if (!wideEnough && current?.kind !== "timeline") return current;
       return { kind: "output", file };
     });
   }, [active?.id, messages, officeCards]);
@@ -1821,6 +1818,7 @@ export default function Chat() {
   }
 
   function toggleTimeline() {
+    if (!active) return;
     if (chatPreview?.kind === "timeline") {
       closeChatPreview();
       return;
@@ -2751,6 +2749,7 @@ export default function Chat() {
             className="chat-btn"
             aria-expanded={chatPreview?.kind === "timeline"}
             title="この会話の質問をタイムラインで見る"
+            disabled={!active}
             onClick={toggleTimeline}
           >
             {TIMELINE_PANE_TITLE}

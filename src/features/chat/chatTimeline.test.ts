@@ -129,6 +129,17 @@ describe("timeline jump", () => {
     expect(highlight).toHaveBeenCalledWith("u2");
     expect(order[order.length - 1]).toBe("pause-bare");
 
+    const pauseMissing = vi.fn();
+    expect(
+      jumpToTimelineMessage({
+        root,
+        messageId: "missing",
+        pauseFollow: pauseMissing,
+        highlight: vi.fn(),
+      }),
+    ).toBeNull();
+    expect(pauseMissing).not.toHaveBeenCalled();
+
     const scroll = vi.fn();
     article.scrollIntoView = scroll;
     scrollTimelineTarget(article);

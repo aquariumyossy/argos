@@ -106,7 +106,12 @@ function timelineButton(): HTMLElement {
 
 async function renderChat() {
   const view = render(<Chat />);
-  await screen.findByRole("button", { name: thread.title });
+  const ready = rows.find((item) => item.threadId === thread.id && item.content.trim());
+  if (ready) {
+    await screen.findByText(ready.content);
+  } else {
+    await screen.findByText("出典なしでも");
+  }
   return view;
 }
 
@@ -408,8 +413,7 @@ describe("chat timeline pane", () => {
       row("reply", "assistant", "できました。", { createdAt: 3 }),
     ];
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
-    render(<Chat />);
-    await screen.findByRole("button", { name: "契約メモ.docx をプレビュー" });
+    await renderChat();
     fireEvent.click(screen.getByRole("button", { name: "タイムライン" }));
     expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("タイムライン");
 

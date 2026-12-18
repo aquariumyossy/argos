@@ -98,7 +98,8 @@ export function scrollTimelineTarget(target: HTMLElement): void {
 }
 
 /**
- * Pause bottom-pinning before scrolling, so a follow-up layout does not
+ * Find the article first. A missing row leaves follow alone. When it is
+ * there, pause bottom-pinning before scrolling so later layout does not
  * pull the log back down.
  */
 export function jumpToTimelineMessage(options: {
@@ -107,9 +108,9 @@ export function jumpToTimelineMessage(options: {
   pauseFollow: () => void;
   highlight: (messageId: string) => void;
 }): HTMLElement | null {
-  options.pauseFollow();
   const target = findUserMessageArticle(options.root, options.messageId);
   if (!target) return null;
+  options.pauseFollow();
   scrollTimelineTarget(target);
   options.highlight(options.messageId);
   return target;
