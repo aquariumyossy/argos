@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PreviewView from "./PreviewView";
 
@@ -32,18 +32,19 @@ const target = {
 beforeEach(() => {
   setTitle.mockClear();
   mockInvoke.mockReset();
-  mockInvoke.mockImplementation(async (cmd: string) => {
+  mockInvoke.mockImplementation(async (cmd: string, args?: { path?: string }) => {
     if (cmd === "get_settings") return { fontSize: 14 };
     if (cmd === "preview_file") {
+      const path = args?.path || target.path;
       return {
         units: [
           {
             id: "p1",
-            title: "契約書",
+            title: path.startsWith("outlook:") ? "受信メール" : "契約書",
             snippet: "抜粋本文",
-            path: target.path,
+            path,
             score: 1,
-            source: "",
+            source: path.startsWith("outlook:") ? "outlook" : "",
             previewText: "抜粋本文",
           },
         ],
@@ -103,5 +104,60 @@ describe("embedded preview", () => {
     });
     fireEvent.keyDown(window, { key: "Escape" });
     expect(mockInvoke).toHaveBeenCalledWith("hide_preview_window");
+  });
+
+  it("ignores chat disclosures outside the pane and still blocks a menu inside it", async () => {
+    render(
+      <div>
+        <button type="button" aria-expanded="true">
+          見出し
+        </button>
+        <aside data-chat-preview-pane>
+          <PreviewView embedded target={target} onClose={() => {}} />
+        </aside>
+      </div>,
+    );
+    const body = await screen.findByText("抜粋本文");
+    fireEvent.keyDown(body, { key: "Enter" });
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_hit", { path: target.path });
+    });
+
+    mockInvoke.mockClear();
+    const menu = document.createElement("button");
+    menu.setAttribute("aria-expanded", "true");
+    document.querySelector("[data-chat-preview-pane]")?.appendChild(menu);
+    fireEvent.keyDown(body, { key: "Enter" });
+    fireEvent.keyDown(body, { key: "ArrowRight" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("open_hit", expect.anything());
+    menu.remove();
+  });
+
+  it("opens an outlook citation without resolving it as a file", async () => {
+    render(
+      <aside data-chat-preview-pane>
+        <PreviewView
+          embedded
+          target={{
+            ...target,
+            path: "outlook:store/entry",
+            sourceId: "mail-1",
+            title: "受信メール",
+          }}
+          onClose={() => {}}
+        />
+      </aside>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Outlookで開く" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_hit", { path: "outlook:store/entry" });
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "llm_attached_file_path",
+      expect.anything(),
+    );
   });
 });

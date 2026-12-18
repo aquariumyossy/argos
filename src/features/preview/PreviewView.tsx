@@ -29,6 +29,7 @@ import {
   formatMailFolderMeta,
   formatMailScopeLabel,
   isOutlookHit,
+  outlookOpenPath,
   parentDir,
   scopeChipLabel,
 } from "./hitMeta";
@@ -114,8 +115,8 @@ function pdfPageNo(paragraphId: string | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function destMenuOpen(): boolean {
-  return Boolean(document.querySelector('[aria-expanded="true"]'));
+function destMenuOpen(root: ParentNode): boolean {
+  return Boolean(root.querySelector('[aria-expanded="true"]'));
 }
 
 function shortcutFromControl(target: EventTarget | null): boolean {
@@ -742,35 +743,39 @@ export default function PreviewView({
     });
   }, [embedded, onClose]);
 
+  const resolveHitPath = useCallback(async () => {
+    if (!preview || !target) return "";
+    const mail = outlookOpenPath(preview.path, target.path);
+    if (mail) return mail;
+    let path = preview.path;
+    const sourceId = (target.sourceId ?? "").trim();
+    if (sourceId) {
+      path = await invoke<string>("llm_attached_file_path", { id: sourceId });
+    }
+    return path;
+  }, [preview, target]);
+
   const openFile = useCallback(async () => {
     if (!preview || !target) return;
     setActionError("");
     try {
-      let path = preview.path;
-      const sourceId = (target.sourceId ?? "").trim();
-      if (sourceId) {
-        path = await invoke<string>("llm_attached_file_path", { id: sourceId });
-      }
+      const path = await resolveHitPath();
       await invoke("open_hit", { path });
     } catch (e) {
       setActionError(String(e));
     }
-  }, [preview, target]);
+  }, [preview, resolveHitPath, target]);
 
   const openFolder = useCallback(async () => {
     if (!preview || !target) return;
     setActionError("");
     try {
-      let path = preview.path;
-      const sourceId = (target.sourceId ?? "").trim();
-      if (sourceId) {
-        path = await invoke<string>("llm_attached_file_path", { id: sourceId });
-      }
+      const path = await resolveHitPath();
       await invoke("open_containing_folder", { path });
     } catch (e) {
       setActionError(String(e));
     }
-  }, [preview, target]);
+  }, [preview, resolveHitPath, target]);
 
   const rescopeToHitFolder = useCallback(async () => {
     if (!preview) return;
@@ -950,7 +955,9 @@ export default function PreviewView({
         return;
       }
       if (embedded && shortcutFromControl(e.target)) return;
-      if (destMenuOpen()) return;
+      // Chat headings also use aria-expanded. Only a menu inside this view
+      // should swallow the pane shortcuts.
+      if (destMenuOpen(embedded ? (scope ?? document) : document)) return;
       if (!preview) return;
       if (e.key === "ArrowLeft" || e.key === "[") {
         e.preventDefault();

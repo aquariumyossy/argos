@@ -110,7 +110,7 @@ import {
 } from "./pasteImage";
 import NoteDestPicker from "../notes/NoteDestPicker";
 import PreviewView from "../preview/PreviewView";
-import { fileBaseName } from "../preview/hitMeta";
+import { fileBaseName, outlookOpenPath } from "../preview/hitMeta";
 import type { PreviewTarget } from "../preview/types";
 import { highlightText } from "../search/highlightText";
 import {
@@ -761,6 +761,8 @@ export default function Chat() {
   const [resizingPane, setResizingPane] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [chatPreview, setChatPreview] = useState<ChatPreviewItem | null>(null);
+  const chatPreviewRef = useRef<ChatPreviewItem | null>(null);
+  chatPreviewRef.current = chatPreview;
   const [threadDragId, setThreadDragId] = useState<string | null>(null);
   const [listQuery, setListQuery] = useState("");
   const [contentHitIds, setContentHitIds] = useState<string[] | null>(null);
@@ -838,13 +840,32 @@ export default function Chat() {
 
   useEffect(() => {
     const onResize = () => {
-      if (readChatWindowWidth(rootRef.current) >= CHAT_PREVIEW_NARROW_WIDTH) {
+      const width = readChatWindowWidth(rootRef.current);
+      const container = rootRef.current?.clientWidth ?? 0;
+      if (container > 0) {
+        setPaneWidth((current) => {
+          const next = clampPreviewPaneWidth(current, container);
+          return next === current ? current : next;
+        });
+      }
+      if (width >= CHAT_PREVIEW_NARROW_WIDTH) {
         setSidebarCollapsed(false);
+      } else if (chatPreviewRef.current) {
+        setSidebarCollapsed(true);
       }
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  const previewThreadRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const next = active?.id ?? null;
+    const prev = previewThreadRef.current;
+    previewThreadRef.current = next;
+    if (prev === undefined || prev === next) return;
+    closeChatPreview();
+  }, [active?.id]);
 
   const focusComposer = useCallback(() => {
     const el = textareaRef.current;
@@ -1213,7 +1234,12 @@ export default function Chat() {
     if (!latest) return;
     const file = findOutputFile(officeCards, latest);
     if (!file) return;
-    openChatPreview({ kind: "output", file }, false);
+    // A citation the user opened stays up. A closed pane, or one already
+    // showing an output file, follows the new file.
+    setChatPreview((current) => {
+      if (current?.kind === "source") return current;
+      return { kind: "output", file };
+    });
   }, [active?.id, messages, officeCards]);
   const noteLinks = useMemo(() => noteLinksByMessage(messages), [messages]);
   const transcript = useMemo(() => layoutTranscript(messages), [messages]);
@@ -1780,9 +1806,10 @@ export default function Chat() {
       return;
     }
     try {
-      let path = item.target.path;
+      const mail = outlookOpenPath(item.target.path);
+      let path = mail ?? item.target.path;
       const sourceId = (item.target.sourceId ?? "").trim();
-      if (sourceId) {
+      if (!mail && sourceId) {
         path = await invoke<string>("llm_attached_file_path", { id: sourceId });
       }
       await invoke("open_hit", { path });
@@ -1815,6 +1842,11 @@ export default function Chat() {
   async function removeSource(id: string) {
     const seed = sources.find((s) => s.id === id);
     const key = seed ? imageGroupKey(seed) : null;
+    const removedIds = new Set(
+      key
+        ? sources.filter((s) => imageGroupKey(s) === key).map((s) => s.id)
+        : [id],
+    );
     try {
       await invoke("llm_remove_source", { id });
       setSources((prev) =>
@@ -1822,6 +1854,9 @@ export default function Chat() {
           ? prev.filter((s) => imageGroupKey(s) !== key)
           : prev.filter((s) => s.id !== id),
       );
+      const shown =
+        chatPreview?.kind === "source" ? (chatPreview.target.sourceId ?? "").trim() : "";
+      if (shown && removedIds.has(shown)) closeChatPreview();
     } catch (e) {
       setError(formatInvokeError(e));
     }
@@ -1896,11 +1931,15 @@ export default function Chat() {
     setError("");
     setChatNotice("");
     setAttaching(true);
+    const previousId = activeIdRef.current;
     try {
       const result = await invoke<LlmAttachFilesResult>("llm_attach_files", {
         paths: cleaned,
-        threadId: activeIdRef.current ?? undefined,
+        threadId: previousId ?? undefined,
       });
+      if (!previousId || result.createdThread) {
+        outputWatchRef.current = primeOutputWatch(result.thread.id, []);
+      }
       setActive(result.thread);
       activeIdRef.current = result.thread.id;
       setThreads((prev) => {
@@ -1937,6 +1976,7 @@ export default function Chat() {
       setAttaching(true);
       const problems: string[] = [];
       let last: LlmAttachFilesResult | null = null;
+      const startedWithoutThread = activeIdRef.current == null;
       let threadId = activeIdRef.current ?? undefined;
       try {
         for (const image of decision.files) {
@@ -1972,6 +2012,9 @@ export default function Chat() {
       } finally {
         const attached = last;
         if (attached) {
+          if (startedWithoutThread || attached.createdThread) {
+            outputWatchRef.current = primeOutputWatch(attached.thread.id, []);
+          }
           setActive(attached.thread);
           activeIdRef.current = attached.thread.id;
           setThreads((prev) => {
@@ -2111,6 +2154,7 @@ export default function Chat() {
       thread =
         active ?? (await invoke<LlmThreadRow>("llm_create_thread", { title: "" }));
       if (!active) {
+        outputWatchRef.current = primeOutputWatch(thread.id, []);
         setActive(thread);
         activeIdRef.current = thread.id;
         const created = thread;
@@ -2289,9 +2333,11 @@ export default function Chat() {
       setResizingSidebar(false);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
   }, [sidebarWidth]);
 
   const onPaneResizeStart = useCallback((e: ReactMouseEvent) => {
@@ -2309,9 +2355,11 @@ export default function Chat() {
       setResizingPane(false);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
   }, [paneWidth]);
 
   const clearThreadDrag = useCallback(() => {

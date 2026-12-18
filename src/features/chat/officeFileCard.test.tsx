@@ -158,7 +158,10 @@ beforeEach(() => {
       case "llm_list_threads":
         return threads;
       case "llm_get_active_thread":
-        return threads[0];
+        return threads[0] ?? null;
+      case "llm_delete_thread":
+        threads = threads.filter((item) => item.id !== args?.id);
+        return null;
       case "llm_set_active_thread":
         return threads.find((item) => item.id === args?.id) ?? threads[0];
       case "llm_list_messages":
@@ -458,6 +461,63 @@ describe("office file cards", () => {
     expect(await screen.findByRole("button", { name: "別の会話" })).toBeTruthy();
     expect(pane()).toBeNull();
     expect(mockInvoke).toHaveBeenCalledWith("llm_set_active_thread", { id: "thread-b" });
+  });
+
+  it("closes the right pane when the active thread changes without selecting it", async () => {
+    const other = { ...thread, id: "thread-b", title: "別の会話" };
+    threads = [thread, other];
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1400 });
+    rows = [
+      row("u", "user", "作って"),
+      row("n1", "assistant", docxNotice, { kind: "notice" }),
+      row("reply", "assistant", "できました。"),
+    ];
+    await renderChat();
+    fireEvent.click(await screen.findByRole("button", { name: "契約メモ.docx をプレビュー" }));
+    expect(pane()).toBeTruthy();
+
+    const otherRow = document.querySelector('[data-thread-id="thread-b"]');
+    fireEvent.click(otherRow!.querySelector('[aria-label="会話を削除"]')!);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(pane()).toBeTruthy();
+
+    const currentRow = document.querySelector('[data-thread-id="thread-a"]');
+    fireEvent.click(currentRow!.querySelector('[aria-label="会話を削除"]')!);
+    await waitFor(() => expect(pane()).toBeNull());
+  });
+
+  it("opens an outlook citation with open_hit and does not ask for a file path", async () => {
+    rows = [row("u", "user", "メールは"), row("reply", "assistant", "これです [1]")];
+    sources = [
+      {
+        id: "mail-1",
+        threadId: thread.id,
+        sortOrder: 0,
+        origin: "tool",
+        path: "outlook:store/entry",
+        title: "受信メール",
+        paragraphId: "outlook:store/entry#1",
+        body: "本文",
+        query: "メール",
+        createdAt: 1,
+        kind: "email",
+        citedAssistantMessageId: "reply",
+        citeNo: 1,
+      },
+    ];
+    await renderChat();
+    fireEvent.click(await screen.findByRole("button", { name: "[1] 受信メール" }));
+    expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("受信メール");
+    fireEvent.click(pane()!.querySelector(".chat-preview-open")!);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_hit", { path: "outlook:store/entry" });
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "llm_attached_file_path",
+      expect.anything(),
+    );
   });
 
   it("opens a citation in the right pane and leaves notes and web links outside it", async () => {

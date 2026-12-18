@@ -20,6 +20,10 @@
   user-select: none !important;
 }
 
+.chat--resizing iframe {
+  pointer-events: none;
+}
+
 .chat--reordering,
 .chat--reordering * {
   cursor: grabbing !important;
