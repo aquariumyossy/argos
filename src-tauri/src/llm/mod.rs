@@ -132,7 +132,16 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 }
 
 fn map_reqwest_error(e: &reqwest::Error) -> String {
-    http_error::classify_transport_phase(e.is_connect(), &error_chain(e), false).message
+    http_error::transport_failure(&error_chain(e))
+}
+
+/// Same classification as [`map_reqwest_error`], then the priority-off rewrite.
+/// A connect timeout or an unreachable server becomes the priority message only
+/// for that job. A reset stays retryable. A timeout after TCP is up stays a timeout.
+fn map_job_reqwest_error(settings: &Settings, err: &reqwest::Error) -> String {
+    let classified = http_error::classify_transport(&error_chain(err), false);
+    endpoints::map_pinned_transport(settings, err.is_connect(), err.is_timeout(), classified)
+        .message
 }
 
 pub(crate) fn apply_auth(mut req: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
@@ -739,11 +748,16 @@ impl StreamStop {
         )
     }
 
-    fn from_reqwest(err: &reqwest::Error, answer_started: bool, reset_partial: bool) -> Self {
-        Self::from_classified(
-            http_error::classify_transport_phase(err.is_connect(), &error_chain(err), answer_started),
-            reset_partial,
-        )
+    fn from_reqwest(
+        settings: &Settings,
+        err: &reqwest::Error,
+        answer_started: bool,
+        reset_partial: bool,
+    ) -> Self {
+        let classified = http_error::classify_transport(&error_chain(err), answer_started);
+        let classified =
+            endpoints::map_pinned_transport(settings, err.is_connect(), err.is_timeout(), classified);
+        Self::from_classified(classified, reset_partial)
     }
 
     fn from_classified(classified: http_error::ClassifiedFailure, reset_partial: bool) -> Self {
@@ -980,7 +994,7 @@ async fn stream_chat_once(
                 if cancel.load(Ordering::SeqCst) {
                     return Err(StreamStop::terminal("cancelled"));
                 }
-                return Err(StreamStop::from_reqwest(&error, false, false));
+                return Err(StreamStop::from_reqwest(settings, &error, false, false));
             }
         };
         if resp.status() == reqwest::StatusCode::BAD_REQUEST && include_thinking {
@@ -1031,7 +1045,7 @@ async fn stream_chat_once(
                             if cancel.load(Ordering::SeqCst) {
                                 return Err(StreamStop::terminal("cancelled"));
                             }
-                            return Err(StreamStop::from_reqwest(&error, false, false));
+                            return Err(StreamStop::from_reqwest(settings, &error, false, false));
                         }
                     };
                 }
@@ -1065,6 +1079,7 @@ async fn stream_chat_once(
                             return Err(StreamStop::terminal("cancelled"));
                         }
                         return Err(StreamStop::from_reqwest(
+                            settings,
                             &error,
                             answer_started(&parse),
                             partial_on_screen(&parse),
@@ -1550,9 +1565,7 @@ pub async fn ask_vision(
         _ = wait_cancel_flag(cancel.as_ref()) => {
             return Err("cancelled".into());
         }
-        sent = req.send() => sent.map_err(|e| {
-            endpoints::failure_for_pinned_job(settings, &map_reqwest_error(&e))
-        })?,
+        sent = req.send() => sent.map_err(|e| map_job_reqwest_error(settings, &e))?,
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -1562,9 +1575,7 @@ pub async fn ask_vision(
         _ = wait_cancel_flag(cancel.as_ref()) => {
             return Err("cancelled".into());
         }
-        body = resp.text() => body.map_err(|e| {
-            endpoints::failure_for_pinned_job(settings, &map_reqwest_error(&e))
-        })?,
+        body = resp.text() => body.map_err(|e| map_job_reqwest_error(settings, &e))?,
     };
     if !status.is_success() {
         return Err(http_error::ocr_failure(status.as_u16(), &text));
@@ -2502,7 +2513,16 @@ mod tests {
             "connect timeout must be a connect failure: {connect_err}"
         );
         let connect_message = map_reqwest_error(&connect_err);
-        assert_eq!(connect_message, http_error::UNREACHABLE_MESSAGE);
+        let connect_raw = error_chain(&connect_err);
+        assert_eq!(
+            connect_message,
+            http_error::classify_transport(&connect_raw, false).message,
+            "settings tests keep the original transport message: {connect_raw}"
+        );
+        assert!(
+            connect_err.is_timeout() || connect_message == http_error::UNREACHABLE_MESSAGE,
+            "a connect failure is a timeout or unreachable, not a drop: {connect_raw}"
+        );
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2539,14 +2559,33 @@ mod tests {
             priority: true,
             ..crate::db::LlmEndpoint::default()
         }];
-        assert_eq!(
-            endpoints::failure_for_pinned_job(&settings, &connect_message),
-            endpoints::PRIORITY_UNREACHABLE_MESSAGE
+        let connect_class = http_error::classify_transport(&connect_raw, false);
+        let named = endpoints::map_pinned_transport(
+            &settings,
+            connect_err.is_connect(),
+            connect_err.is_timeout(),
+            connect_class,
         );
-        assert_eq!(
-            endpoints::failure_for_pinned_job(&settings, &read_message),
-            http_error::TIMEOUT_MESSAGE
+        assert_eq!(named.message, endpoints::PRIORITY_UNREACHABLE_MESSAGE);
+        assert_eq!(named.class, http_error::FailureClass::Unreachable);
+        let read_class = http_error::classify_transport(&error_chain(&read_err), false);
+        let read_named = endpoints::map_pinned_transport(
+            &settings,
+            read_err.is_connect(),
+            read_err.is_timeout(),
+            read_class,
         );
+        assert_eq!(read_named.message, http_error::TIMEOUT_MESSAGE);
+        assert_eq!(read_named.class, http_error::FailureClass::Timeout);
+        settings.llm_auto_switch = true;
+        let connect_class = http_error::classify_transport(&connect_raw, false);
+        let switching = endpoints::map_pinned_transport(
+            &settings,
+            connect_err.is_connect(),
+            connect_err.is_timeout(),
+            connect_class,
+        );
+        assert_eq!(switching.message, connect_message);
     }
 
     #[tokio::test]

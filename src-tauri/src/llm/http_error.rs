@@ -211,23 +211,6 @@ pub fn transport_failure(raw: &str) -> String {
     classify_transport(raw, false).message
 }
 
-/// `is_connect` means TCP was never established (refused, DNS, connect timeout).
-/// A timeout after the socket is up stays a read timeout.
-pub(crate) fn classify_transport_phase(
-    is_connect: bool,
-    raw: &str,
-    saw_text: bool,
-) -> ClassifiedFailure {
-    if is_connect {
-        return ClassifiedFailure {
-            class: FailureClass::Unreachable,
-            message: UNREACHABLE_MESSAGE.to_string(),
-            retry_after: None,
-        };
-    }
-    classify_transport(raw, saw_text)
-}
-
 pub(crate) fn classify_transport(raw: &str, saw_text: bool) -> ClassifiedFailure {
     let (class, message) = match transport_kind(raw) {
         TransportKind::Timeout => (FailureClass::Timeout, TIMEOUT_MESSAGE),
@@ -546,20 +529,15 @@ mod tests {
         let timed = classify_transport("operation timed out: os error 10060", false);
         assert_eq!(timed.class, FailureClass::Timeout);
         assert_eq!(timed.message, TIMEOUT_MESSAGE);
-        let connect_timed = classify_transport_phase(
-            true,
+        let connect_timed = classify_transport(
             "error sending request for url (http://10.0.0.8:8080/v1): operation timed out",
             false,
         );
-        assert_eq!(connect_timed.class, FailureClass::Unreachable);
-        assert_eq!(connect_timed.message, UNREACHABLE_MESSAGE);
-        let read_timed = classify_transport_phase(
-            false,
-            "operation timed out: os error 10060",
-            false,
-        );
-        assert_eq!(read_timed.class, FailureClass::Timeout);
-        assert_eq!(read_timed.message, TIMEOUT_MESSAGE);
+        assert_eq!(connect_timed.class, FailureClass::Timeout);
+        assert_eq!(connect_timed.message, TIMEOUT_MESSAGE);
+        let reset = classify_transport("connection reset by peer", false);
+        assert_eq!(reset.class, FailureClass::DroppedBeforeText);
+        assert_eq!(reset.message, DROPPED_BEFORE_MESSAGE);
         assert!(
             !timed.message.contains("接続できません"),
             "{}",

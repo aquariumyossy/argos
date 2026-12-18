@@ -645,10 +645,51 @@ fn choose_job_endpoint(
         .ok_or(PinError::Unreachable)
 }
 
+/// Rewrite one already-classified transport failure for a pinned job.
+/// Dropped connections stay retryable on every path. A connect timeout
+/// (`is_connect` and `is_timeout`) or an unreachable server becomes the
+/// priority message only when this job is pinned to the priority endpoint and
+/// switching is off. A timeout after TCP is up stays a timeout. Every other
+/// job, including the settings connection test, keeps the original class.
+pub fn map_pinned_transport(
+    settings: &Settings,
+    is_connect: bool,
+    is_timeout: bool,
+    classified: crate::llm::http_error::ClassifiedFailure,
+) -> crate::llm::http_error::ClassifiedFailure {
+    use crate::llm::http_error::{ClassifiedFailure, FailureClass};
+    if !priority_job_is_pinned(settings)
+        || matches!(
+            classified.class,
+            FailureClass::DroppedBeforeText | FailureClass::DroppedMidAnswer
+        )
+    {
+        return classified;
+    }
+    if (is_connect && is_timeout) || classified.class == FailureClass::Unreachable {
+        return ClassifiedFailure {
+            class: FailureClass::Unreachable,
+            message: PRIORITY_UNREACHABLE_MESSAGE.to_string(),
+            retry_after: None,
+        };
+    }
+    classified
+}
+
+fn priority_job_is_pinned(settings: &Settings) -> bool {
+    if settings.llm_auto_switch {
+        return false;
+    }
+    let pinned = normalize_base_url(&settings.llm_base_url);
+    resolved_endpoints(settings)
+        .into_iter()
+        .any(|endpoint| endpoint.priority && endpoint.url == pinned)
+}
+
 /// The message a pinned job should show. Switching off uses only the priority
-/// endpoint, so a failure before TCP connects, including a connect timeout,
-/// names the priority endpoint. A timeout after the socket is up, and a real
-/// HTTP status including 503, stay as the caller wrote them.
+/// endpoint, so an unreachable failure from that request names the priority
+/// endpoint. A timeout after the socket is up, and a real HTTP status including
+/// 503, stay as the caller wrote them.
 pub fn failure_for_pinned_job(settings: &Settings, message: &str) -> String {
     if settings.llm_auto_switch || message != UNREACHABLE_MESSAGE {
         return message.to_string();
@@ -905,26 +946,38 @@ mod tests {
         ));
         let busy = "LLM サーバが混雑しています。しばらくしてからもう一度送ってください。";
         assert_eq!(failure_for_pinned_job(&settings, busy), busy);
-        let connect_timeout = crate::llm::http_error::classify_transport_phase(
-            true,
+        let connect_timeout = crate::llm::http_error::classify_transport(
             "error sending request: operation timed out",
             false,
         );
-        assert_eq!(connect_timeout.message, UNREACHABLE_MESSAGE);
-        assert_eq!(
-            failure_for_pinned_job(&settings, &connect_timeout.message),
-            PRIORITY_UNREACHABLE_MESSAGE
-        );
-        let read_timeout = crate::llm::http_error::classify_transport_phase(
-            false,
+        assert_eq!(connect_timeout.class, crate::llm::http_error::FailureClass::Timeout);
+        assert_eq!(connect_timeout.message, crate::llm::http_error::TIMEOUT_MESSAGE);
+        let named = map_pinned_transport(&settings, true, true, connect_timeout.clone());
+        assert_eq!(named.class, crate::llm::http_error::FailureClass::Unreachable);
+        assert_eq!(named.message, PRIORITY_UNREACHABLE_MESSAGE);
+        let read_timeout = crate::llm::http_error::classify_transport(
             "operation timed out: os error 10060",
             false,
         );
-        assert_eq!(read_timeout.message, crate::llm::http_error::TIMEOUT_MESSAGE);
+        let read = map_pinned_transport(&settings, false, true, read_timeout);
+        assert_eq!(read.class, crate::llm::http_error::FailureClass::Timeout);
+        assert_eq!(read.message, crate::llm::http_error::TIMEOUT_MESSAGE);
+        let reset = crate::llm::http_error::classify_transport("connection reset by peer", false);
+        let kept = map_pinned_transport(&settings, true, false, reset);
+        assert_eq!(kept.class, crate::llm::http_error::FailureClass::DroppedBeforeText);
+        assert_eq!(kept.message, crate::llm::http_error::DROPPED_BEFORE_MESSAGE);
         assert_eq!(
-            failure_for_pinned_job(&settings, &read_timeout.message),
-            crate::llm::http_error::TIMEOUT_MESSAGE
+            crate::llm::http_error::retry_plan(kept.class, 1, None),
+            crate::llm::http_error::RetryPlan::Wait(std::time::Duration::from_secs(1))
         );
+        let mut plain = settings.clone();
+        plain.llm_endpoints[1].priority = false;
+        let unchanged = map_pinned_transport(&plain, true, true, connect_timeout.clone());
+        assert_eq!(unchanged.class, crate::llm::http_error::FailureClass::Timeout);
+        assert_eq!(unchanged.message, crate::llm::http_error::TIMEOUT_MESSAGE);
+        settings.llm_auto_switch = true;
+        let switching = map_pinned_transport(&settings, true, true, connect_timeout);
+        assert_eq!(switching.message, crate::llm::http_error::TIMEOUT_MESSAGE);
         settings.llm_auto_switch = true;
         assert_eq!(
             failure_for_pinned_job(&settings, UNREACHABLE_MESSAGE),
