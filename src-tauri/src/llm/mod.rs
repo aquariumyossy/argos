@@ -135,6 +135,15 @@ fn map_reqwest_error(e: &reqwest::Error) -> String {
     http_error::transport_failure(&error_chain(e))
 }
 
+/// Same classification as [`map_reqwest_error`], then the priority-off rewrite.
+/// A connect timeout or an unreachable server becomes the priority message only
+/// for that job. A reset stays retryable. A timeout after TCP is up stays a timeout.
+fn map_job_reqwest_error(settings: &Settings, err: &reqwest::Error) -> String {
+    let classified = http_error::classify_transport(&error_chain(err), false);
+    endpoints::map_pinned_transport(settings, err.is_connect(), err.is_timeout(), classified)
+        .message
+}
+
 pub(crate) fn apply_auth(mut req: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
     let key = api_key.trim();
     if !key.is_empty() {
@@ -733,7 +742,25 @@ impl StreamStop {
     }
 
     fn from_transport(raw: &str, answer_started: bool, reset_partial: bool) -> Self {
-        let classified = http_error::classify_transport(raw, answer_started);
+        Self::from_classified(
+            http_error::classify_transport(raw, answer_started),
+            reset_partial,
+        )
+    }
+
+    fn from_reqwest(
+        settings: &Settings,
+        err: &reqwest::Error,
+        answer_started: bool,
+        reset_partial: bool,
+    ) -> Self {
+        let classified = http_error::classify_transport(&error_chain(err), answer_started);
+        let classified =
+            endpoints::map_pinned_transport(settings, err.is_connect(), err.is_timeout(), classified);
+        Self::from_classified(classified, reset_partial)
+    }
+
+    fn from_classified(classified: http_error::ClassifiedFailure, reset_partial: bool) -> Self {
         match classified.class {
             http_error::FailureClass::DroppedBeforeText
             | http_error::FailureClass::DroppedMidAnswer => Self::Retryable {
@@ -878,14 +905,18 @@ pub async fn stream_chat(
         .await
         {
             Ok(outcome) => return Ok(outcome),
-            Err(StreamStop::Terminal(message)) => return Err(message),
+            Err(StreamStop::Terminal(message)) => {
+                return Err(endpoints::failure_for_pinned_job(settings, &message));
+            }
             Err(StreamStop::Retryable {
                 message,
                 class,
                 retry_after,
                 saw_text,
             }) => match http_error::retry_plan(class, attempt, retry_after) {
-                http_error::RetryPlan::Stop => return Err(message),
+                http_error::RetryPlan::Stop => {
+                    return Err(endpoints::failure_for_pinned_job(settings, &message));
+                }
                 http_error::RetryPlan::Wait(wait) => {
                     // A partial answer is not kept. The next attempt starts empty.
                     if saw_text {
@@ -963,11 +994,7 @@ async fn stream_chat_once(
                 if cancel.load(Ordering::SeqCst) {
                     return Err(StreamStop::terminal("cancelled"));
                 }
-                return Err(StreamStop::from_transport(
-                    &error_chain(&error),
-                    false,
-                    false,
-                ));
+                return Err(StreamStop::from_reqwest(settings, &error, false, false));
             }
         };
         if resp.status() == reqwest::StatusCode::BAD_REQUEST && include_thinking {
@@ -1018,11 +1045,7 @@ async fn stream_chat_once(
                             if cancel.load(Ordering::SeqCst) {
                                 return Err(StreamStop::terminal("cancelled"));
                             }
-                            return Err(StreamStop::from_transport(
-                                &error_chain(&error),
-                                false,
-                                false,
-                            ));
+                            return Err(StreamStop::from_reqwest(settings, &error, false, false));
                         }
                     };
                 }
@@ -1055,8 +1078,9 @@ async fn stream_chat_once(
                         if cancel.load(Ordering::SeqCst) {
                             return Err(StreamStop::terminal("cancelled"));
                         }
-                        return Err(StreamStop::from_transport(
-                            &error_chain(&error),
+                        return Err(StreamStop::from_reqwest(
+                            settings,
+                            &error,
                             answer_started(&parse),
                             partial_on_screen(&parse),
                         ));
@@ -1541,7 +1565,7 @@ pub async fn ask_vision(
         _ = wait_cancel_flag(cancel.as_ref()) => {
             return Err("cancelled".into());
         }
-        sent = req.send() => sent.map_err(|e| map_reqwest_error(&e))?,
+        sent = req.send() => sent.map_err(|e| map_job_reqwest_error(settings, &e))?,
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -1551,7 +1575,7 @@ pub async fn ask_vision(
         _ = wait_cancel_flag(cancel.as_ref()) => {
             return Err("cancelled".into());
         }
-        body = resp.text() => body.map_err(|e| map_reqwest_error(&e))?,
+        body = resp.text() => body.map_err(|e| map_job_reqwest_error(settings, &e))?,
     };
     if !status.is_success() {
         return Err(http_error::ocr_failure(status.as_u16(), &text));
@@ -2429,6 +2453,176 @@ mod tests {
         assert_eq!(err, http_error::UNREACHABLE_MESSAGE);
         assert!(!err.contains("MTPLX"), "{err}");
         assert!(!err.contains("127.0.0.1"), "{err}");
+    }
+
+    fn priority_off_settings(port: u16) -> Settings {
+        let mut settings = local_llm_settings(port);
+        settings.llm_auto_switch = false;
+        settings.llm_endpoints = vec![
+            crate::db::LlmEndpoint {
+                url: "http://127.0.0.1:1/v1".into(),
+                model: "other".into(),
+                ..crate::db::LlmEndpoint::default()
+            },
+            crate::db::LlmEndpoint {
+                url: settings.llm_base_url.clone(),
+                model: settings.llm_model.clone(),
+                priority: true,
+                ..crate::db::LlmEndpoint::default()
+            },
+        ];
+        settings
+    }
+
+    #[tokio::test]
+    async fn chat_and_summary_name_the_priority_endpoint_when_it_is_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let settings = priority_off_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let err = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("the priority endpoint is not running");
+        assert_eq!(err, endpoints::PRIORITY_UNREACHABLE_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn a_connect_timeout_is_unreachable_and_a_read_timeout_is_not() {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(250))
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let connect_err = client
+            .get("http://192.0.2.1:9/")
+            .send()
+            .await
+            .expect_err("TEST-NET does not accept a connection");
+        assert!(
+            connect_err.is_connect(),
+            "connect timeout must be a connect failure: {connect_err}"
+        );
+        let connect_message = map_reqwest_error(&connect_err);
+        let connect_raw = error_chain(&connect_err);
+        assert_eq!(
+            connect_message,
+            http_error::classify_transport(&connect_raw, false).message,
+            "settings tests keep the original transport message: {connect_raw}"
+        );
+        assert!(
+            connect_err.is_timeout() || connect_message == http_error::UNREACHABLE_MESSAGE,
+            "a connect failure is a timeout or unreachable, not a drop: {connect_raw}"
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((sock, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                drop(sock);
+            }
+        });
+        let reader = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(1))
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let read_err = reader
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect_err("the accepted socket does not answer");
+        assert!(
+            !read_err.is_connect(),
+            "a timeout after accept is not a connect failure: {read_err}"
+        );
+        let read_message = map_reqwest_error(&read_err);
+        assert_eq!(read_message, http_error::TIMEOUT_MESSAGE);
+
+        let mut settings = local_llm_settings(port);
+        settings.llm_auto_switch = false;
+        settings.llm_base_url = "http://127.0.0.1:2/v1".into();
+        settings.llm_model = "priority".into();
+        settings.llm_endpoints = vec![crate::db::LlmEndpoint {
+            url: settings.llm_base_url.clone(),
+            model: settings.llm_model.clone(),
+            priority: true,
+            ..crate::db::LlmEndpoint::default()
+        }];
+        let connect_class = http_error::classify_transport(&connect_raw, false);
+        let named = endpoints::map_pinned_transport(
+            &settings,
+            connect_err.is_connect(),
+            connect_err.is_timeout(),
+            connect_class,
+        );
+        assert_eq!(named.message, endpoints::PRIORITY_UNREACHABLE_MESSAGE);
+        assert_eq!(named.class, http_error::FailureClass::Unreachable);
+        let read_class = http_error::classify_transport(&error_chain(&read_err), false);
+        let read_named = endpoints::map_pinned_transport(
+            &settings,
+            read_err.is_connect(),
+            read_err.is_timeout(),
+            read_class,
+        );
+        assert_eq!(read_named.message, http_error::TIMEOUT_MESSAGE);
+        assert_eq!(read_named.class, http_error::FailureClass::Timeout);
+        settings.llm_auto_switch = true;
+        let connect_class = http_error::classify_transport(&connect_raw, false);
+        let switching = endpoints::map_pinned_transport(
+            &settings,
+            connect_err.is_connect(),
+            connect_err.is_timeout(),
+            connect_class,
+        );
+        assert_eq!(switching.message, connect_message);
+    }
+
+    #[tokio::test]
+    async fn chat_and_summary_keep_a_real_503_from_the_priority_endpoint() {
+        let port = serve_http(503, "Service Unavailable", "loading", 4);
+        let settings = priority_off_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let err = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("503 is a busy response, not an unreachable server");
+        assert_eq!(err, http_error::BUSY_MESSAGE);
+        assert_ne!(err, endpoints::PRIORITY_UNREACHABLE_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn ocr_names_the_priority_endpoint_when_it_is_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let err = transcribe_image(
+            &priority_off_settings(port),
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect_err("ocr uses the pinned priority endpoint");
+        assert_eq!(err, endpoints::PRIORITY_UNREACHABLE_MESSAGE);
     }
 
     #[tokio::test]

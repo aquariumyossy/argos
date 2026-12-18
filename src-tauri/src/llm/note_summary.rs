@@ -183,7 +183,7 @@ pub async fn summarize_into_note(
         return Err("要約する会話がありません。".into());
     }
     let turns = vec![ChatTurn::text("user", summary_prompt(&transcript))];
-    let outcome = crate::llm::stream_chat(
+    let outcome = match crate::llm::stream_chat(
         &settings,
         &turns,
         cancel,
@@ -193,7 +193,11 @@ pub async fn summarize_into_note(
         Some(SUMMARY_MAX_TOKENS),
         |_kind, _delta| {},
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => return Err(crate::llm::endpoints::failure_for_pinned_job(&settings, &err)),
+    };
     let note_id = resolve_summary_note(&state.db, thread_id, note_id)?;
     write_summary_memo(&state.db, &note_id, &outcome.content)
 }

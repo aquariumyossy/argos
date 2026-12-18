@@ -320,6 +320,7 @@ pub(crate) fn parse_retry_after(raw: &str, now: SystemTime) -> Option<Duration> 
 
 pub(crate) fn is_connection_message(message: &str) -> bool {
     message.contains("接続できません")
+        || message.contains("接続できない")
         || message.contains("届きません")
         || message.contains("接続が切れ")
         || message.contains("時間切れ")
@@ -528,6 +529,15 @@ mod tests {
         let timed = classify_transport("operation timed out: os error 10060", false);
         assert_eq!(timed.class, FailureClass::Timeout);
         assert_eq!(timed.message, TIMEOUT_MESSAGE);
+        let connect_timed = classify_transport(
+            "error sending request for url (http://10.0.0.8:8080/v1): operation timed out",
+            false,
+        );
+        assert_eq!(connect_timed.class, FailureClass::Timeout);
+        assert_eq!(connect_timed.message, TIMEOUT_MESSAGE);
+        let reset = classify_transport("connection reset by peer", false);
+        assert_eq!(reset.class, FailureClass::DroppedBeforeText);
+        assert_eq!(reset.message, DROPPED_BEFORE_MESSAGE);
         assert!(
             !timed.message.contains("接続できません"),
             "{}",

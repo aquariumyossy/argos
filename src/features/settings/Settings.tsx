@@ -37,6 +37,7 @@ type LlmEndpoint = {
   url: string;
   apiKey: string;
   model: string;
+  priority: boolean;
 };
 
 type SettingsData = {
@@ -179,11 +180,27 @@ function llmUrlLooksRemote(url: string): boolean {
   return !/127\.0\.0\.1|localhost|\[::1\]/i.test(u);
 }
 
+function normalizeEndpointPriority(endpoints: LlmEndpoint[]): LlmEndpoint[] {
+  let kept = false;
+  return endpoints.map((ep) => {
+    const priority = ep.priority === true && !kept;
+    if (priority) kept = true;
+    return { ...ep, priority };
+  });
+}
+
 function withEndpoints(settings: SettingsData, endpoints: LlmEndpoint[]): SettingsData {
   const list =
     endpoints.length > 0
-      ? endpoints
-      : [{ url: settings.llmBaseUrl, apiKey: settings.llmApiKey, model: settings.llmModel }];
+      ? normalizeEndpointPriority(endpoints)
+      : [
+          {
+            url: settings.llmBaseUrl,
+            apiKey: settings.llmApiKey,
+            model: settings.llmModel,
+            priority: false,
+          },
+        ];
   const first = list[0];
   return {
     ...settings,
@@ -584,14 +601,17 @@ function normalizeSettings(s: SettingsData): SettingsData {
   if (typeof s.llmModel !== "string") s.llmModel = "";
   if (typeof s.llmAutoSwitch !== "boolean") s.llmAutoSwitch = false;
   if (!Array.isArray(s.llmEndpoints)) s.llmEndpoints = [];
-  s.llmEndpoints = s.llmEndpoints.map((ep) => ({
-    url: typeof ep?.url === "string" ? ep.url : "",
-    apiKey: typeof ep?.apiKey === "string" ? ep.apiKey : "",
-    model: typeof ep?.model === "string" ? ep.model : "",
-  }));
+  s.llmEndpoints = normalizeEndpointPriority(
+    s.llmEndpoints.map((ep) => ({
+      url: typeof ep?.url === "string" ? ep.url : "",
+      apiKey: typeof ep?.apiKey === "string" ? ep.apiKey : "",
+      model: typeof ep?.model === "string" ? ep.model : "",
+      priority: ep?.priority === true,
+    })),
+  );
   if (!s.llmEndpoints.some((ep) => ep.url.trim())) {
     s.llmEndpoints = [
-      { url: s.llmBaseUrl, apiKey: s.llmApiKey, model: s.llmModel },
+      { url: s.llmBaseUrl, apiKey: s.llmApiKey, model: s.llmModel, priority: false },
     ];
   } else {
     const first = s.llmEndpoints.find((ep) => ep.url.trim());
@@ -1652,8 +1672,17 @@ export default function Settings() {
     if (!settings) return;
     const endpoints = [
       ...settings.llmEndpoints,
-      { url: "", apiKey: "", model: "" },
+      { url: "", apiKey: "", model: "", priority: false },
     ];
+    setSettings(withEndpoints(settings, endpoints));
+  }
+
+  function setLlmPriority(index: number, priority: boolean) {
+    if (!settings) return;
+    const endpoints = settings.llmEndpoints.map((ep, i) => ({
+      ...ep,
+      priority: priority && i === index,
+    }));
     setSettings(withEndpoints(settings, endpoints));
   }
 
@@ -3016,7 +3045,7 @@ export default function Settings() {
           <section>
             <h2 className="settings-heading">
               <span className="settings-heading-text">ローカルLLM</span>
-              <HelpTip text="OpenAI 互換の /v1/chat/completions に接続します。ホストとポートだけ書いた場合は保存時に /v1 を付けます。接続先は複数登録できます。オフのときは先頭の接続先だけを使います。オンのときは、送る直前に動いている接続先と処理件数を見て選び、その回答が終わるまで変えません。モデルが空のときは一覧の先頭を選びます。思考は常にオンです。待ち時間、往復回数、検索件数、コンテキスト上限はサーバに合わせて内部で大きめに取ります。" />
+              <HelpTip text="OpenAI 互換の /v1/chat/completions に接続します。ホストとポートだけ書いた場合は保存時に /v1 を付けます。接続先は複数登録できます。優先は1つまでです。優先がないとき、オフでは先頭の接続先だけを使い、オンでは送る直前に動いている接続先と処理件数を見て選び、その回答が終わるまで変えません。優先があるとき、オンでもその接続先が応答すればそれを使います。処理中でも応答すれば優先のままです。応答しないときだけ、ほかの動いている接続先から処理件数が少ないものを選びます。オフのときは優先の接続先だけを使い、そこへ接続できないときはほかへは接続しません。モデルが空のときは一覧の先頭を選びます。思考は常にオンです。待ち時間、往復回数、検索件数、コンテキスト上限はサーバに合わせて内部で大きめに取ります。" />
             </h2>
             {settings.llmEndpoints.some((ep) => llmUrlLooksRemote(ep.url)) ? (
               <p className="msg">
@@ -3050,6 +3079,17 @@ export default function Settings() {
                   <div className="llm-endpoint" key={`llm-endpoint-${index}`}>
                     <div className="llm-endpoint-head">
                       <span>接続先 {index + 1}</span>
+                      <label className="llm-endpoint-priority">
+                        <span className="field-label">優先</span>
+                        <select
+                          aria-label={`接続先 ${index + 1} の優先`}
+                          value={ep.priority ? "on" : "off"}
+                          onChange={(e) => setLlmPriority(index, e.target.value === "on")}
+                        >
+                          <option value="off">優先なし</option>
+                          <option value="on">優先</option>
+                        </select>
+                      </label>
                       {settings.llmEndpoints.length > 1 ? (
                         <button
                           type="button"

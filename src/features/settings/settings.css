@@ -1268,9 +1268,21 @@ h3.settings-heading {
 .llm-endpoint-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   margin-bottom: 8px;
+}
+
+.llm-endpoint-head .llm-endpoint-priority {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 0 auto;
+}
+
+.llm-endpoint-head .llm-endpoint-priority select {
+  width: auto;
+  max-width: none;
+  padding: 4px 8px;
 }
 
 .llm-endpoint input[type="text"],
