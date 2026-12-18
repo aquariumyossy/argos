@@ -61,7 +61,8 @@ pub struct Settings {
     /// Empty on an old database; load copies the single URL, key, and model
     /// into the first entry.
     pub llm_endpoints: Vec<LlmEndpoint>,
-    /// When false, every job uses the first endpoint and does not probe.
+    /// When false and no endpoint is priority, every job uses the first and does not probe.
+    /// A priority endpoint is checked instead, and no other endpoint is used.
     pub llm_auto_switch: bool,
     pub llm_timeout_ms: u32,
     /// Soft cap for one request, in tokens (not characters).
@@ -126,12 +127,16 @@ pub struct CalendarIcalFeed {
 
 /// One OpenAI-compatible server. `url` is the base that already includes `/v1`
 /// after save. `api_key` may be empty.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// `priority` is true for at most one row. Old settings omit it, which means none.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LlmEndpoint {
     pub url: String,
     pub api_key: String,
     pub model: String,
+    /// The one endpoint to try first. Missing in a saved file means not priority.
+    #[serde(default)]
+    pub priority: bool,
 }
 
 /// Context learned for one endpoint and model. `tokens` is absent when the
@@ -154,19 +159,23 @@ pub struct SettingConfirm {
     pub setting_value: String,
 }
 
-impl Default for LlmEndpoint {
-    fn default() -> Self {
-        Self {
-            url: String::new(),
-            api_key: String::new(),
-            model: String::new(),
+/// Keep the first priority flag and clear the rest. An empty list stays empty.
+/// A blank row can hold the flag so the editor does not move it while the URL is unfinished.
+pub fn normalize_endpoint_priority(endpoints: &mut [LlmEndpoint]) {
+    let mut kept = false;
+    for endpoint in endpoints.iter_mut() {
+        if endpoint.priority && !kept {
+            kept = true;
+        } else {
+            endpoint.priority = false;
         }
     }
 }
 
 /// Old databases have only the three single fields. They become the first entry.
 /// A stored list replaces those fields so the first entry stays the one every
-/// reader of `llm_base_url` already uses.
+/// reader of `llm_base_url` already uses. Priority stays on that list, and only
+/// the first flag is kept. A list built from the single fields has none.
 pub fn migrate_llm_endpoints(settings: &mut Settings, saw_list: bool) {
     let has_url = settings
         .llm_endpoints
@@ -177,10 +186,9 @@ pub fn migrate_llm_endpoints(settings: &mut Settings, saw_list: bool) {
             url: settings.llm_base_url.clone(),
             api_key: settings.llm_api_key.clone(),
             model: settings.llm_model.clone(),
+            priority: false,
         }];
-        return;
-    }
-    if let Some(first) = settings
+    } else if let Some(first) = settings
         .llm_endpoints
         .iter()
         .find(|endpoint| !endpoint.url.trim().is_empty())
@@ -189,6 +197,7 @@ pub fn migrate_llm_endpoints(settings: &mut Settings, saw_list: bool) {
         settings.llm_api_key = first.api_key.clone();
         settings.llm_model = first.model.clone();
     }
+    normalize_endpoint_priority(&mut settings.llm_endpoints);
 }
 
 pub const DEFAULT_LLM_BASE_URL: &str = "http://127.0.0.1:11434/v1";
@@ -8893,6 +8902,7 @@ mod folder_index_status_tests {
             url: settings.llm_base_url.clone(),
             api_key: String::new(),
             model: "local".into(),
+            priority: false,
         }];
         settings.llm_max_context_tokens = 20_000;
         settings.llm_context_user_set = true;
@@ -9053,6 +9063,62 @@ mod folder_index_status_tests {
         assert!(!again.llm_auto_switch);
         assert_eq!(again.llm_endpoints.len(), 2);
         assert_eq!(again.llm_model, "first");
+        assert!(again.llm_endpoints.iter().all(|endpoint| !endpoint.priority));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llm_priority_defaults_to_none_and_only_the_first_flag_is_kept() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let db = Db::open(&path).unwrap();
+
+        put_settings(
+            &db,
+            &[(
+                "llm_endpoints",
+                r#"[{"url":"http://127.0.0.1:11434/v1","apiKey":"","model":"first"},{"url":"http://127.0.0.1:1234/v1","apiKey":"","model":"second"}]"#,
+            )],
+        );
+        let old = db.load_settings();
+        assert!(old.llm_endpoints.iter().all(|endpoint| !endpoint.priority));
+        assert_eq!(old.llm_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(old.llm_model, "first");
+
+        put_settings(
+            &db,
+            &[(
+                "llm_endpoints",
+                r#"[{"url":"http://127.0.0.1:11434/v1","apiKey":"","model":"first","priority":true},{"url":"http://127.0.0.1:1234/v1","apiKey":"k","model":"second","priority":true}]"#,
+            )],
+        );
+        let listed = db.load_settings();
+        assert!(listed.llm_endpoints[0].priority);
+        assert!(!listed.llm_endpoints[1].priority);
+        assert_eq!(listed.llm_endpoints[1].api_key, "k");
+        assert_eq!(listed.llm_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(listed.llm_model, "first");
+
+        let mut saved = listed.clone();
+        saved.llm_endpoints[0].priority = false;
+        saved.llm_endpoints[1].priority = true;
+        db.save_settings(&saved).unwrap();
+        let switched = db.load_settings();
+        assert!(!switched.llm_endpoints[0].priority);
+        assert!(switched.llm_endpoints[1].priority);
+        assert_eq!(switched.llm_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(switched.llm_model, "first");
+
+        let mut removed = switched.clone();
+        removed.llm_endpoints.remove(1);
+        db.save_settings(&removed).unwrap();
+        let deleted = db.load_settings();
+        assert_eq!(deleted.llm_endpoints.len(), 1);
+        assert!(!deleted.llm_endpoints[0].priority);
+        assert_eq!(deleted.llm_endpoints[0].model, "first");
+        assert_eq!(deleted.llm_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(deleted.llm_model, "first");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

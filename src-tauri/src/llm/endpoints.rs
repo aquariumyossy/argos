@@ -3,6 +3,10 @@
 //! Automatic switching probes every registered server once, in parallel, then
 //! ranks them. The caller writes the winner onto `llm_base_url`, `llm_api_key`,
 //! and `llm_model` and does not probe again until the next job.
+//!
+//! A priority endpoint is used whenever it answers, including while it is busy.
+//! Switching off never leaves that endpoint. Switching on falls back to the
+//! least-busy other server only when the priority endpoint is down.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +18,26 @@ use serde_json::Value;
 use crate::db::{LlmEndpoint, Settings, DEFAULT_LLM_BASE_URL};
 
 use super::http_error::UNREACHABLE_MESSAGE;
+
+/// Shown when switching is off and the priority endpoint does not answer.
+/// Other endpoints are not contacted. The chat shows this under the input.
+pub const PRIORITY_UNREACHABLE_MESSAGE: &str =
+    "優先の接続先に接続できないため、接続しませんでした。サーバが起動していることと、設定の URL が正しいことを確認してください。";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinError {
+    Unreachable,
+    PriorityUnreachable,
+}
+
+impl PinError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Unreachable => UNREACHABLE_MESSAGE,
+            Self::PriorityUnreachable => PRIORITY_UNREACHABLE_MESSAGE,
+        }
+    }
+}
 use super::{apply_auth, join_url, metrics_origin, normalize_base_url};
 
 /// Shared deadline for every probe. Unreachable hosts stop at the connect
@@ -97,6 +121,7 @@ pub fn resolved_endpoints(settings: &Settings) -> Vec<LlmEndpoint> {
             url,
             api_key: endpoint.api_key.clone(),
             model: endpoint.model.trim().to_string(),
+            priority: endpoint.priority,
         });
     }
     if out.is_empty() {
@@ -110,6 +135,7 @@ pub fn resolved_endpoints(settings: &Settings) -> Vec<LlmEndpoint> {
             url,
             api_key: settings.llm_api_key.clone(),
             model: settings.llm_model.trim().to_string(),
+            priority: false,
         });
     }
     out
@@ -125,6 +151,7 @@ pub fn sync_settings_endpoints(settings: &mut Settings) {
             url: normalize_base_url(&endpoint.url),
             api_key: endpoint.api_key.clone(),
             model: endpoint.model.trim().to_string(),
+            priority: endpoint.priority,
         })
         .collect();
     if !list.iter().any(|endpoint| !endpoint.url.is_empty()) {
@@ -138,8 +165,10 @@ pub fn sync_settings_endpoints(settings: &mut Settings) {
             url,
             api_key: settings.llm_api_key.clone(),
             model: settings.llm_model.trim().to_string(),
+            priority: false,
         }];
     }
+    crate::db::normalize_endpoint_priority(&mut list);
     if let Some(first) = list.iter().find(|endpoint| !endpoint.url.is_empty()) {
         settings.llm_base_url = first.url.clone();
         settings.llm_api_key = first.api_key.clone();
@@ -155,16 +184,21 @@ pub fn should_probe(auto_switch: bool, usable: usize) -> bool {
 }
 
 /// True when a job might send to a machine other than this one.
-/// With automatic switching, any registered server counts. Off, only the first.
+/// With automatic switching, any registered server counts.
+/// Off, a priority endpoint is the only one that counts. With no priority, only the first.
 pub fn may_send_off_machine(settings: &Settings) -> bool {
-    let endpoints = resolved_endpoints(settings);
+    let mut view = settings.clone();
+    crate::db::normalize_endpoint_priority(&mut view.llm_endpoints);
+    let endpoints = resolved_endpoints(&view);
     if settings.llm_auto_switch {
-        endpoints
+        return endpoints
             .iter()
-            .any(|endpoint| !crate::llm::is_loopback_url(&endpoint.url))
-    } else {
-        !crate::llm::is_loopback_url(&settings.llm_base_url)
+            .any(|endpoint| !crate::llm::is_loopback_url(&endpoint.url));
     }
+    if let Some(priority) = endpoints.iter().find(|endpoint| endpoint.priority) {
+        return !crate::llm::is_loopback_url(&priority.url);
+    }
+    !crate::llm::is_loopback_url(&settings.llm_base_url)
 }
 
 /// `auto_switch` off always returns the first endpoint and ignores `probes`.
@@ -524,10 +558,91 @@ async fn wait_until_cancelled(cancel: &AtomicBool) {
     }
 }
 
-/// When automatic switching is off, or only one server is usable, that server
-/// is applied and nothing is contacted. When more than one is usable, a running
-/// server is chosen. If none are running, the error is the same connection
-/// failure a send would show. `cancel` aborts the probe.
+/// Indexes to probe. `None` means apply the first endpoint and contact nothing.
+/// No priority keeps that rule. A priority endpoint is always checked.
+/// Switching off checks only that row. Switching on checks every row so a down
+/// priority endpoint can fall back to the least-busy other server.
+fn probe_plan(endpoints: &[LlmEndpoint], auto_switch: bool) -> Option<Vec<usize>> {
+    if let Some(priority_index) = endpoints.iter().position(|endpoint| endpoint.priority) {
+        if auto_switch {
+            return Some((0..endpoints.len()).collect());
+        }
+        return Some(vec![priority_index]);
+    }
+    if should_probe(auto_switch, endpoints.len()) {
+        return Some((0..endpoints.len()).collect());
+    }
+    None
+}
+
+async fn probe_indexes(endpoints: &[LlmEndpoint], indexes: &[usize]) -> Vec<Probe> {
+    let mut probes = vec![Probe::down(); endpoints.len()];
+    let selected: Vec<LlmEndpoint> = indexes
+        .iter()
+        .filter_map(|index| endpoints.get(*index).cloned())
+        .collect();
+    let found = probe_all(&selected).await;
+    for (index, probe) in indexes.iter().zip(found) {
+        if let Some(slot) = probes.get_mut(*index) {
+            *slot = probe;
+        }
+    }
+    probes
+}
+
+/// `pick_index` over every probe except `skip`, keeping the original indexes.
+fn pick_index_except(probes: &[Probe], skip: usize) -> Option<usize> {
+    let kept: Vec<(usize, Probe)> = probes
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(index, _)| *index != skip)
+        .collect();
+    let ranked: Vec<Probe> = kept.iter().map(|(_, probe)| *probe).collect();
+    let picked = pick_index(&ranked)?;
+    kept.get(picked).map(|(index, _)| *index)
+}
+
+/// Choose the endpoint for one job from probes that already line up with `endpoints`.
+/// No priority matches `choose_pinned`: switching off, or a single server, uses the
+/// first row and ignores probes. A priority row that answered is used even when its
+/// count is high or unknown. Switching off returns the priority error instead of
+/// another row. Switching on ranks the other rows with `pick_index`.
+fn choose_job_endpoint(
+    endpoints: &[LlmEndpoint],
+    probes: &[Probe],
+    auto_switch: bool,
+) -> Result<PinnedEndpoint, PinError> {
+    if endpoints.is_empty() {
+        return Err(PinError::Unreachable);
+    }
+    let Some(priority_index) = endpoints.iter().position(|endpoint| endpoint.priority) else {
+        let probe = should_probe(auto_switch, endpoints.len());
+        return choose_pinned(endpoints, probes, probe).map_err(|_| PinError::Unreachable);
+    };
+    if probes
+        .get(priority_index)
+        .is_some_and(|probe| probe.running)
+    {
+        return Ok(PinnedEndpoint::from_endpoint(&endpoints[priority_index]));
+    }
+    if !auto_switch {
+        return Err(PinError::PriorityUnreachable);
+    }
+    let Some(index) = pick_index_except(probes, priority_index) else {
+        return Err(PinError::Unreachable);
+    };
+    endpoints
+        .get(index)
+        .map(PinnedEndpoint::from_endpoint)
+        .ok_or(PinError::Unreachable)
+}
+
+/// With no priority, switching off or a single server is applied and nothing is
+/// contacted. A priority endpoint is checked first. Switching off uses only that
+/// endpoint. Switching on keeps it when it answers, and otherwise ranks the other
+/// running servers. If none are running, the error is the same connection failure
+/// a send would show. `cancel` aborts the probe.
 pub async fn pin_settings(settings: &mut Settings) -> Result<(), String> {
     pin_settings_stopping(settings, None).await
 }
@@ -539,16 +654,17 @@ pub async fn pin_settings_stopping(
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Err("cancelled".into());
     }
+    crate::db::normalize_endpoint_priority(&mut settings.llm_endpoints);
     let endpoints = resolved_endpoints(settings);
-    let probe = should_probe(settings.llm_auto_switch, endpoints.len());
-    let probes = if probe {
+    let auto_switch = settings.llm_auto_switch;
+    let probes = if let Some(indexes) = probe_plan(&endpoints, auto_switch) {
         let probed = if let Some(flag) = cancel {
             tokio::select! {
                 _ = wait_until_cancelled(flag) => return Err("cancelled".into()),
-                probed = probe_all(&endpoints) => probed,
+                probed = probe_indexes(&endpoints, &indexes) => probed,
             }
         } else {
-            probe_all(&endpoints).await
+            probe_indexes(&endpoints, &indexes).await
         };
         if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             return Err("cancelled".into());
@@ -557,8 +673,8 @@ pub async fn pin_settings_stopping(
     } else {
         Vec::new()
     };
-    let pinned =
-        choose_pinned(&endpoints, &probes, probe).map_err(|_| UNREACHABLE_MESSAGE.to_string())?;
+    let pinned = choose_job_endpoint(&endpoints, &probes, auto_switch)
+        .map_err(|err| err.message().to_string())?;
     pinned.apply(settings);
     Ok(())
 }
@@ -576,8 +692,17 @@ mod tests {
     fn endpoint(url: &str, model: &str) -> LlmEndpoint {
         LlmEndpoint {
             url: url.into(),
-            api_key: String::new(),
             model: model.into(),
+            ..LlmEndpoint::default()
+        }
+    }
+
+    fn priority_endpoint(url: &str, model: &str) -> LlmEndpoint {
+        LlmEndpoint {
+            url: url.into(),
+            model: model.into(),
+            priority: true,
+            ..LlmEndpoint::default()
         }
     }
 
@@ -645,6 +770,83 @@ mod tests {
     }
 
     #[test]
+    fn no_priority_keeps_the_existing_choice() {
+        let endpoints = [
+            endpoint("http://127.0.0.1:1/v1", "first"),
+            endpoint("http://127.0.0.1:2/v1", "second"),
+        ];
+        let off = choose_job_endpoint(&endpoints, &[down(), known(0)], false).unwrap();
+        assert_eq!(off.model, "first");
+        let on = choose_job_endpoint(&endpoints, &[known(2), known(0)], true).unwrap();
+        assert_eq!(on.model, "second");
+        let single = [endpoint("http://127.0.0.1:1/v1", "only")];
+        let kept = choose_job_endpoint(&single, &[down()], true).unwrap();
+        assert_eq!(kept.model, "only");
+        assert_eq!(probe_plan(&endpoints, false), None);
+        assert_eq!(probe_plan(&endpoints, true), Some(vec![0, 1]));
+        assert_eq!(probe_plan(&single, true), None);
+    }
+
+    #[test]
+    fn priority_is_used_while_busy_when_switching_is_on() {
+        let endpoints = [
+            endpoint("http://127.0.0.1:1/v1", "idle"),
+            priority_endpoint("http://127.0.0.1:2/v1", "priority"),
+        ];
+        let busy = choose_job_endpoint(&endpoints, &[known(0), known(4)], true).unwrap();
+        assert_eq!(busy.model, "priority");
+        assert_eq!(busy.url, "http://127.0.0.1:2/v1");
+        let tied = choose_job_endpoint(&endpoints, &[known(0), known(0)], true).unwrap();
+        assert_eq!(tied.model, "priority");
+        let unknown_count = choose_job_endpoint(&endpoints, &[known(0), unknown()], true).unwrap();
+        assert_eq!(unknown_count.model, "priority");
+        assert_eq!(probe_plan(&endpoints, true), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn priority_down_falls_back_to_the_least_busy_other_server() {
+        let endpoints = [
+            priority_endpoint("http://127.0.0.1:1/v1", "priority"),
+            endpoint("http://127.0.0.1:2/v1", "busy"),
+            endpoint("http://127.0.0.1:3/v1", "idle"),
+        ];
+        let pinned = choose_job_endpoint(&endpoints, &[down(), known(3), known(1)], true).unwrap();
+        assert_eq!(pinned.model, "idle");
+        let err = choose_job_endpoint(&endpoints, &[down(), down(), down()], true).unwrap_err();
+        assert_eq!(err, PinError::Unreachable);
+        assert_eq!(err.message(), UNREACHABLE_MESSAGE);
+    }
+
+    #[test]
+    fn priority_down_with_switching_off_does_not_use_another_server() {
+        let endpoints = [
+            endpoint("http://127.0.0.1:1/v1", "other"),
+            priority_endpoint("http://127.0.0.1:2/v1", "priority"),
+        ];
+        let err = choose_job_endpoint(&endpoints, &[known(0), down()], false).unwrap_err();
+        assert_eq!(err, PinError::PriorityUnreachable);
+        assert_eq!(err.message(), PRIORITY_UNREACHABLE_MESSAGE);
+        let up = choose_job_endpoint(&endpoints, &[known(0), known(9)], false).unwrap();
+        assert_eq!(up.model, "priority");
+        assert_eq!(probe_plan(&endpoints, false), Some(vec![1]));
+        let only = [priority_endpoint("http://127.0.0.1:2/v1", "priority")];
+        let alone = choose_job_endpoint(&only, &[down()], true).unwrap_err();
+        assert_eq!(alone, PinError::Unreachable);
+        assert_eq!(probe_plan(&only, false), Some(vec![0]));
+        assert_eq!(probe_plan(&only, true), Some(vec![0]));
+    }
+
+    #[test]
+    fn the_first_priority_flag_wins_when_more_than_one_was_stored() {
+        let endpoints = [
+            priority_endpoint("http://127.0.0.1:1/v1", "first"),
+            priority_endpoint("http://127.0.0.1:2/v1", "second"),
+        ];
+        let pinned = choose_job_endpoint(&endpoints, &[known(5), known(0)], true).unwrap();
+        assert_eq!(pinned.model, "first");
+    }
+
+    #[test]
     fn pinned_endpoint_stays_when_a_later_probe_would_pick_another() {
         let endpoints = [
             endpoint("http://127.0.0.1:1/v1", "first"),
@@ -694,6 +896,49 @@ mod tests {
         assert_eq!(settings.llm_model, "first");
         assert_eq!(settings.llm_endpoints[1].model, "first");
         assert_eq!(settings.llm_endpoints[2].model, "second");
+        assert!(settings
+            .llm_endpoints
+            .iter()
+            .all(|endpoint| !endpoint.priority));
+    }
+
+    #[test]
+    fn sync_keeps_one_priority_and_the_first_usable_url() {
+        let mut settings = Settings::default();
+        settings.llm_endpoints = vec![
+            endpoint("", "blank"),
+            priority_endpoint("http://127.0.0.1:8080", "first"),
+            priority_endpoint("http://127.0.0.1:1234/v1", "second"),
+        ];
+        sync_settings_endpoints(&mut settings);
+        assert_eq!(settings.llm_endpoints.len(), 3);
+        assert!(!settings.llm_endpoints[0].priority);
+        assert!(settings.llm_endpoints[1].priority);
+        assert!(!settings.llm_endpoints[2].priority);
+        assert_eq!(settings.llm_base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(settings.llm_model, "first");
+        assert_eq!(settings.llm_api_key, "");
+    }
+
+    #[test]
+    fn removing_the_priority_endpoint_leaves_none() {
+        let mut settings = Settings::default();
+        settings.llm_endpoints = vec![
+            endpoint("http://127.0.0.1:1/v1", "first"),
+            priority_endpoint("http://127.0.0.1:2/v1", "priority"),
+            endpoint("http://127.0.0.1:3/v1", "third"),
+        ];
+        settings.llm_endpoints.remove(1);
+        sync_settings_endpoints(&mut settings);
+        assert_eq!(settings.llm_endpoints.len(), 2);
+        assert!(settings
+            .llm_endpoints
+            .iter()
+            .all(|endpoint| !endpoint.priority));
+        assert_eq!(settings.llm_endpoints[0].model, "first");
+        assert_eq!(settings.llm_endpoints[1].model, "third");
+        assert_eq!(settings.llm_base_url, "http://127.0.0.1:1/v1");
+        assert_eq!(settings.llm_model, "first");
     }
 
     #[test]
@@ -737,6 +982,21 @@ mod tests {
         settings.llm_auto_switch = true;
         assert!(may_send_off_machine(&settings));
         settings.llm_endpoints.pop();
+        assert!(!may_send_off_machine(&settings));
+    }
+
+    #[test]
+    fn off_machine_notice_follows_the_priority_endpoint_when_switching_is_off() {
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = false;
+        settings.llm_endpoints = vec![
+            endpoint("http://127.0.0.1:11434/v1", "local"),
+            priority_endpoint("http://10.0.0.8:8080/v1", "remote"),
+        ];
+        settings.llm_base_url = settings.llm_endpoints[0].url.clone();
+        assert!(may_send_off_machine(&settings));
+        settings.llm_endpoints[1].priority = false;
+        settings.llm_endpoints[0].priority = true;
         assert!(!may_send_off_machine(&settings));
     }
 
@@ -1047,6 +1307,118 @@ llamacpp:requests_processing{slot=\"1\"} 1
             .expect("a single endpoint is used without a probe");
         assert_eq!(settings.llm_model, "only");
         assert!(settings.llm_base_url.contains(&port.to_string()));
+    }
+
+    fn answering_server(body: &str) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_thread = hits.clone();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                hits_thread.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let _ = std::io::Read::read(&mut sock, &mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
+            }
+        });
+        (port, hits)
+    }
+
+    #[tokio::test]
+    async fn priority_that_is_busy_is_pinned_and_other_servers_are_left_alone_when_switching_is_off(
+    ) {
+        let priority_port = serve(&[("/health", 200, r#"{"active_requests":4}"#)]);
+        let (other_port, hits) = answering_server(r#"{"active_requests":0}"#);
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = false;
+        settings.llm_endpoints = vec![
+            endpoint(&format!("http://127.0.0.1:{other_port}/v1"), "other"),
+            priority_endpoint(&format!("http://127.0.0.1:{priority_port}/v1"), "priority"),
+        ];
+        settings.llm_base_url = settings.llm_endpoints[0].url.clone();
+        settings.llm_model = "other".into();
+        pin_settings(&mut settings).await.unwrap();
+        assert_eq!(settings.llm_model, "priority");
+        assert_eq!(
+            settings.llm_base_url,
+            format!("http://127.0.0.1:{priority_port}/v1")
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn priority_down_with_switching_off_does_not_contact_another_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let down = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (other_port, hits) = answering_server(r#"{"active_requests":0}"#);
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = false;
+        settings.llm_endpoints = vec![
+            endpoint(&format!("http://127.0.0.1:{other_port}/v1"), "other"),
+            priority_endpoint(&format!("http://127.0.0.1:{down}/v1"), "priority"),
+        ];
+        settings.llm_base_url = settings.llm_endpoints[0].url.clone();
+        settings.llm_model = "other".into();
+        let err = pin_settings(&mut settings).await.unwrap_err();
+        assert_eq!(err, PRIORITY_UNREACHABLE_MESSAGE);
+        assert_eq!(settings.llm_model, "other");
+        assert_eq!(
+            settings.llm_base_url,
+            format!("http://127.0.0.1:{other_port}/v1")
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn priority_down_with_switching_on_pins_the_least_busy_other() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let down = listener.local_addr().unwrap().port();
+        drop(listener);
+        let idle = serve(&[("/health", 200, r#"{"active_requests":0}"#)]);
+        let busy = serve(&[("/health", 200, r#"{"active_requests":2}"#)]);
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = true;
+        settings.llm_endpoints = vec![
+            priority_endpoint(&format!("http://127.0.0.1:{down}/v1"), "priority"),
+            endpoint(&format!("http://127.0.0.1:{busy}/v1"), "busy"),
+            endpoint(&format!("http://127.0.0.1:{idle}/v1"), "idle"),
+        ];
+        pin_settings(&mut settings).await.unwrap();
+        assert_eq!(settings.llm_model, "idle");
+        assert_eq!(settings.llm_base_url, format!("http://127.0.0.1:{idle}/v1"));
+    }
+
+    #[tokio::test]
+    async fn priority_that_is_busy_is_pinned_when_switching_is_on() {
+        let priority_port = serve(&[("/health", 200, r#"{"active_requests":4}"#)]);
+        let idle_port = serve(&[("/health", 200, r#"{"active_requests":0}"#)]);
+        let mut priority =
+            priority_endpoint(&format!("http://127.0.0.1:{priority_port}/v1"), "priority");
+        priority.api_key = "secret".into();
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = true;
+        settings.llm_endpoints = vec![
+            endpoint(&format!("http://127.0.0.1:{idle_port}/v1"), "idle"),
+            priority,
+        ];
+        pin_settings(&mut settings).await.unwrap();
+        assert_eq!(settings.llm_model, "priority");
+        assert_eq!(settings.llm_api_key, "secret");
+        assert_eq!(
+            settings.llm_base_url,
+            format!("http://127.0.0.1:{priority_port}/v1")
+        );
     }
 
     #[test]
