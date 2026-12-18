@@ -370,12 +370,49 @@ pub fn retain_endpoint_contexts(settings: &mut Settings) {
     });
 }
 
+/// The endpoint whose context window the meter, the settings screen, and a
+/// non-probing job use. Switching off follows the priority row when its URL is
+/// set. Otherwise the single fields, which stay on the first row.
+pub fn job_context_target(settings: &Settings) -> (String, String) {
+    if !settings.llm_auto_switch {
+        for endpoint in &settings.llm_endpoints {
+            if !endpoint.priority {
+                continue;
+            }
+            if !endpoint.url.trim().is_empty() {
+                return (endpoint.url.clone(), endpoint.model.clone());
+            }
+            break;
+        }
+    }
+    (
+        settings.llm_base_url.clone(),
+        settings.llm_model.clone(),
+    )
+}
+
+/// Store a server report and refresh the flag when it belongs to the endpoint
+/// a non-probing job would use.
+pub fn remember_endpoint_context(
+    settings: &mut Settings,
+    url: &str,
+    model: &str,
+    tokens: Option<u32>,
+) {
+    upsert_endpoint_context(settings, url, model, tokens);
+    let (active_url, active_model) = job_context_target(settings);
+    if endpoint_key(&active_url) == endpoint_key(url) && active_model.trim() == model.trim() {
+        settings.llm_context_from_server = tokens.is_some();
+    }
+}
+
 /// The request budget. A user cap limits a larger server report.
 /// A server report below 16384 is kept. 131072 is used only when nothing was saved
-/// and nothing was reported.
+/// and nothing was reported. Switching off reads the priority endpoint's report.
 pub fn effective_context_tokens(settings: &Settings) -> u32 {
+    let (url, model) = job_context_target(settings);
     let saved = settings.llm_max_context_tokens.max(1).min(MAX_LLM_CONTEXT_TOKENS);
-    match reported_context(settings, &settings.llm_base_url, &settings.llm_model) {
+    match reported_context(settings, &url, &model) {
         Some(server) if settings.llm_context_user_set => saved.min(server),
         Some(server) => server,
         None => saved,
@@ -9121,6 +9158,63 @@ mod folder_index_status_tests {
         assert_eq!(deleted.llm_model, "first");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_window_follows_priority_only_when_switching_is_off() {
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = false;
+        settings.llm_base_url = "http://127.0.0.1:1/v1".into();
+        settings.llm_model = "first".into();
+        settings.llm_max_context_tokens = 131_072;
+        settings.llm_context_user_set = false;
+        settings.llm_endpoints = vec![
+            LlmEndpoint {
+                url: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                model: "first".into(),
+                priority: false,
+            },
+            LlmEndpoint {
+                url: "http://127.0.0.1:2/v1".into(),
+                api_key: String::new(),
+                model: "priority".into(),
+                priority: true,
+            },
+        ];
+        remember_endpoint_context(
+            &mut settings,
+            "http://127.0.0.1:1/v1",
+            "first",
+            Some(100_000),
+        );
+        assert!(!settings.llm_context_from_server);
+        assert_eq!(effective_context_tokens(&settings), 131_072);
+        remember_endpoint_context(
+            &mut settings,
+            "http://127.0.0.1:2/v1",
+            "priority",
+            Some(8_192),
+        );
+        assert!(settings.llm_context_from_server);
+        assert_eq!(effective_context_tokens(&settings), 8_192);
+        let shown = settings_for_client(&settings);
+        assert_eq!(shown.llm_max_context_tokens, 8_192);
+        assert_eq!(shown.llm_base_url, "http://127.0.0.1:1/v1");
+        assert_eq!(shown.llm_model, "first");
+
+        settings.llm_endpoints[1].priority = false;
+        settings.llm_context_from_server = false;
+        assert_eq!(effective_context_tokens(&settings), 100_000);
+        remember_endpoint_context(
+            &mut settings,
+            "http://127.0.0.1:1/v1",
+            "first",
+            Some(100_000),
+        );
+        assert!(settings.llm_context_from_server);
+        let shown = settings_for_client(&settings);
+        assert_eq!(shown.llm_max_context_tokens, 100_000);
     }
 
     #[test]

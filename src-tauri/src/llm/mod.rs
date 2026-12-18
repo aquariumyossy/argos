@@ -132,7 +132,7 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 }
 
 fn map_reqwest_error(e: &reqwest::Error) -> String {
-    http_error::transport_failure(&error_chain(e))
+    http_error::classify_transport_phase(e.is_connect(), &error_chain(e), false).message
 }
 
 pub(crate) fn apply_auth(mut req: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
@@ -733,7 +733,20 @@ impl StreamStop {
     }
 
     fn from_transport(raw: &str, answer_started: bool, reset_partial: bool) -> Self {
-        let classified = http_error::classify_transport(raw, answer_started);
+        Self::from_classified(
+            http_error::classify_transport(raw, answer_started),
+            reset_partial,
+        )
+    }
+
+    fn from_reqwest(err: &reqwest::Error, answer_started: bool, reset_partial: bool) -> Self {
+        Self::from_classified(
+            http_error::classify_transport_phase(err.is_connect(), &error_chain(err), answer_started),
+            reset_partial,
+        )
+    }
+
+    fn from_classified(classified: http_error::ClassifiedFailure, reset_partial: bool) -> Self {
         match classified.class {
             http_error::FailureClass::DroppedBeforeText
             | http_error::FailureClass::DroppedMidAnswer => Self::Retryable {
@@ -967,11 +980,7 @@ async fn stream_chat_once(
                 if cancel.load(Ordering::SeqCst) {
                     return Err(StreamStop::terminal("cancelled"));
                 }
-                return Err(StreamStop::from_transport(
-                    &error_chain(&error),
-                    false,
-                    false,
-                ));
+                return Err(StreamStop::from_reqwest(&error, false, false));
             }
         };
         if resp.status() == reqwest::StatusCode::BAD_REQUEST && include_thinking {
@@ -1022,11 +1031,7 @@ async fn stream_chat_once(
                             if cancel.load(Ordering::SeqCst) {
                                 return Err(StreamStop::terminal("cancelled"));
                             }
-                            return Err(StreamStop::from_transport(
-                                &error_chain(&error),
-                                false,
-                                false,
-                            ));
+                            return Err(StreamStop::from_reqwest(&error, false, false));
                         }
                     };
                 }
@@ -1059,8 +1064,8 @@ async fn stream_chat_once(
                         if cancel.load(Ordering::SeqCst) {
                             return Err(StreamStop::terminal("cancelled"));
                         }
-                        return Err(StreamStop::from_transport(
-                            &error_chain(&error),
+                        return Err(StreamStop::from_reqwest(
+                            &error,
                             answer_started(&parse),
                             partial_on_screen(&parse),
                         ));
@@ -2478,6 +2483,70 @@ mod tests {
         .await
         .expect_err("the priority endpoint is not running");
         assert_eq!(err, endpoints::PRIORITY_UNREACHABLE_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn a_connect_timeout_is_unreachable_and_a_read_timeout_is_not() {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(250))
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let connect_err = client
+            .get("http://192.0.2.1:9/")
+            .send()
+            .await
+            .expect_err("TEST-NET does not accept a connection");
+        assert!(
+            connect_err.is_connect(),
+            "connect timeout must be a connect failure: {connect_err}"
+        );
+        let connect_message = map_reqwest_error(&connect_err);
+        assert_eq!(connect_message, http_error::UNREACHABLE_MESSAGE);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((sock, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                drop(sock);
+            }
+        });
+        let reader = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(1))
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let read_err = reader
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect_err("the accepted socket does not answer");
+        assert!(
+            !read_err.is_connect(),
+            "a timeout after accept is not a connect failure: {read_err}"
+        );
+        let read_message = map_reqwest_error(&read_err);
+        assert_eq!(read_message, http_error::TIMEOUT_MESSAGE);
+
+        let mut settings = local_llm_settings(port);
+        settings.llm_auto_switch = false;
+        settings.llm_base_url = "http://127.0.0.1:2/v1".into();
+        settings.llm_model = "priority".into();
+        settings.llm_endpoints = vec![crate::db::LlmEndpoint {
+            url: settings.llm_base_url.clone(),
+            model: settings.llm_model.clone(),
+            priority: true,
+            ..crate::db::LlmEndpoint::default()
+        }];
+        assert_eq!(
+            endpoints::failure_for_pinned_job(&settings, &connect_message),
+            endpoints::PRIORITY_UNREACHABLE_MESSAGE
+        );
+        assert_eq!(
+            endpoints::failure_for_pinned_job(&settings, &read_message),
+            http_error::TIMEOUT_MESSAGE
+        );
     }
 
     #[tokio::test]

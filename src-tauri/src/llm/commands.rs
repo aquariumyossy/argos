@@ -1251,9 +1251,7 @@ pub async fn llm_thinking_budget(
     thread_id: Option<String>,
 ) -> Result<ThinkingBudgetStatus, String> {
     let mut settings = state.settings.read().clone();
-    if let Some(thread_id) = thread_id.as_deref() {
-        llm::endpoints::apply_remembered_thread(&mut settings, thread_id);
-    }
+    llm::endpoints::apply_budget_target(&mut settings, thread_id.as_deref());
     let _ = llm::refresh_thinking_budget(&settings, None).await;
     let (state_name, tokens) = budget_fields(&settings.llm_base_url);
     Ok(ThinkingBudgetStatus {
@@ -1337,12 +1335,7 @@ fn apply_context_probe(
 
 fn store_endpoint_context(state: &AppState, url: &str, model: &str, tokens: Option<u32>) {
     let mut live = state.settings.write();
-    crate::db::upsert_endpoint_context(&mut live, url, model, tokens);
-    if crate::db::endpoint_key(&live.llm_base_url) == crate::db::endpoint_key(url)
-        && live.llm_model.trim() == model.trim()
-    {
-        live.llm_context_from_server = tokens.is_some();
-    }
+    crate::db::remember_endpoint_context(&mut live, url, model, tokens);
     let _ = state.db.save_settings(&live);
 }
 
@@ -8046,6 +8039,103 @@ mod tests {
         let mut row = chat_message("q", "assistant", "確認します。");
         row.kind = crate::db::LLM_MESSAGE_QUICK.into();
         assert!(!crate::llm::context::message_is_replayed(&row));
+    }
+
+    #[test]
+    fn context_meter_follows_the_priority_window_when_switching_is_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-priority-meter-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 9, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_auto_switch = false;
+            settings.llm_base_url = "http://127.0.0.1:1/v1".into();
+            settings.llm_model = "first".into();
+            settings.llm_max_context_tokens = 131_072;
+            settings.llm_context_user_set = false;
+            settings.llm_endpoints = vec![
+                crate::db::LlmEndpoint {
+                    url: "http://127.0.0.1:1/v1".into(),
+                    model: "first".into(),
+                    priority: false,
+                    ..crate::db::LlmEndpoint::default()
+                },
+                crate::db::LlmEndpoint {
+                    url: "http://127.0.0.1:2/v1".into(),
+                    model: "priority".into(),
+                    priority: true,
+                    ..crate::db::LlmEndpoint::default()
+                },
+            ];
+            crate::db::remember_endpoint_context(
+                &mut settings,
+                "http://127.0.0.1:1/v1",
+                "first",
+                Some(100_000),
+            );
+            crate::db::remember_endpoint_context(
+                &mut settings,
+                "http://127.0.0.1:2/v1",
+                "priority",
+                Some(8_192),
+            );
+        }
+        let settings = state.settings.read().clone();
+        assert_eq!(crate::db::effective_context_tokens(&settings), 8_192);
+        assert_eq!(
+            crate::db::settings_for_client(&settings).llm_max_context_tokens,
+            8_192
+        );
+        let priority_plan = plan_chat_request(
+            &state,
+            &settings,
+            &blank_llm_thread(),
+            "質問",
+            false,
+            &[],
+            None,
+        );
+        let (priority_meter, _) = measure_context_meter(
+            std::sync::Arc::clone(&state),
+            String::new(),
+            "質問".into(),
+            false,
+            None,
+        )
+        .unwrap();
+        {
+            let mut settings = state.settings.write();
+            settings.llm_endpoints[1].priority = false;
+        }
+        let settings = state.settings.read().clone();
+        assert_eq!(crate::db::effective_context_tokens(&settings), 100_000);
+        let first_plan = plan_chat_request(
+            &state,
+            &settings,
+            &blank_llm_thread(),
+            "質問",
+            false,
+            &[],
+            None,
+        );
+        let (first_meter, _) = measure_context_meter(
+            std::sync::Arc::clone(&state),
+            String::new(),
+            "質問".into(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(priority_plan.prompt_budget < first_plan.prompt_budget);
+        assert!(priority_meter > 0);
+        assert!(first_meter > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

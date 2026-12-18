@@ -531,6 +531,13 @@ pub fn remembered_thread_endpoint(thread_id: &str) -> Option<String> {
         .and_then(|map| map.get(thread_id).cloned())
 }
 
+/// Point `settings` at the endpoint a thinking-budget read should use.
+/// `thread_id` none is the same as an empty id: switching off still uses the
+/// priority endpoint, and switching on keeps the first row.
+pub fn apply_budget_target(settings: &mut Settings, thread_id: Option<&str>) {
+    apply_remembered_thread(settings, thread_id.unwrap_or(""));
+}
+
 /// Point `settings` at the endpoint a read should use.
 /// Automatic switching uses the endpoint that last answered in this thread,
 /// when that URL is still registered. Switching off uses the priority endpoint
@@ -639,8 +646,9 @@ fn choose_job_endpoint(
 }
 
 /// The message a pinned job should show. Switching off uses only the priority
-/// endpoint, so an unreachable failure from that request names the priority
-/// endpoint. A real HTTP status, including 503, is left as the caller wrote it.
+/// endpoint, so a failure before TCP connects, including a connect timeout,
+/// names the priority endpoint. A timeout after the socket is up, and a real
+/// HTTP status including 503, stay as the caller wrote them.
 pub fn failure_for_pinned_job(settings: &Settings, message: &str) -> String {
     if settings.llm_auto_switch || message != UNREACHABLE_MESSAGE {
         return message.to_string();
@@ -658,18 +666,16 @@ pub fn failure_for_pinned_job(settings: &Settings, message: &str) -> String {
 /// URL and model a non-probing reader should use. Switching off follows the
 /// priority row. Otherwise the single fields, which stay on the first row.
 pub fn saved_job_target(settings: &Settings) -> (String, String) {
-    if !settings.llm_auto_switch {
-        if let Some(priority) = resolved_endpoints(settings)
-            .into_iter()
-            .find(|endpoint| endpoint.priority)
-        {
-            return (priority.url, priority.model);
-        }
+    let (url, model) = crate::db::job_context_target(settings);
+    let priority = !settings.llm_auto_switch
+        && settings
+            .llm_endpoints
+            .iter()
+            .any(|endpoint| endpoint.priority && !endpoint.url.trim().is_empty());
+    if priority {
+        return (normalize_base_url(&url), model.trim().to_string());
     }
-    (
-        settings.llm_base_url.clone(),
-        settings.llm_model.clone(),
-    )
+    (url, model)
 }
 
 /// With no priority, switching off or a single server is applied and nothing is
@@ -899,6 +905,26 @@ mod tests {
         ));
         let busy = "LLM サーバが混雑しています。しばらくしてからもう一度送ってください。";
         assert_eq!(failure_for_pinned_job(&settings, busy), busy);
+        let connect_timeout = crate::llm::http_error::classify_transport_phase(
+            true,
+            "error sending request: operation timed out",
+            false,
+        );
+        assert_eq!(connect_timeout.message, UNREACHABLE_MESSAGE);
+        assert_eq!(
+            failure_for_pinned_job(&settings, &connect_timeout.message),
+            PRIORITY_UNREACHABLE_MESSAGE
+        );
+        let read_timeout = crate::llm::http_error::classify_transport_phase(
+            false,
+            "operation timed out: os error 10060",
+            false,
+        );
+        assert_eq!(read_timeout.message, crate::llm::http_error::TIMEOUT_MESSAGE);
+        assert_eq!(
+            failure_for_pinned_job(&settings, &read_timeout.message),
+            crate::llm::http_error::TIMEOUT_MESSAGE
+        );
         settings.llm_auto_switch = true;
         assert_eq!(
             failure_for_pinned_job(&settings, UNREACHABLE_MESSAGE),
@@ -1593,6 +1619,34 @@ llamacpp:requests_processing{slot=\"1\"} 1
         assert_eq!(settings.llm_base_url, "http://127.0.0.1:2/v1");
         assert_eq!(settings.llm_api_key, "prio-key");
         assert_eq!(settings.llm_model, "priority");
+    }
+
+    #[test]
+    fn budget_read_without_a_thread_uses_the_priority_endpoint() {
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = false;
+        let mut priority = priority_endpoint("http://127.0.0.1:2/v1", "priority");
+        priority.api_key = "prio-key".into();
+        settings.llm_endpoints = vec![
+            endpoint("http://127.0.0.1:1/v1", "first"),
+            priority,
+        ];
+        settings.llm_base_url = "http://127.0.0.1:1/v1".into();
+        settings.llm_api_key = "first-key".into();
+        settings.llm_model = "first".into();
+        apply_budget_target(&mut settings, None);
+        assert_eq!(settings.llm_base_url, "http://127.0.0.1:2/v1");
+        assert_eq!(settings.llm_api_key, "prio-key");
+        assert_eq!(settings.llm_model, "priority");
+
+        settings.llm_endpoints[1].priority = false;
+        settings.llm_base_url = "http://127.0.0.1:1/v1".into();
+        settings.llm_api_key = "first-key".into();
+        settings.llm_model = "first".into();
+        apply_budget_target(&mut settings, None);
+        assert_eq!(settings.llm_base_url, "http://127.0.0.1:1/v1");
+        assert_eq!(settings.llm_api_key, "first-key");
+        assert_eq!(settings.llm_model, "first");
     }
 
     #[test]
