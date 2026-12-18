@@ -41,8 +41,27 @@ import { OfficeFileCards } from "./OfficeFileCard";
 import { NoteOpenCards } from "./NoteOpenCard";
 import { noteIdFromArgosHref } from "./assistantMd";
 import { noteLinksByMessage } from "./noteLinks";
-import { HtmlPreviews } from "./HtmlPreview";
-import { officeCardsByMessage } from "./officeCards";
+import { officeCardsByMessage, type OfficeCardFile } from "./officeCards";
+import { OutputPaneBody } from "./OutputPaneBody";
+import {
+  PREVIEW_PANE_MAX,
+  PREVIEW_PANE_MIN,
+  PREVIEW_PANE_WIDTH_KEY,
+  chatGridColumns,
+  clampPreviewPaneWidth,
+  emptyOutputWatch,
+  findOutputFile,
+  loadPreviewPaneWidth,
+  noteOutputBaseline,
+  outputFileNames,
+  primeOutputWatch,
+  readChatWindowWidth,
+  CHAT_PREVIEW_NARROW_WIDTH,
+  shouldAutoOpenPreview,
+  sidebarCollapseForOpen,
+  takeFreshOutputNames,
+  type OutputWatch,
+} from "./chatPreviewPane";
 import { parseOfficeFileNotice } from "./officeFile";
 import { parseSettingConfirm } from "./settingConfirm";
 import { contextMeterLabel, fileGrainConfirmMessage } from "./contextEstimate";
@@ -90,7 +109,9 @@ import {
   pastedImageTypeError,
 } from "./pasteImage";
 import NoteDestPicker from "../notes/NoteDestPicker";
-import { openPreview } from "../preview/openPreview";
+import PreviewView from "../preview/PreviewView";
+import { fileBaseName } from "../preview/hitMeta";
+import type { PreviewTarget } from "../preview/types";
 import { highlightText } from "../search/highlightText";
 import {
   fileLabel,
@@ -348,6 +369,25 @@ function sourceCanExpand(s: LlmSourceRow): boolean {
 function noteIdOf(s: { path: string }): string {
   const path = s.path.trim();
   return path.startsWith("note:") ? path.slice("note:".length) : "";
+}
+
+type ChatPreviewItem =
+  | { kind: "output"; file: OfficeCardFile }
+  | { kind: "source"; target: PreviewTarget };
+
+function previewItemTitle(item: ChatPreviewItem): string {
+  if (item.kind === "output") return item.file.name;
+  const title = item.target.title?.trim();
+  if (title) return title;
+  return fileBaseName(item.target.path) || "プレビュー";
+}
+
+function readStoredPaneWidth(): number {
+  try {
+    return loadPreviewPaneWidth(localStorage.getItem(PREVIEW_PANE_WIDTH_KEY));
+  } catch {
+    return loadPreviewPaneWidth(null);
+  }
 }
 
 function sourceOpenTitle(s: LlmSourceRow): string {
@@ -717,10 +757,13 @@ export default function Chat() {
   const [renameDraft, setRenameDraft] = useState("");
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [resizingSidebar, setResizingSidebar] = useState(false);
+  const [paneWidth, setPaneWidth] = useState(readStoredPaneWidth);
+  const [resizingPane, setResizingPane] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [chatPreview, setChatPreview] = useState<ChatPreviewItem | null>(null);
   const [threadDragId, setThreadDragId] = useState<string | null>(null);
   const [listQuery, setListQuery] = useState("");
   const [contentHitIds, setContentHitIds] = useState<string[] | null>(null);
-  const [previewEpoch, setPreviewEpoch] = useState(0);
   const [searchMemory, setSearchMemory] = useState<Record<string, LlmSourceRow[]>>({});
   const listRef = useRef<HTMLDivElement | null>(null);
   const logContentRef = useRef<HTMLDivElement | null>(null);
@@ -737,7 +780,7 @@ export default function Chat() {
   const searchSeenRef = useRef(new Map<string, Map<string, LlmSourceRow>>());
   const pendingThreadId = useRef<string | null>(null);
   const contentEpoch = useRef(0);
-  const chatHiddenRef = useRef(false);
+  const outputWatchRef = useRef<OutputWatch>(emptyOutputWatch());
   const heldBanners = useRef(new Map<string, ThreadBanner>());
   const followRef = useRef(true);
   const showLiveRef = useRef(false);
@@ -793,6 +836,16 @@ export default function Chat() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  useEffect(() => {
+    const onResize = () => {
+      if (readChatWindowWidth(rootRef.current) >= CHAT_PREVIEW_NARROW_WIDTH) {
+        setSidebarCollapsed(false);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   const focusComposer = useCallback(() => {
     const el = textareaRef.current;
     if (!el || el.disabled) return false;
@@ -812,6 +865,7 @@ export default function Chat() {
       if (contentEpoch.current !== epoch) return false;
       setMessages([]);
       setSources([]);
+      outputWatchRef.current = noteOutputBaseline(outputWatchRef.current, null, []);
       return true;
     }
     const [msgs, srcs] = await Promise.all([
@@ -821,6 +875,11 @@ export default function Chat() {
     if (contentEpoch.current !== epoch) return false;
     setMessages(msgs);
     setSources(srcs);
+    outputWatchRef.current = noteOutputBaseline(
+      outputWatchRef.current,
+      thread.id,
+      outputFileNames(officeCardsByMessage(msgs)),
+    );
     return true;
   }, []);
 
@@ -944,17 +1003,12 @@ export default function Chat() {
       // Keep Rust's hide-on-close. Without this the webview destroys the
       // window and the close promise rejects.
       event.preventDefault();
-      chatHiddenRef.current = true;
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenClose = fn;
     });
     void win
       .onFocusChanged((event) => {
-        if (event.payload && chatHiddenRef.current) {
-          chatHiddenRef.current = false;
-          setPreviewEpoch((n) => n + 1);
-        }
         if (!event.payload) return;
         const idle =
           !busyRef.current && !ocrBusyRef.current && !attachingRef.current;
@@ -1146,6 +1200,21 @@ export default function Chat() {
     }
   }, [active?.id, busy, live?.threadId, sources]);
   const officeCards = useMemo(() => officeCardsByMessage(messages), [messages]);
+  useEffect(() => {
+    const threadId = active?.id ?? null;
+    if (!threadId) return;
+    if (messages.some((message) => message.threadId !== threadId)) return;
+    const names = outputFileNames(officeCards);
+    const next = takeFreshOutputNames(outputWatchRef.current, threadId, names);
+    outputWatchRef.current = next.watch;
+    if (next.fresh.length === 0) return;
+    if (!shouldAutoOpenPreview(readChatWindowWidth(rootRef.current))) return;
+    const latest = next.fresh[next.fresh.length - 1];
+    if (!latest) return;
+    const file = findOutputFile(officeCards, latest);
+    if (!file) return;
+    openChatPreview({ kind: "output", file }, false);
+  }, [active?.id, messages, officeCards]);
   const noteLinks = useMemo(() => noteLinksByMessage(messages), [messages]);
   const transcript = useMemo(() => layoutTranscript(messages), [messages]);
   const renderedMessageIds = useMemo(() => {
@@ -1490,6 +1559,7 @@ export default function Chat() {
         if (pendingThreadId.current === id) pendingThreadId.current = null;
         return;
       }
+      closeChatPreview();
       setActive(t);
       pendingThreadId.current = null;
       refreshThinkingBudget(id);
@@ -1521,6 +1591,8 @@ export default function Chat() {
     if (blocked) return;
     try {
       const t = await invoke<LlmThreadRow>("llm_create_thread", { title: "" });
+      closeChatPreview();
+      outputWatchRef.current = primeOutputWatch(t.id, []);
       setThreads((prev) => [t, ...prev.filter((x) => x.id !== t.id)]);
       contentEpoch.current += 1;
       setActive(t);
@@ -1676,9 +1748,44 @@ export default function Chat() {
     }
   }
 
-  async function openHtmlLarge(name: string) {
+  function closeChatPreview() {
+    setChatPreview(null);
+    setSidebarCollapsed(false);
+  }
+
+  function openChatPreview(item: ChatPreviewItem, manual: boolean) {
+    if (sidebarCollapseForOpen(readChatWindowWidth(rootRef.current), manual)) {
+      setSidebarCollapsed(true);
+    }
+    setChatPreview(item);
+  }
+
+  function sourcePreviewTarget(s: LlmSourceRow): PreviewTarget {
+    return {
+      origin: "chat",
+      path: s.path,
+      paragraphId: s.paragraphId,
+      query: s.query,
+      title: imageGroupKey(s) ? fileLabel(s) : s.title,
+      fallbackBody: s.body,
+      kind: s.kind,
+      sourceId: s.id,
+      source: isRemoteSource(s) ? "remote" : undefined,
+    };
+  }
+
+  async function openPreviewItem(item: ChatPreviewItem) {
+    if (item.kind === "output") {
+      await openSavedFile(item.file.name);
+      return;
+    }
     try {
-      await invoke("show_html_preview", { name });
+      let path = item.target.path;
+      const sourceId = (item.target.sourceId ?? "").trim();
+      if (sourceId) {
+        path = await invoke<string>("llm_attached_file_path", { id: sourceId });
+      }
+      await invoke("open_hit", { path });
     } catch (e) {
       setError(formatInvokeError(e));
     }
@@ -1699,17 +1806,7 @@ export default function Chat() {
         await invoke("open_web_url", { url: path });
         return;
       }
-      await openPreview({
-        origin: "chat",
-        path,
-        paragraphId: s.paragraphId,
-        query: s.query,
-        title: imageGroupKey(s) ? fileLabel(s) : s.title,
-        fallbackBody: s.body,
-        kind: s.kind,
-        sourceId: s.id,
-        source: isRemoteSource(s) ? "remote" : undefined,
-      });
+      openChatPreview({ kind: "source", target: sourcePreviewTarget(s) }, true);
     } catch (e) {
       setError(formatInvokeError(e));
     }
@@ -2168,6 +2265,14 @@ export default function Chat() {
     }
   }, [sidebarWidth]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(PREVIEW_PANE_WIDTH_KEY, String(paneWidth));
+    } catch {
+      /* ignore */
+    }
+  }, [paneWidth]);
+
   const onSidebarResizeStart = useCallback((e: ReactMouseEvent) => {
     if (e.button !== 0) return;
     e.preventDefault();
@@ -2188,6 +2293,26 @@ export default function Chat() {
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   }, [sidebarWidth]);
+
+  const onPaneResizeStart = useCallback((e: ReactMouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    setResizingPane(true);
+    const startX = e.clientX;
+    const startW = paneWidth;
+    const containerW = rootRef.current?.clientWidth ?? 0;
+    const onMove = (ev: MouseEvent) => {
+      const next = clampPreviewPaneWidth(startW - (ev.clientX - startX), containerW);
+      setPaneWidth(next);
+    };
+    const onUp = () => {
+      setResizingPane(false);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }, [paneWidth]);
 
   const clearThreadDrag = useCallback(() => {
     const drag = threadDragRef.current;
@@ -2335,17 +2460,23 @@ export default function Chat() {
       ref={rootRef}
       className={[
         "chat",
-        resizingSidebar ? "chat--resizing" : "",
+        resizingSidebar || resizingPane ? "chat--resizing" : "",
+        sidebarCollapsed ? "chat--sidebar-collapsed" : "",
+        chatPreview ? "chat--preview-open" : "",
         threadDragId ? "chat--reordering" : "",
       ]
         .filter(Boolean)
         .join(" ")}
       style={{
         fontSize: `${fontSize}px`,
-        gridTemplateColumns: `${sidebarWidth}px 5px minmax(0, 1fr)`,
+        gridTemplateColumns: chatGridColumns({
+          sidebarWidth,
+          sidebarCollapsed,
+          paneWidth: chatPreview ? paneWidth : null,
+        }),
       }}
     >
-      <aside className="chat-sidebar">
+      <aside className="chat-sidebar" aria-hidden={sidebarCollapsed || undefined} inert={sidebarCollapsed}>
         <header className="chat-sidebar-head">
           <h1>チャット</h1>
           <button
@@ -2512,13 +2643,15 @@ export default function Chat() {
       </aside>
 
       <div
-        className="chat-splitter"
+        className="chat-splitter chat-splitter-side"
         role="separator"
         aria-orientation="vertical"
         aria-label="会話リストの幅を変更"
         aria-valuemin={SIDEBAR_MIN}
         aria-valuemax={SIDEBAR_MAX}
         aria-valuenow={sidebarWidth}
+        aria-hidden={sidebarCollapsed || undefined}
+        inert={sidebarCollapsed}
         onMouseDown={onSidebarResizeStart}
       />
 
@@ -2614,17 +2747,14 @@ export default function Chat() {
                         </div>
                       ) : null}
                       {files.length > 0 ? (
-                        <OfficeFileCards files={files} onOpen={openSavedFile} />
+                        <OfficeFileCards
+                          files={files}
+                          onOpen={openSavedFile}
+                          onPreview={(file) => openChatPreview({ kind: "output", file }, true)}
+                        />
                       ) : null}
                       {notes.length > 0 ? (
                         <NoteOpenCards notes={notes} onOpen={(id) => void openNote(id)} />
-                      ) : null}
-                      {files.length > 0 ? (
-                        <HtmlPreviews
-                          files={files}
-                          resetKey={previewEpoch}
-                          onExpand={(name) => void openHtmlLarge(name)}
-                        />
                       ) : null}
                       {turnCollapsed.length > 0 ? (
                         <SearchResultDisclosure count={turnCollapsed.length}>
@@ -2783,16 +2913,15 @@ export default function Chat() {
                         />
                       )}
                       {cards.length > 0 ? (
-                        <OfficeFileCards files={cards} onOpen={openSavedFile} />
+                        <OfficeFileCards
+                          files={cards}
+                          onOpen={openSavedFile}
+                          onPreview={(file) => openChatPreview({ kind: "output", file }, true)}
+                        />
                       ) : null}
                       {notes.length > 0 ? (
                         <NoteOpenCards notes={notes} onOpen={(id) => void openNote(id)} />
                       ) : null}
-                      <HtmlPreviews
-                        files={cards}
-                        resetKey={previewEpoch}
-                        onExpand={(name) => void openHtmlLarge(name)}
-                      />
                     </>
                   ) : (
                     <UserPromptBody text={m.content} />
@@ -3298,6 +3427,66 @@ export default function Chat() {
           </div>
         </form>
       </main>
+      {chatPreview ? (
+        <>
+          <div
+            className="chat-splitter chat-splitter-pane"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="プレビューの幅を変更"
+            aria-valuemin={PREVIEW_PANE_MIN}
+            aria-valuemax={PREVIEW_PANE_MAX}
+            aria-valuenow={paneWidth}
+            onMouseDown={onPaneResizeStart}
+          />
+          <aside
+            className="chat-preview-pane"
+            data-chat-preview-pane
+            aria-label="プレビュー"
+            tabIndex={-1}
+            onMouseDown={(event) => {
+              const target = event.target;
+              if (!(target instanceof HTMLElement)) return;
+              if (target.closest("button, a, input, textarea, select, label")) return;
+              event.currentTarget.focus();
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || chatPreview.kind !== "output") return;
+              event.preventDefault();
+              closeChatPreview();
+            }}
+          >
+            <div className="chat-preview-head">
+              <div className="chat-preview-title">{previewItemTitle(chatPreview)}</div>
+              <button
+                type="button"
+                className="chat-preview-open"
+                onClick={() => void openPreviewItem(chatPreview)}
+              >
+                開く
+              </button>
+              <button
+                type="button"
+                className="chat-preview-close"
+                onClick={() => closeChatPreview()}
+              >
+                閉じる
+              </button>
+            </div>
+            <div className="chat-preview-body">
+              {chatPreview.kind === "output" ? (
+                <OutputPaneBody file={chatPreview.file} />
+              ) : (
+                <PreviewView
+                  embedded
+                  target={chatPreview.target}
+                  onClose={closeChatPreview}
+                />
+              )}
+            </div>
+          </aside>
+        </>
+      ) : null}
     </div>
   );
 }

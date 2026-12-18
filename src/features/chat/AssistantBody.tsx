@@ -418,7 +418,12 @@ function BlockView({
             disabled={choicesDisabled}
             onClick={() => onChoice(stripHanMarks(line))}
           >
-            <HanMarked text={line} />
+            <span className="chat-choice-label">
+              <HanMarked text={line} />
+            </span>
+            <span className="chat-choice-chevron" aria-hidden="true">
+              ›
+            </span>
           </button>
         ))}
       </div>

@@ -118,6 +118,13 @@ function destMenuOpen(): boolean {
   return Boolean(document.querySelector('[aria-expanded="true"]'));
 }
 
+function shortcutFromControl(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(
+    target.closest("button, a, input, textarea, select, [role='button']"),
+  );
+}
+
 function previewNavIds(file: PreviewFileResult | null): string[] {
   if (!file) return [];
   const present = new Set(file.units.map((u) => u.id));
@@ -151,8 +158,13 @@ type SettingsData = { fontSize: number };
 
 export default function PreviewView({
   target,
+  embedded = false,
+  onClose,
 }: {
   target: PreviewTarget | null;
+  /** Chat's right pane. Leaves the window title alone and closes locally. */
+  embedded?: boolean;
+  onClose?: () => void;
 }) {
   const [preview, setPreview] = useState<SearchHit | null>(null);
   const [previewFile, setPreviewFile] = useState<PreviewFileResult | null>(
@@ -243,6 +255,7 @@ export default function PreviewView({
     };
   }, [target?.path]);
   const previewScrollRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const layoutSeq = useRef(0);
   const mdSeq = useRef(0);
   const preferLayout = useRef(false);
@@ -398,6 +411,19 @@ export default function PreviewView({
     })
       .then((file) => {
         if (seq !== previewSeq.current) return;
+        if (!file || !Array.isArray(file.units)) {
+          if (seed.previewText) {
+            setPreviewFile({
+              units: [seed],
+              excerpt: false,
+              matchIds: [seed.id],
+            });
+          } else {
+            setPreviewFile({ units: [], excerpt: false, matchIds: [] });
+          }
+          setLoading(false);
+          return;
+        }
         const units = file.units.length
           ? file.units
           : seed.previewText
@@ -560,11 +586,11 @@ export default function PreviewView({
   }, [target]);
 
   useEffect(() => {
-    if (!preview) return;
+    if (embedded || !preview) return;
     const title =
       preview.title.trim() || fileBaseName(preview.path) || "プレビュー";
     void getCurrentWindow().setTitle(title).catch(() => {});
-  }, [preview]);
+  }, [embedded, preview]);
 
   const query = (target?.query ?? "").trim();
 
@@ -706,13 +732,15 @@ export default function PreviewView({
     keepTimerRef.current = setTimeout(() => setKeepNotice(""), KEEP_TOAST_MS);
   }, []);
 
-  const closePreview = useCallback(async () => {
-    try {
-      await invoke("hide_preview_window");
-    } catch (e) {
-      console.error(e);
+  const closePreview = useCallback(() => {
+    if (embedded) {
+      onClose?.();
+      return;
     }
-  }, []);
+    void invoke("hide_preview_window").catch((e) => {
+      console.error(e);
+    });
+  }, [embedded, onClose]);
 
   const openFile = useCallback(async () => {
     if (!preview || !target) return;
@@ -909,11 +937,19 @@ export default function PreviewView({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const root = rootRef.current;
+      const scope =
+        (root?.closest("[data-chat-preview-pane]") as HTMLElement | null) ?? root;
+      if (embedded) {
+        const node = e.target;
+        if (!scope || !(node instanceof Node) || !scope.contains(node)) return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
-        void closePreview();
+        closePreview();
         return;
       }
+      if (embedded && shortcutFromControl(e.target)) return;
       if (destMenuOpen()) return;
       if (!preview) return;
       if (e.key === "ArrowLeft" || e.key === "[") {
@@ -936,13 +972,25 @@ export default function PreviewView({
         void openFile();
       }
     };
+    if (embedded) {
+      const root = rootRef.current;
+      const scope =
+        (root?.closest("[data-chat-preview-pane]") as HTMLElement | null) ?? root;
+      if (!scope) return;
+      scope.addEventListener("keydown", onKey);
+      return () => scope.removeEventListener("keydown", onKey);
+    }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [closePreview, openFile, openFolder, preview, stepMatch]);
+  }, [closePreview, embedded, openFile, openFolder, preview, stepMatch]);
+
+  const frameClass = embedded
+    ? "preview-window preview-window--embedded"
+    : "preview-window";
 
   if (!target) {
     return (
-      <div className="preview-window" style={{ fontSize: `${fontSize}px` }}>
+      <div ref={rootRef} className={frameClass} style={{ fontSize: `${fontSize}px` }}>
         <section className="preview">
           <div className="preview-empty">プレビューするファイルを選んでください</div>
         </section>
@@ -1029,16 +1077,25 @@ export default function PreviewView({
         })
       : null;
 
+  const ocrCorrected =
+    (ocrMarks ?? []).some((mark) => mark.aiCorrected) ||
+    (previewFile?.units ?? []).some((unit) => (unit.unitLabel ?? "").includes("AI補正"));
+
   return (
-    <div className="preview-window" style={{ fontSize: `${fontSize}px` }}>
+    <div ref={rootRef} className={frameClass} style={{ fontSize: `${fontSize}px` }}>
       <section className="preview">
-        <div className="preview-title">
-          {preview?.title || target.title || fileBaseName(target.path)}
-          {(ocrMarks ?? []).some((mark) => mark.aiCorrected) ||
-          (previewFile?.units ?? []).some((unit) => (unit.unitLabel ?? "").includes("AI補正")) ? (
-            <span className="ocr-mark">AI補正</span>
-          ) : null}
-        </div>
+        {embedded ? (
+          ocrCorrected ? (
+            <div className="preview-title">
+              <span className="ocr-mark">AI補正</span>
+            </div>
+          ) : null
+        ) : (
+          <div className="preview-title">
+            {preview?.title || target.title || fileBaseName(target.path)}
+            {ocrCorrected ? <span className="ocr-mark">AI補正</span> : null}
+          </div>
+        )}
         {(ocrMarks ?? []).some((mark) => mark.skipReason) ? (
           <p className="preview-path">
             {(ocrMarks ?? [])
@@ -1133,15 +1190,17 @@ export default function PreviewView({
               <IconSave />
             </button>
           ) : null}
-          <button
-            type="button"
-            className="hit-action-btn"
-            title="閉じる (Esc)"
-            aria-label="閉じる"
-            onClick={() => void closePreview()}
-          >
-            <IconClose />
-          </button>
+          {embedded ? null : (
+            <button
+              type="button"
+              className="hit-action-btn"
+              title="閉じる (Esc)"
+              aria-label="閉じる"
+              onClick={() => closePreview()}
+            >
+              <IconClose />
+            </button>
+          )}
         </div>
         {keepNotice ? <div className="preview-notice">{keepNotice}</div> : null}
         {actionError ? <div className="preview-error">{actionError}</div> : null}
