@@ -43,6 +43,14 @@ import { noteIdFromArgosHref } from "./assistantMd";
 import { noteLinksByMessage } from "./noteLinks";
 import { officeCardsByMessage, type OfficeCardFile } from "./officeCards";
 import { OutputPaneBody } from "./OutputPaneBody";
+import { ChatTimelinePane } from "./ChatTimelinePane";
+import {
+  TIMELINE_HIGHLIGHT_CLASS,
+  TIMELINE_PANE_TITLE,
+  jumpToTimelineMessage,
+  timelineEntries,
+  useTimelineHighlight,
+} from "./chatTimeline";
 import {
   PREVIEW_PANE_MAX,
   PREVIEW_PANE_MIN,
@@ -373,9 +381,11 @@ function noteIdOf(s: { path: string }): string {
 
 type ChatPreviewItem =
   | { kind: "output"; file: OfficeCardFile }
-  | { kind: "source"; target: PreviewTarget };
+  | { kind: "source"; target: PreviewTarget }
+  | { kind: "timeline" };
 
 function previewItemTitle(item: ChatPreviewItem): string {
+  if (item.kind === "timeline") return TIMELINE_PANE_TITLE;
   if (item.kind === "output") return item.file.name;
   const title = item.target.title?.trim();
   if (title) return title;
@@ -763,6 +773,7 @@ export default function Chat() {
   const [chatPreview, setChatPreview] = useState<ChatPreviewItem | null>(null);
   const chatPreviewRef = useRef<ChatPreviewItem | null>(null);
   chatPreviewRef.current = chatPreview;
+  const { hitId: timelineHitId, flash: flashTimelineHit } = useTimelineHighlight();
   const [threadDragId, setThreadDragId] = useState<string | null>(null);
   const [listQuery, setListQuery] = useState("");
   const [contentHitIds, setContentHitIds] = useState<string[] | null>(null);
@@ -1221,6 +1232,11 @@ export default function Chat() {
     }
   }, [active?.id, busy, live?.threadId, sources]);
   const officeCards = useMemo(() => officeCardsByMessage(messages), [messages]);
+  const timelineItems = useMemo(() => {
+    const threadId = active?.id;
+    if (!threadId) return [];
+    return timelineEntries(messages.filter((message) => message.threadId === threadId));
+  }, [active?.id, messages]);
   useEffect(() => {
     const threadId = active?.id ?? null;
     if (!threadId) return;
@@ -1234,10 +1250,10 @@ export default function Chat() {
     if (!latest) return;
     const file = findOutputFile(officeCards, latest);
     if (!file) return;
-    // A citation the user opened stays up. A closed pane, or one already
-    // showing an output file, follows the new file.
+    // A citation or the question timeline stays up. A closed pane, or one
+    // already showing an output file, follows the new file.
     setChatPreview((current) => {
-      if (current?.kind === "source") return current;
+      if (current?.kind === "source" || current?.kind === "timeline") return current;
       return { kind: "output", file };
     });
   }, [active?.id, messages, officeCards]);
@@ -1800,7 +1816,28 @@ export default function Chat() {
     };
   }
 
+  function toggleTimeline() {
+    if (chatPreview?.kind === "timeline") {
+      closeChatPreview();
+      return;
+    }
+    openChatPreview({ kind: "timeline" }, true);
+  }
+
+  function onTimelineJump(messageId: string) {
+    jumpToTimelineMessage({
+      root: listRef.current,
+      messageId,
+      pauseFollow: () => {
+        pauseFollow();
+        noteProgrammaticScroll();
+      },
+      highlight: flashTimelineHit,
+    });
+  }
+
   async function openPreviewItem(item: ChatPreviewItem) {
+    if (item.kind === "timeline") return;
     if (item.kind === "output") {
       await openSavedFile(item.file.name);
       return;
@@ -2708,6 +2745,15 @@ export default function Chat() {
           <button
             type="button"
             className="chat-btn"
+            aria-expanded={chatPreview?.kind === "timeline"}
+            title="この会話の質問をタイムラインで見る"
+            onClick={toggleTimeline}
+          >
+            {TIMELINE_PANE_TITLE}
+          </button>
+          <button
+            type="button"
+            className="chat-btn"
             title="Argos の出力フォルダを開く"
             onClick={() => void openOutputFolder()}
           >
@@ -2898,14 +2944,19 @@ export default function Chat() {
                 (!item.suppressProcess && calls.length > 0);
               const roleClass =
                 m.role === "user"
-                  ? "chat-msg user"
+                  ? timelineHitId === m.id
+                    ? `chat-msg user ${TIMELINE_HIGHLIGHT_CLASS}`
+                    : "chat-msg user"
                   : isNotice
                     ? "chat-msg assistant notice"
                     : "chat-msg assistant";
               return (
                 <Fragment key={m.id}>
                 {showArticle ? (
-                <article className={roleClass}>
+                <article
+                  className={roleClass}
+                  data-message-id={m.role === "user" ? m.id : undefined}
+                >
                   {m.role === "assistant" && !item.suppressProcess && (m.reasoning ?? "").trim() ? (
                     <details className="chat-thinking">
                       <summary>思考</summary>
@@ -3481,7 +3532,9 @@ export default function Chat() {
             className="chat-splitter chat-splitter-pane"
             role="separator"
             aria-orientation="vertical"
-            aria-label="プレビューの幅を変更"
+            aria-label={
+              chatPreview.kind === "timeline" ? "タイムラインの幅を変更" : "プレビューの幅を変更"
+            }
             aria-valuemin={PREVIEW_PANE_MIN}
             aria-valuemax={PREVIEW_PANE_MAX}
             aria-valuenow={paneWidth}
@@ -3490,7 +3543,7 @@ export default function Chat() {
           <aside
             className="chat-preview-pane"
             data-chat-preview-pane
-            aria-label="プレビュー"
+            aria-label={chatPreview.kind === "timeline" ? TIMELINE_PANE_TITLE : "プレビュー"}
             tabIndex={-1}
             onMouseDown={(event) => {
               const target = event.target;
@@ -3506,13 +3559,15 @@ export default function Chat() {
           >
             <div className="chat-preview-head">
               <div className="chat-preview-title">{previewItemTitle(chatPreview)}</div>
-              <button
-                type="button"
-                className="chat-preview-open"
-                onClick={() => void openPreviewItem(chatPreview)}
-              >
-                開く
-              </button>
+              {chatPreview.kind === "timeline" ? null : (
+                <button
+                  type="button"
+                  className="chat-preview-open"
+                  onClick={() => void openPreviewItem(chatPreview)}
+                >
+                  開く
+                </button>
+              )}
               <button
                 type="button"
                 className="chat-preview-close"
@@ -3524,6 +3579,8 @@ export default function Chat() {
             <div className="chat-preview-body">
               {chatPreview.kind === "output" ? (
                 <OutputPaneBody file={chatPreview.file} />
+              ) : chatPreview.kind === "timeline" ? (
+                <ChatTimelinePane entries={timelineItems} onJump={onTimelineJump} />
               ) : (
                 <PreviewView
                   embedded
