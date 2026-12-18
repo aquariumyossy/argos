@@ -349,7 +349,7 @@ describe("chat timeline pane", () => {
     clearSpy.mockRestore();
   });
 
-  it("keeps the timeline open when a new output file arrives", async () => {
+  it("replaces an open timeline with a new output file, then returns when asked", async () => {
     rows = [
       row("u", "user", "作って", { createdAt: 1 }),
       row("n1", "assistant", docxNotice, { kind: "notice", createdAt: 2 }),
@@ -366,10 +366,60 @@ describe("chat timeline pane", () => {
     await act(async () => {
       focusHandlers[0]!({ payload: true });
     });
-    await screen.findByRole("button", { name: "売上集計.xlsx をプレビュー" });
+    await waitFor(() => {
+      expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("売上集計.xlsx");
+    });
+    expect(pane()?.querySelector(".chat-preview-open")).toBeTruthy();
+    expect(pane()?.getAttribute("aria-label")).toBe("プレビュー");
+    expect(timelineButton().getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(timelineButton());
     expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("タイムライン");
     expect(pane()?.querySelector(".chat-preview-open")).toBeNull();
-    expect(pane()?.getAttribute("aria-label")).toBe("タイムライン");
+    expect(timelineButton().getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("replaces an open timeline on a narrow window, and still does not open a closed pane", async () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
+    rows = [
+      row("u", "user", "作って", { createdAt: 1 }),
+      row("n1", "assistant", docxNotice, { kind: "notice", createdAt: 2 }),
+      row("reply", "assistant", "できました。", { createdAt: 3 }),
+    ];
+    await renderChat();
+    await screen.findByRole("button", { name: "契約メモ.docx をプレビュー" });
+    expect(pane()).toBeNull();
+
+    rows = [...rows, row("n2", "assistant", xlsxNotice, { kind: "notice", createdAt: 4 })];
+    expect(focusHandlers.length).toBeGreaterThan(0);
+    await act(async () => {
+      focusHandlers[0]!({ payload: true });
+    });
+    await screen.findByRole("button", { name: "売上集計.xlsx をプレビュー" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(pane()).toBeNull();
+
+    cleanup();
+    rows = [
+      row("u", "user", "作って", { createdAt: 1 }),
+      row("n1", "assistant", docxNotice, { kind: "notice", createdAt: 2 }),
+      row("reply", "assistant", "できました。", { createdAt: 3 }),
+    ];
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
+    render(<Chat />);
+    await screen.findByRole("button", { name: "契約メモ.docx をプレビュー" });
+    fireEvent.click(screen.getByRole("button", { name: "タイムライン" }));
+    expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("タイムライン");
+
+    rows = [...rows, row("n2", "assistant", xlsxNotice, { kind: "notice", createdAt: 4 })];
+    await act(async () => {
+      focusHandlers[0]!({ payload: true });
+    });
+    await waitFor(() => {
+      expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("売上集計.xlsx");
+    });
   });
 
   it("closes the timeline when the conversation changes or a new one is created", async () => {

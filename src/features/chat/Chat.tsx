@@ -1245,15 +1245,19 @@ export default function Chat() {
     const next = takeFreshOutputNames(outputWatchRef.current, threadId, names);
     outputWatchRef.current = next.watch;
     if (next.fresh.length === 0) return;
-    if (!shouldAutoOpenPreview(readChatWindowWidth(rootRef.current))) return;
     const latest = next.fresh[next.fresh.length - 1];
     if (!latest) return;
     const file = findOutputFile(officeCards, latest);
     if (!file) return;
-    // A citation or the question timeline stays up. A closed pane, or one
-    // already showing an output file, follows the new file.
+    // A closed pane, or one already showing an output file, follows the new
+    // file only on a wide window. An open timeline yields at any width.
+    const showingTimeline = chatPreviewRef.current?.kind === "timeline";
+    if (!showingTimeline && !shouldAutoOpenPreview(readChatWindowWidth(rootRef.current))) {
+      return;
+    }
+    // A citation the user opened stays up. Anything else follows the new file.
     setChatPreview((current) => {
-      if (current?.kind === "source" || current?.kind === "timeline") return current;
+      if (current?.kind === "source") return current;
       return { kind: "output", file };
     });
   }, [active?.id, messages, officeCards]);
