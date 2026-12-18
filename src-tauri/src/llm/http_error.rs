@@ -320,6 +320,7 @@ pub(crate) fn parse_retry_after(raw: &str, now: SystemTime) -> Option<Duration> 
 
 pub(crate) fn is_connection_message(message: &str) -> bool {
     message.contains("接続できません")
+        || message.contains("接続できない")
         || message.contains("届きません")
         || message.contains("接続が切れ")
         || message.contains("時間切れ")

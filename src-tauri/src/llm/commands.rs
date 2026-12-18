@@ -2333,6 +2333,7 @@ async fn llm_send_inner<R: Runtime>(
             ));
         }
         Err(error) if crate::llm::http_error::is_connection_message(&error) => {
+            let error = llm::endpoints::failure_for_pinned_job(&settings, &error);
             let _ = app.emit(
                 "llm-chat-error",
                 LlmChatError {
@@ -2967,6 +2968,7 @@ async fn llm_send_inner<R: Runtime>(
                 continue;
             }
             Err(e) => {
+                let e = llm::endpoints::failure_for_pinned_job(&settings, &e);
                 abandon_page_checks(
                     &state.db,
                     &mut current_turns,
@@ -4174,6 +4176,7 @@ async fn run_ocr_for_thread<R: Runtime>(
                 let _ = state.db.inherit_image_group_meta(&row.id);
             }
             Err(e) => {
+                let e = llm::endpoints::failure_for_pinned_job(&settings, &e);
                 let _ = state.db.update_llm_source_ocr(&row.id, "", "error");
                 let _ = app.emit(
                     "llm-chat-error",

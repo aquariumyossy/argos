@@ -62,7 +62,7 @@ pub struct Settings {
     /// into the first entry.
     pub llm_endpoints: Vec<LlmEndpoint>,
     /// When false and no endpoint is priority, every job uses the first and does not probe.
-    /// A priority endpoint is checked instead, and no other endpoint is used.
+    /// A priority endpoint is used instead, still without a probe, and no other endpoint is used.
     pub llm_auto_switch: bool,
     pub llm_timeout_ms: u32,
     /// Soft cap for one request, in tokens (not characters).

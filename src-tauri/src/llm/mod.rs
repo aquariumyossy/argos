@@ -878,14 +878,18 @@ pub async fn stream_chat(
         .await
         {
             Ok(outcome) => return Ok(outcome),
-            Err(StreamStop::Terminal(message)) => return Err(message),
+            Err(StreamStop::Terminal(message)) => {
+                return Err(endpoints::failure_for_pinned_job(settings, &message));
+            }
             Err(StreamStop::Retryable {
                 message,
                 class,
                 retry_after,
                 saw_text,
             }) => match http_error::retry_plan(class, attempt, retry_after) {
-                http_error::RetryPlan::Stop => return Err(message),
+                http_error::RetryPlan::Stop => {
+                    return Err(endpoints::failure_for_pinned_job(settings, &message));
+                }
                 http_error::RetryPlan::Wait(wait) => {
                     // A partial answer is not kept. The next attempt starts empty.
                     if saw_text {
@@ -1541,7 +1545,9 @@ pub async fn ask_vision(
         _ = wait_cancel_flag(cancel.as_ref()) => {
             return Err("cancelled".into());
         }
-        sent = req.send() => sent.map_err(|e| map_reqwest_error(&e))?,
+        sent = req.send() => sent.map_err(|e| {
+            endpoints::failure_for_pinned_job(settings, &map_reqwest_error(&e))
+        })?,
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -1551,7 +1557,9 @@ pub async fn ask_vision(
         _ = wait_cancel_flag(cancel.as_ref()) => {
             return Err("cancelled".into());
         }
-        body = resp.text() => body.map_err(|e| map_reqwest_error(&e))?,
+        body = resp.text() => body.map_err(|e| {
+            endpoints::failure_for_pinned_job(settings, &map_reqwest_error(&e))
+        })?,
     };
     if !status.is_success() {
         return Err(http_error::ocr_failure(status.as_u16(), &text));
@@ -2429,6 +2437,84 @@ mod tests {
         assert_eq!(err, http_error::UNREACHABLE_MESSAGE);
         assert!(!err.contains("MTPLX"), "{err}");
         assert!(!err.contains("127.0.0.1"), "{err}");
+    }
+
+    fn priority_off_settings(port: u16) -> Settings {
+        let mut settings = local_llm_settings(port);
+        settings.llm_auto_switch = false;
+        settings.llm_endpoints = vec![
+            crate::db::LlmEndpoint {
+                url: "http://127.0.0.1:1/v1".into(),
+                model: "other".into(),
+                ..crate::db::LlmEndpoint::default()
+            },
+            crate::db::LlmEndpoint {
+                url: settings.llm_base_url.clone(),
+                model: settings.llm_model.clone(),
+                priority: true,
+                ..crate::db::LlmEndpoint::default()
+            },
+        ];
+        settings
+    }
+
+    #[tokio::test]
+    async fn chat_and_summary_name_the_priority_endpoint_when_it_is_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let settings = priority_off_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let err = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("the priority endpoint is not running");
+        assert_eq!(err, endpoints::PRIORITY_UNREACHABLE_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn chat_and_summary_keep_a_real_503_from_the_priority_endpoint() {
+        let port = serve_http(503, "Service Unavailable", "loading", 4);
+        let settings = priority_off_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let err = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("503 is a busy response, not an unreachable server");
+        assert_eq!(err, http_error::BUSY_MESSAGE);
+        assert_ne!(err, endpoints::PRIORITY_UNREACHABLE_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn ocr_names_the_priority_endpoint_when_it_is_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let err = transcribe_image(
+            &priority_off_settings(port),
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect_err("ocr uses the pinned priority endpoint");
+        assert_eq!(err, endpoints::PRIORITY_UNREACHABLE_MESSAGE);
     }
 
     #[tokio::test]

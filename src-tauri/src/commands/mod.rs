@@ -235,9 +235,9 @@ pub fn update_settings(
     settings.llm_context_user_set = previous.llm_context_user_set;
     settings.llm_endpoint_contexts = previous.llm_endpoint_contexts;
     crate::db::retain_endpoint_contexts(&mut settings);
+    let (context_url, context_model) = crate::llm::endpoints::saved_job_target(&settings);
     settings.llm_context_from_server =
-        crate::db::reported_context(&settings, &settings.llm_base_url, &settings.llm_model)
-            .is_some();
+        crate::db::reported_context(&settings, &context_url, &context_model).is_some();
     crate::db::apply_runtime_llm_limits(&mut settings);
     let prev_engine = state.settings.read().ocr_engine.clone();
     search::ensure_server_token(&mut settings);
