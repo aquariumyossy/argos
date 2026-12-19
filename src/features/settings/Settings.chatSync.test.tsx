@@ -158,4 +158,88 @@ describe("settings chat sync", () => {
       expect(saved?.settings?.ocrEngine).toBe("ppocr-small");
     });
   });
+
+  it("refreshes sync timestamps after a chat sync and keeps them on save", async () => {
+    let mailLastSyncAt = "";
+    let calendarLastSyncAt = "";
+    let calendarTruncated = false;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings") {
+        return {
+          ...settings,
+          mailLastSyncAt,
+          calendarLastSyncAt,
+          calendarTruncated,
+          calendarIcalFeeds: [],
+        };
+      }
+      if (cmd === "list_folders" || cmd === "list_exclude_paths" || cmd === "list_search_words") {
+        return [];
+      }
+      if (cmd === "mail_list_folders" || cmd === "calendar_list_folders") return [];
+      if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
+      if (cmd === "get_lan_ip_hint") return null;
+      if (cmd === "update_settings") {
+        return {
+          ...settings,
+          mailLastSyncAt,
+          calendarLastSyncAt,
+          calendarTruncated,
+          calendarIcalFeeds: [],
+        };
+      }
+      if (cmd === "ocr_status") {
+        return {
+          engine: "windows",
+          paused: false,
+          current: 0,
+          total: 0,
+          japaneseOcrReady: true,
+          japaneseOcrMessage: "",
+          runtimeReady: true,
+          runtimeMessage: "",
+          runtimeVersion: "",
+          runtimePath: "",
+          smallReady: false,
+          mediumReady: false,
+          downloadRunning: false,
+          downloadMessage: "",
+          modelDir: "",
+          holdMessage: "",
+        };
+      }
+      return null;
+    });
+
+    render(<Settings />);
+    await screen.findByRole("button", { name: "メール設定" });
+    mailLastSyncAt = "2026-12-03T00:00:00Z";
+    calendarLastSyncAt = "2026-12-04T00:00:00Z";
+    calendarTruncated = true;
+    listeners.get("settings-updated")?.();
+    screen.getByRole("button", { name: "メール設定" }).click();
+    await screen.findByText(/最終同期: 2026-12-03T00:00:00Z/);
+    screen.getByRole("button", { name: "予定表" }).click();
+    await screen.findByText(/2026-12-04T00:00:00Z/);
+    await screen.findByText(/件数上限で打ち切り/);
+    screen.getByRole("button", { name: "ローカルLLM" }).click();
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.some((call) => call[0] === "llm_list_models")).toBe(true);
+    });
+    const save = await screen.findByRole("button", { name: "設定を保存" });
+    save.click();
+    await waitFor(() => {
+      const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
+      const saved = saves[saves.length - 1]?.[1] as {
+        settings?: {
+          mailLastSyncAt?: string;
+          calendarLastSyncAt?: string;
+          calendarTruncated?: boolean;
+        };
+      };
+      expect(saved?.settings?.mailLastSyncAt).toBe("2026-12-03T00:00:00Z");
+      expect(saved?.settings?.calendarLastSyncAt).toBe("2026-12-04T00:00:00Z");
+      expect(saved?.settings?.calendarTruncated).toBe(true);
+    });
+  });
 });

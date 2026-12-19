@@ -92,14 +92,15 @@ pub fn rewrite_prefix(path: &str, from: &str, to: &str) -> String {
     if !path_starts_with(&path, &from) {
         return path;
     }
-    let rest = &path[from.len()..];
+    let rest = path[from.len()..].trim_start_matches('\\');
     if rest.is_empty() {
         return to;
     }
+    // Drive roots such as `Z:\` already include the separator, so `rest` does not.
     if to.ends_with('\\') {
-        format!("{to}{}", rest.trim_start_matches('\\'))
-    } else {
         format!("{to}{rest}")
+    } else {
+        format!("{to}\\{rest}")
     }
 }
 
@@ -273,6 +274,19 @@ mod tests {
             rewrite_prefix(r"C:\Published\a.pdf", r"C:\Published", r"\\Host\Published"),
             r"\\Host\Published\a.pdf"
         );
+    }
+
+    #[test]
+    fn rewrite_prefix_keeps_separator_after_drive_root() {
+        assert_eq!(
+            to_indexed_path(r"Z:\Cases\contract.pdf", r"Z:\", r"\\nas\share\"),
+            r"\\nas\share\Cases\contract.pdf"
+        );
+        assert_eq!(
+            rewrite_prefix(r"E:\x.pdf", r"E:\", r"F:\Data"),
+            r"F:\Data\x.pdf"
+        );
+        assert_eq!(rewrite_prefix(r"E:\x.pdf", r"E:\", r"F:\"), r"F:\x.pdf");
     }
 
     #[test]

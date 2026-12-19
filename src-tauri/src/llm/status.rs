@@ -121,11 +121,11 @@ pub fn status_report(state: &AppState) -> String {
     lines.push(format!("- OCR: {}", settings.ocr_engine));
     lines.push(format!(
         "- PP-OCRv6 small: {}",
-        ready_label(crate::ocr::ppocr_small_ready())
+        ready_label(crate::ocr::ppocr_engine_ready("ppocr-small"))
     ));
     lines.push(format!(
         "- PP-OCRv6 medium: {}",
-        ready_label(crate::ocr::ppocr_medium_ready())
+        ready_label(crate::ocr::ppocr_engine_ready("ppocr-medium"))
     ));
     if settings.searxng_url.trim().is_empty() {
         lines.push("- SearXNG: 未設定".into());
@@ -257,24 +257,31 @@ fn public_url(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Ok(mut parsed) = url::Url::parse(trimmed) {
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        parsed.set_query(None);
-        parsed.set_fragment(None);
-        let mut shown = parsed.to_string();
-        if shown.ends_with('/') && !trimmed.ends_with('/') {
-            shown.pop();
-        }
-        return shown;
-    }
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    if let Some((scheme, rest)) = without_query.split_once("://") {
-        if let Some((_, host)) = rest.rsplit_once('@') {
-            return format!("{scheme}://{host}");
+    if without_query.contains("://") {
+        if let Ok(mut parsed) = url::Url::parse(without_query) {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            let mut shown = parsed.to_string();
+            if shown.ends_with('/') && !without_query.ends_with('/') {
+                shown.pop();
+            }
+            return shown;
         }
+        if let Some((scheme, rest)) = without_query.split_once("://") {
+            if let Some((_, host)) = rest.rsplit_once('@') {
+                return format!("{scheme}://{host}");
+            }
+        }
+        return without_query.to_string();
     }
-    without_query.to_string()
+    // Endpoint fields sometimes omit the scheme. Still drop userinfo.
+    without_query
+        .rsplit_once('@')
+        .map(|(_, host)| host.to_string())
+        .unwrap_or_else(|| without_query.to_string())
 }
 
 fn redact_secrets(text: &str, settings: &crate::db::Settings) -> String {
@@ -432,5 +439,57 @@ mod tests {
             public_url("https://searx.example/search?token=abc"),
             "https://searx.example/search"
         );
+        assert_eq!(
+            public_url("user:pass@127.0.0.1:11434/v1?api_key=secret"),
+            "127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            public_url("user:pass@searx.example/search?token=abc"),
+            "searx.example/search"
+        );
+    }
+
+    #[test]
+    fn status_report_hides_schemeless_url_credentials() {
+        let dir = temp_dir("schemeless");
+        let state = test_state(&dir);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_endpoints = vec![crate::db::LlmEndpoint {
+                url: "user:pass@127.0.0.1:11434/v1?api_key=secret".into(),
+                api_key: String::new(),
+                model: "local".into(),
+                priority: false,
+            }];
+            settings.llm_base_url = settings.llm_endpoints[0].url.clone();
+            settings.searxng_url = "user:pass@127.0.0.1:8080/search?token=secret".into();
+        }
+        let text = status_report(&state);
+        assert!(text.contains("127.0.0.1:11434/v1"), "{text}");
+        assert!(text.contains("127.0.0.1:8080/search"), "{text}");
+        assert!(!text.contains("user:pass"), "{text}");
+        assert!(!text.contains("api_key=secret"), "{text}");
+        assert!(!text.contains("token=secret"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_ocr_ready_follows_engine_readiness() {
+        let dir = temp_dir("ocr-ready");
+        let state = test_state(&dir);
+        let text = status_report(&state);
+        let small = if crate::ocr::ppocr_engine_ready("ppocr-small") {
+            "ダウンロード済み"
+        } else {
+            "未ダウンロード"
+        };
+        let medium = if crate::ocr::ppocr_engine_ready("ppocr-medium") {
+            "ダウンロード済み"
+        } else {
+            "未ダウンロード"
+        };
+        assert!(text.contains(&format!("PP-OCRv6 small: {small}")), "{text}");
+        assert!(text.contains(&format!("PP-OCRv6 medium: {medium}")), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

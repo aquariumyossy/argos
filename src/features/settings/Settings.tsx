@@ -907,6 +907,9 @@ export default function Settings() {
               return fresh;
             }
             const next = mergeUntouchedChatFields(current, fresh, dirtyChatFields.current);
+            next.mailLastSyncAt = fresh.mailLastSyncAt;
+            next.calendarLastSyncAt = fresh.calendarLastSyncAt;
+            next.calendarTruncated = fresh.calendarTruncated;
             settingsRef.current = next;
             return next;
           });

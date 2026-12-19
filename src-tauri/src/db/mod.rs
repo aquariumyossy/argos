@@ -444,6 +444,13 @@ pub fn settings_for_client(settings: &Settings) -> Settings {
     shown.llm_max_context_tokens = effective_context_tokens(settings);
     shown
 }
+
+/// Sync timestamps are written by background jobs. A stale client save must not clear them.
+pub fn keep_db_managed_sync_fields(settings: &mut Settings, stored: &Settings) {
+    settings.mail_last_sync_at = stored.mail_last_sync_at.clone();
+    settings.calendar_last_sync_at = stored.calendar_last_sync_at.clone();
+    settings.calendar_truncated = stored.calendar_truncated;
+}
 pub const DEFAULT_SEARXNG_TIMEOUT_MS: u32 = 8_000;
 pub const DEFAULT_LLM_WEB_SEARCH_TOP_K: u32 = 5;
 

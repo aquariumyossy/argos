@@ -103,7 +103,11 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(dir.join("ppocr-small")).unwrap();
+        let model = dir.join("ppocr-small");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("det.onnx"), b"det").unwrap();
+        std::fs::write(model.join("rec.onnx"), b"rec").unwrap();
+        std::fs::write(model.join("dict.txt"), "あ\n").unwrap();
         assert!(!ppocr_engine_ready_in(&dir, "ppocr-small"));
         assert!(!ppocr_engine_ready_in(&dir, "windows"));
         let _ = std::fs::remove_dir_all(dir);

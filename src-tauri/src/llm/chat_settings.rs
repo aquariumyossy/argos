@@ -81,10 +81,7 @@ fn apply_immediate(state: &AppState, key: &str, value: &str) -> Result<String, S
 /// Clone live settings, but keep sync timestamps that background jobs wrote to the DB.
 fn settings_for_commit(state: &AppState) -> Settings {
     let mut settings = state.settings.read().clone();
-    let stored = state.db.load_settings();
-    settings.mail_last_sync_at = stored.mail_last_sync_at;
-    settings.calendar_last_sync_at = stored.calendar_last_sync_at;
-    settings.calendar_truncated = stored.calendar_truncated;
+    crate::db::keep_db_managed_sync_fields(&mut settings, &state.db.load_settings());
     settings
 }
 
@@ -552,32 +549,31 @@ fn parse_ocr_setup(value: &str) -> Result<OcrPlan, String> {
             action: "読み取りエンジンを Windows の文字認識に戻します。".into(),
         });
     }
-    let ready = if engine == "ppocr-medium" {
-        crate::ocr::ppocr_medium_ready()
-    } else {
-        crate::ocr::ppocr_small_ready()
-    };
+    Ok(ocr_plan_for(engine, crate::ocr::ppocr_engine_ready(engine)))
+}
+
+fn ocr_plan_for(engine: &str, ready: bool) -> OcrPlan {
     let tier = if engine == "ppocr-medium" {
         "medium"
     } else {
         "small"
     };
     if ready {
-        Ok(OcrPlan {
+        OcrPlan {
             stored: engine.into(),
             engine: engine.into(),
             download: None,
             notice: format!("読み取りエンジンを PP-OCRv6 {tier} に切り替えます。"),
             action: format!("読み取りエンジンを PP-OCRv6 {tier} に切り替えます。"),
-        })
+        }
     } else {
-        Ok(OcrPlan {
+        OcrPlan {
             stored: engine.into(),
             engine: engine.into(),
             download: Some(tier.into()),
             notice: format!("PP-OCRv6 {tier} をダウンロードし、読み取りエンジンを切り替えます。"),
             action: format!("PP-OCRv6 {tier} をダウンロードして読み取りエンジンを切り替えます。"),
-        })
+        }
     }
 }
 
@@ -1150,11 +1146,88 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!crate::ocr::ppocr_engine_ready_in(&dir, "ppocr-small"));
         let state = test_state(&dir);
-        if !crate::ocr::ppocr_engine_ready("ppocr-small") {
-            let pending = preview_confirm("ocr_setup", "ppocr-small").unwrap();
+        let pending = preview_confirm("ocr_setup", "ppocr-small").unwrap();
+        if crate::ocr::ppocr_engine_ready("ppocr-small") {
+            assert!(pending.notice_line.contains("切り替え"), "{}", pending.notice_line);
+            assert!(!pending.notice_line.contains("ダウンロード"), "{}", pending.notice_line);
+        } else {
             assert!(pending.notice_line.contains("ダウンロード"), "{}", pending.notice_line);
-            assert_eq!(state.settings.read().ocr_engine, "windows");
         }
+        assert_eq!(state.settings.read().ocr_engine, "windows");
+        let missing_runtime = ocr_plan_for("ppocr-small", false);
+        assert_eq!(missing_runtime.download.as_deref(), Some("small"));
+        assert!(missing_runtime.notice.contains("ダウンロード"));
+        let ready = ocr_plan_for("ppocr-small", true);
+        assert!(ready.download.is_none());
+        assert!(ready.notice.contains("切り替え"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ocr_engine_switch_keeps_sync_timestamps_from_the_database() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-ocr-sync-stamp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir);
+        let mut stored = state.db.load_settings();
+        stored.mail_last_sync_at = "2026-12-01T00:00:00Z".into();
+        stored.calendar_last_sync_at = "2026-12-02T00:00:00Z".into();
+        stored.calendar_truncated = true;
+        stored.ocr_engine = "windows".into();
+        state.db.save_settings(&stored).unwrap();
+        {
+            let mut live = state.settings.write();
+            live.ocr_engine = "windows".into();
+            live.mail_last_sync_at.clear();
+            live.calendar_last_sync_at.clear();
+            live.calendar_truncated = false;
+        }
+        crate::ocr::apply_engine(&state, "ppocr-small").unwrap();
+        let saved = state.db.load_settings();
+        assert_eq!(saved.ocr_engine, "ppocr-small");
+        assert_eq!(saved.mail_last_sync_at, "2026-12-01T00:00:00Z");
+        assert_eq!(saved.calendar_last_sync_at, "2026-12-02T00:00:00Z");
+        assert!(saved.calendar_truncated);
+        assert_eq!(
+            state.settings.read().mail_last_sync_at,
+            "2026-12-01T00:00:00Z"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_save_keeps_sync_timestamps_from_the_database() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-settings-sync-stamp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir);
+        let mut stored = state.db.load_settings();
+        stored.mail_last_sync_at = "2026-12-03T00:00:00Z".into();
+        stored.calendar_last_sync_at = "2026-12-04T00:00:00Z".into();
+        stored.calendar_truncated = true;
+        state.db.save_settings(&stored).unwrap();
+        let mut incoming = state.settings.read().clone();
+        incoming.mail_last_sync_at.clear();
+        incoming.calendar_last_sync_at.clear();
+        incoming.calendar_truncated = false;
+        incoming.office_self_check = false;
+        crate::db::keep_db_managed_sync_fields(&mut incoming, &state.db.load_settings());
+        state.db.save_settings(&incoming).unwrap();
+        let saved = state.db.load_settings();
+        assert!(!saved.office_self_check);
+        assert_eq!(saved.mail_last_sync_at, "2026-12-03T00:00:00Z");
+        assert_eq!(saved.calendar_last_sync_at, "2026-12-04T00:00:00Z");
+        assert!(saved.calendar_truncated);
         let _ = std::fs::remove_dir_all(dir);
     }
 
