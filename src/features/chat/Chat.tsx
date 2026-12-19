@@ -763,6 +763,7 @@ export default function Chat() {
   const [searxngUrl, setSearxngUrl] = useState("");
   const [searchMode, setSearchMode] = useState("local");
   const [webSearch, setWebSearch] = useState(false);
+  const [indexedFolderCount, setIndexedFolderCount] = useState<number | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
@@ -996,6 +997,19 @@ export default function Chat() {
       });
   }, []);
 
+  const refreshIndexedFolders = useCallback(async () => {
+    try {
+      const rows = await invoke<unknown[]>("list_folders");
+      if (!Array.isArray(rows)) {
+        setIndexedFolderCount(null);
+        return;
+      }
+      setIndexedFolderCount(rows.length);
+    } catch {
+      setIndexedFolderCount(null);
+    }
+  }, []);
+
   const bootstrap = useCallback(async () => {
     if (bootstrappingRef.current) return;
     bootstrappingRef.current = true;
@@ -1009,6 +1023,7 @@ export default function Chat() {
       }
       const openedThread = await loadThreads();
       refreshThinkingBudget(openedThread);
+      await refreshIndexedFolders();
       setError("");
       try {
         const focus = await invoke<boolean>("consume_chat_shortcut_focus");
@@ -1021,7 +1036,7 @@ export default function Chat() {
     } finally {
       bootstrappingRef.current = false;
     }
-  }, [applySettings, focusComposer, loadThreads, refreshThinkingBudget]);
+  }, [applySettings, focusComposer, loadThreads, refreshIndexedFolders, refreshThinkingBudget]);
 
   useEffect(() => {
     void bootstrap();
@@ -1076,14 +1091,22 @@ export default function Chat() {
       if (cancelled) fn();
       else unlistenSettings = fn;
     });
+    let unlistenFolders: (() => void) | undefined;
+    void listen("folders-updated", () => {
+      void refreshIndexedFolders();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenFolders = fn;
+    });
     return () => {
       cancelled = true;
       unlistenFocus?.();
       unlistenClose?.();
       unlistenReady?.();
       unlistenSettings?.();
+      unlistenFolders?.();
     };
-  }, [applySettings, bootstrap, focusComposer, refreshThinkingBudget]);
+  }, [applySettings, bootstrap, focusComposer, refreshIndexedFolders, refreshThinkingBudget]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2781,9 +2804,35 @@ export default function Chat() {
         >
           <div className="chat-log-content" ref={logContentRef}>
           {messages.length === 0 && !showLive ? (
-            <p className="chat-muted chat-empty">
-              検索やノートの「チャット」から出典を送るか、ファイルを添付して会話できます。出典なしでも、設定の「ローカルLLM」に接続して会話できます。足りない資料はモデルがインデックスを検索することもあります。
-            </p>
+            indexedFolderCount === 0 ? (
+              <div className="chat-empty-setup">
+                <p className="chat-muted chat-empty">
+                  まずは話しかけてみてください。初期設定や使い方も、このままチャットで一緒に進められます。
+                </p>
+                <div className="chat-starters">
+                  <button
+                    type="button"
+                    className="chat-starter"
+                    disabled={blocked}
+                    onClick={() => void send("初期設定を一緒に進める", "resend")}
+                  >
+                    初期設定を一緒に進める
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-starter"
+                    disabled={blocked}
+                    onClick={() => void send("できることを聞く", "resend")}
+                  >
+                    できることを聞く
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="chat-muted chat-empty">
+                パソコン内の資料を検索しながら会話できます。ファイルの添付や、設定・使い方の相談もできます。
+              </p>
+            )
           ) : (
             transcript.map((item, itemIndex) => {
               if (item.kind === "process") {

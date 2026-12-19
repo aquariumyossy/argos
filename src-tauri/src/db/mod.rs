@@ -221,6 +221,10 @@ pub const LLM_NOTE_SENTINEL: &str = "書いた内容はすぐメモに反映さ�
 pub const LLM_REREAD_HINT: &str =
     "添付された契約書などの文書について答えるときは、根拠にする条を read_unit で読み直してから答えてください。";
 pub const LLM_REREAD_SENTINEL: &str = "根拠にする条を read_unit で読み直して";
+/// Appended on each request, including a prompt the user edited.
+pub const LLM_SETUP_HINT: &str =
+    "初期設定、使い方、自分の設定を聞かれたときは、先に read_usage の topic を status にして現状を確認し、足りない項目は確認ボタンを使いながら一つずつ案内してください。";
+pub const LLM_SETUP_SENTINEL: &str = "topic を status にして現状を確認";
 /// Previous default, before third-party text and counts were called out.
 /// Unedited copies are replaced. A prompt the user changed is left alone.
 pub const LEGACY_PRE_MATERIAL_LLM_SYSTEM_PROMPT: &str =

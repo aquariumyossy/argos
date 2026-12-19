@@ -636,9 +636,10 @@ pub const TOOL_UPDATE_SETTING: &str = "update_setting";
 const OFFICE_TOPIC_ALIASES: &[&str] = &[
     "office", "word", "excel", "docx", "xlsx", "format", "書式",
 ];
-const UNKNOWN_TOPIC_LINE: &str = "指定できる topic は office だけです。";
+const UNKNOWN_TOPIC_LINE: &str = "指定できる topic は office と status です。";
 
 /// No topic is the usage guide. Office aliases return the format guide.
+/// Status aliases need the live settings, so [`read_usage_for_state`] handles them.
 /// An unknown topic is the usage guide plus one fixed line.
 pub fn read_usage_text(args: &Value) -> String {
     let topic = args
@@ -661,20 +662,33 @@ pub fn read_usage_text(args: &Value) -> String {
     text
 }
 
+/// Usage, office format, or the current settings summary.
+pub fn read_usage_for_state(state: &crate::state::AppState, args: &Value) -> String {
+    let topic = args
+        .get("topic")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim();
+    if crate::llm::status::is_status_topic(topic) {
+        return crate::llm::status::status_report(state);
+    }
+    read_usage_text(args)
+}
+
 fn usage_and_setting_tools() -> Vec<Value> {
     vec![
         json!({
             "type": "function",
             "function": {
                 "name": TOOL_READ_USAGE,
-                "description": "Argosの使い方、または Word と Excel の書式を返す。操作を聞かれたときは topic を省略する。文書の番号・書式・用紙・表・セルを作る前に topic を office にする。",
+                "description": "使い方、いまの設定、Word/Excel書式を返す。操作は topic 省略。初期設定は topic=status。書式の前に topic=office。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "topic": {
                             "type": "string",
-                            "enum": ["office"],
-                            "description": "省略は使い方。office は Word と Excel の書式。"
+                            "enum": ["office", "status"],
+                            "description": "省略は使い方。office は書式。status はいまの設定。"
                         }
                     }
                 }
@@ -684,7 +698,7 @@ fn usage_and_setting_tools() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": TOOL_UPDATE_SETTING,
-                "description": "設定を1つ変える。keyはrevision_author、office_self_check、llm_auto_switch、searxng_url。APIキーと接続先URLは不可。返った一行を利用者に伝える。",
+                "description": "設定を1つ変える。keyは revision_author、office_self_check、llm_auto_switch、searxng_url、add_folder、mail_setup、calendar_setup、ocr_setup。確認が要る項目は変更するのあとで反映。APIキー、接続先URL、iCal URLは不可。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -4264,7 +4278,7 @@ fn execute_tool_inner(
             &state.data_dir,
             &args,
         ))),
-        TOOL_READ_USAGE => Ok(ToolExec::text(read_usage_text(&args))),
+        TOOL_READ_USAGE => Ok(ToolExec::text(read_usage_for_state(state, &args))),
         TOOL_UPDATE_SETTING => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
             let value = match crate::llm::chat_settings::json_setting_value(key, args.get("value"))
@@ -6471,7 +6485,7 @@ mod tests {
         }
         let unknown = read_usage_text(&serde_json::json!({"topic": "other"}));
         assert!(unknown.starts_with(&usage), "{unknown}");
-        assert!(unknown.ends_with("\n指定できる topic は office だけです。"));
+        assert!(unknown.ends_with("\n指定できる topic は office と status です。"));
         assert!(!unknown.contains("other"));
         let topic = schema
             .pointer("/0/function/parameters/properties/topic")
@@ -6482,7 +6496,26 @@ mod tests {
                 })
             })
             .expect("topic");
-        assert_eq!(topic["enum"], serde_json::json!(["office"]));
+        assert_eq!(topic["enum"], serde_json::json!(["office", "status"]));
+        let usage_desc = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == TOOL_READ_USAGE)
+            .unwrap()["function"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(usage_desc.contains("status"), "{usage_desc}");
+        let setting_desc = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == TOOL_UPDATE_SETTING)
+            .unwrap()["function"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(setting_desc.contains("add_folder"), "{setting_desc}");
+        assert!(setting_desc.contains("iCal"), "{setting_desc}");
         assert!(counts_toward_tool_round(&[TOOL_EDIT_OFFICE]));
         assert!(!counts_toward_tool_round(&[TOOL_LAW]));
         let fullest = tools_schema_with(true, true, false, true, true, true)

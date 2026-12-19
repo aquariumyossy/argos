@@ -1,9 +1,13 @@
-//! Settings the chat may change. API keys and endpoint URLs stay manual.
+//! Settings the chat may change. API keys, endpoint URLs, and iCal URLs stay manual.
 
-use crate::db::Settings;
+use std::path::Path;
+
+use crate::db::{CalendarFolderRow, EmailFolderRow, Settings};
 use crate::state::AppState;
 
 const MANUAL_ONLY: &str = "APIキーと接続先のURLは、設定画面で変更してください。";
+const ICAL_MANUAL: &str =
+    "Google カレンダーの iCal URL は秘密のリンクなので、設定画面で入れてください。";
 const NOT_CHANGEABLE: &str = "この項目はチャットから変更できません。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,10 +16,15 @@ enum ChatSetting {
     SelfCheck,
     AutoSwitch,
     Searxng,
+    AddFolder,
+    MailSetup,
+    CalendarSetup,
+    OcrSetup,
 }
 
 pub const SETTING_MARKER: &str = "[[argos-setting]]";
 
+#[derive(Debug)]
 pub struct PendingSetting {
     pub key: &'static str,
     pub value: String,
@@ -23,7 +32,23 @@ pub struct PendingSetting {
     pub tool_line: String,
 }
 
-/// Bool settings save immediately. Author and SearXNG wait for 変更する.
+/// Work that starts only after the confirmation button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmFollowUp {
+    None,
+    ReindexFolder(i64),
+    MailSync,
+    CalendarSync,
+    OcrDownload(String),
+}
+
+#[derive(Debug)]
+pub struct ConfirmedCommit {
+    pub line: String,
+    pub follow_up: ConfirmFollowUp,
+}
+
+/// Bool settings save immediately. Everything else waits for 変更する.
 pub fn dispatch(
     state: &AppState,
     thread_id: &str,
@@ -32,7 +57,12 @@ pub fn dispatch(
 ) -> Result<String, String> {
     match classify(key)? {
         ChatSetting::SelfCheck | ChatSetting::AutoSwitch => apply_immediate(state, key, value),
-        ChatSetting::Author | ChatSetting::Searxng => stage_confirm(state, thread_id, key, value),
+        ChatSetting::Author
+        | ChatSetting::Searxng
+        | ChatSetting::AddFolder
+        | ChatSetting::MailSetup
+        | ChatSetting::CalendarSetup
+        | ChatSetting::OcrSetup => stage_confirm(state, thread_id, key, value),
     }
 }
 
@@ -48,23 +78,45 @@ fn apply_immediate(state: &AppState, key: &str, value: &str) -> Result<String, S
     Ok(line)
 }
 
-/// Save a confirmed author or SearXNG value. The value is the one stored with the button.
-pub fn commit_confirmed(state: &AppState, key: &str, value: &str) -> Result<String, String> {
-    let mut settings = state.settings.read().clone();
-    let line = match key {
-        "author" => set_author(&mut settings, value)?,
-        "searxng" => set_searxng(&mut settings, value)?,
-        _ => return Err(NOT_CHANGEABLE.into()),
-    };
-    crate::commands::commit_settings(state, &settings)?;
-    *state.settings.write() = settings;
-    Ok(line)
+/// Save a confirmed value. The value is the one stored with the button.
+pub fn commit_confirmed(state: &AppState, key: &str, value: &str) -> Result<ConfirmedCommit, String> {
+    match key {
+        "author" => {
+            let mut settings = state.settings.read().clone();
+            let line = set_author(&mut settings, value)?;
+            crate::commands::commit_settings(state, &settings)?;
+            *state.settings.write() = settings;
+            Ok(ConfirmedCommit {
+                line,
+                follow_up: ConfirmFollowUp::None,
+            })
+        }
+        "searxng" => {
+            let mut settings = state.settings.read().clone();
+            let line = set_searxng(&mut settings, value)?;
+            crate::commands::commit_settings(state, &settings)?;
+            *state.settings.write() = settings;
+            Ok(ConfirmedCommit {
+                line,
+                follow_up: ConfirmFollowUp::None,
+            })
+        }
+        "add_folder" => commit_add_folder(state, value),
+        "mail_setup" => commit_mail_setup(state, value),
+        "calendar_setup" => commit_calendar_setup(state, value),
+        "ocr_setup" => commit_ocr_setup(state, value),
+        _ => Err(NOT_CHANGEABLE.into()),
+    }
 }
 
 pub fn preview_confirm(key: &str, value: &str) -> Result<PendingSetting, String> {
     match classify(key)? {
         ChatSetting::Author => preview_author(value),
         ChatSetting::Searxng => preview_searxng(value),
+        ChatSetting::AddFolder => preview_add_folder(value),
+        ChatSetting::MailSetup => preview_mail_setup(value),
+        ChatSetting::CalendarSetup => preview_calendar_setup(value),
+        ChatSetting::OcrSetup => preview_ocr_setup(value),
         ChatSetting::SelfCheck | ChatSetting::AutoSwitch => {
             Err("この項目は確認なしで変更します。".into())
         }
@@ -117,6 +169,57 @@ fn preview_searxng(value: &str) -> Result<PendingSetting, String> {
     }
 }
 
+fn preview_add_folder(value: &str) -> Result<PendingSetting, String> {
+    let path = resolve_existing_dir(value)?;
+    Ok(PendingSetting {
+        key: "add_folder",
+        value: path.clone(),
+        notice_line: format!("検索フォルダに {path} を追加し、索引を始めます。"),
+        tool_line: format!(
+            "まだ保存していません。チャットの「変更する」を押すと、検索フォルダに {path} を追加して索引を始めます。"
+        ),
+    })
+}
+
+fn preview_mail_setup(value: &str) -> Result<PendingSetting, String> {
+    reject_ical_text(value)?;
+    let stored = normalize_setup_value(value);
+    let notice = if stored == "on" {
+        "Outlook クラシックを検出し、メール検索をオンにして同期を始めます。".to_string()
+    } else {
+        format!("Outlook クラシックを検出し、メールフォルダ「{stored}」を選んで同期を始めます。")
+    };
+    Ok(PendingSetting {
+        key: "mail_setup",
+        value: stored,
+        notice_line: notice.clone(),
+        tool_line: format!("まだ保存していません。チャットの「変更する」を押すと、{notice}"),
+    })
+}
+
+fn preview_calendar_setup(value: &str) -> Result<PendingSetting, String> {
+    reject_ical_text(value)?;
+    if looks_like_google_calendar(value) {
+        return Err(ICAL_MANUAL.into());
+    }
+    Ok(PendingSetting {
+        key: "calendar_setup",
+        value: "on".into(),
+        notice_line: "予定表をオンにし、Outlook の予定表を同期します。Google カレンダーは設定画面で iCal URL を入れてください。".into(),
+        tool_line: "まだ保存していません。チャットの「変更する」を押すと、予定表をオンにして Outlook の予定表を同期します。Google カレンダーは設定画面で入れてください。".into(),
+    })
+}
+
+fn preview_ocr_setup(value: &str) -> Result<PendingSetting, String> {
+    let plan = parse_ocr_setup(value)?;
+    Ok(PendingSetting {
+        key: "ocr_setup",
+        value: plan.stored.clone(),
+        notice_line: plan.notice,
+        tool_line: format!("まだ保存していません。チャットの「変更する」を押すと、{}", plan.action),
+    })
+}
+
 fn stage_confirm(
     state: &AppState,
     thread_id: &str,
@@ -148,11 +251,11 @@ fn stage_confirm(
 }
 
 /// A missing value is an error. Bool and number values are accepted for switches.
-/// Author and SearXNG reject a JSON boolean instead of treating it as on/off.
+/// Author, SearXNG, and folder paths reject a JSON boolean instead of treating it as on/off.
 pub fn json_setting_value(key: &str, value: Option<&serde_json::Value>) -> Result<String, String> {
     let text_only = matches!(
         classify(key),
-        Ok(ChatSetting::Author | ChatSetting::Searxng)
+        Ok(ChatSetting::Author | ChatSetting::Searxng | ChatSetting::AddFolder)
     );
     match value {
         None | Some(serde_json::Value::Null) => Err("値を指定してください。".into()),
@@ -189,6 +292,10 @@ pub fn patch_settings(settings: &mut Settings, key: &str, value: &str) -> Result
             })
         }
         ChatSetting::Searxng => set_searxng(settings, value),
+        ChatSetting::AddFolder
+        | ChatSetting::MailSetup
+        | ChatSetting::CalendarSetup
+        | ChatSetting::OcrSetup => Err("この項目は「変更する」を押すまで保存しません。".into()),
     }
 }
 
@@ -197,6 +304,9 @@ fn classify(key: &str) -> Result<ChatSetting, String> {
     if normalized.contains("api_key") || normalized.contains("apikey") {
         return Err(MANUAL_ONLY.into());
     }
+    if looks_like_ical_key(&normalized) {
+        return Err(ICAL_MANUAL.into());
+    }
     match normalized.as_str() {
         "revision_author" | "office_revision_author" | "author" | "track_author" => {
             Ok(ChatSetting::Author)
@@ -204,6 +314,12 @@ fn classify(key: &str) -> Result<ChatSetting, String> {
         "office_self_check" | "image_self_check" | "self_check" => Ok(ChatSetting::SelfCheck),
         "llm_auto_switch" | "auto_switch" => Ok(ChatSetting::AutoSwitch),
         "searxng_url" | "searxng" => Ok(ChatSetting::Searxng),
+        "add_folder" | "folder" | "search_folder" | "index_folder" => Ok(ChatSetting::AddFolder),
+        "mail_setup" | "mail_enabled" | "outlook_mail" | "mail" => Ok(ChatSetting::MailSetup),
+        "calendar_setup" | "calendar_enabled" | "outlook_calendar" | "calendar" => {
+            Ok(ChatSetting::CalendarSetup)
+        }
+        "ocr_setup" | "ocr_engine" | "ocr" | "ppocr" => Ok(ChatSetting::OcrSetup),
         "url" | "base_url" | "llm_base_url" | "endpoint" | "endpoint_url" | "baseurl" | "model"
         | "llm_model" => Err(MANUAL_ONLY.into()),
         _ => Err(NOT_CHANGEABLE.into()),
@@ -244,6 +360,402 @@ fn parse_bool(value: &str) -> Result<bool, String> {
     }
 }
 
+fn commit_add_folder(state: &AppState, value: &str) -> Result<ConfirmedCommit, String> {
+    let path = resolve_existing_dir(value)?;
+    let public_path = crate::pathutil::suggest_public_path(&path).unwrap_or_default();
+    let row = state
+        .db
+        .add_folder(&path, &public_path)
+        .map_err(|err| err.to_string())?;
+    state.watch_folder(&row.path);
+    state.refresh_remote_share();
+    Ok(ConfirmedCommit {
+        line: format!("検索フォルダに {} を追加し、索引を始めました。", row.path),
+        follow_up: ConfirmFollowUp::ReindexFolder(row.id),
+    })
+}
+
+fn commit_mail_setup(state: &AppState, value: &str) -> Result<ConfirmedCommit, String> {
+    reject_ical_text(value)?;
+    if parse_bool(value).ok() == Some(false) {
+        let mut settings = state.settings.read().clone();
+        settings.mail_enabled = false;
+        crate::commands::commit_settings(state, &settings)?;
+        *state.settings.write() = settings;
+        return Ok(ConfirmedCommit {
+            line: "メール検索をオフにしました。".into(),
+            follow_up: ConfirmFollowUp::None,
+        });
+    }
+    let detected = state.mail.detect()?;
+    let folders = refresh_mail_catalog(state)?;
+    let selected = select_mail_folders(&folders, value);
+    if selected.is_empty() {
+        return Err("同期するメールフォルダが見つかりません。設定のメール設定で選んでください。".into());
+    }
+    let keys: Vec<(String, String)> = selected
+        .iter()
+        .map(|folder| (folder.store_id.clone(), folder.entry_id.clone()))
+        .collect();
+    state
+        .db
+        .set_email_folders_selected(&keys)
+        .map_err(|err| err.to_string())?;
+    let mut settings = state.settings.read().clone();
+    settings.mail_enabled = true;
+    crate::commands::commit_settings(state, &settings)?;
+    *state.settings.write() = settings;
+    let names = selected
+        .iter()
+        .map(|folder| {
+            if folder.path_label.trim().is_empty() {
+                folder.name.clone()
+            } else {
+                folder.path_label.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+    Ok(ConfirmedCommit {
+        line: format!("{detected} を検出し、メール検索をオンにして {names} の同期を始めました。"),
+        follow_up: ConfirmFollowUp::MailSync,
+    })
+}
+
+fn commit_calendar_setup(state: &AppState, value: &str) -> Result<ConfirmedCommit, String> {
+    reject_ical_text(value)?;
+    if looks_like_google_calendar(value) {
+        return Err(ICAL_MANUAL.into());
+    }
+    if parse_bool(value).ok() == Some(false) {
+        let mut settings = state.settings.read().clone();
+        settings.calendar_enabled = false;
+        crate::commands::commit_settings(state, &settings)?;
+        *state.settings.write() = settings;
+        return Ok(ConfirmedCommit {
+            line: "予定表をオフにしました。".into(),
+            follow_up: ConfirmFollowUp::None,
+        });
+    }
+    let _ = state.mail.detect()?;
+    refresh_calendar_catalog(state)?;
+    let mut settings = state.settings.read().clone();
+    settings.calendar_enabled = true;
+    crate::commands::commit_settings(state, &settings)?;
+    *state.settings.write() = settings;
+    Ok(ConfirmedCommit {
+        line: "予定表をオンにし、Outlook の予定表の同期を始めました。Google カレンダーは設定画面で iCal URL を入れてください。".into(),
+        follow_up: ConfirmFollowUp::CalendarSync,
+    })
+}
+
+fn commit_ocr_setup(state: &AppState, value: &str) -> Result<ConfirmedCommit, String> {
+    let plan = parse_ocr_setup(value)?;
+    if let Some(tier) = plan.download.clone() {
+        return Ok(ConfirmedCommit {
+            line: format!("PP-OCRv6 {tier} のダウンロードを始めました。終わると読み取りエンジンを切り替えます。"),
+            follow_up: ConfirmFollowUp::OcrDownload(tier),
+        });
+    }
+    apply_ocr_engine(state, &plan.engine)?;
+    Ok(ConfirmedCommit {
+        line: format!("読み取りエンジンを {} にしました。", ocr_engine_label(&plan.engine)),
+        follow_up: ConfirmFollowUp::None,
+    })
+}
+
+fn apply_ocr_engine(state: &AppState, engine: &str) -> Result<(), String> {
+    let engine = crate::db::normalize_ocr_engine(engine);
+    if engine != "windows" {
+        let ready = match engine.as_str() {
+            "ppocr-small" => crate::ocr::ppocr_small_ready(),
+            "ppocr-medium" => crate::ocr::ppocr_medium_ready(),
+            _ => false,
+        };
+        if !ready {
+            return Err("そのモデルはまだダウンロードされていません。".into());
+        }
+    }
+    crate::ocr::clear_engine_hold();
+    crate::ocr::apply_engine(state, &engine)
+}
+
+struct OcrPlan {
+    stored: String,
+    engine: String,
+    download: Option<String>,
+    notice: String,
+    action: String,
+}
+
+fn parse_ocr_setup(value: &str) -> Result<OcrPlan, String> {
+    let raw = value.trim().to_ascii_lowercase().replace('-', "_");
+    let engine = match raw.as_str() {
+        "" | "on" | "small" | "ppocr_small" | "ppocrv6_small" | "download_small" => "ppocr-small",
+        "medium" | "ppocr_medium" | "ppocrv6_medium" | "download_medium" => "ppocr-medium",
+        "windows" | "off" | "標準" => "windows",
+        other if other.contains("medium") => "ppocr-medium",
+        other if other.contains("small") || other.contains("ppocr") => "ppocr-small",
+        _ => {
+            return Err(
+                "OCR は windows、ppocr-small、ppocr-medium のいずれかで指定してください。".into(),
+            )
+        }
+    };
+    if engine == "windows" {
+        return Ok(OcrPlan {
+            stored: "windows".into(),
+            engine: "windows".into(),
+            download: None,
+            notice: "読み取りエンジンを Windows の文字認識に戻します。".into(),
+            action: "読み取りエンジンを Windows の文字認識に戻します。".into(),
+        });
+    }
+    let ready = if engine == "ppocr-medium" {
+        crate::ocr::ppocr_medium_ready()
+    } else {
+        crate::ocr::ppocr_small_ready()
+    };
+    let tier = if engine == "ppocr-medium" {
+        "medium"
+    } else {
+        "small"
+    };
+    if ready {
+        Ok(OcrPlan {
+            stored: engine.into(),
+            engine: engine.into(),
+            download: None,
+            notice: format!("読み取りエンジンを PP-OCRv6 {tier} に切り替えます。"),
+            action: format!("読み取りエンジンを PP-OCRv6 {tier} に切り替えます。"),
+        })
+    } else {
+        Ok(OcrPlan {
+            stored: engine.into(),
+            engine: engine.into(),
+            download: Some(tier.into()),
+            notice: format!("PP-OCRv6 {tier} をダウンロードし、読み取りエンジンを切り替えます。"),
+            action: format!("PP-OCRv6 {tier} をダウンロードして読み取りエンジンを切り替えます。"),
+        })
+    }
+}
+
+fn ocr_engine_label(engine: &str) -> &'static str {
+    match engine {
+        "ppocr-small" => "PP-OCRv6 small",
+        "ppocr-medium" => "PP-OCRv6 medium",
+        _ => "Windows の文字認識",
+    }
+}
+
+fn refresh_mail_catalog(state: &AppState) -> Result<Vec<EmailFolderRow>, String> {
+    let listed = state.mail.list_folders()?;
+    let rows: Vec<EmailFolderRow> = listed
+        .into_iter()
+        .map(|folder| EmailFolderRow {
+            id: 0,
+            store_id: folder.store_id,
+            entry_id: folder.entry_id,
+            name: folder.name,
+            path_label: folder.path_label,
+            selected: false,
+            item_count: folder.item_count,
+            indexed_count: 0,
+        })
+        .collect();
+    state
+        .db
+        .replace_email_folder_catalog(&rows)
+        .map_err(|err| err.to_string())?;
+    state.db.list_email_folders().map_err(|err| err.to_string())
+}
+
+fn refresh_calendar_catalog(state: &AppState) -> Result<Vec<CalendarFolderRow>, String> {
+    let listed = state.mail.list_calendars()?;
+    let rows: Vec<CalendarFolderRow> = listed
+        .into_iter()
+        .map(|folder| CalendarFolderRow {
+            id: 0,
+            store_id: folder.store_id,
+            entry_id: folder.entry_id,
+            name: folder.name,
+            path_label: folder.path_label,
+            selected: false,
+            is_default: folder.is_default,
+            item_count: folder.item_count,
+            event_count: 0,
+        })
+        .collect();
+    state
+        .db
+        .replace_calendar_folder_catalog(&rows)
+        .map_err(|err| err.to_string())?;
+    state
+        .db
+        .list_calendar_folders()
+        .map_err(|err| err.to_string())
+}
+
+fn select_mail_folders(folders: &[EmailFolderRow], value: &str) -> Vec<EmailFolderRow> {
+    let wanted = normalize_setup_value(value);
+    if wanted != "on" {
+        let names: Vec<String> = wanted
+            .split([',', '、', ';'])
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+        let matched: Vec<_> = folders
+            .iter()
+            .filter(|folder| {
+                names.iter().any(|name| {
+                    folder.name.eq_ignore_ascii_case(name)
+                        || folder.path_label.eq_ignore_ascii_case(name)
+                        || folder.name.contains(name)
+                        || folder.path_label.contains(name)
+                })
+            })
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    let already: Vec<_> = folders.iter().filter(|folder| folder.selected).cloned().collect();
+    if !already.is_empty() {
+        return already;
+    }
+    let inbox: Vec<_> = folders.iter().filter(|folder| is_inbox(folder)).cloned().collect();
+    if !inbox.is_empty() {
+        return inbox;
+    }
+    if folders.len() == 1 {
+        return folders.to_vec();
+    }
+    Vec::new()
+}
+
+fn is_inbox(folder: &EmailFolderRow) -> bool {
+    let blob = format!("{} {}", folder.name, folder.path_label);
+    let lower = blob.to_ascii_lowercase();
+    lower.contains("inbox") || blob.contains("受信トレイ")
+}
+
+/// Resolve a path the user named. The folder must already exist.
+pub fn resolve_existing_dir(value: &str) -> Result<String, String> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return Err("フォルダパスを指定してください。".into());
+    }
+    let simplified = crate::pathutil::simplify_windows_path(raw);
+    for candidate in [raw, simplified.as_str()] {
+        let path = Path::new(candidate);
+        if path.is_dir() {
+            return Ok(store_folder_path(path, &simplified));
+        }
+    }
+    if Path::new(raw).exists() || Path::new(&simplified).exists() {
+        return Err("指定したパスはフォルダではありません。".into());
+    }
+    Err("指定したフォルダが見つかりません。".into())
+}
+
+fn store_folder_path(path: &Path, simplified: &str) -> String {
+    if cfg!(windows) {
+        simplified.to_string()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn normalize_setup_value(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || parse_bool(trimmed).ok() == Some(true) {
+        "on".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn looks_like_ical_key(key: &str) -> bool {
+    key.contains("ical") || key.contains("google_calendar") || key.contains("calendar_ical")
+}
+
+fn looks_like_google_calendar(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("google")
+        || lower.contains("ical")
+        || lower.contains("webcal:")
+        || lower.contains("calendar.google.com")
+}
+
+fn reject_ical_text(value: &str) -> Result<(), String> {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("webcal:")
+        || lower.contains("calendar.google.com")
+        || lower.contains("://") && (lower.contains("ical") || lower.contains(".ics"))
+    {
+        return Err(ICAL_MANUAL.into());
+    }
+    Ok(())
+}
+
+/// Start indexing, mail sync, calendar sync, or an OCR download after confirm.
+pub fn run_follow_up(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    follow_up: ConfirmFollowUp,
+) -> Result<(), String> {
+    match follow_up {
+        ConfirmFollowUp::None => Ok(()),
+        ConfirmFollowUp::ReindexFolder(id) => {
+            let indexer = state.indexer.clone();
+            let app = app.clone();
+            std::thread::Builder::new()
+                .name("argos-chat-reindex".into())
+                .spawn(move || {
+                    let progress_app = app.clone();
+                    let _ = indexer.reindex_folder(id, move |progress| {
+                        let _ = tauri::Emitter::emit(&progress_app, "index-progress", &progress);
+                    });
+                    let _ = tauri::Emitter::emit(&app, "folders-updated", ());
+                })
+                .map_err(|err| format!("索引を開始できません（{err}）。"))?;
+            Ok(())
+        }
+        ConfirmFollowUp::MailSync => {
+            let mail = state.mail.clone();
+            let app = app.clone();
+            std::thread::Builder::new()
+                .name("argos-chat-mail-sync".into())
+                .spawn(move || {
+                    let _ = mail.sync_all(true, move |progress| {
+                        let _ = tauri::Emitter::emit(&app, "mail-sync-progress", &progress);
+                    });
+                })
+                .map_err(|err| format!("メール同期を開始できません（{err}）。"))?;
+            Ok(())
+        }
+        ConfirmFollowUp::CalendarSync => {
+            let db = state.db.clone();
+            let mail = state.mail.clone();
+            let app = app.clone();
+            std::thread::Builder::new()
+                .name("argos-chat-calendar-sync".into())
+                .spawn(move || {
+                    let _ = crate::mail::ical::sync_calendar_sources(&db, &mail, true, move |progress| {
+                        let _ = tauri::Emitter::emit(&app, "calendar-sync-progress", &progress);
+                    });
+                })
+                .map_err(|err| format!("予定表の同期を開始できません（{err}）。"))?;
+            Ok(())
+        }
+        ConfirmFollowUp::OcrDownload(tier) => {
+            crate::ocr::download_now(app.clone(), state, tier)?;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +787,10 @@ mod tests {
         assert_eq!(settings.llm_base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(settings.llm_model, "local");
         assert!(patch_settings(&mut settings, "font_size", "20").is_err());
+        let ical = preview_confirm("calendar_ical_feeds", "https://example.test/a.ics").unwrap_err();
+        assert!(ical.contains("設定画面"), "{ical}");
+        let google = preview_confirm("calendar_setup", "Google カレンダー").unwrap_err();
+        assert!(google.contains("iCal"), "{google}");
     }
 
     #[test]
@@ -326,6 +842,40 @@ mod tests {
     }
 
     #[test]
+    fn new_setup_actions_wait_for_the_button() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-folder-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = preview_confirm("add_folder", dir.to_str().unwrap()).unwrap();
+        assert_eq!(folder.key, "add_folder");
+        assert!(folder.tool_line.contains("まだ保存していません"));
+        assert!(folder.notice_line.contains("索引"));
+        assert!(preview_confirm("add_folder", dir.join("missing").to_str().unwrap()).is_err());
+        let file = dir.join("memo.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(preview_confirm("add_folder", file.to_str().unwrap())
+            .unwrap_err()
+            .contains("フォルダではありません"));
+
+        let mail = preview_confirm("mail_setup", "on").unwrap();
+        assert_eq!(mail.key, "mail_setup");
+        assert!(mail.tool_line.contains("変更する"));
+        let calendar = preview_confirm("calendar_setup", "on").unwrap();
+        assert_eq!(calendar.key, "calendar_setup");
+        assert!(calendar.notice_line.contains("設定画面"));
+        let ocr = preview_confirm("ocr_setup", "ppocr-small").unwrap();
+        assert_eq!(ocr.key, "ocr_setup");
+        assert!(ocr.tool_line.contains("まだ保存していません"));
+        assert!(patch_settings(&mut sample(), "add_folder", dir.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn missing_or_non_string_value_is_an_error_except_bool_and_number() {
         assert!(json_setting_value("office_self_check", None).is_err());
         assert!(json_setting_value("office_self_check", Some(&serde_json::Value::Null)).is_err());
@@ -348,5 +898,76 @@ mod tests {
         );
         assert!(json_setting_value("revision_author", Some(&serde_json::json!(true))).is_err());
         assert!(json_setting_value("searxng_url", Some(&serde_json::json!(false))).is_err());
+        assert!(json_setting_value("add_folder", Some(&serde_json::json!(true))).is_err());
+        assert_eq!(
+            json_setting_value("mail_setup", Some(&serde_json::json!(true))).unwrap(),
+            "on"
+        );
+    }
+
+    fn test_state(dir: &std::path::Path) -> std::sync::Arc<crate::state::AppState> {
+        let db = std::sync::Arc::new(crate::db::Db::open(&dir.join("argos.db")).unwrap());
+        let settings = crate::db::Settings::default();
+        let backend = std::sync::Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open(&dir.join("index"))
+                .unwrap()
+                .backend,
+        );
+        let mail_backend = std::sync::Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open_mail(&dir.join("index-mail"))
+                .unwrap()
+                .backend,
+        );
+        let indexer =
+            std::sync::Arc::new(crate::indexer::Indexer::new(db.clone(), backend.clone()));
+        let mail = crate::mail::MailStaHandle::start(db.clone(), mail_backend.clone()).unwrap();
+        let statute = std::sync::Arc::new(
+            crate::statute::StatuteService::open_offline(dir).expect("statute db"),
+        );
+        std::sync::Arc::new(crate::state::AppState {
+            db,
+            settings: std::sync::Arc::new(parking_lot::RwLock::new(settings)),
+            data_dir: dir.to_path_buf(),
+            backend,
+            mail_backend,
+            indexer,
+            remote_server: crate::remote_server::RemoteServerHandle::new(),
+            watcher: parking_lot::RwLock::new(None),
+            user_dict: std::sync::Arc::new(parking_lot::RwLock::new(
+                crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
+            )),
+            mail,
+            statute,
+            calendar_sync: parking_lot::Mutex::new(()),
+            llm_job: parking_lot::RwLock::new(None),
+            preview_target: parking_lot::RwLock::new(None),
+        })
+    }
+
+    #[test]
+    fn confirming_add_folder_registers_the_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-add-folder-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docs = dir.join("cases");
+        std::fs::create_dir_all(&docs).unwrap();
+        let state = test_state(&dir);
+        let committed = commit_confirmed(&state, "add_folder", docs.to_str().unwrap()).unwrap();
+        assert!(committed.line.contains("追加"));
+        assert!(matches!(
+            committed.follow_up,
+            ConfirmFollowUp::ReindexFolder(_)
+        ));
+        let folders = state.db.list_folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, docs.to_str().unwrap());
+        let mail = commit_confirmed(&state, "mail_setup", "on").unwrap_err();
+        assert!(mail.contains("Outlook") || mail.contains("Windows"), "{mail}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

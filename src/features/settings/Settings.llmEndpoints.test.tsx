@@ -134,12 +134,12 @@ describe("local LLM endpoints", () => {
       };
     };
     expect(saved.settings.llmAutoSwitch).toBe(true);
-    expect(
-      (screen.getByRole("combobox", { name: "接続先 1 の優先" }) as HTMLSelectElement).value,
-    ).toBe("off");
-    expect(
-      (screen.getByRole("combobox", { name: "接続先 2 の優先" }) as HTMLSelectElement).value,
-    ).toBe("off");
+    expect(screen.getByRole("button", { name: "接続先 1 の優先" }).textContent).toBe(
+      "優先なし",
+    );
+    expect(screen.getByRole("button", { name: "接続先 2 の優先" }).textContent).toBe(
+      "優先なし",
+    );
     expect(saved.settings.llmEndpoints).toEqual([
       { url: "http://127.0.0.1:11434/v1", apiKey: "", model: "local", priority: false },
       { url: "http://127.0.0.1:8080/v1", apiKey: "", model: "other", priority: false },
@@ -221,8 +221,8 @@ describe("local LLM endpoints", () => {
     });
   }
 
-  function priorityValue(name: string): string {
-    return (screen.getByRole("combobox", { name }) as HTMLSelectElement).value;
+  function priorityLabel(name: string): string {
+    return screen.getByRole("button", { name }).textContent ?? "";
   }
 
   it("marks one endpoint as priority, switches it, and clears it", async () => {
@@ -236,24 +236,20 @@ describe("local LLM endpoints", () => {
 
     render(<Settings />);
     fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
-    expect(priorityValue("接続先 1 の優先")).toBe("off");
-    expect(priorityValue("接続先 2 の優先")).toBe("on");
+    expect(priorityLabel("接続先 1 の優先")).toBe("優先なし");
+    expect(priorityLabel("接続先 2 の優先")).toBe("優先");
+    expect(screen.queryByRole("combobox", { name: "接続先 1 の優先" })).toBeNull();
+    expect(screen.queryByText("優先", { selector: "span.field-label" })).toBeNull();
 
-    fireEvent.change(screen.getByRole("combobox", { name: "接続先 1 の優先" }), {
-      target: { value: "on" },
-    });
-    expect(priorityValue("接続先 1 の優先")).toBe("on");
-    expect(priorityValue("接続先 2 の優先")).toBe("off");
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 の優先" }));
+    expect(priorityLabel("接続先 1 の優先")).toBe("優先");
+    expect(priorityLabel("接続先 2 の優先")).toBe("優先なし");
 
-    fireEvent.change(screen.getByRole("combobox", { name: "接続先 1 の優先" }), {
-      target: { value: "off" },
-    });
-    expect(priorityValue("接続先 1 の優先")).toBe("off");
-    expect(priorityValue("接続先 2 の優先")).toBe("off");
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 の優先" }));
+    expect(priorityLabel("接続先 1 の優先")).toBe("優先なし");
+    expect(priorityLabel("接続先 2 の優先")).toBe("優先なし");
 
-    fireEvent.change(screen.getByRole("combobox", { name: "接続先 2 の優先" }), {
-      target: { value: "on" },
-    });
+    fireEvent.click(screen.getByRole("button", { name: "接続先 2 の優先" }));
     fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
     await screen.findByText(/設定を保存しました/);
     const marked = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
@@ -263,8 +259,8 @@ describe("local LLM endpoints", () => {
     expect(markedSettings.settings.llmEndpoints.map((ep) => ep.priority)).toEqual([false, true]);
 
     fireEvent.click(screen.getAllByRole("button", { name: "削除" })[1]);
-    expect(screen.queryByRole("combobox", { name: "接続先 2 の優先" })).toBeNull();
-    expect(priorityValue("接続先 1 の優先")).toBe("off");
+    expect(screen.queryByRole("button", { name: "接続先 2 の優先" })).toBeNull();
+    expect(priorityLabel("接続先 1 の優先")).toBe("優先なし");
 
     fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
     const cleared = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
@@ -287,7 +283,7 @@ describe("local LLM endpoints", () => {
 
     render(<Settings />);
     fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
-    expect(priorityValue("接続先 1 の優先")).toBe("on");
-    expect(priorityValue("接続先 2 の優先")).toBe("off");
+    expect(priorityLabel("接続先 1 の優先")).toBe("優先");
+    expect(priorityLabel("接続先 2 の優先")).toBe("優先なし");
   });
 });

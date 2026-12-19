@@ -119,7 +119,7 @@ pub async fn ocr_download(
     }
 }
 
-fn download_now(app: AppHandle, state: &AppState, tier: String) -> Result<(), String> {
+pub(crate) fn download_now(app: AppHandle, state: &AppState, tier: String) -> Result<(), String> {
     let Some(tier) = Tier::parse(&tier) else {
         return Err(
             "small または medium を指定してください。tiny は日本語を読めないため選べません。"
@@ -377,7 +377,7 @@ fn set_paused(app: &AppHandle, state: &AppState, paused: bool) -> Result<OcrStat
     status(state)
 }
 
-fn apply_engine(state: &AppState, engine: &str) -> Result<(), String> {
+pub(crate) fn apply_engine(state: &AppState, engine: &str) -> Result<(), String> {
     let mut settings = state.settings.write();
     if settings.ocr_engine == engine {
         return Ok(());

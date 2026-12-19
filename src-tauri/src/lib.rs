@@ -5,6 +5,7 @@ pub mod db;
 pub mod docx_fmt;
 pub mod extract_host;
 pub mod extractor;
+pub mod folder_inspect;
 pub mod html_preview;
 pub mod indexed_read;
 pub mod indexer;

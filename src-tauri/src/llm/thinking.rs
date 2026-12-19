@@ -59,6 +59,11 @@ pub const THINKING_RUNAWAY_PREFIX: &str = "thinking-runaway:";
 pub const THINKING_CUT_NOTICE: &str =
     "考えが長くなったため途中で打ち切り、集めた資料から答えています";
 
+/// MTPLX `GET /metrics` publishes a `recent` array of request records.
+pub fn metrics_are_mtplx(metrics: &Value) -> bool {
+    metrics.get("recent").and_then(Value::as_array).is_some()
+}
+
 /// `Some(Some(tokens))` when a budget is set, `Some(None)` when none is set,
 /// `None` when the records do not say.
 pub fn budget_from_metrics(metrics: &Value, request_id: Option<&str>) -> Option<Option<u32>> {
@@ -341,6 +346,14 @@ mod tests {
         let set = json!({ "recent": [unguarded("a"), guarded("b", 2048), plain] });
         assert_eq!(budget_from_metrics(&set, None), Some(Some(2048)));
         assert_eq!(budget_from_metrics(&json!({ "recent": [] }), None), None);
+    }
+
+    #[test]
+    fn metrics_are_mtplx_only_when_recent_is_an_array() {
+        assert!(metrics_are_mtplx(&json!({ "recent": [] })));
+        assert!(metrics_are_mtplx(&json!({ "recent": [guarded("a", 2048)] })));
+        assert!(!metrics_are_mtplx(&json!({ "object": "list", "data": [] })));
+        assert!(!metrics_are_mtplx(&json!("prometheus text")));
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub use api::{
     ocr_check_runtime, ocr_download, ocr_page_marks, ocr_pause, ocr_resume, ocr_set_engine,
     ocr_status,
 };
+pub(crate) use api::{apply_engine, download_now};
 pub use correct::{citation_suffix, AI_MARK};
 pub use publish::save_page_correction;
 pub(crate) use publish::units_from_pages;
@@ -40,13 +41,24 @@ pub use worker::clear_engine_hold;
 
 /// True when a PP-OCRv6 tier is already on disk.
 pub fn ppocr_downloaded() -> bool {
+    ppocr_small_ready() || ppocr_medium_ready()
+}
+
+/// True when PP-OCRv6 small is already on disk.
+pub fn ppocr_small_ready() -> bool {
+    tier_ready_named("ppocr-small")
+}
+
+/// True when PP-OCRv6 medium is already on disk.
+pub fn ppocr_medium_ready() -> bool {
+    tier_ready_named("ppocr-medium")
+}
+
+fn tier_ready_named(engine: &str) -> bool {
     let Ok(dir) = default_ocr_dir() else {
         return false;
     };
-    download::Tier::parse("ppocr-small")
-        .into_iter()
-        .chain(download::Tier::parse("ppocr-medium"))
-        .any(|tier| download::tier_ready(&dir, tier))
+    download::Tier::parse(engine).is_some_and(|tier| download::tier_ready(&dir, tier))
 }
 
 pub fn is_scan_image(path: &std::path::Path) -> bool {

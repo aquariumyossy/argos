@@ -1549,20 +1549,22 @@ pub fn confirm_chat_setting(
     else {
         return Err("この変更はもう反映済みか、見つかりません。".into());
     };
-    let line = crate::llm::chat_settings::commit_confirmed(
+    let committed = crate::llm::chat_settings::commit_confirmed(
         state.inner(),
         &pending.setting_key,
         &pending.setting_value,
     )?;
+    crate::llm::chat_settings::run_follow_up(&app, state.inner(), committed.follow_up)?;
     state
         .db
-        .set_llm_message_content(&pending.message_id, &line)
+        .set_llm_message_content(&pending.message_id, &committed.line)
         .map_err(|err| err.to_string())?;
     state
         .db
         .delete_setting_confirm(&pending.id)
         .map_err(|err| err.to_string())?;
     let _ = app.emit("settings-updated", ());
+    let _ = app.emit("folders-updated", ());
     Ok(())
 }
 
