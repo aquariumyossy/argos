@@ -54,8 +54,14 @@ pub fn path_starts_with(path: &str, prefix: &str) -> bool {
     {
         return false;
     }
-    path.len() == prefix.len()
-        || path.as_bytes().get(prefix.len()) == Some(&b'\\')
+    if path.len() == prefix.len() {
+        return true;
+    }
+    // `D:\` already ends with the separator, so the next character is the child name.
+    if prefix.ends_with('\\') {
+        return true;
+    }
+    path.as_bytes().get(prefix.len()) == Some(&b'\\')
 }
 
 /// Drop children when a parent is already selected. Order of first appearance is kept.
@@ -86,14 +92,15 @@ pub fn rewrite_prefix(path: &str, from: &str, to: &str) -> String {
     if !path_starts_with(&path, &from) {
         return path;
     }
-    let rest = &path[from.len()..];
+    let rest = path[from.len()..].trim_start_matches('\\');
     if rest.is_empty() {
         return to;
     }
+    // Drive roots such as `Z:\` already include the separator, so `rest` does not.
     if to.ends_with('\\') {
-        format!("{to}{}", rest.trim_start_matches('\\'))
-    } else {
         format!("{to}{rest}")
+    } else {
+        format!("{to}\\{rest}")
     }
 }
 
@@ -270,9 +277,25 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_prefix_keeps_separator_after_drive_root() {
+        assert_eq!(
+            to_indexed_path(r"Z:\Cases\contract.pdf", r"Z:\", r"\\nas\share\"),
+            r"\\nas\share\Cases\contract.pdf"
+        );
+        assert_eq!(
+            rewrite_prefix(r"E:\x.pdf", r"E:\", r"F:\Data"),
+            r"F:\Data\x.pdf"
+        );
+        assert_eq!(rewrite_prefix(r"E:\x.pdf", r"E:\", r"F:\"), r"F:\x.pdf");
+    }
+
+    #[test]
     fn path_starts_with_boundary() {
         assert!(path_starts_with(r"C:\Data\file", r"C:\Data"));
         assert!(!path_starts_with(r"C:\Data2\file", r"C:\Data"));
+        assert!(path_starts_with(r"D:\Users\me\Documents", r"D:\"));
+        assert!(path_starts_with(r"D:\Users\me\Documents", r"D:/"));
+        assert!(!path_starts_with(r"E:\Users\me\Documents", r"D:\"));
     }
 
     #[test]

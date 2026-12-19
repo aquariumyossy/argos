@@ -384,6 +384,44 @@
   text-align: center;
 }
 
+.chat-empty-setup {
+  margin: auto;
+  max-width: 28em;
+  text-align: center;
+}
+
+.chat-empty-setup .chat-empty {
+  margin: 0 auto 12px;
+}
+
+.chat-starters {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.chat-starter {
+  border: 1px solid var(--line, #d8d2c4);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 0.9em;
+  cursor: pointer;
+}
+
+.chat-starter:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: inherit;
+}
+
+.chat-starter:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
 .chat-muted {
   color: var(--muted);
 }

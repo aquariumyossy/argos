@@ -907,9 +907,22 @@ export default function Settings() {
               return fresh;
             }
             const next = mergeUntouchedChatFields(current, fresh, dirtyChatFields.current);
+            next.mailLastSyncAt = fresh.mailLastSyncAt;
+            next.calendarLastSyncAt = fresh.calendarLastSyncAt;
+            next.calendarTruncated = fresh.calendarTruncated;
             settingsRef.current = next;
             return next;
           });
+          void invoke<EmailFolderRow[]>("mail_list_folders")
+            .then(setMailFolders)
+            .catch(() => {
+              /* keep the current folder list */
+            });
+          void invoke<CalendarFolderRow[]>("calendar_list_folders")
+            .then(setCalendarFolders)
+            .catch(() => {
+              /* keep the current calendar list */
+            });
         })
         .catch(() => {
           /* keep the form */
@@ -2449,7 +2462,10 @@ export default function Settings() {
               <OnOffField
                 label="Outlook メールをインデックスする"
                 checked={!!settings.mailEnabled}
-                onChange={(on) => setSettings({ ...settings, mailEnabled: on })}
+                onChange={(on) => {
+                  dirtyChatFields.current.add("mailEnabled");
+                  setSettings({ ...settings, mailEnabled: on });
+                }}
               />
               <SettingNumberRow label="同期対象の期間（日）">
                 {renderNumberInput("mailDaysBack")}
@@ -2584,7 +2600,10 @@ export default function Settings() {
               <OnOffField
                 label="予定表をチャットと検索に出す"
                 checked={!!settings.calendarEnabled}
-                onChange={(on) => setSettings({ ...settings, calendarEnabled: on })}
+                onChange={(on) => {
+                  dirtyChatFields.current.add("calendarEnabled");
+                  setSettings({ ...settings, calendarEnabled: on });
+                }}
               />
               <SettingNumberRow label="過去（日）">
                 {renderNumberInput("calendarDaysBack")}
@@ -3079,17 +3098,19 @@ export default function Settings() {
                   <div className="llm-endpoint" key={`llm-endpoint-${index}`}>
                     <div className="llm-endpoint-head">
                       <span>接続先 {index + 1}</span>
-                      <label className="llm-endpoint-priority">
-                        <span className="field-label">優先</span>
-                        <select
-                          aria-label={`接続先 ${index + 1} の優先`}
-                          value={ep.priority ? "on" : "off"}
-                          onChange={(e) => setLlmPriority(index, e.target.value === "on")}
-                        >
-                          <option value="off">優先なし</option>
-                          <option value="on">優先</option>
-                        </select>
-                      </label>
+                      <button
+                        type="button"
+                        className={
+                          ep.priority
+                            ? "llm-endpoint-priority is-on"
+                            : "llm-endpoint-priority"
+                        }
+                        aria-label={`接続先 ${index + 1} の優先`}
+                        aria-pressed={ep.priority}
+                        onClick={() => setLlmPriority(index, !ep.priority)}
+                      >
+                        {ep.priority ? "優先" : "優先なし"}
+                      </button>
                       {settings.llmEndpoints.length > 1 ? (
                         <button
                           type="button"

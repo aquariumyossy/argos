@@ -23,6 +23,13 @@ static BUDGET_CACHE: Mutex<BudgetCache> = Mutex::new(BudgetCache {
     budget: KnownBudget::Unknown,
 });
 
+/// The cache holds one endpoint. Tests that remember or forget a budget take this first.
+#[cfg(test)]
+pub fn lock_budget_cache_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 pub fn known_budget_for(base: &str) -> KnownBudget {
     let cache = BUDGET_CACHE.lock();
     if cache.base == base {
@@ -39,6 +46,18 @@ pub fn remember_budget(base: &str, budget: KnownBudget) {
     let mut cache = BUDGET_CACHE.lock();
     cache.base = base.to_string();
     cache.budget = budget;
+}
+
+/// Drop a remembered budget when the current probe is not MTPLX.
+pub fn forget_budget(base: &str) {
+    if base.is_empty() {
+        return;
+    }
+    let mut cache = BUDGET_CACHE.lock();
+    if cache.base == base {
+        cache.base.clear();
+        cache.budget = KnownBudget::Unknown;
+    }
 }
 
 use crate::db::Settings;
@@ -58,6 +77,11 @@ pub const THINKING_RUNAWAY_PREFIX: &str = "thinking-runaway:";
 /// Shown after a capped thinking stream was cut and the one retry answered.
 pub const THINKING_CUT_NOTICE: &str =
     "考えが長くなったため途中で打ち切り、集めた資料から答えています";
+
+/// MTPLX `GET /metrics` publishes a `recent` array of request records.
+pub fn metrics_are_mtplx(metrics: &Value) -> bool {
+    metrics.get("recent").and_then(Value::as_array).is_some()
+}
 
 /// `Some(Some(tokens))` when a budget is set, `Some(None)` when none is set,
 /// `None` when the records do not say.
@@ -341,6 +365,29 @@ mod tests {
         let set = json!({ "recent": [unguarded("a"), guarded("b", 2048), plain] });
         assert_eq!(budget_from_metrics(&set, None), Some(Some(2048)));
         assert_eq!(budget_from_metrics(&json!({ "recent": [] }), None), None);
+    }
+
+    #[test]
+    fn forgetting_a_budget_clears_only_that_endpoint() {
+        let _guard = lock_budget_cache_for_test();
+        remember_budget("http://127.0.0.1:8000/v1", KnownBudget::Tokens(2048));
+        assert_eq!(
+            known_budget_for("http://127.0.0.1:8000/v1"),
+            KnownBudget::Tokens(2048)
+        );
+        forget_budget("http://127.0.0.1:8000/v1");
+        assert_eq!(
+            known_budget_for("http://127.0.0.1:8000/v1"),
+            KnownBudget::Unknown
+        );
+    }
+
+    #[test]
+    fn metrics_are_mtplx_only_when_recent_is_an_array() {
+        assert!(metrics_are_mtplx(&json!({ "recent": [] })));
+        assert!(metrics_are_mtplx(&json!({ "recent": [guarded("a", 2048)] })));
+        assert!(!metrics_are_mtplx(&json!({ "object": "list", "data": [] })));
+        assert!(!metrics_are_mtplx(&json!("prometheus text")));
     }
 
     #[test]

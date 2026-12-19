@@ -56,13 +56,13 @@ fn candidates(input: &HintInput) -> Vec<(&'static str, &'static str)> {
     if web_tool && !input.searxng_set {
         out.push((
             "searxng",
-            "【案内】SearXNG は未設定です。回答の最後に、ウェブ検索には設定のローカルLLMで URL が必要だと一行で書いてください。",
+            "【案内】SearXNG は未設定です。回答の最後に、ウェブ検索には設定のローカルLLMかチャットで URL を入れられると一行で書いてください。",
         ));
     }
     if input.tool_name == crate::llm::tools::TOOL_LOOK_IMAGE && !input.ppocr_ready {
         out.push((
             "ppocr",
-            "【案内】PP-OCR は未ダウンロードです。回答の最後に、スキャンの高精度読み取りは設定から入れられると一行で書いてください。",
+            "【案内】PP-OCR は未ダウンロードです。回答の最後に、スキャンの高精度読み取りは設定かチャットから入れられると一行で書いてください。",
         ));
     }
     if input.tool_name == crate::llm::tools::TOOL_SEARCH
@@ -71,7 +71,7 @@ fn candidates(input: &HintInput) -> Vec<(&'static str, &'static str)> {
     {
         out.push((
             "index_few",
-            "【案内】このPCの索引はまだ少ないです。回答の最後に、フォルダ設定で文書を追加すると探せるようになると一行で書いてください。",
+            "【案内】このPCの索引はまだ少ないです。回答の最後に、フォルダ設定かチャットで文書を追加すると探せるようになると一行で書いてください。",
         ));
     }
     if (input.tool_name == crate::llm::tools::TOOL_LIST_NOTES
@@ -89,7 +89,7 @@ fn candidates(input: &HintInput) -> Vec<(&'static str, &'static str)> {
     {
         out.push((
             "mail",
-            "【案内】メールは未設定です。回答の最後に、設定のメール設定で Outlook を同期すると探せるようになると一行で書いてください。",
+            "【案内】メールは未設定です。回答の最後に、設定のメール設定かチャットで Outlook を同期すると探せるようになると一行で書いてください。",
         ));
     }
     if !input.calendar_connected
@@ -98,7 +98,7 @@ fn candidates(input: &HintInput) -> Vec<(&'static str, &'static str)> {
     {
         out.push((
             "calendar",
-            "【案内】予定表は未接続です。回答の最後に、設定の予定表をオンにして同期すると期日を読めると一行で書いてください。",
+            "【案内】予定表は未接続です。回答の最後に、設定の予定表かチャットでオンにして同期すると期日を読めると一行で書いてください。",
         ));
     }
     if input.tool_name == crate::llm::tools::TOOL_SEARCH && input.ocr_unfinished {
@@ -118,7 +118,7 @@ fn candidates(input: &HintInput) -> Vec<(&'static str, &'static str)> {
     if created_office(&input.tool_name, input.saved_office) && !input.self_check {
         out.push((
             "self_check",
-            "【案内】仕上がりの画像セルフチェックはオフです。回答の最後に、設定のローカルLLMでオンにすると書式を画像で確かめられると一行で書いてください。",
+            "【案内】仕上がりの画像セルフチェックはオフです。回答の最後に、設定のローカルLLMかチャットでオンにすると書式を画像で確かめられると一行で書いてください。",
         ));
     }
     if input.endpoint_count <= 1 && input.waited >= LONG_WAIT {

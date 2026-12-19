@@ -69,6 +69,7 @@ pub mod sta_worker {
     pub struct MailStaHandle {
         _db: Arc<Db>,
         _backend: Arc<TantivyBackend>,
+        syncing: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl MailStaHandle {
@@ -76,15 +77,31 @@ pub mod sta_worker {
             Ok(Self {
                 _db: db,
                 _backend: backend,
+                syncing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
         }
 
+        pub fn is_syncing(&self) -> bool {
+            self.syncing.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        #[cfg(test)]
+        pub fn set_syncing_for_test(&self, on: bool) {
+            self.syncing
+                .store(on, std::sync::atomic::Ordering::SeqCst);
+        }
+
         pub fn detect(&self) -> Result<String, String> {
+            if self.is_syncing() {
+                return Err(
+                    "メールの同期中です。同期が終わってから、もう一度お試しください。".into(),
+                );
+            }
             Err("Outlook 連携は Windows のみ対応です".into())
         }
 
         pub fn is_running(&self) -> bool {
-            false
+            self.is_syncing()
         }
 
         pub fn list_folders(&self) -> Result<Vec<OutlookFolderInfo>, String> {
@@ -107,6 +124,11 @@ pub mod sta_worker {
         }
 
         pub fn list_calendars(&self) -> Result<Vec<crate::mail::calendar::CalendarFolderInfo>, String> {
+            if self.is_syncing() {
+                return Err(
+                    "メールの同期中です。同期が終わってから、もう一度お試しください。".into(),
+                );
+            }
             Err("Outlook 連携は Windows のみ対応です".into())
         }
 

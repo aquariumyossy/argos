@@ -227,6 +227,7 @@ pub fn update_settings(
         settings.llm_system_prompt = crate::db::DEFAULT_LLM_SYSTEM_PROMPT.into();
     }
     settings.ocr_engine = crate::db::normalize_ocr_engine(&settings.ocr_engine);
+    crate::db::keep_db_managed_sync_fields(&mut settings, &state.db.load_settings());
     let previous = state.settings.read().clone();
     settings.llm_max_context_tokens = previous
         .llm_max_context_tokens

@@ -1532,10 +1532,23 @@ pub fn llm_cancel(app: AppHandle, state: State<'_, Arc<AppState>>) {
 
 /// Save a chat setting only after the user presses 変更する. The value comes from
 /// the pending row, not from the button.
+///
+/// Async so Outlook COM and folder work do not sit on the window thread.
 #[tauri::command]
-pub fn confirm_chat_setting(
+pub async fn confirm_chat_setting(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || confirm_chat_setting_blocking(app, &state, id))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+fn confirm_chat_setting_blocking(
+    app: AppHandle,
+    state: &AppState,
     id: String,
 ) -> Result<(), String> {
     let id = id.trim();
@@ -1544,25 +1557,35 @@ pub fn confirm_chat_setting(
     }
     let Some(pending) = state
         .db
-        .get_setting_confirm(id)
+        .claim_setting_confirm(id)
         .map_err(|err| err.to_string())?
     else {
         return Err("この変更はもう反映済みか、見つかりません。".into());
     };
-    let line = crate::llm::chat_settings::commit_confirmed(
-        state.inner(),
+    let committed = match crate::llm::chat_settings::commit_confirmed(
+        state,
         &pending.setting_key,
         &pending.setting_value,
-    )?;
+    ) {
+        Ok(committed) => committed,
+        Err(err) => {
+            let _ = state.db.insert_setting_confirm(
+                &pending.id,
+                &pending.thread_id,
+                &pending.message_id,
+                &pending.setting_key,
+                &pending.setting_value,
+            );
+            return Err(err);
+        }
+    };
+    crate::llm::chat_settings::run_follow_up(&app, state, committed.follow_up)?;
     state
         .db
-        .set_llm_message_content(&pending.message_id, &line)
-        .map_err(|err| err.to_string())?;
-    state
-        .db
-        .delete_setting_confirm(&pending.id)
+        .set_llm_message_content(&pending.message_id, &committed.line)
         .map_err(|err| err.to_string())?;
     let _ = app.emit("settings-updated", ());
+    let _ = app.emit("folders-updated", ());
     Ok(())
 }
 

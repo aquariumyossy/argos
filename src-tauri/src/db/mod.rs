@@ -221,6 +221,10 @@ pub const LLM_NOTE_SENTINEL: &str = "書いた内容はすぐメモに反映さ�
 pub const LLM_REREAD_HINT: &str =
     "添付された契約書などの文書について答えるときは、根拠にする条を read_unit で読み直してから答えてください。";
 pub const LLM_REREAD_SENTINEL: &str = "根拠にする条を read_unit で読み直して";
+/// Appended on each request, including a prompt the user edited.
+pub const LLM_SETUP_HINT: &str =
+    "初期設定、使い方、自分の設定を聞かれたときは、先に read_usage の topic を status にして現状を確認し、足りない項目は確認ボタンを使いながら一つずつ案内してください。";
+pub const LLM_SETUP_SENTINEL: &str = "topic を status にして現状を確認";
 /// Previous default, before third-party text and counts were called out.
 /// Unedited copies are replaced. A prompt the user changed is left alone.
 pub const LEGACY_PRE_MATERIAL_LLM_SYSTEM_PROMPT: &str =
@@ -439,6 +443,13 @@ pub fn settings_for_client(settings: &Settings) -> Settings {
     let mut shown = settings.clone();
     shown.llm_max_context_tokens = effective_context_tokens(settings);
     shown
+}
+
+/// Sync timestamps are written by background jobs. A stale client save must not clear them.
+pub fn keep_db_managed_sync_fields(settings: &mut Settings, stored: &Settings) {
+    settings.mail_last_sync_at = stored.mail_last_sync_at.clone();
+    settings.calendar_last_sync_at = stored.calendar_last_sync_at.clone();
+    settings.calendar_truncated = stored.calendar_truncated;
 }
 pub const DEFAULT_SEARXNG_TIMEOUT_MS: u32 = 8_000;
 pub const DEFAULT_LLM_WEB_SEARCH_TOP_K: u32 = 5;
@@ -3475,6 +3486,30 @@ impl Db {
         Ok(())
     }
 
+    /// Take a pending confirmation so only one caller can apply it.
+    pub fn claim_setting_confirm(&self, id: &str) -> Result<Option<SettingConfirm>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, message_id, setting_key, setting_value
+             FROM llm_setting_confirms WHERE id=?1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let pending = SettingConfirm {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            message_id: row.get(2)?,
+            setting_key: row.get(3)?,
+            setting_value: row.get(4)?,
+        };
+        drop(rows);
+        drop(stmt);
+        conn.execute("DELETE FROM llm_setting_confirms WHERE id=?1", [id])?;
+        Ok(Some(pending))
+    }
+
     /// Drop older proposals for this thread and key. `keep_id` stays. Their notices lose the button.
     pub fn supersede_setting_confirms(
         &self,
@@ -3482,17 +3517,51 @@ impl Db {
         setting_key: &str,
         keep_id: &str,
     ) -> Result<(), rusqlite::Error> {
+        self.supersede_setting_confirms_filtered(thread_id, setting_key, None, keep_id)
+    }
+
+    /// Drop older proposals for the same key and stored value. Other values stay.
+    pub fn supersede_setting_confirms_same_value(
+        &self,
+        thread_id: &str,
+        setting_key: &str,
+        setting_value: &str,
+        keep_id: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.supersede_setting_confirms_filtered(thread_id, setting_key, Some(setting_value), keep_id)
+    }
+
+    fn supersede_setting_confirms_filtered(
+        &self,
+        thread_id: &str,
+        setting_key: &str,
+        setting_value: Option<&str>,
+        keep_id: &str,
+    ) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         let rows: Vec<(String, String)> = {
-            let mut stmt = conn.prepare(
+            let sql = if setting_value.is_some() {
                 "SELECT id, message_id FROM llm_setting_confirms
-                 WHERE thread_id=?1 AND setting_key=?2 AND id<>?3",
-            )?;
-            let mapped = stmt.query_map(
-                rusqlite::params![thread_id, setting_key, keep_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )?;
-            mapped.collect::<Result<Vec<_>, _>>()?
+                 WHERE thread_id=?1 AND setting_key=?2 AND id<>?3 AND setting_value=?4"
+            } else {
+                "SELECT id, message_id FROM llm_setting_confirms
+                 WHERE thread_id=?1 AND setting_key=?2 AND id<>?3"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mapped = if let Some(value) = setting_value {
+                stmt.query_map(
+                    rusqlite::params![thread_id, setting_key, keep_id, value],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map(
+                    rusqlite::params![thread_id, setting_key, keep_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+            mapped
         };
         for (id, message_id) in rows {
             let content: String = conn
@@ -8986,6 +9055,10 @@ mod folder_index_status_tests {
             db.get_setting_confirm("new").unwrap().unwrap().setting_value,
             "乙"
         );
+        let claimed = db.claim_setting_confirm("new").unwrap().unwrap();
+        assert_eq!(claimed.setting_value, "乙");
+        assert!(db.claim_setting_confirm("new").unwrap().is_none());
+        assert!(db.get_setting_confirm("new").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

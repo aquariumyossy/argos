@@ -47,7 +47,8 @@ mod tests {
             assert!(text.contains(title), "{title}");
             assert!(text.contains(body), "{body}");
         }
-        assert!(text.contains("APIキーと接続先の URL は、設定画面でだけ変えます。"));
+        assert!(text.contains("APIキー、接続先の URL、Google カレンダーの iCal URL は、設定画面でだけ変えます。"));
+        assert!(text.contains("topic を status にして現状を確認します"));
         assert!(!text.contains("思考をオフ"));
     }
 }

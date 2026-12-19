@@ -110,7 +110,7 @@ async function renderChat() {
   if (ready) {
     await screen.findByText(ready.content);
   } else {
-    await screen.findByText("出典なしでも");
+    await screen.findByText("パソコン内の資料を検索しながら会話できます");
   }
   return view;
 }

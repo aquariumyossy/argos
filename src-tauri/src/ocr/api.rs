@@ -119,7 +119,7 @@ pub async fn ocr_download(
     }
 }
 
-fn download_now(app: AppHandle, state: &AppState, tier: String) -> Result<(), String> {
+pub(crate) fn download_now(app: AppHandle, state: &AppState, tier: String) -> Result<(), String> {
     let Some(tier) = Tier::parse(&tier) else {
         return Err(
             "small または medium を指定してください。tiny は日本語を読めないため選べません。"
@@ -186,14 +186,17 @@ fn download_now(app: AppHandle, state: &AppState, tier: String) -> Result<(), St
                             drop(download);
                             worker::clear_engine_hold();
                             {
-                                let mut settings = settings.write();
+                                let stored = db.load_settings();
+                                let mut live = settings.write();
+                                crate::db::keep_db_managed_sync_fields(&mut live, &stored);
                                 let engine = tier.engine_name().to_string();
-                                if settings.ocr_engine != engine {
-                                    settings.ocr_engine = engine;
-                                    let saved = settings.clone();
-                                    drop(settings);
+                                if live.ocr_engine != engine {
+                                    live.ocr_engine = engine;
+                                    let saved = live.clone();
+                                    drop(live);
                                     let _ = db.save_settings(&saved);
                                     let _ = db.requeue_ocr_jobs();
+                                    let _ = app_for_thread.emit("settings-updated", ());
                                 }
                             }
                         }
@@ -377,8 +380,10 @@ fn set_paused(app: &AppHandle, state: &AppState, paused: bool) -> Result<OcrStat
     status(state)
 }
 
-fn apply_engine(state: &AppState, engine: &str) -> Result<(), String> {
+pub(crate) fn apply_engine(state: &AppState, engine: &str) -> Result<(), String> {
+    let stored = state.db.load_settings();
     let mut settings = state.settings.write();
+    crate::db::keep_db_managed_sync_fields(&mut settings, &stored);
     if settings.ocr_engine == engine {
         return Ok(());
     }
