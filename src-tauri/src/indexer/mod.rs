@@ -3884,6 +3884,12 @@ mod tests {
         env.indexer()
             .handle_fs_event(FsEvent::Changed(path.clone()))
             .unwrap();
+        // `WatcherWindowHold` writes this map itself, so confirm the production
+        // `write_watcher_ok` path recorded the first success before holding the window.
+        assert!(
+            env.indexer().watcher_status_at.lock().contains_key(&id),
+            "the first watcher write records the throttle window"
+        );
         db.set_folder_index_outcome(id, FOLDER_INDEX_OK, Some(2))
             .unwrap();
         fs::write(&path, "契約のメモ。本文を足して長さを確保する。更新二。").unwrap();
@@ -3930,6 +3936,10 @@ mod tests {
         env.indexer()
             .handle_fs_event(FsEvent::Changed(path.clone()))
             .unwrap();
+        assert!(
+            env.indexer().watcher_status_at.lock().contains_key(&id),
+            "the first watcher write records the throttle window"
+        );
         db.set_folder_index_outcome(id, FOLDER_INDEX_OK, Some(2))
             .unwrap();
         fs::write(&path, "契約のメモ。本文を足して長さを確保する。更新二。").unwrap();

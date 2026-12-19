@@ -1738,7 +1738,14 @@ pub(crate) fn fail_next_replace_os_error(code: i32) {
 fn dest_is_present(dest: &Path) -> bool {
     match fs::symlink_metadata(dest) {
         Ok(_) => true,
-        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+        // A locked destination can fail metadata with a sharing or permission
+        // error and is still present. A missing or invalid name is not.
+        Err(err) => !matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::InvalidFilename
+                | std::io::ErrorKind::InvalidInput
+        ),
     }
 }
 
