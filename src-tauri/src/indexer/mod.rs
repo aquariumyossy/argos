@@ -3887,9 +3887,15 @@ mod tests {
         db.set_folder_index_outcome(id, FOLDER_INDEX_OK, Some(2))
             .unwrap();
         fs::write(&path, "契約のメモ。本文を足して長さを確保する。更新二。").unwrap();
-        env.indexer()
-            .handle_fs_event(FsEvent::Changed(path))
-            .unwrap();
+        // Same 5s window race as `watcher_success_is_recorded_and_bursts_skip_extra_writes`:
+        // indexing on a busy runner can outlast the interval, and the second event
+        // then writes `unix_now()` instead of arming the trailing write.
+        {
+            let _window = WatcherWindowHold::open(env.indexer(), id);
+            env.indexer()
+                .handle_fs_event(FsEvent::Changed(path))
+                .unwrap();
+        }
         assert_eq!(
             db.list_folders().unwrap()[0].index_updated_at,
             Some(2),
@@ -3927,9 +3933,12 @@ mod tests {
         db.set_folder_index_outcome(id, FOLDER_INDEX_OK, Some(2))
             .unwrap();
         fs::write(&path, "契約のメモ。本文を足して長さを確保する。更新二。").unwrap();
-        env.indexer()
-            .handle_fs_event(FsEvent::Changed(path))
-            .unwrap();
+        {
+            let _window = WatcherWindowHold::open(env.indexer(), id);
+            env.indexer()
+                .handle_fs_event(FsEvent::Changed(path))
+                .unwrap();
+        }
 
         db.remove_folder(id).unwrap();
         let other = env.root.join("other");

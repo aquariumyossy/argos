@@ -509,7 +509,9 @@ describe("office file cards", () => {
     ];
     await renderChat();
     fireEvent.click(await screen.findByRole("button", { name: "[1] 受信メール" }));
-    expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("受信メール");
+    await waitFor(() => {
+      expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("受信メール");
+    });
     fireEvent.click(pane()!.querySelector(".chat-preview-open")!);
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("open_hit", { path: "outlook:store/entry" });

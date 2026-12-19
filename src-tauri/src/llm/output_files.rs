@@ -6,7 +6,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -180,7 +181,7 @@ fn read_output_file(
 ) -> Result<String, String> {
     let name = requested_name(args)?;
     let path = output_file_path(data_dir, name)?;
-    let meta = fs::metadata(&path).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    let meta = metadata_retry(&path).map_err(|_| "ファイルが見つかりません。".to_string())?;
     if !meta.is_file() {
         return Err("ファイルが見つかりません。".into());
     }
@@ -225,11 +226,38 @@ fn read_output_file(
     Ok(out)
 }
 
+fn metadata_retry(path: &Path) -> std::io::Result<fs::Metadata> {
+    let mut last = None;
+    for attempt in 0..6 {
+        match fs::metadata(path) {
+            Ok(meta) => return Ok(meta),
+            Err(err) => {
+                let retry = crate::llm::create_office::is_sharing_or_lock_error(&err)
+                    || err.kind() == std::io::ErrorKind::PermissionDenied
+                    || path_still_there(path);
+                last = Some(err);
+                if !retry || attempt + 1 == 6 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    Err(last.expect("metadata retry"))
+}
+
+fn path_still_there(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 fn read_html(path: &Path, len: u64) -> Result<String, String> {
     if len > MAX_HTML_BYTES as u64 {
         return Err("ファイルが大きすぎます。".into());
     }
-    let bytes = fs::read(path).map_err(|_| "ファイルを読めませんでした。".to_string())?;
+    let bytes = read_retry(path).map_err(|_| "ファイルを読めませんでした。".to_string())?;
     if bytes.len() > MAX_HTML_BYTES {
         return Err("ファイルが大きすぎます。".into());
     }
@@ -238,6 +266,26 @@ fn read_html(path: &Path, len: u64) -> Result<String, String> {
         return Err("本文が空です。".into());
     }
     Ok(text)
+}
+
+fn read_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut last = None;
+    for attempt in 0..6 {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                let retry = crate::llm::create_office::is_sharing_or_lock_error(&err)
+                    || err.kind() == std::io::ErrorKind::PermissionDenied
+                    || path_still_there(path);
+                last = Some(err);
+                if !retry || attempt + 1 == 6 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    Err(last.expect("read retry"))
 }
 
 fn read_office_text(path: &Path) -> Result<String, String> {
