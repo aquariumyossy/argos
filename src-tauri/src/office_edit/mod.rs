@@ -1735,9 +1735,27 @@ pub(crate) fn fail_next_replace_os_error(code: i32) {
 }
 
 #[cfg(test)]
+fn dest_is_present(dest: &Path) -> bool {
+    match fs::symlink_metadata(dest) {
+        Ok(_) => true,
+        // A locked destination can fail metadata with a sharing or permission
+        // error and is still present. A missing or invalid name is not.
+        Err(err) => !matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::InvalidFilename
+                | std::io::ErrorKind::InvalidInput
+        ),
+    }
+}
+
+#[cfg(test)]
 fn take_forced_replace_failure(dest: &Path) -> bool {
     FORCE_REPLACE_FAILURE.with(|left| {
-        if left.get() > 0 && dest.exists() {
+        // `exists` is false when Windows refuses metadata because the file is
+        // locked. That is still an existing destination, so keep forcing the
+        // replace failure instead of falling through to a real rename.
+        if left.get() > 0 && dest_is_present(dest) {
             left.set(left.get() - 1);
             true
         } else {

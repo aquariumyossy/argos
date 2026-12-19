@@ -3,10 +3,72 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PreviewView from "./PreviewView";
 
 let markdownGate: ((doc: { text: string; tooLarge: boolean }) => void) | null = null;
-let releasePdfInfo: (() => void) | null = null;
-let rejectPdfInfo: ((err?: unknown) => void) | null = null;
-let releasePdfPage: (() => void) | null = null;
 const originalScrollIntoView = Element.prototype.scrollIntoView;
+
+type PdfInfo = {
+  pageCount: number;
+  pages: { width: number; height: number }[];
+};
+type PageImage = { mime: string; dataUrl: string };
+type PdfInfoWaiter = {
+  resolve: (info: PdfInfo) => void;
+  reject: (err?: unknown) => void;
+  info: PdfInfo;
+};
+
+const pdfInfoWaiters: PdfInfoWaiter[] = [];
+const pdfPageWaiters: Array<(img: PageImage) => void> = [];
+const PAGE_IMAGE: PageImage = {
+  mime: "image/jpeg",
+  dataUrl: "data:image/jpeg;base64,AA==",
+};
+
+function armPdfInfo(
+  info: PdfInfo,
+  resolve: (info: PdfInfo) => void,
+  reject: (err?: unknown) => void,
+) {
+  pdfInfoWaiters.push({ resolve, reject, info });
+}
+
+function armPdfPage(resolve: (img: PageImage) => void) {
+  pdfPageWaiters.push(resolve);
+}
+
+async function releaseArmedPdfInfo() {
+  await waitFor(() => {
+    expect(pdfInfoWaiters.length).toBeGreaterThan(0);
+  });
+  await act(async () => {
+    const next = pdfInfoWaiters.shift();
+    next?.resolve(next.info);
+  });
+}
+
+async function rejectArmedPdfInfo() {
+  await waitFor(() => {
+    expect(pdfInfoWaiters.length).toBeGreaterThan(0);
+  });
+  await act(async () => {
+    const next = pdfInfoWaiters.shift();
+    next?.reject(new Error("PDF を読めません"));
+  });
+}
+
+async function finishPdfPageLoad(label: string) {
+  await waitFor(() => {
+    if (screen.queryByText(label)) return;
+    expect(pdfPageWaiters.length).toBeGreaterThan(0);
+  });
+  if (!screen.queryByText(label)) {
+    await act(async () => {
+      while (pdfPageWaiters.length > 0) {
+        pdfPageWaiters.shift()?.(PAGE_IMAGE);
+      }
+    });
+  }
+  expect(await screen.findByText(label)).toBeTruthy();
+}
 
 function setUserAgent(value: string) {
   Object.defineProperty(navigator, "userAgent", {
@@ -132,17 +194,15 @@ vi.mock("@tauri-apps/api/core", () => ({
       };
       if (path.endsWith("遅い.pdf")) {
         return new Promise<typeof info>((resolve, reject) => {
-          releasePdfInfo = () => resolve(info);
-          rejectPdfInfo = () => reject(new Error("PDF を読めません"));
+          armPdfInfo(info, resolve, reject);
         });
       }
       return info;
     }
     if (cmd === "pdf_preview_page") {
       if (path.endsWith("遅い.pdf")) {
-        return new Promise<{ mime: string; dataUrl: string }>((resolve) => {
-          releasePdfPage = () =>
-            resolve({ mime: "image/jpeg", dataUrl: "data:image/jpeg;base64,AA==" });
+        return new Promise<PageImage>((resolve) => {
+          armPdfPage(resolve);
         });
       }
       return { mime: "image/jpeg", dataUrl: "data:image/jpeg;base64,AA==" };
@@ -163,9 +223,8 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 
 beforeEach(() => {
-  releasePdfInfo = null;
-  rejectPdfInfo = null;
-  releasePdfPage = null;
+  pdfInfoWaiters.length = 0;
+  pdfPageWaiters.length = 0;
   Element.prototype.scrollIntoView = () => {};
 });
 
@@ -447,16 +506,11 @@ describe("markdown and pdf preview", () => {
     expect(document.querySelector(".pdf-pages")).toBeNull();
     expect(screen.getByRole("button", { name: "ページ画像で表示" })).toBeTruthy();
 
-    await act(async () => {
-      releasePdfInfo?.();
-    });
+    await releaseArmedPdfInfo();
     expect(document.querySelector(".pdf-pages")).toBeNull();
     expect(document.querySelector('[data-preview-unit="p3"]')).toBeTruthy();
 
-    await act(async () => {
-      releasePdfPage?.();
-    });
-    expect(await screen.findByText("3 / 4")).toBeTruthy();
+    await finishPdfPageLoad("3 / 4");
     await waitFor(() => {
       expect(lastPdfPage()).toBe("2");
     });
@@ -482,9 +536,17 @@ describe("markdown and pdf preview", () => {
     const textNode = document.querySelector('[data-preview-unit="p3"]');
     expect(textNode).toBeTruthy();
 
+    await waitFor(() => {
+      expect(pdfInfoWaiters.length).toBeGreaterThan(0);
+    });
     await act(async () => {
-      releasePdfInfo?.();
-      releasePdfPage?.();
+      while (pdfInfoWaiters.length > 0) {
+        const next = pdfInfoWaiters.shift();
+        next?.resolve(next.info);
+      }
+      while (pdfPageWaiters.length > 0) {
+        pdfPageWaiters.shift()?.(PAGE_IMAGE);
+      }
     });
     expect(document.querySelector('[data-preview-unit="p3"]')).toBe(textNode);
     expect(document.querySelector(".pdf-pages")).toBeNull();
@@ -508,9 +570,7 @@ describe("markdown and pdf preview", () => {
     expect(await screen.findByRole("button", { name: "ページ画像で表示" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "ページ画像で表示" }));
     fireEvent.click(await screen.findByRole("button", { name: "文字で表示" }));
-    await act(async () => {
-      rejectPdfInfo?.();
-    });
+    await rejectArmedPdfInfo();
     expect(screen.queryByText("PDF を読めません")).toBeNull();
     expect(screen.getByRole("button", { name: "ページ画像で表示" })).toBeTruthy();
     expect(document.querySelector('[data-preview-unit="p3"] .preview-body')?.textContent).toContain(
@@ -536,13 +596,8 @@ describe("markdown and pdf preview", () => {
       />,
     );
     expect(await screen.findByRole("button", { name: "ページ画像で表示" })).toBeTruthy();
-    await act(async () => {
-      releasePdfInfo?.();
-    });
-    await act(async () => {
-      releasePdfPage?.();
-    });
-    expect(await screen.findByText("3 / 4")).toBeTruthy();
+    await releaseArmedPdfInfo();
+    await finishPdfPageLoad("3 / 4");
 
     rerender(
       <PreviewView
@@ -557,14 +612,9 @@ describe("markdown and pdf preview", () => {
     );
     expect(await screen.findByText("第一条の本文。")).toBeTruthy();
     expect(document.querySelector(".pdf-pages")).toBeNull();
-    await act(async () => {
-      releasePdfInfo?.();
-    });
+    await releaseArmedPdfInfo();
     expect(document.querySelector(".pdf-pages")).toBeNull();
-    await act(async () => {
-      releasePdfPage?.();
-    });
-    expect(await screen.findByText("1 / 4")).toBeTruthy();
+    await finishPdfPageLoad("1 / 4");
     await waitFor(() => {
       const last = [...scrolled].reverse().find((el) => (el as HTMLElement).dataset.pdfPage != null);
       expect((last as HTMLElement | undefined)?.dataset.pdfPage).toBe("0");
@@ -585,7 +635,11 @@ describe("markdown and pdf preview", () => {
       />,
     );
     expect(await screen.findByText("第三条の本文。")).toBeTruthy();
-    const releaseSlow = releasePdfInfo;
+    await waitFor(() => {
+      expect(pdfInfoWaiters.length).toBeGreaterThan(0);
+    });
+    const slow = pdfInfoWaiters.shift();
+    expect(slow).toBeTruthy();
     rerender(
       <PreviewView
         target={{
@@ -598,7 +652,7 @@ describe("markdown and pdf preview", () => {
     );
     expect(await screen.findByText("1 / 1")).toBeTruthy();
     await act(async () => {
-      releaseSlow?.();
+      slow?.resolve(slow.info);
     });
     expect(screen.getByText("1 / 1")).toBeTruthy();
     expect(screen.queryByText("第三条の本文。")).toBeNull();
@@ -616,13 +670,8 @@ describe("markdown and pdf preview", () => {
     };
     const { rerender } = render(<PreviewView target={hit} />);
     expect(await screen.findByRole("button", { name: "ページ画像で表示" })).toBeTruthy();
-    await act(async () => {
-      releasePdfInfo?.();
-    });
-    await act(async () => {
-      releasePdfPage?.();
-    });
-    expect(await screen.findByText("3 / 4")).toBeTruthy();
+    await releaseArmedPdfInfo();
+    await finishPdfPageLoad("3 / 4");
 
     rerender(<PreviewView target={{ ...hit }} />);
     expect(await screen.findByText("第三条の本文。")).toBeTruthy();
