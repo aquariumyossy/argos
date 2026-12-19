@@ -1049,7 +1049,11 @@ mod tests {
         ));
         let folders = state.db.list_folders().unwrap();
         assert_eq!(folders.len(), 1);
-        assert_eq!(folders[0].path, docs.to_str().unwrap());
+        assert!(
+            same_folder_path(&folders[0].path, docs.to_str().unwrap()),
+            "{}",
+            folders[0].path
+        );
         let mail = commit_confirmed(&state, "mail_setup", "on").unwrap_err();
         assert!(mail.contains("Outlook") || mail.contains("Windows"), "{mail}");
         let _ = std::fs::remove_dir_all(dir);
