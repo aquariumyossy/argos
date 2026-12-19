@@ -23,6 +23,13 @@ static BUDGET_CACHE: Mutex<BudgetCache> = Mutex::new(BudgetCache {
     budget: KnownBudget::Unknown,
 });
 
+/// The cache holds one endpoint. Tests that remember or forget a budget take this first.
+#[cfg(test)]
+pub fn lock_budget_cache_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 pub fn known_budget_for(base: &str) -> KnownBudget {
     let cache = BUDGET_CACHE.lock();
     if cache.base == base {
@@ -362,6 +369,7 @@ mod tests {
 
     #[test]
     fn forgetting_a_budget_clears_only_that_endpoint() {
+        let _guard = lock_budget_cache_for_test();
         remember_budget("http://127.0.0.1:8000/v1", KnownBudget::Tokens(2048));
         assert_eq!(
             known_budget_for("http://127.0.0.1:8000/v1"),

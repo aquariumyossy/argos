@@ -1988,6 +1988,7 @@ mod tests {
 
     #[tokio::test]
     async fn transient_metrics_errors_keep_the_remembered_thinking_budget() {
+        let _guard = thinking::lock_budget_cache_for_test();
         let port = serve_http(500, "Internal Server Error", "busy", 1);
         let settings = local_llm_settings(port);
         let base = normalize_base_url(&settings.llm_base_url);
@@ -1995,8 +1996,11 @@ mod tests {
         let budget = refresh_thinking_budget(&settings, None).await;
         assert_eq!(budget, thinking::KnownBudget::Tokens(2048));
 
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
         let mut down = settings.clone();
-        down.llm_base_url = "http://127.0.0.1:1/v1".into();
+        down.llm_base_url = format!("http://127.0.0.1:{closed_port}/v1");
         let down_base = normalize_base_url(&down.llm_base_url);
         thinking::remember_budget(&down_base, thinking::KnownBudget::Tokens(1024));
         let kept = refresh_thinking_budget(&down, None).await;
@@ -2005,6 +2009,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_metrics_endpoint_forgets_the_remembered_thinking_budget() {
+        let _guard = thinking::lock_budget_cache_for_test();
         let port = serve_http(404, "Not Found", "no metrics", 1);
         let settings = local_llm_settings(port);
         let base = normalize_base_url(&settings.llm_base_url);
