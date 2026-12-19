@@ -1425,7 +1425,8 @@ async fn fetch_metrics(settings: &Settings) -> MetricsProbe {
         return MetricsProbe::Transient;
     };
     let status = resp.status();
-    if status.as_u16() == 404 || status.as_u16() == 405 {
+    // llama.cpp without --metrics answers 501. That is not a temporary outage.
+    if matches!(status.as_u16(), 404 | 405 | 501) {
         return MetricsProbe::NotMtplx;
     }
     if status.is_server_error() || !status.is_success() {
@@ -2023,6 +2024,39 @@ mod tests {
         thinking::remember_budget(&plain_base, thinking::KnownBudget::Tokens(2048));
         let forgotten = refresh_thinking_budget(&plain_settings, None).await;
         assert_eq!(forgotten, thinking::KnownBudget::Unknown);
+    }
+
+    #[tokio::test]
+    async fn metrics_501_clears_the_remembered_thinking_budget() {
+        let _guard = thinking::lock_budget_cache_for_test();
+        let port = serve_http(
+            501,
+            "Not Implemented",
+            "This server does not support metrics endpoint",
+            1,
+        );
+        let settings = local_llm_settings(port);
+        let base = normalize_base_url(&settings.llm_base_url);
+        thinking::remember_budget(&base, thinking::KnownBudget::Tokens(2048));
+        let budget = refresh_thinking_budget(&settings, None).await;
+        assert_eq!(budget, thinking::KnownBudget::Unknown);
+
+        let busy = serve_http(500, "Internal Server Error", "busy", 1);
+        let busy_settings = local_llm_settings(busy);
+        let busy_base = normalize_base_url(&busy_settings.llm_base_url);
+        thinking::remember_budget(&busy_base, thinking::KnownBudget::Tokens(1024));
+        let kept = refresh_thinking_budget(&busy_settings, None).await;
+        assert_eq!(kept, thinking::KnownBudget::Tokens(1024));
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let mut down = busy_settings.clone();
+        down.llm_base_url = format!("http://127.0.0.1:{closed_port}/v1");
+        let down_base = normalize_base_url(&down.llm_base_url);
+        thinking::remember_budget(&down_base, thinking::KnownBudget::Tokens(512));
+        let still = refresh_thinking_budget(&down, None).await;
+        assert_eq!(still, thinking::KnownBudget::Tokens(512));
     }
 
     #[test]
