@@ -748,6 +748,8 @@ export default function Chat() {
     setSummaryNoteId(noteId);
   }
   const [busy, setBusy] = useState(false);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const confirmingRef = useRef<string | null>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
   const [attaching, setAttaching] = useState(false);
   const [dropActive, setDropActive] = useState(false);
@@ -2346,6 +2348,9 @@ export default function Chat() {
   }
 
   async function confirmSetting(id: string) {
+    if (confirmingRef.current) return;
+    confirmingRef.current = id;
+    setConfirmingId(id);
     try {
       await invoke("confirm_chat_setting", { id });
       const threadId = activeIdRef.current;
@@ -2355,6 +2360,9 @@ export default function Chat() {
       }
     } catch (e) {
       setError(formatInvokeError(e));
+    } finally {
+      confirmingRef.current = null;
+      setConfirmingId(null);
     }
   }
 
@@ -3032,6 +3040,7 @@ export default function Chat() {
                           <button
                             type="button"
                             className="chat-office-open"
+                            disabled={confirmingId !== null}
                             onClick={() => void confirmSetting(settingConfirm.id)}
                           >
                             変更する

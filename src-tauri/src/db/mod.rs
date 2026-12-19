@@ -3486,6 +3486,30 @@ impl Db {
         Ok(())
     }
 
+    /// Take a pending confirmation so only one caller can apply it.
+    pub fn claim_setting_confirm(&self, id: &str) -> Result<Option<SettingConfirm>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, message_id, setting_key, setting_value
+             FROM llm_setting_confirms WHERE id=?1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let pending = SettingConfirm {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            message_id: row.get(2)?,
+            setting_key: row.get(3)?,
+            setting_value: row.get(4)?,
+        };
+        drop(rows);
+        drop(stmt);
+        conn.execute("DELETE FROM llm_setting_confirms WHERE id=?1", [id])?;
+        Ok(Some(pending))
+    }
+
     /// Drop older proposals for this thread and key. `keep_id` stays. Their notices lose the button.
     pub fn supersede_setting_confirms(
         &self,
@@ -9031,6 +9055,10 @@ mod folder_index_status_tests {
             db.get_setting_confirm("new").unwrap().unwrap().setting_value,
             "乙"
         );
+        let claimed = db.claim_setting_confirm("new").unwrap().unwrap();
+        assert_eq!(claimed.setting_value, "乙");
+        assert!(db.claim_setting_confirm("new").unwrap().is_none());
+        assert!(db.get_setting_confirm("new").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

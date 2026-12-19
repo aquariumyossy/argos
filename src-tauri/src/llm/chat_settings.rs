@@ -480,8 +480,12 @@ fn commit_calendar_setup(state: &AppState, value: &str) -> Result<ConfirmedCommi
             follow_up: ConfirmFollowUp::None,
         });
     }
+    if state.mail.is_syncing() {
+        return Err("メールの同期中です。同期が終わってから、予定表の設定をもう一度お試しください。".into());
+    }
     let _ = state.mail.detect()?;
     refresh_calendar_catalog(state)?;
+    select_default_calendar_folders_if_none(state)?;
     let mut settings = settings_for_commit(state);
     settings.calendar_enabled = true;
     crate::commands::commit_settings(state, &settings)?;
@@ -630,6 +634,30 @@ fn refresh_calendar_catalog(state: &AppState) -> Result<Vec<CalendarFolderRow>, 
     state
         .db
         .list_calendar_folders()
+        .map_err(|err| err.to_string())
+}
+
+/// Initial catalog load selects default folders only when the table was empty.
+/// Chat setup must do the same when the user previously unchecked every folder.
+fn select_default_calendar_folders_if_none(state: &AppState) -> Result<(), String> {
+    let folders = state
+        .db
+        .list_calendar_folders()
+        .map_err(|err| err.to_string())?;
+    if folders.iter().any(|folder| folder.selected) {
+        return Ok(());
+    }
+    let keys: Vec<(String, String)> = folders
+        .iter()
+        .filter(|folder| folder.is_default)
+        .map(|folder| (folder.store_id.clone(), folder.entry_id.clone()))
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    state
+        .db
+        .set_calendar_folders_selected(&keys)
         .map_err(|err| err.to_string())
 }
 
@@ -1319,6 +1347,76 @@ mod tests {
             state.settings.read().mail_last_sync_at,
             "2026-12-01T00:00:00Z"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn calendar_setup_does_not_wait_on_an_active_mail_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-cal-sync-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir);
+        state.mail.set_syncing_for_test(true);
+        let started = std::time::Instant::now();
+        let err = commit_confirmed(&state, "calendar_setup", "on").unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{err}");
+        assert!(err.contains("同期中"), "{err}");
+        assert!(!state.settings.read().calendar_enabled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chat_calendar_setup_reselects_default_folders_when_none_are_selected() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-cal-default-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir);
+        let default = CalendarFolderRow {
+            id: 0,
+            store_id: "s".into(),
+            entry_id: "default".into(),
+            name: "予定表".into(),
+            path_label: "予定表".into(),
+            selected: true,
+            is_default: true,
+            item_count: 1,
+            event_count: 0,
+        };
+        let other = CalendarFolderRow {
+            id: 0,
+            store_id: "s".into(),
+            entry_id: "other".into(),
+            name: "別の予定表".into(),
+            path_label: "別の予定表".into(),
+            selected: false,
+            is_default: false,
+            item_count: 1,
+            event_count: 0,
+        };
+        state
+            .db
+            .replace_calendar_folder_catalog(&[default.clone(), other.clone()])
+            .unwrap();
+        state.db.set_calendar_folders_selected(&[]).unwrap();
+        state
+            .db
+            .replace_calendar_folder_catalog(&[default, other])
+            .unwrap();
+        assert!(state.db.list_selected_calendar_folders().unwrap().is_empty());
+        select_default_calendar_folders_if_none(&state).unwrap();
+        let selected = state.db.list_selected_calendar_folders().unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].entry_id, "default");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

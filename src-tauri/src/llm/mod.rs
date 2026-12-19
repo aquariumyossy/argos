@@ -1401,22 +1401,43 @@ fn known_from_parsed(parsed: Option<Option<u32>>) -> Option<thinking::KnownBudge
     }
 }
 
-async fn fetch_metrics(settings: &Settings) -> Option<Value> {
+enum MetricsProbe {
+    Json(Value),
+    /// The server answered in a way that shows this is not MTPLX.
+    NotMtplx,
+    /// Connection, timeout, or a server error. Keep any remembered budget.
+    Transient,
+}
+
+async fn fetch_metrics(settings: &Settings) -> MetricsProbe {
     let origin = metrics_origin(&settings.llm_base_url);
     if origin.is_empty() {
-        return None;
+        return MetricsProbe::Transient;
     }
-    let client = client_for(5_000).ok()?;
+    let Ok(client) = client_for(5_000) else {
+        return MetricsProbe::Transient;
+    };
     let url = format!("{origin}/metrics");
-    let resp = apply_auth(client.get(&url), &settings.llm_api_key)
+    let Ok(resp) = apply_auth(client.get(&url), &settings.llm_api_key)
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    else {
+        return MetricsProbe::Transient;
+    };
+    let status = resp.status();
+    if status.as_u16() == 404 || status.as_u16() == 405 {
+        return MetricsProbe::NotMtplx;
     }
-    let text = resp.text().await.ok()?;
-    serde_json::from_str(&text).ok()
+    if status.is_server_error() || !status.is_success() {
+        return MetricsProbe::Transient;
+    }
+    let Ok(text) = resp.text().await else {
+        return MetricsProbe::Transient;
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) if thinking::metrics_are_mtplx(&value) => MetricsProbe::Json(value),
+        Ok(_) | Err(_) => MetricsProbe::NotMtplx,
+    }
 }
 
 /// Read `GET /metrics`. `None` from the parser means the records do not say,
@@ -1439,25 +1460,40 @@ async fn probe_thinking_budget(
         thinking::remember_budget(&base, budget);
         Some(budget)
     };
-    if let Some(value) = fetch_metrics(settings).await {
-        let mtplx = thinking::metrics_are_mtplx(&value);
-        if let Some(budget) = apply(thinking::budget_from_metrics(&value, request_id)) {
-            return (budget, true);
-        }
-        if request_id.is_some() {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            if let Some(value) = fetch_metrics(settings).await {
-                let mtplx = mtplx || thinking::metrics_are_mtplx(&value);
-                if let Some(budget) = apply(thinking::budget_from_metrics(&value, request_id)) {
-                    return (budget, true);
-                }
-                if mtplx {
-                    return (thinking::known_budget_for(&base), true);
-                }
+    match fetch_metrics(settings).await {
+        MetricsProbe::Json(value) => {
+            let mtplx = thinking::metrics_are_mtplx(&value);
+            if let Some(budget) = apply(thinking::budget_from_metrics(&value, request_id)) {
+                return (budget, true);
             }
-        } else if mtplx {
-            return (thinking::known_budget_for(&base), true);
+            if request_id.is_some() {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                match fetch_metrics(settings).await {
+                    MetricsProbe::Json(value) => {
+                        let mtplx = mtplx || thinking::metrics_are_mtplx(&value);
+                        if let Some(budget) = apply(thinking::budget_from_metrics(&value, request_id))
+                        {
+                            return (budget, true);
+                        }
+                        if mtplx {
+                            return (thinking::known_budget_for(&base), true);
+                        }
+                    }
+                    MetricsProbe::Transient => {
+                        return (thinking::known_budget_for(&base), true);
+                    }
+                    MetricsProbe::NotMtplx => {}
+                }
+            } else if mtplx {
+                return (thinking::known_budget_for(&base), true);
+            }
         }
+        MetricsProbe::Transient => {
+            let known = thinking::known_budget_for(&base);
+            let mtplx = !matches!(known, thinking::KnownBudget::Unknown);
+            return (known, mtplx);
+        }
+        MetricsProbe::NotMtplx => {}
     }
     thinking::forget_budget(&base);
     (thinking::KnownBudget::Unknown, false)
@@ -1948,6 +1984,40 @@ mod tests {
         let tools_on_500 = http_error::chat_failure(500, "does not support tools");
         assert!(!is_tools_unsupported_error(&tools_on_500), "{tools_on_500}");
         assert!(tools_on_500.contains("HTTP 500"), "{tools_on_500}");
+    }
+
+    #[tokio::test]
+    async fn transient_metrics_errors_keep_the_remembered_thinking_budget() {
+        let port = serve_http(500, "Internal Server Error", "busy", 1);
+        let settings = local_llm_settings(port);
+        let base = normalize_base_url(&settings.llm_base_url);
+        thinking::remember_budget(&base, thinking::KnownBudget::Tokens(2048));
+        let budget = refresh_thinking_budget(&settings, None).await;
+        assert_eq!(budget, thinking::KnownBudget::Tokens(2048));
+
+        let mut down = settings.clone();
+        down.llm_base_url = "http://127.0.0.1:1/v1".into();
+        let down_base = normalize_base_url(&down.llm_base_url);
+        thinking::remember_budget(&down_base, thinking::KnownBudget::Tokens(1024));
+        let kept = refresh_thinking_budget(&down, None).await;
+        assert_eq!(kept, thinking::KnownBudget::Tokens(1024));
+    }
+
+    #[tokio::test]
+    async fn missing_metrics_endpoint_forgets_the_remembered_thinking_budget() {
+        let port = serve_http(404, "Not Found", "no metrics", 1);
+        let settings = local_llm_settings(port);
+        let base = normalize_base_url(&settings.llm_base_url);
+        thinking::remember_budget(&base, thinking::KnownBudget::Tokens(2048));
+        let budget = refresh_thinking_budget(&settings, None).await;
+        assert_eq!(budget, thinking::KnownBudget::Unknown);
+
+        let plain = serve_http(200, "OK", r#"{"object":"list"}"#, 1);
+        let plain_settings = local_llm_settings(plain);
+        let plain_base = normalize_base_url(&plain_settings.llm_base_url);
+        thinking::remember_budget(&plain_base, thinking::KnownBudget::Tokens(2048));
+        let forgotten = refresh_thinking_budget(&plain_settings, None).await;
+        assert_eq!(forgotten, thinking::KnownBudget::Unknown);
     }
 
     #[test]

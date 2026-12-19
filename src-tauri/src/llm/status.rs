@@ -196,7 +196,9 @@ fn context_label(settings: &crate::db::Settings, url: &str, model: &str) -> Stri
 }
 
 fn outlook_label(state: &AppState) -> String {
-    if state.mail.is_running() {
+    if state.mail.is_syncing() {
+        "検出（同期中）".into()
+    } else if state.mail.is_running() {
         "検出（起動中）".into()
     } else if cfg!(windows) {
         "未検出（Outlook クラシックが起動していません）".into()
@@ -490,6 +492,22 @@ mod tests {
         };
         assert!(text.contains(&format!("PP-OCRv6 small: {small}")), "{text}");
         assert!(text.contains(&format!("PP-OCRv6 medium: {medium}")), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_reports_outlook_sync_without_waiting_on_the_sta() {
+        let dir = temp_dir("outlook-sync");
+        let state = test_state(&dir);
+        state.mail.set_syncing_for_test(true);
+        let started = std::time::Instant::now();
+        let text = status_report(&state);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{text}"
+        );
+        assert!(text.contains("検出（同期中）"), "{text}");
+        assert!(!text.contains("起動していません"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

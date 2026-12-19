@@ -1557,24 +1557,32 @@ fn confirm_chat_setting_blocking(
     }
     let Some(pending) = state
         .db
-        .get_setting_confirm(id)
+        .claim_setting_confirm(id)
         .map_err(|err| err.to_string())?
     else {
         return Err("この変更はもう反映済みか、見つかりません。".into());
     };
-    let committed = crate::llm::chat_settings::commit_confirmed(
+    let committed = match crate::llm::chat_settings::commit_confirmed(
         state,
         &pending.setting_key,
         &pending.setting_value,
-    )?;
+    ) {
+        Ok(committed) => committed,
+        Err(err) => {
+            let _ = state.db.insert_setting_confirm(
+                &pending.id,
+                &pending.thread_id,
+                &pending.message_id,
+                &pending.setting_key,
+                &pending.setting_value,
+            );
+            return Err(err);
+        }
+    };
     crate::llm::chat_settings::run_follow_up(&app, state, committed.follow_up)?;
     state
         .db
         .set_llm_message_content(&pending.message_id, &committed.line)
-        .map_err(|err| err.to_string())?;
-    state
-        .db
-        .delete_setting_confirm(&pending.id)
         .map_err(|err| err.to_string())?;
     let _ = app.emit("settings-updated", ());
     let _ = app.emit("folders-updated", ());

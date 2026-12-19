@@ -19,6 +19,7 @@ use crate::search::tantivy_backend::TantivyBackend;
 
 /// Short COM ops (detect / list / open). Outlook connect alone can take ~25s.
 const SHORT_JOB_TIMEOUT: Duration = Duration::from_secs(60);
+const SYNC_BUSY: &str = "メールの同期中です。同期が終わってから、もう一度お試しください。";
 /// Full mailbox sync may run a long time; still bound so UI never waits forever.
 const SYNC_JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -82,7 +83,20 @@ impl MailStaHandle {
         Ok(Self { tx, syncing })
     }
 
+    /// True while mail or calendar sync occupies the Outlook STA thread.
+    pub fn is_syncing(&self) -> bool {
+        self.syncing.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn set_syncing_for_test(&self, on: bool) {
+        self.syncing.store(on, Ordering::SeqCst);
+    }
+
     pub fn detect(&self) -> Result<String, String> {
+        if self.is_syncing() {
+            return Err(SYNC_BUSY.into());
+        }
         let (reply, rx) = mpsc::channel();
         self.tx
             .send(Job::Detect { reply })
@@ -91,6 +105,10 @@ impl MailStaHandle {
     }
 
     pub fn is_running(&self) -> bool {
+        // Sync already holds Outlook, so do not wait behind the STA job.
+        if self.is_syncing() {
+            return true;
+        }
         let (reply, rx) = mpsc::channel();
         if self.tx.send(Job::IsRunning { reply }).is_err() {
             return false;
@@ -152,6 +170,9 @@ impl MailStaHandle {
     }
 
     pub fn list_calendars(&self) -> Result<Vec<CalendarFolderInfo>, String> {
+        if self.is_syncing() {
+            return Err(SYNC_BUSY.into());
+        }
         let (reply, rx) = mpsc::channel();
         self.tx
             .send(Job::ListCalendars { reply })
