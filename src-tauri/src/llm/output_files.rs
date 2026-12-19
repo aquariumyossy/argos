@@ -6,7 +6,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -180,7 +181,7 @@ fn read_output_file(
 ) -> Result<String, String> {
     let name = requested_name(args)?;
     let path = output_file_path(data_dir, name)?;
-    let meta = fs::metadata(&path).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    let meta = metadata_retry(&path).map_err(|_| "ファイルが見つかりません。".to_string())?;
     if !meta.is_file() {
         return Err("ファイルが見つかりません。".into());
     }
@@ -188,7 +189,7 @@ fn read_output_file(
         .ok_or_else(|| "Word、Excel、HTML のファイル名を指定してください。".to_string())?;
     let html = is_html_name(name);
     let body = if html {
-        read_html(&path, meta.len())?
+        read_html(data_dir, name, meta.len())?
     } else {
         if meta.len() > MAX_OFFICE_BYTES {
             return Err("ファイルが大きすぎます。".into());
@@ -225,11 +226,38 @@ fn read_output_file(
     Ok(out)
 }
 
-fn read_html(path: &Path, len: u64) -> Result<String, String> {
+fn metadata_retry(path: &Path) -> std::io::Result<fs::Metadata> {
+    let mut last = None;
+    for attempt in 0..6 {
+        match fs::metadata(path) {
+            Ok(meta) => return Ok(meta),
+            Err(err) => {
+                let retry = crate::llm::create_office::is_sharing_or_lock_error(&err)
+                    || err.kind() == std::io::ErrorKind::PermissionDenied
+                    || path_still_there(path);
+                last = Some(err);
+                if !retry || attempt + 1 == 6 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    Err(last.expect("metadata retry"))
+}
+
+fn path_still_there(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn read_html(data_dir: &Path, name: &str, len: u64) -> Result<String, String> {
     if len > MAX_HTML_BYTES as u64 {
         return Err("ファイルが大きすぎます。".into());
     }
-    let bytes = fs::read(path).map_err(|_| "ファイルを読めませんでした。".to_string())?;
+    let bytes = read_html_bytes(data_dir, name)?;
     if bytes.len() > MAX_HTML_BYTES {
         return Err("ファイルが大きすぎます。".into());
     }
@@ -238,6 +266,74 @@ fn read_html(path: &Path, len: u64) -> Result<String, String> {
         return Err("本文が空です。".into());
     }
     Ok(text)
+}
+
+/// Read an HTML file, re-checking output-folder containment on every attempt.
+///
+/// A lock retry sleeps between reads. During that window the name can be
+/// replaced with a symlink that leaves `data_dir/output`, so the path resolved
+/// before the first attempt is not trusted again.
+fn read_html_bytes(data_dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let missing = "ファイルが見つかりません。";
+    let unreadable = "ファイルを読めませんでした。";
+    let mut last_missing = false;
+    for attempt in 0..6 {
+        let path = match output_file_path(data_dir, name) {
+            Ok(path) => path,
+            Err(message) if message == missing => {
+                last_missing = true;
+                if attempt + 1 == 6 {
+                    return Err(message);
+                }
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(message) => return Err(message),
+        };
+        match fs::read(&path) {
+            Ok(bytes) => {
+                // Confirm the name still resolves to the same contained file.
+                // A swap to an outside symlink between the check and the read
+                // must not return those bytes. A lock during this re-check is
+                // retried the same way as a missing path.
+                match confirm_html_path(data_dir, name, &path) {
+                    Ok(()) => return Ok(bytes),
+                    Err(message) if message == missing => {
+                        last_missing = true;
+                        if attempt + 1 == 6 {
+                            return Err(message);
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(message) => return Err(message),
+                }
+            }
+            Err(err) => {
+                last_missing = false;
+                let retry = crate::llm::create_office::is_sharing_or_lock_error(&err)
+                    || err.kind() == std::io::ErrorKind::PermissionDenied
+                    || path_still_there(&path);
+                if !retry || attempt + 1 == 6 {
+                    return Err(unreadable.into());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    if last_missing {
+        Err(missing.into())
+    } else {
+        Err(unreadable.into())
+    }
+}
+
+fn confirm_html_path(data_dir: &Path, name: &str, expected: &Path) -> Result<(), String> {
+    let again = output_file_path(data_dir, name)?;
+    if again == expected {
+        Ok(())
+    } else {
+        Err("出力フォルダの外は開けません。".into())
+    }
 }
 
 fn read_office_text(path: &Path) -> Result<String, String> {
@@ -897,15 +993,24 @@ mod tests {
         let file = tmp.0.join("outside.docx");
         fs::write(&file, "外の本文").unwrap();
         std::os::unix::fs::symlink(&file, dir.join("link.docx")).unwrap();
+        let html = tmp.0.join("outside.html");
+        fs::write(&html, "<p>外のHTML</p>").unwrap();
+        std::os::unix::fs::symlink(&html, dir.join("link.html")).unwrap();
         fs::write(dir.join("残す.docx"), b"keep").unwrap();
         let listed = list_for_tool(&tmp.0, &json!({}));
         assert!(listed.contains("残す.docx"), "{listed}");
         assert!(!listed.contains("link.docx"), "{listed}");
+        assert!(!listed.contains("link.html"), "{listed}");
         assert!(!listed.contains("外の本文"), "{listed}");
+        assert!(!listed.contains("外のHTML"), "{listed}");
         let read = read_for_tool(&tmp.0, &json!({"filename": "link.docx"}), CONTEXT);
         assert!(read.contains('外'), "{read}");
         assert!(!read.contains("外の本文"), "{read}");
+        let html_read = read_for_tool(&tmp.0, &json!({"filename": "link.html"}), CONTEXT);
+        assert!(html_read.contains('外'), "{html_read}");
+        assert!(!html_read.contains("外のHTML"), "{html_read}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "外の本文");
+        assert_eq!(fs::read_to_string(&html).unwrap(), "<p>外のHTML</p>");
     }
 
     #[test]

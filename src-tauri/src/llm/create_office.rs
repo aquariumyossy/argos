@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -156,14 +158,52 @@ pub fn contained_output_dir(data_dir: &Path) -> Result<PathBuf, String> {
     if !dir.is_dir() {
         return Err("出力フォルダがありません。".into());
     }
-    let canon_dir = fs::canonicalize(&dir).map_err(|_| "出力フォルダがありません。".to_string())?;
+    let canon_dir =
+        canonicalize_retry(&dir).map_err(|_| "出力フォルダがありません。".to_string())?;
     let canon_data =
-        fs::canonicalize(data_dir).map_err(|_| "出力フォルダがありません。".to_string())?;
+        canonicalize_retry(data_dir).map_err(|_| "出力フォルダがありません。".to_string())?;
     let name_ok = canon_dir.file_name().and_then(|name| name.to_str()) == Some(OUTPUT_DIR_NAME);
     if canon_dir.parent() != Some(canon_data.as_path()) || !name_ok {
         return Err("出力フォルダの外は開けません。".into());
     }
     Ok(canon_dir)
+}
+
+/// Windows Defender and a sharing lock can make `canonicalize` fail for a file
+/// that is already on disk. Retry those, and leave a missing path as missing.
+fn canonicalize_retry(path: &Path) -> std::io::Result<PathBuf> {
+    let mut last = None;
+    for attempt in 0..6 {
+        match fs::canonicalize(path) {
+            Ok(canon) => return Ok(canon),
+            Err(err) => {
+                let retry = is_transient_fs_error(&err) || path_is_present(path);
+                last = Some(err);
+                if !retry || attempt + 1 == 6 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    Err(last.expect("canonicalize retry"))
+}
+
+fn path_is_present(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn is_transient_fs_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+    ) || is_sharing_or_lock_error(err)
 }
 
 /// Resolve a bare file name inside the Argos output folder.
@@ -182,7 +222,7 @@ pub fn output_file_path(data_dir: &Path, name: &str) -> Result<PathBuf, String> 
         return Err("ファイル名だけを指定してください。".into());
     }
     let canon_file =
-        fs::canonicalize(&joined).map_err(|_| "ファイルが見つかりません。".to_string())?;
+        canonicalize_retry(&joined).map_err(|_| "ファイルが見つかりません。".to_string())?;
     if !canon_file.starts_with(&canon_dir) {
         return Err("出力フォルダの外は開けません。".into());
     }
