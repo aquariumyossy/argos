@@ -910,6 +910,16 @@ export default function Settings() {
             settingsRef.current = next;
             return next;
           });
+          void invoke<EmailFolderRow[]>("mail_list_folders")
+            .then(setMailFolders)
+            .catch(() => {
+              /* keep the current folder list */
+            });
+          void invoke<CalendarFolderRow[]>("calendar_list_folders")
+            .then(setCalendarFolders)
+            .catch(() => {
+              /* keep the current calendar list */
+            });
         })
         .catch(() => {
           /* keep the form */

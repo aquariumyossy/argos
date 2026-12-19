@@ -194,6 +194,7 @@ pub(crate) fn download_now(app: AppHandle, state: &AppState, tier: String) -> Re
                                     drop(settings);
                                     let _ = db.save_settings(&saved);
                                     let _ = db.requeue_ocr_jobs();
+                                    let _ = app_for_thread.emit("settings-updated", ());
                                 }
                             }
                         }

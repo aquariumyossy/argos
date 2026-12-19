@@ -42,7 +42,7 @@ pub fn status_report(state: &AppState) -> String {
             lines.push(format!(
                 "- 接続先{}: {} / モデル {} / {} / 思考{} / コンテキスト {}",
                 index + 1,
-                endpoint.url.trim(),
+                &public_url(&endpoint.url),
                 model,
                 priority,
                 thinking,
@@ -130,7 +130,7 @@ pub fn status_report(state: &AppState) -> String {
     if settings.searxng_url.trim().is_empty() {
         lines.push("- SearXNG: 未設定".into());
     } else {
-        lines.push(format!("- SearXNG: {}", settings.searxng_url.trim()));
+        lines.push(format!("- SearXNG: {}", public_url(&settings.searxng_url)));
     }
     if settings.office_revision_author.trim().is_empty() {
         lines.push("- 変更履歴の作成者: Windows のユーザー名".into());
@@ -249,6 +249,32 @@ fn on_off(on: bool) -> &'static str {
     } else {
         "オフ"
     }
+}
+
+/// Show a URL without userinfo or query, so embedded credentials stay out.
+fn public_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let mut shown = parsed.to_string();
+        if shown.ends_with('/') && !trimmed.ends_with('/') {
+            shown.pop();
+        }
+        return shown;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        if let Some((_, host)) = rest.rsplit_once('@') {
+            return format!("{scheme}://{host}");
+        }
+    }
+    without_query.to_string()
 }
 
 fn redact_secrets(text: &str, settings: &crate::db::Settings) -> String {
@@ -371,7 +397,10 @@ mod tests {
                 name: "仕事".into(),
                 enabled: true,
             }];
-            settings.searxng_url = "http://127.0.0.1:8080".into();
+            settings.searxng_url = "http://user:pass@127.0.0.1:8080/search?token=secret".into();
+            settings.llm_endpoints[0].url =
+                "http://user:pass@127.0.0.1:11434/v1?api_key=secret".into();
+            settings.llm_base_url = settings.llm_endpoints[0].url.clone();
         }
 
         let text = status_report(&state);
@@ -381,12 +410,27 @@ mod tests {
         assert!(text.contains(docs.to_str().unwrap()), "{text}");
         assert!(text.contains("契約"), "{text}");
         assert!(text.contains("Google iCal: 1件"), "{text}");
-        assert!(text.contains("http://127.0.0.1:8080"), "{text}");
+        assert!(text.contains("http://127.0.0.1:8080/search"), "{text}");
+        assert!(!text.contains("user:pass"), "{text}");
+        assert!(!text.contains("api_key=secret"), "{text}");
+        assert!(!text.contains("token=secret"), "{text}");
         assert!(!text.contains("secret-api-key-xyz"), "{text}");
         assert!(!text.contains("endpoint-secret-key"), "{text}");
         assert!(!text.contains("lan-token-secret"), "{text}");
         assert!(!text.contains("calendar.google.com"), "{text}");
         assert!(!text.contains("secret-feed"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn public_url_strips_userinfo_and_query() {
+        assert_eq!(
+            public_url("http://user:pass@127.0.0.1:11434/v1?api_key=secret"),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            public_url("https://searx.example/search?token=abc"),
+            "https://searx.example/search"
+        );
     }
 }

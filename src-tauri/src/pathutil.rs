@@ -54,8 +54,14 @@ pub fn path_starts_with(path: &str, prefix: &str) -> bool {
     {
         return false;
     }
-    path.len() == prefix.len()
-        || path.as_bytes().get(prefix.len()) == Some(&b'\\')
+    if path.len() == prefix.len() {
+        return true;
+    }
+    // `D:\` already ends with the separator, so the next character is the child name.
+    if prefix.ends_with('\\') {
+        return true;
+    }
+    path.as_bytes().get(prefix.len()) == Some(&b'\\')
 }
 
 /// Drop children when a parent is already selected. Order of first appearance is kept.
@@ -273,6 +279,9 @@ mod tests {
     fn path_starts_with_boundary() {
         assert!(path_starts_with(r"C:\Data\file", r"C:\Data"));
         assert!(!path_starts_with(r"C:\Data2\file", r"C:\Data"));
+        assert!(path_starts_with(r"D:\Users\me\Documents", r"D:\"));
+        assert!(path_starts_with(r"D:\Users\me\Documents", r"D:/"));
+        assert!(!path_starts_with(r"E:\Users\me\Documents", r"D:\"));
     }
 
     #[test]

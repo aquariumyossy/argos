@@ -71,18 +71,28 @@ fn apply_immediate(state: &AppState, key: &str, value: &str) -> Result<String, S
         ChatSetting::SelfCheck | ChatSetting::AutoSwitch => {}
         _ => return Err("この項目は「変更する」を押すまで保存しません。".into()),
     }
-    let mut settings = state.settings.read().clone();
+    let mut settings = settings_for_commit(state);
     let line = patch_settings(&mut settings, key, value)?;
     crate::commands::commit_settings(state, &settings)?;
     *state.settings.write() = settings;
     Ok(line)
 }
 
+/// Clone live settings, but keep sync timestamps that background jobs wrote to the DB.
+fn settings_for_commit(state: &AppState) -> Settings {
+    let mut settings = state.settings.read().clone();
+    let stored = state.db.load_settings();
+    settings.mail_last_sync_at = stored.mail_last_sync_at;
+    settings.calendar_last_sync_at = stored.calendar_last_sync_at;
+    settings.calendar_truncated = stored.calendar_truncated;
+    settings
+}
+
 /// Save a confirmed value. The value is the one stored with the button.
 pub fn commit_confirmed(state: &AppState, key: &str, value: &str) -> Result<ConfirmedCommit, String> {
     match key {
         "author" => {
-            let mut settings = state.settings.read().clone();
+            let mut settings = settings_for_commit(state);
             let line = set_author(&mut settings, value)?;
             crate::commands::commit_settings(state, &settings)?;
             *state.settings.write() = settings;
@@ -92,7 +102,7 @@ pub fn commit_confirmed(state: &AppState, key: &str, value: &str) -> Result<Conf
             })
         }
         "searxng" => {
-            let mut settings = state.settings.read().clone();
+            let mut settings = settings_for_commit(state);
             let line = set_searxng(&mut settings, value)?;
             crate::commands::commit_settings(state, &settings)?;
             *state.settings.write() = settings;
@@ -183,6 +193,14 @@ fn preview_add_folder(value: &str) -> Result<PendingSetting, String> {
 
 fn preview_mail_setup(value: &str) -> Result<PendingSetting, String> {
     reject_ical_text(value)?;
+    if parse_bool(value).ok() == Some(false) {
+        return Ok(PendingSetting {
+            key: "mail_setup",
+            value: "off".into(),
+            notice_line: "メール連携をオフにします。".into(),
+            tool_line: "まだ保存していません。チャットの「変更する」を押すと、メール連携をオフにします。".into(),
+        });
+    }
     let stored = normalize_setup_value(value);
     let notice = if stored == "on" {
         "Outlook クラシックを検出し、メール検索をオンにして同期を始めます。".to_string()
@@ -201,6 +219,14 @@ fn preview_calendar_setup(value: &str) -> Result<PendingSetting, String> {
     reject_ical_text(value)?;
     if looks_like_google_calendar(value) {
         return Err(ICAL_MANUAL.into());
+    }
+    if parse_bool(value).ok() == Some(false) {
+        return Ok(PendingSetting {
+            key: "calendar_setup",
+            value: "off".into(),
+            notice_line: "予定表をオフにします。".into(),
+            tool_line: "まだ保存していません。チャットの「変更する」を押すと、予定表をオフにします。".into(),
+        });
     }
     Ok(PendingSetting {
         key: "calendar_setup",
@@ -243,10 +269,17 @@ fn stage_confirm(
         let _ = state.db.delete_llm_message(&message.id);
         return Err(err.to_string());
     }
-    state
-        .db
-        .supersede_setting_confirms(thread_id, pending.key, &id)
-        .map_err(|err| err.to_string())?;
+    if pending.key == "add_folder" {
+        state
+            .db
+            .supersede_setting_confirms_same_value(thread_id, pending.key, &pending.value, &id)
+            .map_err(|err| err.to_string())?;
+    } else {
+        state
+            .db
+            .supersede_setting_confirms(thread_id, pending.key, &id)
+            .map_err(|err| err.to_string())?;
+    }
     Ok(pending.tool_line)
 }
 
@@ -362,6 +395,19 @@ fn parse_bool(value: &str) -> Result<bool, String> {
 
 fn commit_add_folder(state: &AppState, value: &str) -> Result<ConfirmedCommit, String> {
     let path = resolve_existing_dir(value)?;
+    if let Some(existing) = state
+        .db
+        .list_folders()
+        .map_err(|err| err.to_string())?
+        .into_iter()
+        .find(|folder| same_folder_path(&folder.path, &path))
+    {
+        state.watch_folder(&existing.path);
+        return Ok(ConfirmedCommit {
+            line: format!("検索フォルダ {} は既に登録されています。索引を始めました。", existing.path),
+            follow_up: ConfirmFollowUp::ReindexFolder(existing.id),
+        });
+    }
     let public_path = crate::pathutil::suggest_public_path(&path).unwrap_or_default();
     let row = state
         .db
@@ -378,7 +424,7 @@ fn commit_add_folder(state: &AppState, value: &str) -> Result<ConfirmedCommit, S
 fn commit_mail_setup(state: &AppState, value: &str) -> Result<ConfirmedCommit, String> {
     reject_ical_text(value)?;
     if parse_bool(value).ok() == Some(false) {
-        let mut settings = state.settings.read().clone();
+        let mut settings = settings_for_commit(state);
         settings.mail_enabled = false;
         crate::commands::commit_settings(state, &settings)?;
         *state.settings.write() = settings;
@@ -389,7 +435,7 @@ fn commit_mail_setup(state: &AppState, value: &str) -> Result<ConfirmedCommit, S
     }
     let detected = state.mail.detect()?;
     let folders = refresh_mail_catalog(state)?;
-    let selected = select_mail_folders(&folders, value);
+    let selected = select_mail_folders(&folders, value)?;
     if selected.is_empty() {
         return Err("同期するメールフォルダが見つかりません。設定のメール設定で選んでください。".into());
     }
@@ -401,7 +447,7 @@ fn commit_mail_setup(state: &AppState, value: &str) -> Result<ConfirmedCommit, S
         .db
         .set_email_folders_selected(&keys)
         .map_err(|err| err.to_string())?;
-    let mut settings = state.settings.read().clone();
+    let mut settings = settings_for_commit(state);
     settings.mail_enabled = true;
     crate::commands::commit_settings(state, &settings)?;
     *state.settings.write() = settings;
@@ -428,7 +474,7 @@ fn commit_calendar_setup(state: &AppState, value: &str) -> Result<ConfirmedCommi
         return Err(ICAL_MANUAL.into());
     }
     if parse_bool(value).ok() == Some(false) {
-        let mut settings = state.settings.read().clone();
+        let mut settings = settings_for_commit(state);
         settings.calendar_enabled = false;
         crate::commands::commit_settings(state, &settings)?;
         *state.settings.write() = settings;
@@ -439,7 +485,7 @@ fn commit_calendar_setup(state: &AppState, value: &str) -> Result<ConfirmedCommi
     }
     let _ = state.mail.detect()?;
     refresh_calendar_catalog(state)?;
-    let mut settings = state.settings.read().clone();
+    let mut settings = settings_for_commit(state);
     settings.calendar_enabled = true;
     crate::commands::commit_settings(state, &settings)?;
     *state.settings.write() = settings;
@@ -467,12 +513,7 @@ fn commit_ocr_setup(state: &AppState, value: &str) -> Result<ConfirmedCommit, St
 fn apply_ocr_engine(state: &AppState, engine: &str) -> Result<(), String> {
     let engine = crate::db::normalize_ocr_engine(engine);
     if engine != "windows" {
-        let ready = match engine.as_str() {
-            "ppocr-small" => crate::ocr::ppocr_small_ready(),
-            "ppocr-medium" => crate::ocr::ppocr_medium_ready(),
-            _ => false,
-        };
-        if !ready {
+        if !crate::ocr::ppocr_engine_ready(&engine) {
             return Err("そのモデルはまだダウンロードされていません。".into());
         }
     }
@@ -596,7 +637,7 @@ fn refresh_calendar_catalog(state: &AppState) -> Result<Vec<CalendarFolderRow>, 
         .map_err(|err| err.to_string())
 }
 
-fn select_mail_folders(folders: &[EmailFolderRow], value: &str) -> Vec<EmailFolderRow> {
+fn select_mail_folders(folders: &[EmailFolderRow], value: &str) -> Result<Vec<EmailFolderRow>, String> {
     let wanted = normalize_setup_value(value);
     if wanted != "on" {
         let names: Vec<String> = wanted
@@ -604,34 +645,43 @@ fn select_mail_folders(folders: &[EmailFolderRow], value: &str) -> Vec<EmailFold
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty())
             .collect();
-        let matched: Vec<_> = folders
-            .iter()
-            .filter(|folder| {
-                names.iter().any(|name| {
+        let mut matched = Vec::new();
+        for name in &names {
+            let hits: Vec<_> = folders
+                .iter()
+                .filter(|folder| {
                     folder.name.eq_ignore_ascii_case(name)
                         || folder.path_label.eq_ignore_ascii_case(name)
-                        || folder.name.contains(name)
-                        || folder.path_label.contains(name)
                 })
-            })
-            .cloned()
-            .collect();
-        if !matched.is_empty() {
-            return matched;
+                .cloned()
+                .collect();
+            if hits.is_empty() {
+                return Err(format!(
+                    "メールフォルダ「{name}」が見つかりません。設定のメール設定で選んでください。"
+                ));
+            }
+            for hit in hits {
+                if !matched.iter().any(|folder: &EmailFolderRow| {
+                    folder.store_id == hit.store_id && folder.entry_id == hit.entry_id
+                }) {
+                    matched.push(hit);
+                }
+            }
         }
+        return Ok(matched);
     }
     let already: Vec<_> = folders.iter().filter(|folder| folder.selected).cloned().collect();
     if !already.is_empty() {
-        return already;
+        return Ok(already);
     }
     let inbox: Vec<_> = folders.iter().filter(|folder| is_inbox(folder)).cloned().collect();
     if !inbox.is_empty() {
-        return inbox;
+        return Ok(inbox);
     }
     if folders.len() == 1 {
-        return folders.to_vec();
+        return Ok(folders.to_vec());
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 fn is_inbox(folder: &EmailFolderRow) -> bool {
@@ -641,30 +691,55 @@ fn is_inbox(folder: &EmailFolderRow) -> bool {
 }
 
 /// Resolve a path the user named. The folder must already exist.
+/// Relative paths are rejected, and `..` is collapsed before the path is stored.
 pub fn resolve_existing_dir(value: &str) -> Result<String, String> {
     let raw = value.trim();
     if raw.is_empty() {
         return Err("フォルダパスを指定してください。".into());
     }
     let simplified = crate::pathutil::simplify_windows_path(raw);
-    for candidate in [raw, simplified.as_str()] {
-        let path = Path::new(candidate);
-        if path.is_dir() {
-            return Ok(store_folder_path(path, &simplified));
-        }
+    let candidate = [raw, simplified.as_str()]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.is_dir())
+        .ok_or_else(|| {
+            if Path::new(raw).exists() || Path::new(&simplified).exists() {
+                "指定したパスはフォルダではありません。".to_string()
+            } else {
+                "指定したフォルダが見つかりません。".to_string()
+            }
+        })?;
+    if !candidate.is_absolute() {
+        return Err("フォルダは絶対パスで指定してください。".into());
     }
-    if Path::new(raw).exists() || Path::new(&simplified).exists() {
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|_| "指定したフォルダが見つかりません。".to_string())?;
+    if !canonical.is_dir() {
         return Err("指定したパスはフォルダではありません。".into());
     }
-    Err("指定したフォルダが見つかりません。".into())
+    Ok(store_folder_path(&canonical))
 }
 
-fn store_folder_path(path: &Path, simplified: &str) -> String {
+fn store_folder_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
     if cfg!(windows) {
-        simplified.to_string()
+        crate::pathutil::simplify_windows_path(&text)
     } else {
-        path.to_string_lossy().into_owned()
+        text.into_owned()
     }
+}
+
+fn same_folder_path(left: &str, right: &str) -> bool {
+    let left_key = folder_identity(left);
+    let right_key = folder_identity(right);
+    !left_key.is_empty() && left_key == right_key
+}
+
+fn folder_identity(path: &str) -> String {
+    let raw = Path::new(path);
+    let resolved = raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf());
+    crate::folder_inspect::path_key(&resolved)
 }
 
 fn normalize_setup_value(value: &str) -> String {
@@ -724,13 +799,18 @@ pub fn run_follow_up(
         }
         ConfirmFollowUp::MailSync => {
             let mail = state.mail.clone();
+            let db = state.db.clone();
+            let settings = state.settings.clone();
             let app = app.clone();
             std::thread::Builder::new()
                 .name("argos-chat-mail-sync".into())
                 .spawn(move || {
+                    let progress_app = app.clone();
                     let _ = mail.sync_all(true, move |progress| {
-                        let _ = tauri::Emitter::emit(&app, "mail-sync-progress", &progress);
+                        let _ = tauri::Emitter::emit(&progress_app, "mail-sync-progress", &progress);
                     });
+                    *settings.write() = db.load_settings();
+                    let _ = tauri::Emitter::emit(&app, "settings-updated", ());
                 })
                 .map_err(|err| format!("メール同期を開始できません（{err}）。"))?;
             Ok(())
@@ -738,13 +818,17 @@ pub fn run_follow_up(
         ConfirmFollowUp::CalendarSync => {
             let db = state.db.clone();
             let mail = state.mail.clone();
+            let settings = state.settings.clone();
             let app = app.clone();
             std::thread::Builder::new()
                 .name("argos-chat-calendar-sync".into())
                 .spawn(move || {
+                    let progress_app = app.clone();
                     let _ = crate::mail::ical::sync_calendar_sources(&db, &mail, true, move |progress| {
-                        let _ = tauri::Emitter::emit(&app, "calendar-sync-progress", &progress);
+                        let _ = tauri::Emitter::emit(&progress_app, "calendar-sync-progress", &progress);
                     });
+                    *settings.write() = db.load_settings();
+                    let _ = tauri::Emitter::emit(&app, "settings-updated", ());
                 })
                 .map_err(|err| format!("予定表の同期を開始できません（{err}）。"))?;
             Ok(())
@@ -968,6 +1052,196 @@ mod tests {
         assert_eq!(folders[0].path, docs.to_str().unwrap());
         let mail = commit_confirmed(&state, "mail_setup", "on").unwrap_err();
         assert!(mail.contains("Outlook") || mail.contains("Windows"), "{mail}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mail_and_calendar_off_preview_matches_the_disable_apply() {
+        let mail = preview_confirm("mail_setup", "off").unwrap();
+        assert_eq!(mail.value, "off");
+        assert!(mail.notice_line.contains("オフ"), "{}", mail.notice_line);
+        assert!(!mail.notice_line.contains("「off」"), "{}", mail.notice_line);
+        let mail_ja = preview_confirm("mail_enabled", "オフ").unwrap();
+        assert_eq!(mail_ja.value, "off");
+
+        let calendar = preview_confirm("calendar_setup", "off").unwrap();
+        assert_eq!(calendar.value, "off");
+        assert!(calendar.notice_line.contains("オフ"), "{}", calendar.notice_line);
+        let calendar_ja = preview_confirm("calendar_enabled", "無効").unwrap();
+        assert_eq!(calendar_ja.value, "off");
+
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-disable-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir);
+        {
+            let mut settings = state.settings.write();
+            settings.mail_enabled = true;
+            settings.calendar_enabled = true;
+        }
+        let mail_done = commit_confirmed(&state, "mail_setup", "off").unwrap();
+        assert!(mail_done.line.contains("オフ"), "{}", mail_done.line);
+        assert!(!state.settings.read().mail_enabled);
+        let calendar_done = commit_confirmed(&state, "calendar_setup", "off").unwrap();
+        assert!(calendar_done.line.contains("オフ"), "{}", calendar_done.line);
+        assert!(!state.settings.read().calendar_enabled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn distinct_folder_proposals_stay_confirmable() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-folders-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("a");
+        let second = dir.join("b");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let state = test_state(&dir);
+        let thread = state.db.create_llm_thread("会話", true).unwrap();
+        dispatch(&state, &thread.id, "add_folder", first.to_str().unwrap()).unwrap();
+        dispatch(&state, &thread.id, "add_folder", second.to_str().unwrap()).unwrap();
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let pending: Vec<_> = messages
+            .iter()
+            .filter(|message| message.content.contains(SETTING_MARKER))
+            .collect();
+        assert_eq!(pending.len(), 2, "{messages:?}");
+
+        dispatch(&state, &thread.id, "add_folder", first.to_str().unwrap()).unwrap();
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let pending: Vec<_> = messages
+            .iter()
+            .filter(|message| message.content.contains(SETTING_MARKER))
+            .collect();
+        assert_eq!(pending.len(), 2, "{messages:?}");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.contains("置き換わりました")),
+            "{messages:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ocr_switch_requires_runtime_as_well_as_the_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-ocr-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!crate::ocr::ppocr_engine_ready_in(&dir, "ppocr-small"));
+        let state = test_state(&dir);
+        if !crate::ocr::ppocr_engine_ready("ppocr-small") {
+            let pending = preview_confirm("ocr_setup", "ppocr-small").unwrap();
+            assert!(pending.notice_line.contains("ダウンロード"), "{}", pending.notice_line);
+            assert_eq!(state.settings.read().ocr_engine, "windows");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn mail_folder(name: &str, selected: bool) -> EmailFolderRow {
+        EmailFolderRow {
+            id: 1,
+            store_id: "store".into(),
+            entry_id: name.into(),
+            name: name.into(),
+            path_label: name.into(),
+            selected,
+            item_count: 1,
+            indexed_count: 0,
+        }
+    }
+
+    #[test]
+    fn mail_folder_names_must_match_exactly() {
+        let folders = vec![
+            mail_folder("受信トレイ", true),
+            mail_folder("送信済みアイテム", false),
+        ];
+        let missing = select_mail_folders(&folders, "トレイ").unwrap_err();
+        assert!(missing.contains("見つかりません"), "{missing}");
+        let exact = select_mail_folders(&folders, "受信トレイ").unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].name, "受信トレイ");
+        let kept = select_mail_folders(&folders, "on").unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "受信トレイ");
+    }
+
+    #[test]
+    fn folder_paths_are_canonical_and_relative_paths_are_rejected() {
+        assert!(resolve_existing_dir(".").is_err());
+        assert!(resolve_existing_dir("..").is_err());
+        assert!(resolve_existing_dir("src").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-canon-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cases = dir.join("cases");
+        std::fs::create_dir_all(cases.join("sub")).unwrap();
+        let direct = resolve_existing_dir(cases.to_str().unwrap()).unwrap();
+        let dotted = resolve_existing_dir(cases.join("sub").join("..").to_str().unwrap()).unwrap();
+        assert_eq!(direct, dotted);
+
+        let state = test_state(&dir);
+        commit_confirmed(&state, "add_folder", cases.to_str().unwrap()).unwrap();
+        commit_confirmed(
+            &state,
+            "add_folder",
+            cases.join("sub").join("..").to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.db.list_folders().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn immediate_setting_keeps_sync_timestamps_from_the_database() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-sync-stamp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir);
+        let mut stored = state.db.load_settings();
+        stored.mail_last_sync_at = "2026-12-01T00:00:00Z".into();
+        stored.calendar_last_sync_at = "2026-12-02T00:00:00Z".into();
+        state.db.save_settings(&stored).unwrap();
+        {
+            let mut live = state.settings.write();
+            live.mail_last_sync_at.clear();
+            live.calendar_last_sync_at.clear();
+        }
+        apply_immediate(&state, "office_self_check", "off").unwrap();
+        let saved = state.db.load_settings();
+        assert_eq!(saved.mail_last_sync_at, "2026-12-01T00:00:00Z");
+        assert_eq!(saved.calendar_last_sync_at, "2026-12-02T00:00:00Z");
+        assert_eq!(
+            state.settings.read().mail_last_sync_at,
+            "2026-12-01T00:00:00Z"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

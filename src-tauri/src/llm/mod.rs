@@ -1459,9 +1459,8 @@ async fn probe_thinking_budget(
             return (thinking::known_budget_for(&base), true);
         }
     }
-    let remembered = thinking::known_budget_for(&base);
-    let mtplx = !matches!(remembered, thinking::KnownBudget::Unknown);
-    (remembered, mtplx)
+    thinking::forget_budget(&base);
+    (thinking::KnownBudget::Unknown, false)
 }
 
 /// Shown with a page image and with OCR text. Half-width passbook kana keeps the dots separate.

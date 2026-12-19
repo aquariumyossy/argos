@@ -61,6 +61,20 @@ fn tier_ready_named(engine: &str) -> bool {
     download::Tier::parse(engine).is_some_and(|tier| download::tier_ready(&dir, tier))
 }
 
+/// True when the named PP-OCR engine can run: model files and ONNX Runtime.
+pub fn ppocr_engine_ready(engine: &str) -> bool {
+    let Ok(dir) = default_ocr_dir() else {
+        return false;
+    };
+    ppocr_engine_ready_in(&dir, engine)
+}
+
+pub(crate) fn ppocr_engine_ready_in(dir: &std::path::Path, engine: &str) -> bool {
+    download::Tier::parse(engine).is_some_and(|tier| {
+        download::tier_ready(dir, tier) && download::runtime_ready(dir)
+    })
+}
+
 pub fn is_scan_image(path: &std::path::Path) -> bool {
     matches!(extension(path).as_str(), "jpg" | "jpeg" | "png")
 }
@@ -74,4 +88,24 @@ fn extension(path: &std::path::Path) -> String {
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_is_not_ready_without_runtime_even_if_the_folder_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-ocr-ready-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("ppocr-small")).unwrap();
+        assert!(!ppocr_engine_ready_in(&dir, "ppocr-small"));
+        assert!(!ppocr_engine_ready_in(&dir, "windows"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

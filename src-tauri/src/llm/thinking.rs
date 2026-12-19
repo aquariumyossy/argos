@@ -41,6 +41,18 @@ pub fn remember_budget(base: &str, budget: KnownBudget) {
     cache.budget = budget;
 }
 
+/// Drop a remembered budget when the current probe is not MTPLX.
+pub fn forget_budget(base: &str) {
+    if base.is_empty() {
+        return;
+    }
+    let mut cache = BUDGET_CACHE.lock();
+    if cache.base == base {
+        cache.base.clear();
+        cache.budget = KnownBudget::Unknown;
+    }
+}
+
 use crate::db::Settings;
 
 /// The budget assumed when MTPLX shows none: what its "auto" mode gives medium.
@@ -346,6 +358,20 @@ mod tests {
         let set = json!({ "recent": [unguarded("a"), guarded("b", 2048), plain] });
         assert_eq!(budget_from_metrics(&set, None), Some(Some(2048)));
         assert_eq!(budget_from_metrics(&json!({ "recent": [] }), None), None);
+    }
+
+    #[test]
+    fn forgetting_a_budget_clears_only_that_endpoint() {
+        remember_budget("http://127.0.0.1:8000/v1", KnownBudget::Tokens(2048));
+        assert_eq!(
+            known_budget_for("http://127.0.0.1:8000/v1"),
+            KnownBudget::Tokens(2048)
+        );
+        forget_budget("http://127.0.0.1:8000/v1");
+        assert_eq!(
+            known_budget_for("http://127.0.0.1:8000/v1"),
+            KnownBudget::Unknown
+        );
     }
 
     #[test]

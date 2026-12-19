@@ -162,19 +162,13 @@ pub fn discover_setup_candidates_from(
             continue;
         }
         if is_under_registered(&root.path, registered) {
-            let summary = inspect_dir(&root.path, &root.label, limits, 1);
-            for child in summary.children {
-                if out.len() >= limits.max_candidates {
-                    break;
-                }
-                if is_under_registered(&child.path, registered) {
-                    continue;
-                }
-                out.push(child);
-            }
             continue;
         }
-        out.push(inspect_dir(&root.path, &root.label, limits, 1));
+        let mut summary = inspect_dir(&root.path, &root.label, limits, 1);
+        summary
+            .children
+            .retain(|child| !is_under_registered(&child.path, registered));
+        out.push(summary);
     }
     out
 }
@@ -447,6 +441,32 @@ mod tests {
         let remaining = discover_setup_candidates_from(&roots, &registered, &InspectLimits::default());
         assert!(remaining.iter().any(|item| item.path == desktop));
         assert!(!remaining.iter().any(|item| item.path == docs));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn candidate_children_drop_already_registered_subfolders() {
+        let home = temp_dir("registered-child");
+        let docs = home.join("Documents");
+        let cases = docs.join("案件");
+        let other = docs.join("メモ");
+        fs::create_dir_all(&cases).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let roots = vec![StandardRoot {
+            label: "ドキュメント".into(),
+            path: docs.clone(),
+        }];
+        let found = discover_setup_candidates_from(&roots, &[cases.clone()], &InspectLimits::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, docs);
+        assert!(found[0].children.iter().any(|child| child.path == other));
+        assert!(!found[0].children.iter().any(|child| child.path == cases));
+        let covered = discover_setup_candidates_from(&roots, &[docs.clone()], &InspectLimits::default());
+        assert!(covered.is_empty());
+        assert!(is_under_registered(
+            Path::new(r"D:\Users\me\Documents"),
+            &[PathBuf::from(r"D:\")]
+        ));
         let _ = fs::remove_dir_all(home);
     }
 

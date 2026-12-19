@@ -3486,17 +3486,51 @@ impl Db {
         setting_key: &str,
         keep_id: &str,
     ) -> Result<(), rusqlite::Error> {
+        self.supersede_setting_confirms_filtered(thread_id, setting_key, None, keep_id)
+    }
+
+    /// Drop older proposals for the same key and stored value. Other values stay.
+    pub fn supersede_setting_confirms_same_value(
+        &self,
+        thread_id: &str,
+        setting_key: &str,
+        setting_value: &str,
+        keep_id: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.supersede_setting_confirms_filtered(thread_id, setting_key, Some(setting_value), keep_id)
+    }
+
+    fn supersede_setting_confirms_filtered(
+        &self,
+        thread_id: &str,
+        setting_key: &str,
+        setting_value: Option<&str>,
+        keep_id: &str,
+    ) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         let rows: Vec<(String, String)> = {
-            let mut stmt = conn.prepare(
+            let sql = if setting_value.is_some() {
                 "SELECT id, message_id FROM llm_setting_confirms
-                 WHERE thread_id=?1 AND setting_key=?2 AND id<>?3",
-            )?;
-            let mapped = stmt.query_map(
-                rusqlite::params![thread_id, setting_key, keep_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )?;
-            mapped.collect::<Result<Vec<_>, _>>()?
+                 WHERE thread_id=?1 AND setting_key=?2 AND id<>?3 AND setting_value=?4"
+            } else {
+                "SELECT id, message_id FROM llm_setting_confirms
+                 WHERE thread_id=?1 AND setting_key=?2 AND id<>?3"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mapped = if let Some(value) = setting_value {
+                stmt.query_map(
+                    rusqlite::params![thread_id, setting_key, keep_id, value],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map(
+                    rusqlite::params![thread_id, setting_key, keep_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+            mapped
         };
         for (id, message_id) in rows {
             let content: String = conn
