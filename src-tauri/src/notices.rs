@@ -135,6 +135,11 @@ mod tests {
         assert!(text.contains("https://github.com/servo/stylo"));
         assert!(text.contains("https://github.com/upsuper/dtoa-short"));
         assert!(text.contains("https://github.com/soc/option-ext"));
+        assert!(text.contains("Noto Sans JP"), "{text}");
+        assert!(text.contains("Copyright 2014-2021 Adobe"));
+        assert!(text.contains("SIL OPEN FONT LICENSE Version 1.1"));
+        assert!(text.contains("PERMISSION & CONDITIONS"));
+        assert!(text.contains("OTHER DEALINGS IN THE FONT SOFTWARE."));
     }
 
     #[test]

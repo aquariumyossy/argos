@@ -250,7 +250,7 @@ fn parse_spec(args: &Value) -> Result<EditSpec, String> {
 }
 
 fn parse_rotate(value: Option<&Value>) -> Result<u16, String> {
-    let Some(value) = value else {
+    let Some(value) = value.filter(|item| !item.is_null()) else {
         return Ok(0);
     };
     let degrees =
@@ -265,7 +265,7 @@ fn parse_rotate(value: Option<&Value>) -> Result<u16, String> {
 }
 
 fn parse_deskew(value: Option<&Value>) -> Result<Option<f32>, String> {
-    let Some(value) = value else {
+    let Some(value) = value.filter(|item| !item.is_null()) else {
         return Ok(None);
     };
     let degrees = json_f32(value).ok_or_else(|| "deskew は -15〜15 の角度です。".to_string())?;
@@ -279,7 +279,7 @@ fn parse_deskew(value: Option<&Value>) -> Result<Option<f32>, String> {
 }
 
 fn parse_scale(value: Option<&Value>) -> Result<Option<f32>, String> {
-    let Some(value) = value else {
+    let Some(value) = value.filter(|item| !item.is_null()) else {
         return Ok(None);
     };
     let scale = json_f32(value).ok_or_else(|| "scale は 0.5〜2.0 です。".to_string())?;
@@ -324,7 +324,7 @@ fn parse_stamp(args: &Value) -> Result<Option<StampSpec>, String> {
             .and_then(|value| value.as_str())
             .unwrap_or("red"),
     )?;
-    let font_px = match args.get("stamp_size") {
+    let font_px = match args.get("stamp_size").filter(|value| !value.is_null()) {
         None => None,
         Some(value) => {
             let size = json_f32(value).ok_or_else(|| "stamp_size が読めません。".to_string())?;
@@ -510,11 +510,18 @@ fn apply_edits(
                 }
             }
             if let Some(scale) = spec.scale {
-                image = scale_image(&image, scale)?;
+                if !(format == OutFormat::Pdf && spec.fit_a4) {
+                    image = scale_image(&image, scale)?;
+                }
             }
         }
         if format == OutFormat::Pdf && spec.fit_a4 {
-            image = fit_a4(&image);
+            let content_scale = if page_selected(&spec.pages, page.page_no) {
+                spec.scale.unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            image = fit_a4(&image, content_scale);
         }
         if let Some(stamp) = &spec.stamp {
             if page_selected(&stamp.pages, page.page_no) {
@@ -563,14 +570,29 @@ fn a4_px() -> (u32, u32, u32) {
     (width.max(1), height.max(1), margin)
 }
 
-fn fit_a4(image: &RgbImage) -> RgbImage {
+fn fit_a4(image: &RgbImage, content_scale: f32) -> RgbImage {
     let (page_w, page_h, margin) = a4_px();
     let inner_w = page_w.saturating_sub(margin.saturating_mul(2)).max(1);
     let inner_h = page_h.saturating_sub(margin.saturating_mul(2)).max(1);
     let scale = (inner_w as f32 / image.width().max(1) as f32)
         .min(inner_h as f32 / image.height().max(1) as f32);
-    let dest_w = ((image.width() as f32) * scale).round().max(1.0) as u32;
-    let dest_h = ((image.height() as f32) * scale).round().max(1.0) as u32;
+    let content_scale = if content_scale.is_finite() && content_scale > 0.0 {
+        content_scale
+    } else {
+        1.0
+    };
+    let mut dest_w = ((image.width() as f32) * scale * content_scale)
+        .round()
+        .max(1.0) as u32;
+    let mut dest_h = ((image.height() as f32) * scale * content_scale)
+        .round()
+        .max(1.0) as u32;
+    if dest_w > inner_w || dest_h > inner_h {
+        let clamp =
+            (inner_w as f32 / dest_w.max(1) as f32).min(inner_h as f32 / dest_h.max(1) as f32);
+        dest_w = ((dest_w as f32) * clamp).round().max(1.0) as u32;
+        dest_h = ((dest_h as f32) * clamp).round().max(1.0) as u32;
+    }
     let fitted = image::imageops::resize(image, dest_w, dest_h, FilterType::Triangle);
     let mut canvas = RgbImage::from_pixel(page_w, page_h, Rgb([255, 255, 255]));
     let x = margin + inner_w.saturating_sub(dest_w) / 2;
@@ -780,10 +802,10 @@ fn save_output(
         requested_output_name(name, format)?
     } else {
         let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string();
-        output_filename(&loaded.source_path, &stamp, format.ext())
+        output_filename(Path::new(&loaded.source_name), &stamp, format.ext())
     };
     let dest = unique_scan_dest(&dir, &filename)?;
-    write_contained(&dir, &dest, bytes)?;
+    write_contained(data_dir, &dir, &dest, bytes)?;
     let name = dest
         .file_name()
         .and_then(|name| name.to_str())
@@ -804,7 +826,6 @@ fn requested_output_name(raw: &str, format: OutFormat) -> Result<String, String>
         || name.contains('\\')
         || name.contains(':')
         || name.contains("..")
-        || name.starts_with('.')
     {
         return Err("ファイル名だけを指定してください。".into());
     }
@@ -812,10 +833,8 @@ fn requested_output_name(raw: &str, format: OutFormat) -> Result<String, String>
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or(name);
-    if stem.is_empty() {
-        return Err("ファイル名が無効です。".into());
-    }
-    Ok(format!("{stem}.{}", format.ext()))
+    let candidate = format!("{stem}.{}", format.ext());
+    crate::llm::create_office::validate_new_output_name(&candidate)
 }
 
 fn unique_scan_dest(dir: &Path, filename: &str) -> Result<PathBuf, String> {
@@ -843,7 +862,14 @@ fn unique_scan_dest(dir: &Path, filename: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{stem}-{}.{ext}", uuid::Uuid::new_v4())))
 }
 
-fn write_contained(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_contained(data_dir: &Path, dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let contained = crate::llm::create_office::contained_output_dir(data_dir)?;
+    let canon_dir = fs::canonicalize(dir).map_err(|_| "出力フォルダがありません。".to_string())?;
+    if canon_dir != contained
+        && crate::llm::create_office::strip_verbatim_prefix(&canon_dir) != contained
+    {
+        return Err("出力フォルダの外には保存できません。".into());
+    }
     let name = dest
         .file_name()
         .and_then(|name| name.to_str())
@@ -907,16 +933,13 @@ fn load_from_tool(state: &AppState, thread_id: &str, args: &Value) -> Result<Loa
         .db
         .list_llm_sources(thread_id)
         .map_err(|err| err.to_string())?;
-    if let Some(name) = bare_name_arg(args) {
-        if is_scan_output_name(&name) {
-            if let Ok(path) = output_file_path(&state.data_dir, &name) {
-                return load_from_path(&path, None);
-            }
-        }
-    }
     if let Some(path) = resolve_tool_path(state, &sources, args)? {
         let stored = stored_pages_for_path(state, &sources, &path);
-        return load_from_path(&path, stored.as_deref());
+        let mut loaded = load_from_path(&path, stored.as_deref())?;
+        if let Some(name) = display_name_for(&sources, &path, args) {
+            loaded.source_name = name;
+        }
+        return Ok(loaded);
     }
     Err("編集するスキャンPDFまたは画像を cite_no、filename、path で指定してください。".into())
 }
@@ -970,11 +993,11 @@ fn resolve_tool_path(
         return Err("そのファイルは見つかりません。".into());
     }
     if let Some(path) = path_arg {
-        if sources
+        if let Some(row) = sources
             .iter()
-            .any(|row| row.path == path && is_scan_source(row))
+            .find(|row| row.path == path && is_scan_source(row))
         {
-            return Ok(Some(PathBuf::from(path)));
+            return Ok(Some(path_from_source(state, row)?));
         }
         if let Ok(found) = crate::indexed_read::resolve_indexed_file(&state.db, path, SCAN_EXTS) {
             return Ok(Some(found));
@@ -1002,23 +1025,59 @@ fn resolve_tool_path(
 }
 
 fn path_from_source(state: &AppState, row: &crate::db::LlmSourceRow) -> Result<PathBuf, String> {
-    if !row.stored_relpath.trim().is_empty() && row.is_image() && !is_pdf_page_source(row) {
-        return crate::llm::files::resolve_stored(&state.data_dir, &row.stored_relpath);
+    if row.origin.eq_ignore_ascii_case("attach") {
+        if is_pdf_page_source(row) {
+            let path = PathBuf::from(row.path.trim());
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err("ファイルが見つかりません。".into());
+        }
+        if !row.stored_relpath.trim().is_empty() {
+            return crate::llm::files::resolve_stored(&state.data_dir, &row.stored_relpath);
+        }
+        let path = PathBuf::from(row.path.trim());
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err("ファイルが見つかりません。".into());
     }
-    let path = PathBuf::from(row.path.trim());
-    if path.as_os_str().is_empty() {
-        return Err("ファイルの場所がありません。".into());
+    crate::indexed_read::resolve_indexed_file(&state.db, &row.path, SCAN_EXTS)
+}
+
+fn display_name_for(
+    sources: &[crate::db::LlmSourceRow],
+    resolved: &Path,
+    args: &Value,
+) -> Option<String> {
+    if let Some(name) = bare_name_arg(args) {
+        if let Some(file) = Path::new(&name).file_name().and_then(|name| name.to_str()) {
+            return Some(file.to_string());
+        }
     }
-    if let Ok(found) = crate::indexed_read::resolve_indexed_file(&state.db, &row.path, SCAN_EXTS) {
-        return Ok(found);
+    let cite = json_i64(args.get("cite_no")).filter(|n| *n > 0);
+    let row = if let Some(cite_no) = cite {
+        sources.iter().find(|row| row.cite_no == cite_no)
+    } else {
+        sources.iter().find(|row| {
+            is_scan_source(row)
+                && (row.path == resolved.to_string_lossy()
+                    || Path::new(&row.path).file_name() == resolved.file_name()
+                    || Path::new(&row.stored_relpath).file_name() == resolved.file_name())
+        })
+    }?;
+    let title = row.title.trim();
+    if !title.is_empty() && Path::new(title).extension().is_some() {
+        return Path::new(title)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string);
     }
-    if path.is_file() {
-        return Ok(path);
-    }
-    if !row.stored_relpath.trim().is_empty() {
-        return crate::llm::files::resolve_stored(&state.data_dir, &row.stored_relpath);
-    }
-    Err("ファイルが見つかりません。".into())
+    Path::new(row.path.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
 fn stored_pages_for_path(
@@ -1052,7 +1111,10 @@ fn contained_output_path(data_dir: &Path, raw: &str) -> Result<PathBuf, String> 
         .ok_or_else(|| "ファイル名だけを指定してください。".to_string())?;
     let path = output_file_path(data_dir, name)?;
     let canon_requested = fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
-    if canon_requested != path && requested.file_name() != path.file_name() {
+    let canon_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if crate::llm::create_office::strip_verbatim_prefix(&canon_requested)
+        != crate::llm::create_office::strip_verbatim_prefix(&canon_path)
+    {
         return Err("出力フォルダの外は開けません。".into());
     }
     Ok(path)
@@ -1103,26 +1165,19 @@ fn load_pdf_pages(path: &Path, stored_pages: Option<&[PathBuf]>) -> Result<Vec<P
     match raster_pdf_pages(path) {
         Ok(pages) => Ok(pages),
         Err(err) => {
-            if let Ok(pages) = extract_image_pdf_pages(path) {
-                if !pages.is_empty() {
-                    return Ok(pages);
+            #[cfg(windows)]
+            {
+                let _ = stored_pages;
+                Err(err)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = stored_pages;
+                match extract_image_pdf_pages(path) {
+                    Ok(pages) if !pages.is_empty() => Ok(pages),
+                    _ => Err(err),
                 }
             }
-            if let Some(stored) = stored_pages {
-                let mut pages = Vec::new();
-                for (index, stored_path) in stored.iter().enumerate() {
-                    let bytes = fs::read(stored_path)
-                        .map_err(|_| "保存したページ画像を読めませんでした。".to_string())?;
-                    pages.push(PageImage {
-                        page_no: (index as u32) + 1,
-                        image: decode_rgb(&bytes)?,
-                    });
-                }
-                if !pages.is_empty() {
-                    return Ok(pages);
-                }
-            }
-            Err(err)
         }
     }
 }
@@ -1666,6 +1721,102 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), before);
         assert!(output_file_path(&tmp.0, "../原本.png").is_err());
         assert!(output_file_path(&tmp.0, r"..\原本.png").is_err());
+
+        let outside = tmp.0.join("結果.png");
+        fs::copy(&src, &outside).unwrap();
+        assert!(contained_output_path(&tmp.0, outside.to_str().unwrap()).is_err());
+        assert!(contained_output_path(
+            &tmp.0,
+            output_dir(&tmp.0).join("結果.png").to_str().unwrap()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn pdf_scale_with_fit_a4_changes_the_placed_size() {
+        let tmp = Tmp::new();
+        let src = tmp.0.join("黒.png");
+        write_png(&src, &RgbImage::from_pixel(80, 60, Rgb([0, 0, 0])));
+        let full = edit_file_to_output(
+            &tmp.0,
+            &src,
+            &json!({"format": "pdf", "fit_a4": true, "rotate": 180, "new_filename": "全面.pdf"}),
+        )
+        .unwrap();
+        let half = edit_file_to_output(
+            &tmp.0,
+            &src,
+            &json!({
+                "format": "pdf",
+                "fit_a4": true,
+                "scale": 0.5,
+                "rotate": 180,
+                "new_filename": "半分.pdf"
+            }),
+        )
+        .unwrap();
+        let full_page =
+            extract_image_pdf_pages(&output_dir(&tmp.0).join(&full.saved.unwrap().name))
+                .unwrap()
+                .remove(0)
+                .image;
+        let half_page =
+            extract_image_pdf_pages(&output_dir(&tmp.0).join(&half.saved.unwrap().name))
+                .unwrap()
+                .remove(0)
+                .image;
+        let full_w = ink_width(&full_page);
+        let half_w = ink_width(&half_page);
+        assert!(full_w > 100, "{full_w}");
+        assert!(
+            half_w * 2 <= full_w + 8 && half_w * 2 + 8 >= full_w,
+            "full {full_w} half {half_w}"
+        );
+    }
+
+    #[test]
+    fn null_optional_arguments_are_treated_as_unspecified() {
+        let spec = parse_spec(&json!({
+            "rotate": null,
+            "deskew": null,
+            "scale": null,
+            "stamp": "甲第1号証",
+            "stamp_size": null
+        }))
+        .unwrap();
+        assert_eq!(spec.rotate, 0);
+        assert!(spec.deskew.is_none());
+        assert!(spec.scale.is_none());
+        assert!(spec.stamp.unwrap().font_px.is_none());
+    }
+
+    #[test]
+    fn reserved_output_names_are_rejected() {
+        let tmp = Tmp::new();
+        let src = tmp.0.join("原本.png");
+        write_png(&src, &marker_page(16, 16));
+        let err = edit_file_to_output(
+            &tmp.0,
+            &src,
+            &json!({"rotate": 90, "fit_a4": false, "new_filename": "CON.png"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("無効") || err.contains("ファイル名"), "{err}");
+    }
+
+    fn ink_width(image: &RgbImage) -> u32 {
+        let mut min_x = image.width();
+        let mut max_x = 0;
+        for y in 0..image.height() {
+            for x in 0..image.width() {
+                let pixel = image.get_pixel(x, y);
+                if pixel[0] < 250 || pixel[1] < 250 || pixel[2] < 250 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        max_x.saturating_sub(min_x).saturating_add(1)
     }
 
     fn write_pdf_from_jpegs(pages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
