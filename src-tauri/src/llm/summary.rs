@@ -473,6 +473,9 @@ pub fn prepare_model_history(
         kind: String::new(),
         original_content: String::new(),
         script_fix: String::new(),
+        elapsed_ms: 0,
+        generated_tokens: 0,
+        tokens_estimated: false,
         carries_summary: true,
     };
     // Notices are not replayed. The next row that is actually sent decides merge vs standalone.
@@ -569,6 +572,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }
     }

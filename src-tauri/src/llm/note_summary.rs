@@ -247,6 +247,9 @@ mod tests {
             kind: kind.into(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
             created_at: 1,
         }

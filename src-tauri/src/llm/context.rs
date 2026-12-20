@@ -1241,6 +1241,9 @@ fn history_including_draft(history: &[LlmMessageRow], draft: &str) -> Vec<LlmMes
         kind: String::new(),
         original_content: String::new(),
         script_fix: String::new(),
+        elapsed_ms: 0,
+        generated_tokens: 0,
+        tokens_estimated: false,
         carries_summary: false,
     });
     history
@@ -3077,6 +3080,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }
     }

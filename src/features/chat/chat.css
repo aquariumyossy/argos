@@ -1367,6 +1367,14 @@ body.md-col-resizing {
   color: var(--muted);
 }
 
+.chat-answer-metrics {
+  margin: 6px 0 0;
+  font-size: 0.75em;
+  line-height: 1.3;
+  color: var(--muted);
+  opacity: 0.85;
+}
+
 .chat-foreign-notice {
   margin: 6px 0 0;
   font-size: 0.8em;

@@ -275,12 +275,12 @@ pub fn tools_schema_with(
                         "query": { "type": "string", "description": "検索語（単語を空白区切り。\"...\" で完全一致、-語 で除外）" },
                         "path_prefix": {
                             "type": "string",
-                            "description": "フォルダのフルパス。省略時は横断。"
+                            "description": "優先するフォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。省略時は横断。"
                         },
                         "path_prefixes": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "複数フォルダ。"
+                            "description": "優先する複数フォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。"
                         },
                         "restrict": {
                             "type": "boolean",
@@ -650,9 +650,8 @@ pub fn tools_schema_with(
 pub const TOOL_READ_USAGE: &str = "read_usage";
 pub const TOOL_UPDATE_SETTING: &str = "update_setting";
 
-const OFFICE_TOPIC_ALIASES: &[&str] = &[
-    "office", "word", "excel", "docx", "xlsx", "format", "書式",
-];
+const OFFICE_TOPIC_ALIASES: &[&str] =
+    &["office", "word", "excel", "docx", "xlsx", "format", "書式"];
 const UNKNOWN_TOPIC_LINE: &str = "指定できる topic は office と status です。";
 
 /// No topic is the usage guide. Office aliases return the format guide.
@@ -4742,11 +4741,8 @@ mod tests {
         );
         assert_eq!(kept.outer, vec![search::REMOTE_ONLY_SCOPE.to_string()]);
         for variant in ["source:remote/sub", "SOURCE:REMOTE", r"source:remote\sub"] {
-            let restricted = resolve_scopes(
-                Some(search::REMOTE_ONLY_SCOPE),
-                &folders(&[variant]),
-                true,
-            );
+            let restricted =
+                resolve_scopes(Some(search::REMOTE_ONLY_SCOPE), &folders(&[variant]), true);
             assert_eq!(
                 restricted.outer,
                 vec![search::REMOTE_ONLY_SCOPE.to_string()],
@@ -4774,6 +4770,26 @@ mod tests {
         assert_eq!(
             requested_folders_from_args(&many),
             vec![r"C:\cases\alpha".to_string(), r"C:\cases\beta".to_string()]
+        );
+    }
+
+    #[test]
+    fn search_index_folder_parameters_say_restrict_is_required() {
+        let schema = tools_schema(false, false, false, false);
+        let search = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["function"]["name"] == TOOL_SEARCH)
+            .expect("search_index");
+        let props = &search["function"]["parameters"]["properties"];
+        assert_eq!(
+            props["path_prefix"]["description"],
+            "優先するフォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。省略時は横断。"
+        );
+        assert_eq!(
+            props["path_prefixes"]["description"],
+            "優先する複数フォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。"
         );
     }
 
@@ -5475,6 +5491,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }];
         let (turns, stats) = crate::llm::context::assemble_turns(
@@ -5816,6 +5835,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }];
         let mut saw = false;
@@ -6001,6 +6023,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }];
         let mut saw = false;
@@ -6177,6 +6202,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }
     }
@@ -6913,8 +6941,9 @@ mod tests {
             .count();
         // create_html のひな形引数と、壊れた図の直し方の説明分。
         // list_folders と search_index の種類・フォルダ限定を足した分。1字の余裕にはしない。
+        // path_prefix / path_prefixes が restrict: true を要すると書いた分。
         assert!(
-            fullest < 20_400,
+            fullest < 20_600,
             "tool definitions grew to {fullest} characters"
         );
     }
@@ -7626,8 +7655,7 @@ mod tests {
                 scope,
             );
             assert!(
-                without_from.contains("リモート検索に失敗")
-                    || without_from.contains("ホスト URL"),
+                without_from.contains("リモート検索に失敗") || without_from.contains("ホスト URL"),
                 "{prefix} must keep the remote-only search: {without_from}"
             );
             assert!(
