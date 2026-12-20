@@ -9,4 +9,10 @@ describe("chat answer layout", () => {
     expect(chatCss).toContain(".chat-table-frame");
     expect(chatCss).toContain(".chat-code-block");
   });
+
+  it("lets a right-pane table wrap and scroll instead of keeping chat column widths", () => {
+    expect(chatCss).toMatch(/\.chat-preview-snippet\.md-body \{[^}]*word-break: normal;/s);
+    expect(chatCss).toMatch(/\.chat-preview-snippet table \{[^}]*table-layout: auto;/s);
+    expect(chatCss).toMatch(/\.chat-preview-snippet \{[^}]*overflow: auto;/s);
+  });
 });

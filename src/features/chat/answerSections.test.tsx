@@ -315,6 +315,9 @@ print(1)
     expect(tableSnippet.kind).toBe("table");
     expect(tableSnippet.html).toContain("<table");
     expect(tableSnippet.html).toContain("甲");
+    expect(tableSnippet.html).not.toContain("colgroup");
+    expect(tableSnippet.html).not.toContain("table-layout");
+    expect(tableSnippet.html).not.toContain("md-col-resizer");
 
     fireEvent.click(openButtons[1]!);
     expect(onOpenInPane).toHaveBeenLastCalledWith({

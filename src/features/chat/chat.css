@@ -1151,13 +1151,21 @@ body.md-col-resizing {
 
 .chat-preview-snippet {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
   padding: 12px 16px 20px;
 }
 
+.chat-preview-snippet.md-body {
+  word-break: normal;
+  line-break: auto;
+  overflow-wrap: break-word;
+}
+
 .chat-preview-snippet table {
   width: 100%;
+  table-layout: auto;
   border-collapse: collapse;
 }
 
@@ -1167,6 +1175,8 @@ body.md-col-resizing {
   padding: 0.5em 0.75em;
   vertical-align: top;
   text-align: start;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 .chat-preview-snippet pre {

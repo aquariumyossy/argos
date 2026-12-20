@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   CHAT_PREVIEW_NARROW_WIDTH,
+  PREVIEW_CHAT_MIN,
   PREVIEW_PANE_DEFAULT,
   PREVIEW_PANE_MAX_RATIO,
   PREVIEW_PANE_MIN,
+  previewPaneMaxWidth,
   chatGridColumns,
   clampPreviewPaneWidth,
   emptyOutputWatch,
@@ -87,6 +89,25 @@ describe("chat preview pane state", () => {
     expect(clampPreviewPaneWidth(700, 800)).toBe(600);
     expect(clampPreviewPaneWidth(2000, 1600)).toBe(1200);
     expect(clampPreviewPaneWidth(900, 1000)).toBe(750);
+    expect(PREVIEW_CHAT_MIN).toBe(280);
+    expect(
+      previewPaneMaxWidth(1100, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(590);
+    expect(
+      clampPreviewPaneWidth(819, 1100, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(590);
+    expect(
+      clampPreviewPaneWidth(825, 1100, { sidebarWidth: 360, sidebarCollapsed: false }),
+    ).toBe(450);
+    expect(
+      clampPreviewPaneWidth(1080, 1440, { sidebarWidth: 420, sidebarCollapsed: false }),
+    ).toBe(730);
+    expect(
+      clampPreviewPaneWidth(900, 1070, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(560);
+    expect(
+      previewPaneMaxWidth(1600, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(1090);
     expect(
       chatGridColumns({ sidebarWidth: 220, sidebarCollapsed: false, paneWidth: null }),
     ).toBe("220px 5px minmax(0, 1fr)");

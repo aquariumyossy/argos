@@ -776,6 +776,10 @@ export default function Chat() {
   const [paneWidth, setPaneWidth] = useState(readStoredPaneWidth);
   const [resizingPane, setResizingPane] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  const sidebarCollapsedRef = useRef(sidebarCollapsed);
+  sidebarWidthRef.current = sidebarWidth;
+  sidebarCollapsedRef.current = sidebarCollapsed;
   const [chatPreview, setChatPreview] = useState<ChatPreviewItem | null>(null);
   const chatPreviewRef = useRef<ChatPreviewItem | null>(null);
   chatPreviewRef.current = chatPreview;
@@ -859,10 +863,13 @@ export default function Chat() {
     const container = rootRef.current?.clientWidth ?? 0;
     if (container <= 0) return;
     setPaneWidth((current) => {
-      const next = clampPreviewPaneWidth(current, container);
+      const next = clampPreviewPaneWidth(current, container, {
+        sidebarWidth,
+        sidebarCollapsed,
+      });
       return next === current ? current : next;
     });
-  }, [chatPreview]);
+  }, [chatPreview, sidebarWidth, sidebarCollapsed]);
 
   useEffect(() => {
     const onResize = () => {
@@ -870,7 +877,10 @@ export default function Chat() {
       const container = rootRef.current?.clientWidth ?? 0;
       if (container > 0) {
         setPaneWidth((current) => {
-          const next = clampPreviewPaneWidth(current, container);
+          const next = clampPreviewPaneWidth(current, container, {
+            sidebarWidth: sidebarWidthRef.current,
+            sidebarCollapsed: sidebarCollapsedRef.current,
+          });
           return next === current ? current : next;
         });
       }
@@ -2431,7 +2441,10 @@ export default function Chat() {
     const startW = paneWidth;
     const containerW = rootRef.current?.clientWidth ?? 0;
     const onMove = (ev: MouseEvent) => {
-      const next = clampPreviewPaneWidth(startW - (ev.clientX - startX), containerW);
+      const next = clampPreviewPaneWidth(startW - (ev.clientX - startX), containerW, {
+        sidebarWidth,
+        sidebarCollapsed,
+      });
       setPaneWidth(next);
     };
     const onUp = () => {
@@ -2443,7 +2456,7 @@ export default function Chat() {
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     window.addEventListener("blur", onUp);
-  }, [paneWidth]);
+  }, [paneWidth, sidebarWidth, sidebarCollapsed]);
 
   const clearThreadDrag = useCallback(() => {
     const drag = threadDragRef.current;
@@ -3614,7 +3627,10 @@ export default function Chat() {
             }
             aria-valuemin={PREVIEW_PANE_MIN}
             aria-valuemax={
-              previewPaneMaxWidth(rootRef.current?.clientWidth) ?? paneWidth
+              previewPaneMaxWidth(rootRef.current?.clientWidth, {
+                sidebarWidth,
+                sidebarCollapsed,
+              }) ?? paneWidth
             }
             aria-valuenow={paneWidth}
             onMouseDown={onPaneResizeStart}

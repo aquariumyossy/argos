@@ -13,10 +13,18 @@ export function snippetTitle(snippet: ChatSnippet): string {
   return lang ? `${lang}のコード` : "コード";
 }
 
-function tableHtmlForPane(table: HTMLTableElement): string {
+/** Copy a chat table for the right pane without the chat column widths. */
+export function tableHtmlForPane(table: HTMLTableElement): string {
   const clone = table.cloneNode(true) as HTMLTableElement;
   clone.querySelectorAll(".md-col-resizer").forEach((node) => node.remove());
+  clone.querySelectorAll("colgroup").forEach((node) => node.remove());
   clone.removeAttribute("data-md-resize-ready");
+  clone.removeAttribute("style");
+  clone.classList.remove("md-table-resizable");
+  for (const cell of Array.from(clone.querySelectorAll("th, td"))) {
+    cell.removeAttribute("style");
+    cell.classList.remove("md-col-resize-cell");
+  }
   return clone.outerHTML;
 }
 

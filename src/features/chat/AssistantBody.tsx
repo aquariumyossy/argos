@@ -174,9 +174,9 @@ function MdHtml({
   const htmlProp = useMemo(() => ({ __html: html }), [html]);
 
   useLayoutEffect(() => {
-    attachChatTableFrames(rootRef.current);
+    if (onOpenInPane) attachChatTableFrames(rootRef.current);
     attachResizableChatTables(rootRef.current);
-  }, [html]);
+  }, [html, onOpenInPane]);
 
   return (
     <div
@@ -469,18 +469,21 @@ function BlockView({
     );
   }
   const code = stripHanMarks(block.text);
+  const showToolbar = Boolean(onOpenInPane || copy.onCopy);
   return (
     <div className="chat-block-frame chat-code-block">
-      <div className="chat-block-toolbar">
-        {onOpenInPane ? (
-          <OpenInPaneButton
-            onClick={() => onOpenInPane({ kind: "code", text: code, lang: block.lang })}
-          />
-        ) : null}
-        {copy.onCopy ? (
-          <CopyButton label={codeCopyLabel(block.lang)} text={code} onCopy={copy.onCopy} />
-        ) : null}
-      </div>
+      {showToolbar ? (
+        <div className="chat-block-toolbar">
+          {onOpenInPane ? (
+            <OpenInPaneButton
+              onClick={() => onOpenInPane({ kind: "code", text: code, lang: block.lang })}
+            />
+          ) : null}
+          {copy.onCopy ? (
+            <CopyButton label={codeCopyLabel(block.lang)} text={code} onCopy={copy.onCopy} />
+          ) : null}
+        </div>
+      ) : null}
       <FenceFallback text={block.text} />
     </div>
   );

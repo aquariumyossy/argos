@@ -1,5 +1,5 @@
-import { render } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import {
   contextIsNearLimit,
   contextMeterLimit,
@@ -13,6 +13,14 @@ import {
   emptyChatLive,
   noticeFromSend,
 } from "./conversationSummary";
+import { OPEN_IN_PANE_LABEL } from "./chatBlockPane";
+
+vi.mock("mermaid", () => ({
+  default: {
+    initialize: () => {},
+    render: async () => ({ svg: "<svg></svg>" }),
+  },
+}));
 
 describe("conversation summary", () => {
   it("triggers at 80 percent of the meter denominator, not the raw limit", () => {
@@ -85,5 +93,28 @@ describe("conversation summary", () => {
       "トークン上限のため、古いやり取りや出典から切り詰めて送りました。",
     );
     expect(noticeFromSend(null, false)).toBe("");
+  });
+
+  it("does not offer a dead pane button or an empty toolbar in the summary", () => {
+    const summary = `比較です。
+
+| 項目 | 内容 |
+| --- | --- |
+| 甲 | 乙 |
+
+\`\`\`ts
+print(1)
+\`\`\`
+`;
+    const { container } = render(
+      <SummaryAfterMessage messageId="a1" throughId="a1" summary={summary} />,
+    );
+    const details = container.querySelector("details.chat-summary");
+    if (!(details instanceof HTMLDetailsElement)) throw new Error("summary missing");
+    expect(screen.queryByRole("button", { name: OPEN_IN_PANE_LABEL })).toBeNull();
+    expect(container.querySelector(".chat-table-frame")).toBeNull();
+    expect(container.querySelector(".chat-code-block .chat-block-toolbar")).toBeNull();
+    expect(container.textContent).toContain("print(1)");
+    expect(container.querySelector("table")).toBeTruthy();
   });
 });
