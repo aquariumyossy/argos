@@ -1,5 +1,6 @@
 //! OpenAI-compatible local LLM client (chat completions + /models).
 
+pub mod answer_metrics;
 pub mod articles;
 pub mod chat_settings;
 pub mod commands;
@@ -594,6 +595,7 @@ struct StreamParse {
     tool_calls: Vec<ToolCallAcc>,
     finish_reason: String,
     request_id: String,
+    completion_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -613,6 +615,8 @@ pub struct StreamOutcome {
     /// Structured `tool_calls` or a `<tool_call>` removed from the body.
     /// A call found only in reasoning leaves this false.
     pub tool_calls_from_content_or_structured: bool,
+    /// Server `usage.completion_tokens` when the response included it.
+    pub completion_tokens: Option<u32>,
 }
 
 impl StreamParse {
@@ -637,6 +641,7 @@ impl StreamParse {
             reasoning: self.reasoning,
             finish_reason: self.finish_reason,
             request_id: self.request_id,
+            completion_tokens: self.completion_tokens,
             tool_calls_from_content_or_structured,
             tool_calls: calls
                 .into_iter()
@@ -950,6 +955,22 @@ pub async fn stream_chat(
     }
 }
 
+/// Tools, context length, and image rejections are not fixed by dropping optional fields.
+fn known_non_parameter_rejection(body: &str, had_images: bool) -> bool {
+    let mapped = http_error::chat_failure_for(400, body, had_images);
+    mapped == http_error::TOOLS_UNSUPPORTED_ERROR
+        || mapped == http_error::CONTEXT_TOO_LONG_ERROR
+        || mapped == http_error::VISION_UNSUPPORTED_ERROR
+        || body_rejects_images_phrase(body)
+}
+
+fn body_rejects_images_phrase(body: &str) -> bool {
+    let lower = body.to_lowercase().replace("\\\"", "\"");
+    lower.contains("does not support image")
+        || lower.contains("image input is not supported")
+        || (lower.contains("mmproj") && lower.contains("image"))
+}
+
 fn messages_include_images(messages: &[Value]) -> bool {
     messages.iter().any(|message| {
         message
@@ -979,13 +1000,21 @@ async fn stream_chat_once(
     let had_images = messages_include_images(messages);
     let thinking_on = requested_thinking(settings, thinking);
     let mut include_thinking = true;
+    // Ask for usage on the stream. Servers that reject `stream_options` get a
+    // second request without it, the same way unknown thinking fields are dropped.
+    let mut include_usage = true;
+    // First 400/422 body. If every parameter retry fails, classify that body.
+    let mut original_reject: Option<(u16, String, Option<Duration>)> = None;
     let resp = loop {
         let thinking = if include_thinking {
             Some(thinking_on)
         } else {
             None
         };
-        let body = build_chat_body(model, messages, tools, thinking, max_tokens);
+        let mut body = build_chat_body(model, messages, tools, thinking, max_tokens);
+        if include_usage {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
         let req = apply_auth(
             client
                 .post(&url)
@@ -1015,11 +1044,59 @@ async fn stream_chat_once(
                 return Err(StreamStop::from_reqwest(settings, &error, false, false));
             }
         };
-        if resp.status() == reqwest::StatusCode::BAD_REQUEST && include_thinking {
-            // Servers that do not understand the thinking fields reject them.
-            let _ = resp.text().await;
-            include_thinking = false;
-            continue;
+        let status = resp.status();
+        if status == reqwest::StatusCode::BAD_REQUEST
+            || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        {
+            let retry_after = http_error::retry_after_header(
+                resp.headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+            );
+            let text = resp.text().await.unwrap_or_default();
+            if known_non_parameter_rejection(&text, had_images) {
+                return Err(StreamStop::from_http(
+                    status.as_u16(),
+                    &text,
+                    retry_after,
+                    had_images,
+                ));
+            }
+            if original_reject.is_none() {
+                original_reject = Some((status.as_u16(), text.clone(), retry_after));
+            }
+            let lower = text.to_lowercase();
+            if include_thinking
+                && (lower.contains("chat_template_kwargs") || lower.contains("enable_thinking"))
+            {
+                include_thinking = false;
+                continue;
+            }
+            if include_usage
+                && (lower.contains("stream_options") || lower.contains("include_usage"))
+            {
+                include_usage = false;
+                continue;
+            }
+            // Unrecognized rejection: drop one optional field at a time.
+            if include_usage {
+                include_usage = false;
+                continue;
+            }
+            if include_thinking {
+                include_thinking = false;
+                continue;
+            }
+            let (status, text, retry_after) =
+                original_reject
+                    .take()
+                    .unwrap_or((status.as_u16(), text, retry_after));
+            return Err(StreamStop::from_http(
+                status,
+                &text,
+                retry_after,
+                had_images,
+            ));
         }
         break resp;
     };
@@ -1236,6 +1313,9 @@ fn ingest_payload(
     }
     if v.get("error").is_some() {
         return Err(StreamStop::from_in_stream(&v));
+    }
+    if let Some(tokens) = answer_metrics::completion_tokens_from_payload(&v) {
+        parse.completion_tokens = Some(tokens);
     }
     if let Some(arr) = v
         .pointer("/choices/0/delta/tool_calls")
@@ -2136,6 +2216,42 @@ mod tests {
     }
 
     #[test]
+    fn stream_usage_chunk_records_completion_tokens() {
+        let mut buf = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"答え\"}}]}\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":21,\"total_tokens\":29}}\n"
+        )
+        .to_string();
+        let mut parse = StreamParse::default();
+        drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
+        assert_eq!(parse.content, "答え");
+        assert_eq!(parse.completion_tokens, Some(21));
+        assert_eq!(parse.into_outcome().completion_tokens, Some(21));
+    }
+
+    #[test]
+    fn stream_usage_on_the_finish_chunk_is_kept() {
+        let mut buf =
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":9}}\n"
+                .to_string();
+        let mut parse = StreamParse::default();
+        drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
+        assert_eq!(parse.completion_tokens, Some(9));
+    }
+
+    #[test]
+    fn zero_usage_chunk_does_not_overwrite_completion_tokens() {
+        let mut buf = concat!(
+            "data: {\"choices\":[],\"usage\":{\"completion_tokens\":21}}\n",
+            "data: {\"choices\":[],\"usage\":{\"completion_tokens\":0}}\n"
+        )
+        .to_string();
+        let mut parse = StreamParse::default();
+        drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
+        assert_eq!(parse.completion_tokens, Some(21));
+    }
+
+    #[test]
     fn reasoning_stream_stops_at_the_cap_and_does_not_emit_the_rest() {
         let first = serde_json::json!({
             "choices": [{ "delta": { "reasoning_content": "あいう" } }]
@@ -2362,6 +2478,116 @@ mod tests {
         }
     }
 
+    fn read_request_text(sock: &mut std::net::TcpStream) -> String {
+        let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match std::io::Read::read(sock, &mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..header_end]);
+                        let len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if buf.len() - (header_end + 4) >= len {
+                            break;
+                        }
+                    }
+                    if buf.len() > 2_000_000 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn write_json_response(
+        sock: &mut std::net::TcpStream,
+        status: u16,
+        reason: &str,
+        body: &str,
+    ) {
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = std::io::Write::write_all(sock, resp.as_bytes());
+    }
+
+    /// Reject the first request that still contains `field`, then answer with usage.
+    fn serve_rejecting_optional_field(
+        status: u16,
+        reason: &str,
+        field: &str,
+        reject_body: &str,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let reason = reason.to_string();
+        let field = field.to_string();
+        let reject_body = reject_body.to_string();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let request = read_request_text(&mut sock);
+                record.lock().unwrap().push(request.clone());
+                if request.contains(&field) {
+                    write_json_response(&mut sock, status, &reason, &reject_body);
+                } else {
+                    write_json_response(
+                        &mut sock,
+                        200,
+                        "OK",
+                        r#"{"choices":[{"message":{"content":"再試行の答え"}}],"usage":{"completion_tokens":4}}"#,
+                    );
+                }
+            }
+        });
+        (port, seen)
+    }
+
+    fn serve_counting_status(
+        status: u16,
+        reason: &str,
+        body: &str,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let reason = reason.to_string();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            // Accept a few times so an unexpected retry is visible instead of hanging.
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let request = read_request_text(&mut sock);
+                record.lock().unwrap().push(request);
+                write_json_response(&mut sock, status, &reason, &body);
+            }
+        });
+        (port, seen)
+    }
+
     fn json_http(status: u16, reason: &str, body: &str, extra_headers: &str) -> Vec<u8> {
         format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2413,7 +2639,7 @@ mod tests {
     #[tokio::test]
     async fn stream_chat_keeps_tools_unsupported_errors_detectable() {
         let ollama = r#"{"error":{"message":"registry.ollama.ai/library/llama3:latest does not support tools"}}"#;
-        let ollama_port = serve_http(400, "Bad Request", ollama, 2);
+        let ollama_port = serve_http(400, "Bad Request", ollama, 1);
         let ollama_err = stream_chat_err(ollama_port, true).await;
         assert!(
             is_tools_unsupported_error(&ollama_err),
@@ -2426,7 +2652,7 @@ mod tests {
         assert!(!ollama_err.contains("registry.ollama.ai"), "{ollama_err}");
 
         let vllm = r#"{"error":{"message":"\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set"}}"#;
-        let vllm_port = serve_http(400, "Bad Request", vllm, 2);
+        let vllm_port = serve_http(400, "Bad Request", vllm, 1);
         let vllm_err = stream_chat_err(vllm_port, true).await;
         assert!(
             is_tools_unsupported_error(&vllm_err),
@@ -2439,8 +2665,8 @@ mod tests {
     #[tokio::test]
     async fn stream_chat_maps_client_and_server_errors_from_the_response() {
         let secret_body = r#"{"error":"marker-safe-detail","api_key":"sk-live-secret","authorization":"Bearer sk-live-secret"}"#;
-        // The first HTTP 400 is the thinking-field retry, so a 400 is served twice.
-        let port_400 = serve_http(400, "Bad Request", secret_body, 2);
+        // A generic 400 drops stream_options, then thinking fields, then fails.
+        let port_400 = serve_http(400, "Bad Request", secret_body, 3);
         let err_400 = stream_chat_err(port_400, false).await;
         assert!(err_400.contains("HTTP 400"), "{err_400}");
         assert!(!err_400.contains("marker-safe-detail"), "{err_400}");
@@ -2452,9 +2678,13 @@ mod tests {
             "a generic 400 must not look like a tools fallback: {err_400}"
         );
 
-        for (code, reason) in [(413u16, "Payload Too Large"), (422, "Unprocessable Entity")] {
+        for (code, reason, times) in [
+            (413u16, "Payload Too Large", 1usize),
+            // A generic 422 is retried without the optional fields, then fails.
+            (422, "Unprocessable Entity", 3),
+        ] {
             let body = format!(r#"{{"error":"marker-{code}","api_key":"sk-live-secret"}}"#);
-            let port = serve_http(code, reason, &body, 1);
+            let port = serve_http(code, reason, &body, times);
             let err = stream_chat_err(port, false).await;
             assert!(err.contains(&format!("HTTP {code}")), "{err}");
             assert!(!err.contains(&format!("marker-{code}")), "{err}");
@@ -3046,6 +3276,219 @@ mod tests {
     }
 
     #[test]
+    fn chat_body_can_request_stream_usage() {
+        let mut body = build_chat_body("m", &[], None, None, None);
+        assert!(body.get("stream_options").is_none());
+        body["stream_options"] = json!({ "include_usage": true });
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["stream"], true);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_reads_usage_from_a_json_response() {
+        let body = r#"{"choices":[{"message":{"content":"答え"}}],"usage":{"completion_tokens":12}}"#;
+        let (port, captured) = serve_capture(200, "OK", body);
+        let settings = local_llm_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let out = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("json answer");
+        assert_eq!(out.content, "答え");
+        assert_eq!(out.completion_tokens, Some(12));
+        let req = captured.lock().expect("capture").clone();
+        assert!(req.contains("stream_options"), "{req}");
+        assert!(req.contains("include_usage"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_retries_without_stream_options_after_http_400() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match std::io::Read::read(&mut sock, &mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                                let len = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        if name.eq_ignore_ascii_case("content-length") {
+                                            value.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() - (header_end + 4) >= len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf).into_owned();
+                record.lock().unwrap().push(request.clone());
+                let reject = request.contains("stream_options");
+                let (status, reason, payload) = if reject {
+                    (
+                        400,
+                        "Bad Request",
+                        r#"{"error":"unknown field stream_options"}"#,
+                    )
+                } else {
+                    (
+                        200,
+                        "OK",
+                        r#"{"choices":[{"message":{"content":"再試行の答え"}}],"usage":{"completion_tokens":4}}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
+            }
+        });
+        let settings = local_llm_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let out = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("retry without stream_options");
+        assert_eq!(out.content, "再試行の答え");
+        assert_eq!(out.completion_tokens, Some(4));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0].contains("stream_options"), "{}", requests[0]);
+        assert!(!requests[1].contains("stream_options"), "{}", requests[1]);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_retries_without_stream_options_after_http_422() {
+        let (port, seen) = serve_rejecting_optional_field(
+            422,
+            "Unprocessable Entity",
+            "stream_options",
+            r#"{"error":"stream_options is not supported"}"#,
+        );
+        let settings = local_llm_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let out = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("retry without stream_options");
+        assert_eq!(out.content, "再試行の答え");
+        assert_eq!(out.completion_tokens, Some(4));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0].contains("stream_options"), "{}", requests[0]);
+        assert!(!requests[1].contains("stream_options"), "{}", requests[1]);
+        assert!(
+            requests[1].contains("chat_template_kwargs"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_keeps_usage_when_thinking_fields_are_rejected() {
+        let (port, seen) = serve_rejecting_optional_field(
+            400,
+            "Bad Request",
+            "chat_template_kwargs",
+            r#"{"error":"unknown field chat_template_kwargs"}"#,
+        );
+        let settings = local_llm_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let out = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("retry without thinking fields");
+        assert_eq!(out.completion_tokens, Some(4));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[0].contains("chat_template_kwargs"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            !requests[1].contains("chat_template_kwargs"),
+            "{}",
+            requests[1]
+        );
+        assert!(requests[1].contains("stream_options"), "{}", requests[1]);
+        assert!(requests[1].contains("include_usage"), "{}", requests[1]);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_does_not_retry_unrelated_parameter_errors() {
+        for body in [
+            r#"{"error":{"code":"context_length_exceeded","message":"context_length_exceeded"}}"#,
+            r#"{"error":{"message":"this model does not support tools"}}"#,
+        ] {
+            let (port, seen) = serve_counting_status(400, "Bad Request", body);
+            let err = stream_chat_err(port, true).await;
+            let requests = seen.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1, "{body}: {requests:?}");
+            assert!(
+                err.contains("HTTP 400")
+                    || err == http_error::CONTEXT_TOO_LONG_ERROR
+                    || err == http_error::TOOLS_UNSUPPORTED_ERROR,
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn summary_call_can_force_thinking_off() {
         let mut on = Settings::default();
         on.llm_thinking = "on".into();
@@ -3342,6 +3785,7 @@ mod tests {
             tool_calls: Vec::new(),
             finish_reason: String::new(),
             request_id: String::new(),
+            completion_tokens: None,
         };
         let out = parse.into_outcome();
         assert_eq!(out.reasoning, "検討");
@@ -3360,6 +3804,7 @@ mod tests {
             tool_calls: Vec::new(),
             finish_reason: String::new(),
             request_id: String::new(),
+            completion_tokens: None,
         };
         let out = parse.into_outcome();
         assert_eq!(out.tool_calls.len(), 1);
@@ -3379,6 +3824,7 @@ mod tests {
             tool_calls: Vec::new(),
             finish_reason: "stop".into(),
             request_id: String::new(),
+            completion_tokens: None,
         };
         let out = parse.into_outcome();
         assert!(!out.tool_calls_from_content_or_structured);
@@ -3397,6 +3843,7 @@ mod tests {
             }],
             finish_reason: "tool_calls".into(),
             request_id: String::new(),
+            completion_tokens: None,
         };
         let out = structured.into_outcome();
         assert!(out.tool_calls_from_content_or_structured);

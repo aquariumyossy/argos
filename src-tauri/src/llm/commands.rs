@@ -2128,6 +2128,7 @@ async fn revise_with_pending_steers<R: Runtime>(
     turns: &mut Vec<ChatTurn>,
     inject_budget: usize,
     answer: &str,
+    answer_tokens: &mut crate::llm::answer_metrics::AnswerTokenTally,
 ) -> Result<Option<String>, String> {
     let mut current = answer.to_string();
     let mut changed = false;
@@ -2179,6 +2180,7 @@ async fn revise_with_pending_steers<R: Runtime>(
         if out.content.trim().is_empty() || !state.take_matching_llm_steers(&pending) {
             return Ok(if changed { Some(current) } else { None });
         }
+        answer_tokens.record_outcome(&out);
         store_steer_line(state, thread_id, &pending)?;
         // A1 is stored after the steer. Tell the screen before the applied event
         // so the rewritten stream stays below the steer instead of above it.
@@ -2653,6 +2655,7 @@ async fn llm_send_inner<R: Runtime>(
     let mut busy = busy.expect("llm send owns the busy guard");
 
     let send_started = std::time::Instant::now();
+    let mut answer_tokens = crate::llm::answer_metrics::AnswerTokenTally::default();
     let mut use_tools = true;
     // A full read_note may spend the tool budget. The next model call can still
     // call write_note once. After that call, the budget rule applies again.
@@ -3096,6 +3099,7 @@ async fn llm_send_inner<R: Runtime>(
                 });
             }
             Ok(out) => {
+                answer_tokens.record_outcome(&out);
                 if turns_now.iter().any(|turn| !turn.images.is_empty()) {
                     confirm_page_checks(
                         &state.db,
@@ -3899,6 +3903,7 @@ async fn llm_send_inner<R: Runtime>(
         app_notice,
         empty_reply,
         produced_work,
+        &mut answer_tokens,
     )
     .await;
     let answer_flag;
@@ -3932,6 +3937,7 @@ async fn llm_send_inner<R: Runtime>(
             &mut current_turns,
             inject_budget,
             &result_text,
+            &mut answer_tokens,
         )
         .await?
         {
@@ -3964,6 +3970,7 @@ async fn llm_send_inner<R: Runtime>(
                     .iter()
                     .map(|segment| segment.text.clone())
                     .collect::<Vec<_>>(),
+                &mut answer_tokens,
             )
             .await
             {
@@ -4012,6 +4019,7 @@ async fn llm_send_inner<R: Runtime>(
             &mut current_turns,
             inject_budget,
             &result_text,
+            &mut answer_tokens,
         )
         .await?
         {
@@ -4035,7 +4043,7 @@ async fn llm_send_inner<R: Runtime>(
     let assistant_message = if result_text.is_empty() {
         None
     } else {
-        Some(save_assistant_answer(
+        let mut saved = save_assistant_answer(
             &state.db,
             &thread.id,
             &result_text,
@@ -4043,7 +4051,29 @@ async fn llm_send_inner<R: Runtime>(
             result_kind,
             &original_content,
             &script_fix,
-        )?)
+        )?;
+        if result_kind != crate::db::LLM_MESSAGE_NOTICE {
+            let (generated_tokens, tokens_estimated) = answer_tokens.finish();
+            let elapsed_ms = crate::llm::answer_metrics::elapsed_ms_for_store(
+                send_started.elapsed(),
+                generated_tokens,
+            );
+            if generated_tokens > 0 && elapsed_ms > 0 {
+                state
+                    .db
+                    .set_llm_answer_metrics(
+                        &saved.id,
+                        elapsed_ms,
+                        i64::from(generated_tokens),
+                        tokens_estimated,
+                    )
+                    .map_err(|e| e.to_string())?;
+                saved.elapsed_ms = elapsed_ms;
+                saved.generated_tokens = i64::from(generated_tokens);
+                saved.tokens_estimated = tokens_estimated;
+            }
+        }
+        Some(saved)
     };
     if let Some(notice) = round_limit_aside.as_deref() {
         let _ = state.db.insert_llm_notice(&thread.id, notice);
@@ -4388,6 +4418,9 @@ fn history_with_meter_draft(history: &[LlmMessageRow], draft: &str) -> Vec<LlmMe
         kind: String::new(),
         original_content: String::new(),
         script_fix: String::new(),
+        elapsed_ms: 0,
+        generated_tokens: 0,
+        tokens_estimated: false,
         carries_summary: false,
     });
     history
@@ -5754,6 +5787,7 @@ async fn rewrite_foreign_reply<R: Runtime>(
     request_id: &str,
     thread_id: &str,
     segments: Vec<String>,
+    answer_tokens: &mut crate::llm::answer_metrics::AnswerTokenTally,
 ) -> Result<Vec<crate::llm::han_fix::SegmentRewrite>, String> {
     if segments.is_empty() {
         return Ok(Vec::new());
@@ -5814,6 +5848,7 @@ async fn rewrite_foreign_reply<R: Runtime>(
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("rewrite-stopped".into());
     }
+    answer_tokens.record_outcome(&streamed);
     let bodies = crate::llm::han_fix::parse_rewritten_segments(&streamed.content, segments.len());
     Ok(bodies
         .into_iter()
@@ -5912,6 +5947,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     app_notice: bool,
     empty_reply: bool,
     produced_work: bool,
+    answer_tokens: &mut crate::llm::answer_metrics::AnswerTokenTally,
 ) -> Rewrite {
     let problem = llm::completeness::finished_answer_problem(
         question,
@@ -6016,6 +6052,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     // A cut-off answer stays as written. The continuation is appended under it.
     // length / max_tokens, or a continuation that still stops midway, is incomplete.
     if continue_answer {
+        answer_tokens.record_outcome(&out);
         commit_steer_if_model_saw_it(app, state, thread_id, turns, &steered);
         let appended = llm::completeness::append_continuation(&content, &out.content);
         // The saved text closes an open fence and may open it again. Judge the
@@ -6052,6 +6089,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
         pop_unsent_steer(turns);
         return kept_original(content, reasoning, empty_reply, false);
     }
+    answer_tokens.record_outcome(&out);
     commit_steer_if_model_saw_it(app, state, thread_id, turns, &steered);
     Rewrite::Done(RewrittenAnswer {
         cited_body: content,
@@ -7052,6 +7090,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }
     }
@@ -8275,6 +8316,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn llm_send_stores_elapsed_time_and_estimated_tokens_on_the_answer() {
+        let (dir, db, thread, result) = send_script(
+            "answer-metrics",
+            4,
+            vec![content_stop("本文です。")],
+            false,
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        let answer = final_answer(&messages);
+        assert_eq!(answer.content, "本文です。");
+        assert!(answer.elapsed_ms > 0, "{}", answer.elapsed_ms);
+        assert!(answer.generated_tokens > 0, "{}", answer.generated_tokens);
+        assert!(
+            answer.tokens_estimated,
+            "the scripted stream has no usage, so the count is estimated"
+        );
+        let quick = messages
+            .iter()
+            .find(|message| message.kind == crate::db::LLM_MESSAGE_QUICK)
+            .expect("quick reply");
+        assert_eq!(quick.elapsed_ms, 0);
+        assert_eq!(quick.generated_tokens, 0);
+        let saved = result.assistant_message.expect("assistant row");
+        assert_eq!(saved.elapsed_ms, answer.elapsed_ms);
+        assert_eq!(saved.generated_tokens, answer.generated_tokens);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn llm_send_reuses_the_same_prompt_without_a_second_user_row() {
         let dir = std::env::temp_dir().join(format!("argos-send-reuse-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -8919,8 +8992,7 @@ mod tests {
     #[tokio::test]
     async fn image_400_resends_once_without_page_images() {
         let _pages = lock_page_render();
-        // The first 400 is the thinking-flag retry and still carries the images.
-        // The second 400 is the failure that drops them. The last call has none.
+        // An image rejection is not retried as a parameter error. The next call has no images.
         let rejected = http_status(
             400,
             "Bad Request",
@@ -8931,7 +9003,6 @@ mod tests {
             8,
             vec![
                 create_docx_call(),
-                rejected.clone(),
                 rejected,
                 content_stop("できました。"),
             ],
@@ -8941,28 +9012,24 @@ mod tests {
         .await;
         crate::llm::office_check::set_test_render(None);
         assert!(result.error.is_none(), "{:?}", result.error);
-        assert_eq!(requests.len(), 4, "resend once: {requests:?}");
+        assert_eq!(requests.len(), 3, "resend once: {requests:?}");
         assert!(requests[1].contains("image_url"), "first image try");
         assert!(
-            requests[2].contains("image_url"),
-            "thinking retry still has images"
-        );
-        assert!(
-            !requests[3].contains("image_url"),
+            !requests[2].contains("image_url"),
             "the one resend has no images: {}",
-            requests[3]
+            requests[2]
         );
         assert!(
-            requests[3].contains("このモデルは画像を確認できません"),
+            requests[2].contains("このモデルは画像を確認できません"),
             "the retry tells the model the images were not checked: {}",
-            requests[3]
+            requests[2]
         );
         assert!(
-            !requests[3].contains("確認しました"),
+            !requests[2].contains("確認しました"),
             "the failed image send is not recorded as checked: {}",
-            requests[3]
+            requests[2]
         );
-        assert!(requests[3].contains("role\":\"tool") || requests[3].contains("\"role\":\"tool\""));
+        assert!(requests[2].contains("role\":\"tool") || requests[2].contains("\"role\":\"tool\""));
         let messages = db.list_llm_messages(&thread.id).unwrap();
         assert!(messages.iter().all(|message| !message
             .content
@@ -9068,7 +9135,6 @@ mod tests {
         );
         let script = vec![
             create_docx_call(),
-            rejected.clone(),
             rejected,
             content_stop("できました。"),
             create_docx_call(),
@@ -9105,14 +9171,14 @@ mod tests {
             "the first send still tries images"
         );
         assert!(
-            !requests[5].contains("image_url"),
+            !requests[4].contains("image_url"),
             "the next send does not render: {}",
-            requests[5]
+            requests[4]
         );
         assert!(
-            requests[4].contains("このモデルは画像を確認できません"),
+            requests[3].contains("このモデルは画像を確認できません"),
             "a later turn still sees why the images were not checked: {}",
-            requests[4]
+            requests[3]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9327,7 +9393,6 @@ mod tests {
             8,
             vec![
                 http_status(400, "Bad Request", rejected),
-                http_status(400, "Bad Request", rejected),
                 reasoning_over_cap(),
                 content_stop("根拠は [9] です。"),
                 content_stop(embedded),
@@ -9391,7 +9456,6 @@ mod tests {
             "phantom-reason",
             8,
             vec![
-                http_status(400, "Bad Request", rejected),
                 http_status(400, "Bad Request", rejected),
                 content_stop("根拠は [9] です。"),
                 reasoning_only_tool_call("結論は三か月です。"),

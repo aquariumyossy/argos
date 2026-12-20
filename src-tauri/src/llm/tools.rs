@@ -276,12 +276,12 @@ pub fn tools_schema_with(
                         "query": { "type": "string", "description": "検索語（単語を空白区切り。\"...\" で完全一致、-語 で除外）" },
                         "path_prefix": {
                             "type": "string",
-                            "description": "フォルダのフルパス。省略時は横断。"
+                            "description": "優先するフォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。省略時は横断。"
                         },
                         "path_prefixes": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "複数フォルダ。"
+                            "description": "優先する複数フォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。"
                         },
                         "restrict": {
                             "type": "boolean",
@@ -4785,6 +4785,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn search_index_folder_parameters_say_restrict_is_required() {
+        let schema = tools_schema(false, false, false, false);
+        let search = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["function"]["name"] == TOOL_SEARCH)
+            .expect("search_index");
+        let props = &search["function"]["parameters"]["properties"];
+        assert_eq!(
+            props["path_prefix"]["description"],
+            "優先するフォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。省略時は横断。"
+        );
+        assert_eq!(
+            props["path_prefixes"]["description"],
+            "優先する複数フォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。"
+        );
+    }
+
     fn file_hit(path: &str, score: f32) -> SearchHit {
         SearchHit {
             id: format!("{path}#1"),
@@ -5483,6 +5503,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }];
         let (turns, stats) = crate::llm::context::assemble_turns(
@@ -5824,6 +5847,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }];
         let mut saw = false;
@@ -6009,6 +6035,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }];
         let mut saw = false;
@@ -6185,6 +6214,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         }
     }
@@ -6921,9 +6953,10 @@ mod tests {
             .count();
         // create_html のひな形引数と、壊れた図の直し方の説明分。
         // list_folders と search_index の種類・フォルダ限定を足した分。
+        // path_prefix / path_prefixes が restrict: true を要すると書いた分。
         // edit_scan の引数分。1字の余裕にはしない。
         assert!(
-            fullest < 21_800,
+            fullest < 21_900,
             "tool definitions grew to {fullest} characters"
         );
     }

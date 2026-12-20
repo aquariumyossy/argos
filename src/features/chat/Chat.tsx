@@ -100,6 +100,7 @@ import {
   toolCallNames,
 } from "./chatReadability";
 import { ProcessDisclosure, SearchResultDisclosure } from "./chatTranscript";
+import { answerMetricsLabel } from "./answerMetrics";
 import { answerCompletenessLabel } from "./answerCompleteness";
 import { noticeFromSend, SummaryAfterMessage } from "./conversationSummary";
 import {
@@ -181,6 +182,10 @@ type LlmMessageRow = {
   originalContent?: string;
   /** JSON `{fixes, rewritten}` for the notice under the reply. */
   scriptFix?: string;
+  /** Wall time of the send that produced this answer. 0 or missing on older rows. */
+  elapsedMs?: number;
+  generatedTokens?: number;
+  tokensEstimated?: boolean;
 };
 
 type LlmSourceRow = {
@@ -3172,6 +3177,10 @@ export default function Chat() {
                       </NoteDestPicker>
                     </div>
                   ) : null}
+                  {(() => {
+                    const metrics = answerMetricsLabel(m);
+                    return metrics ? <p className="chat-answer-metrics">{metrics}</p> : null;
+                  })()}
                 </article>
                 ) : null}
                 <SummaryAfterMessage
