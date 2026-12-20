@@ -1,5 +1,4 @@
 import {
-  Fragment,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -7,21 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import {
-  ANSWER_DISCLOSURE_ATTR,
-  COLLAPSE_ALL_LABEL,
-  EXPAND_ALL_LABEL,
-  SECTION_CLOSE_LABEL,
-  SECTION_OPEN_LABEL,
-  headingSections,
-  matchHeading,
-  planLongAnswer,
-  sectionToggleName,
-  type AnswerPart,
-  type AnswerRegion,
-  type HeadingSection,
-  type SectionRegion,
-} from "./answerSections";
+import { headingSections, matchHeading, type HeadingSection } from "./answerSections";
 import {
   noteIdFromArgosHref,
   parseChoiceLines,
@@ -29,6 +14,13 @@ import {
   splitAssistantBlocks,
   type AssistantBlock,
 } from "./assistantMd";
+import {
+  OPEN_IN_PANE_ATTR,
+  OPEN_IN_PANE_LABEL,
+  attachChatTableFrames,
+  snippetFromOpenButton,
+  type ChatSnippet,
+} from "./chatBlockPane";
 import { attachResizableChatTables } from "./chatTableResize";
 import { hanMarkedHtml, markHanFixes, stripHanMarks, type HanFix } from "./japaneseHan";
 import { sanitizeMermaidSource } from "./mermaidSanitize";
@@ -157,11 +149,13 @@ function MdHtml({
   citeNos,
   onCite,
   onOpenNote,
+  onOpenInPane,
 }: {
   text: string;
   citeNos: ReadonlySet<number>;
   onCite: (n: number) => void;
   onOpenNote?: (id: string) => void;
+  onOpenInPane?: (snippet: ChatSnippet) => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const citeKey = [...citeNos].sort((a, b) => a - b).join(",");
@@ -180,6 +174,7 @@ function MdHtml({
   const htmlProp = useMemo(() => ({ __html: html }), [html]);
 
   useLayoutEffect(() => {
+    attachChatTableFrames(rootRef.current);
     attachResizableChatTables(rootRef.current);
   }, [html]);
 
@@ -188,6 +183,13 @@ function MdHtml({
       ref={rootRef}
       dangerouslySetInnerHTML={htmlProp}
       onClick={(e) => {
+        const open = (e.target as HTMLElement).closest(`button[${OPEN_IN_PANE_ATTR}]`);
+        if (open instanceof HTMLButtonElement) {
+          e.preventDefault();
+          const snippet = snippetFromOpenButton(open);
+          if (snippet) onOpenInPane?.(snippet);
+          return;
+        }
         const note = (e.target as HTMLElement).closest("button.md-note-link");
         if (note instanceof HTMLButtonElement) {
           e.preventDefault();
@@ -275,37 +277,66 @@ function CopyButton({
   );
 }
 
+function OpenInPaneButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button type="button" className="chat-tpl chat-open-pane" onClick={onClick}>
+      {OPEN_IN_PANE_LABEL}
+    </button>
+  );
+}
+
 function codeCopyLabel(lang: string): string {
   const name = lang.trim();
   return name ? `${name}のコードをコピー` : "コードをコピー";
 }
 
 type CopyContext = {
-  sections: readonly HeadingSection[];
-  cursor: CopyCursor;
   onCopy?: (text: string) => void;
-  /**
-   * Headings in this block, in order. An open collapsible section passes these
-   * so the body does not read the cursor the section headers already advanced.
-   */
   assigned?: readonly (HeadingSection | null)[];
 };
+
+function assignHeadingCopies(
+  blocks: readonly AssistantBlock[],
+  sections: readonly HeadingSection[],
+): Array<readonly (HeadingSection | null)[] | undefined> {
+  const cursor: CopyCursor = { i: 0 };
+  return blocks.map((block) => {
+    if (block.type !== "md") return undefined;
+    const assigned: Array<HeadingSection | null> = [];
+    for (const line of block.text.split("\n")) {
+      const heading = matchHeading(line);
+      if (!heading) continue;
+      assigned.push(takeSection(sections, cursor, heading.title, heading.level));
+    }
+    return assigned;
+  });
+}
 
 function MdWithHeadingCopy({
   text,
   citeNos,
   onCite,
   onOpenNote,
+  onOpenInPane,
   copy,
 }: {
   text: string;
   citeNos: ReadonlySet<number>;
   onCite: (n: number) => void;
   onOpenNote?: (id: string) => void;
+  onOpenInPane?: (snippet: ChatSnippet) => void;
   copy: CopyContext;
 }) {
   if (!copy.onCopy) {
-    return <MdHtml text={text} citeNos={citeNos} onCite={onCite} onOpenNote={onOpenNote} />;
+    return (
+      <MdHtml
+        text={text}
+        citeNos={citeNos}
+        onCite={onCite}
+        onOpenNote={onOpenNote}
+        onOpenInPane={onOpenInPane}
+      />
+    );
   }
   const lines = text.split("\n");
   const pieces: Array<
@@ -341,12 +372,11 @@ function MdWithHeadingCopy({
               citeNos={citeNos}
               onCite={onCite}
               onOpenNote={onOpenNote}
+              onOpenInPane={onOpenInPane}
             />
           );
         }
-        const section = copy.assigned
-          ? (copy.assigned[assignedIndex++] ?? null)
-          : takeSection(copy.sections, copy.cursor, piece.title, piece.level);
+        const section = copy.assigned?.[assignedIndex++] ?? null;
         const matched =
           section &&
           plainTitle(section.title) === plainTitle(piece.title) &&
@@ -355,7 +385,13 @@ function MdWithHeadingCopy({
             : null;
         return (
           <div key={`h-${index}`} className="chat-heading-row">
-            <MdHtml text={piece.line} citeNos={citeNos} onCite={onCite} onOpenNote={onOpenNote} />
+            <MdHtml
+              text={piece.line}
+              citeNos={citeNos}
+              onCite={onCite}
+              onOpenNote={onOpenNote}
+              onOpenInPane={onOpenInPane}
+            />
             {matched ? (
               <CopyButton
                 label={`${plainTitle(matched.title)}をコピー`}
@@ -378,6 +414,7 @@ function BlockView({
   onChoice,
   choicesDisabled,
   onLayout,
+  onOpenInPane,
   copy,
 }: {
   block: AssistantBlock;
@@ -387,6 +424,7 @@ function BlockView({
   onChoice: (text: string) => void;
   choicesDisabled?: boolean;
   onLayout?: () => void;
+  onOpenInPane?: (snippet: ChatSnippet) => void;
   copy: CopyContext;
 }) {
   if (block.type === "md") {
@@ -396,6 +434,7 @@ function BlockView({
         citeNos={citeNos}
         onCite={onCite}
         onOpenNote={onOpenNote}
+        onOpenInPane={onOpenInPane}
         copy={copy}
       />
     );
@@ -430,294 +469,20 @@ function BlockView({
     );
   }
   const code = stripHanMarks(block.text);
-  if (!copy.onCopy) return <FenceFallback text={block.text} />;
   return (
-    <div className="chat-code-block">
-      <CopyButton label={codeCopyLabel(block.lang)} text={code} onCopy={copy.onCopy} />
+    <div className="chat-block-frame chat-code-block">
+      <div className="chat-block-toolbar">
+        {onOpenInPane ? (
+          <OpenInPaneButton
+            onClick={() => onOpenInPane({ kind: "code", text: code, lang: block.lang })}
+          />
+        ) : null}
+        {copy.onCopy ? (
+          <CopyButton label={codeCopyLabel(block.lang)} text={code} onCopy={copy.onCopy} />
+        ) : null}
+      </div>
       <FenceFallback text={block.text} />
     </div>
-  );
-}
-
-type BlockHandlers = {
-  citeNos: ReadonlySet<number>;
-  onCite: (n: number) => void;
-  onOpenNote?: (id: string) => void;
-  onChoice: (text: string) => void;
-  choicesDisabled?: boolean;
-  onLayout?: () => void;
-  copy: CopyContext;
-};
-
-/**
- * Take headings that are actually drawn in these parts, in order.
- * Intro runs before the section headers, but its body renders afterward, so
- * the shared cursor has to move past the title before the first section.
- */
-function takeShownHeadings(
-  parts: AnswerPart[],
-  sections: readonly HeadingSection[],
-  cursor: CopyCursor,
-): HeadingSection[] {
-  const taken: HeadingSection[] = [];
-  for (const part of parts) {
-    if (part.kind !== "prose") continue;
-    for (const block of part.blocks) {
-      if (block.type !== "md") continue;
-      for (const line of block.text.split("\n")) {
-        const heading = matchHeading(line);
-        if (!heading) continue;
-        const next = takeSection(sections, cursor, heading.title, heading.level);
-        if (!next) return taken;
-        taken.push(next);
-      }
-    }
-  }
-  return taken;
-}
-
-/** Pair heading lines in one block with the nested sections reserved for it. */
-function assignBlockHeadings(
-  text: string,
-  pool: readonly HeadingSection[],
-  at: { i: number },
-): (HeadingSection | null)[] {
-  const assigned: (HeadingSection | null)[] = [];
-  for (const line of text.split("\n")) {
-    const heading = matchHeading(line);
-    if (!heading) continue;
-    const next = pool[at.i];
-    if (
-      next &&
-      plainTitle(next.title) === plainTitle(heading.title) &&
-      next.level === heading.level
-    ) {
-      assigned.push(next);
-      at.i += 1;
-    } else {
-      assigned.push(null);
-    }
-  }
-  return assigned;
-}
-
-function RegionParts({
-  parts,
-  showProse,
-  citeNos,
-  onCite,
-  onOpenNote,
-  onChoice,
-  choicesDisabled,
-  onLayout,
-  copy,
-  nestedHeadings,
-}: {
-  parts: AnswerPart[];
-  showProse: boolean;
-  /** Headings already taken for this region. Omit to use `copy.cursor`. */
-  nestedHeadings?: readonly HeadingSection[];
-} & BlockHandlers) {
-  const nestedAt = { i: 0 };
-  return (
-    <>
-      {parts.map((part, index) => {
-        if (part.kind === "choices") {
-          return (
-            <BlockView
-              key={`c-${index}`}
-              block={part.block}
-              citeNos={citeNos}
-              onCite={onCite}
-              onOpenNote={onOpenNote}
-              onChoice={onChoice}
-              choicesDisabled={choicesDisabled}
-              onLayout={onLayout}
-              copy={copy}
-            />
-          );
-        }
-        if (!showProse) return null;
-        return (
-          <div key={`p-${index}`} className="chat-section-prose">
-            {part.blocks.map((block, blockIndex) => {
-              const blockCopy: CopyContext =
-                nestedHeadings && block.type === "md"
-                  ? {
-                      sections: nestedHeadings,
-                      cursor: { i: 0 },
-                      onCopy: copy.onCopy,
-                      assigned: assignBlockHeadings(block.text, nestedHeadings, nestedAt),
-                    }
-                  : copy;
-              return (
-                <BlockView
-                  key={blockIndex}
-                  block={block}
-                  citeNos={citeNos}
-                  onCite={onCite}
-                  onOpenNote={onOpenNote}
-                  onChoice={onChoice}
-                  choicesDisabled={choicesDisabled}
-                  onLayout={onLayout}
-                  copy={blockCopy}
-                />
-              );
-            })}
-          </div>
-        );
-      })}
-    </>
-  );
-}
-
-function CollapsibleAnswer({
-  regions,
-  citeNos,
-  onCite,
-  onOpenNote,
-  onChoice,
-  choicesDisabled,
-  onLayout,
-  copy,
-}: { regions: AnswerRegion[] } & BlockHandlers) {
-  const sections = regions.filter((region): region is SectionRegion => region.kind === "section");
-  const signature = sections.map((section) => `${section.level}\u0000${section.title}`).join("\n");
-  const [stored, setStored] = useState<{
-    signature: string;
-    overrides: Array<boolean | undefined>;
-  }>({ signature, overrides: [] });
-  if (stored.signature !== signature) {
-    setStored({ signature, overrides: [] });
-  }
-  const overrides = stored.signature === signature ? stored.overrides : [];
-
-  const isOpen = (index: number) => {
-    const value = overrides[index];
-    return value === undefined ? sections[index]!.defaultOpen : value;
-  };
-  const allOpen = sections.every((_, index) => isOpen(index));
-  const setAll = (open: boolean) => {
-    setStored({ signature, overrides: sections.map(() => open) });
-  };
-  const toggle = (index: number) => {
-    const next = sections.map((_, i) => isOpen(i));
-    next[index] = !next[index];
-    setStored({ signature, overrides: next });
-  };
-
-  // Rebuilt on every render, including a section toggle that does not rerender
-  // AssistantBody. A cursor left at the end would remove every heading button.
-  const sectionCopy: CopyContext = {
-    sections: copy.sections,
-    cursor: { i: 0 },
-    onCopy: copy.onCopy,
-  };
-
-  let toolsPlaced = false;
-  return (
-    <>
-      {regions.map((region, index) => {
-        if (region.kind === "intro") {
-          const introHeadings = sectionCopy.onCopy
-            ? takeShownHeadings(region.parts, sectionCopy.sections, sectionCopy.cursor)
-            : undefined;
-          return (
-            <RegionParts
-              key={`intro-${index}`}
-              parts={region.parts}
-              showProse
-              citeNos={citeNos}
-              onCite={onCite}
-              onOpenNote={onOpenNote}
-              onChoice={onChoice}
-              choicesDisabled={choicesDisabled}
-              onLayout={onLayout}
-              copy={sectionCopy}
-              nestedHeadings={introHeadings}
-            />
-          );
-        }
-        const sectionIndex = sections.indexOf(region);
-        const open = isOpen(sectionIndex);
-        const copied = sectionCopy.onCopy
-          ? takeSection(sectionCopy.sections, sectionCopy.cursor, region.title, region.level)
-          : null;
-        // Nested headings sit between this section and the next one in the flat
-        // copy list. Take them here, before the next section header, because
-        // the open body renders only after every header has been walked.
-        const nested: HeadingSection[] = [];
-        if (copied) {
-          for (const item of headingSections(copied.markdown).slice(1)) {
-            const taken = takeSection(
-              sectionCopy.sections,
-              sectionCopy.cursor,
-              item.title,
-              item.level,
-            );
-            if (!taken) break;
-            nested.push(taken);
-          }
-        }
-        const section = (
-          <section className="chat-section">
-            <div className="chat-section-head">
-              <button
-                type="button"
-                className="chat-section-toggle"
-                {...{ [ANSWER_DISCLOSURE_ATTR]: "" }}
-                aria-expanded={open}
-                aria-label={sectionToggleName(region.title, open)}
-                onClick={() => toggle(sectionIndex)}
-              >
-                <span className="chat-section-title">
-                  <HanMarked text={region.title} />
-                </span>{" "}
-                <span className="chat-section-state chat-tpl">
-                  {open ? SECTION_CLOSE_LABEL : SECTION_OPEN_LABEL}
-                </span>
-              </button>
-              {copied && sectionCopy.onCopy ? (
-                <CopyButton
-                  label={`${plainTitle(copied.title)}をコピー`}
-                  text={copied.markdown}
-                  onCopy={sectionCopy.onCopy}
-                />
-              ) : null}
-            </div>
-            <RegionParts
-              parts={region.parts}
-              showProse={open}
-              citeNos={citeNos}
-              onCite={onCite}
-              onOpenNote={onOpenNote}
-              onChoice={onChoice}
-              choicesDisabled={choicesDisabled}
-              onLayout={onLayout}
-              copy={sectionCopy}
-              nestedHeadings={open ? nested : undefined}
-            />
-          </section>
-        );
-        if (toolsPlaced) return <Fragment key={`sec-${index}`}>{section}</Fragment>;
-        toolsPlaced = true;
-        return (
-          <Fragment key={`sec-${index}`}>
-            <div className="chat-answer-tools">
-              <button
-                type="button"
-                className="chat-tpl"
-                {...{ [ANSWER_DISCLOSURE_ATTR]: "" }}
-                onClick={() => setAll(!allOpen)}
-              >
-                {allOpen ? COLLAPSE_ALL_LABEL : EXPAND_ALL_LABEL}
-              </button>
-            </div>
-            {section}
-          </Fragment>
-        );
-      })}
-    </>
   );
 }
 
@@ -733,6 +498,7 @@ export function AssistantBody({
   onLayout,
   hanFixes,
   onCopy,
+  onOpenInPane,
 }: {
   text: string;
   citeNos: ReadonlySet<number>;
@@ -745,6 +511,7 @@ export function AssistantBody({
   onLayout?: () => void;
   hanFixes?: HanFix[];
   onCopy?: (text: string) => void;
+  onOpenInPane?: (snippet: ChatSnippet) => void;
 }) {
   const [shown, setShown] = useState(text);
 
@@ -767,45 +534,29 @@ export function AssistantBody({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [shown, fixKey],
   );
-  const plan = useMemo(
-    () => planLongAnswer(marked, { streaming: !!streaming, length: shown.length }),
-    [marked, shown.length, streaming],
-  );
-  const blocks = useMemo(
-    () => (plan.collapsible ? [] : splitAssistantBlocks(marked)),
-    [marked, plan.collapsible],
-  );
+  const blocks = useMemo(() => splitAssistantBlocks(marked), [marked]);
   const copySections = useMemo(() => headingSections(shown), [shown]);
-  const copy: CopyContext = { sections: copySections, cursor: { i: 0 }, onCopy };
+  const headingAssign = useMemo(
+    () => assignHeadingCopies(blocks, copySections),
+    [blocks, copySections],
+  );
 
   return (
     <div className="chat-msg-body md-body md-body--hierarchy">
-      {plan.collapsible ? (
-        <CollapsibleAnswer
-          regions={plan.regions}
+      {blocks.map((block, i) => (
+        <BlockView
+          key={i}
+          block={block}
           citeNos={citeNos}
           onCite={onCite}
           onOpenNote={onOpenNote}
           onChoice={onChoice}
           choicesDisabled={choicesDisabled}
           onLayout={onLayout}
-          copy={copy}
+          onOpenInPane={onOpenInPane}
+          copy={{ onCopy, assigned: headingAssign[i] }}
         />
-      ) : (
-        blocks.map((block, i) => (
-          <BlockView
-            key={i}
-            block={block}
-            citeNos={citeNos}
-            onCite={onCite}
-            onOpenNote={onOpenNote}
-            onChoice={onChoice}
-            choicesDisabled={choicesDisabled}
-            onLayout={onLayout}
-            copy={copy}
-          />
-        ))
-      )}
+      ))}
       {showCaret ? <span className="chat-caret" /> : null}
     </div>
   );

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   CHAT_PREVIEW_NARROW_WIDTH,
   PREVIEW_PANE_DEFAULT,
-  PREVIEW_PANE_MAX,
+  PREVIEW_PANE_MAX_RATIO,
   PREVIEW_PANE_MIN,
   chatGridColumns,
   clampPreviewPaneWidth,
@@ -78,11 +78,15 @@ describe("chat preview pane state", () => {
   });
 
   it("clamps the stored pane width and builds the chat grid", () => {
+    expect(PREVIEW_PANE_MAX_RATIO).toBe(0.75);
     expect(loadPreviewPaneWidth(null)).toBe(PREVIEW_PANE_DEFAULT);
     expect(loadPreviewPaneWidth("nope")).toBe(PREVIEW_PANE_DEFAULT);
     expect(loadPreviewPaneWidth("80")).toBe(PREVIEW_PANE_MIN);
-    expect(loadPreviewPaneWidth("900")).toBe(PREVIEW_PANE_MAX);
-    expect(clampPreviewPaneWidth(500, 800)).toBe(440);
+    expect(loadPreviewPaneWidth("900")).toBe(900);
+    expect(clampPreviewPaneWidth(500, 800)).toBe(500);
+    expect(clampPreviewPaneWidth(700, 800)).toBe(600);
+    expect(clampPreviewPaneWidth(2000, 1600)).toBe(1200);
+    expect(clampPreviewPaneWidth(900, 1000)).toBe(750);
     expect(
       chatGridColumns({ sidebarWidth: 220, sidebarCollapsed: false, paneWidth: null }),
     ).toBe("220px 5px minmax(0, 1fr)");

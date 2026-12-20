@@ -3,8 +3,9 @@ export const CHAT_PREVIEW_NARROW_WIDTH = 1060;
 
 export const PREVIEW_PANE_WIDTH_KEY = "argos.chat.previewPaneWidth";
 export const PREVIEW_PANE_MIN = 280;
-export const PREVIEW_PANE_MAX = 720;
 export const PREVIEW_PANE_DEFAULT = 420;
+/** Dragging may widen the pane up to this share of the chat window. */
+export const PREVIEW_PANE_MAX_RATIO = 0.75;
 
 export type OutputWatch = {
   threadId: string | null;
@@ -107,14 +108,19 @@ export function sidebarCollapseForOpen(windowWidth: number, manual: boolean): bo
   return manual && Number.isFinite(windowWidth) && windowWidth < CHAT_PREVIEW_NARROW_WIDTH;
 }
 
+export function previewPaneMaxWidth(containerWidth?: number): number | null {
+  if (!containerWidth || containerWidth <= 0) return null;
+  return Math.max(PREVIEW_PANE_MIN, Math.floor(containerWidth * PREVIEW_PANE_MAX_RATIO));
+}
+
 export function clampPreviewPaneWidth(width: number, containerWidth?: number): number {
-  const maxByWindow =
-    containerWidth && containerWidth > 0
-      ? Math.max(PREVIEW_PANE_MIN, Math.floor(containerWidth * 0.55))
-      : PREVIEW_PANE_MAX;
-  const max = Math.min(PREVIEW_PANE_MAX, maxByWindow);
-  if (!Number.isFinite(width)) return Math.min(max, PREVIEW_PANE_DEFAULT);
-  return Math.min(max, Math.max(PREVIEW_PANE_MIN, Math.round(width)));
+  const max = previewPaneMaxWidth(containerWidth);
+  if (!Number.isFinite(width)) {
+    const fallback = PREVIEW_PANE_DEFAULT;
+    return max == null ? fallback : Math.min(max, Math.max(PREVIEW_PANE_MIN, fallback));
+  }
+  const rounded = Math.max(PREVIEW_PANE_MIN, Math.round(width));
+  return max == null ? rounded : Math.min(max, rounded);
 }
 
 export function loadPreviewPaneWidth(raw: string | null, containerWidth?: number): number {
