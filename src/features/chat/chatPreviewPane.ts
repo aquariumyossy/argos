@@ -3,8 +3,17 @@ export const CHAT_PREVIEW_NARROW_WIDTH = 1060;
 
 export const PREVIEW_PANE_WIDTH_KEY = "argos.chat.previewPaneWidth";
 export const PREVIEW_PANE_MIN = 280;
-export const PREVIEW_PANE_MAX = 720;
 export const PREVIEW_PANE_DEFAULT = 420;
+/** Dragging may widen the pane up to this share of the chat window. */
+export const PREVIEW_PANE_MAX_RATIO = 0.75;
+/** Keep the conversation column usable while the preview pane is open. */
+export const PREVIEW_CHAT_MIN = 280;
+export const CHAT_SPLITTER_WIDTH = 5;
+
+export type PreviewPaneLayout = {
+  sidebarWidth?: number;
+  sidebarCollapsed?: boolean;
+};
 
 export type OutputWatch = {
   threadId: string | null;
@@ -107,19 +116,50 @@ export function sidebarCollapseForOpen(windowWidth: number, manual: boolean): bo
   return manual && Number.isFinite(windowWidth) && windowWidth < CHAT_PREVIEW_NARROW_WIDTH;
 }
 
-export function clampPreviewPaneWidth(width: number, containerWidth?: number): number {
-  const maxByWindow =
-    containerWidth && containerWidth > 0
-      ? Math.max(PREVIEW_PANE_MIN, Math.floor(containerWidth * 0.55))
-      : PREVIEW_PANE_MAX;
-  const max = Math.min(PREVIEW_PANE_MAX, maxByWindow);
-  if (!Number.isFinite(width)) return Math.min(max, PREVIEW_PANE_DEFAULT);
-  return Math.min(max, Math.max(PREVIEW_PANE_MIN, Math.round(width)));
+function sidebarOccupied(layout?: PreviewPaneLayout): { width: number; splitter: number } {
+  if (!layout || layout.sidebarCollapsed) return { width: 0, splitter: 0 };
+  const width = Math.max(0, Math.round(layout.sidebarWidth ?? 0));
+  return { width, splitter: width > 0 ? CHAT_SPLITTER_WIDTH : 0 };
 }
 
-export function loadPreviewPaneWidth(raw: string | null, containerWidth?: number): number {
-  if (!raw) return clampPreviewPaneWidth(PREVIEW_PANE_DEFAULT, containerWidth);
-  return clampPreviewPaneWidth(Number(raw), containerWidth);
+export function previewPaneMaxWidth(
+  containerWidth?: number,
+  layout?: PreviewPaneLayout,
+): number | null {
+  if (!containerWidth || containerWidth <= 0) return null;
+  const ratioMax = Math.floor(containerWidth * PREVIEW_PANE_MAX_RATIO);
+  if (!layout) {
+    return Math.max(PREVIEW_PANE_MIN, ratioMax);
+  }
+  const side = sidebarOccupied(layout);
+  const remaining = containerWidth - side.width - side.splitter - CHAT_SPLITTER_WIDTH;
+  const chatSafeMax = remaining - PREVIEW_CHAT_MIN;
+  return Math.max(0, Math.min(ratioMax, remaining, chatSafeMax));
+}
+
+export function clampPreviewPaneWidth(
+  width: number,
+  containerWidth?: number,
+  layout?: PreviewPaneLayout,
+): number {
+  const max = previewPaneMaxWidth(containerWidth, layout);
+  if (!Number.isFinite(width)) {
+    const fallback = PREVIEW_PANE_DEFAULT;
+    return max == null ? fallback : Math.min(max, Math.max(PREVIEW_PANE_MIN, fallback));
+  }
+  const rounded = Math.max(PREVIEW_PANE_MIN, Math.round(width));
+  if (max == null) return rounded;
+  if (max < PREVIEW_PANE_MIN) return Math.max(0, Math.min(rounded, max));
+  return Math.min(max, rounded);
+}
+
+export function loadPreviewPaneWidth(
+  raw: string | null,
+  containerWidth?: number,
+  layout?: PreviewPaneLayout,
+): number {
+  if (!raw) return clampPreviewPaneWidth(PREVIEW_PANE_DEFAULT, containerWidth, layout);
+  return clampPreviewPaneWidth(Number(raw), containerWidth, layout);
 }
 
 export function chatGridColumns(options: {

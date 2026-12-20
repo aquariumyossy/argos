@@ -25,9 +25,10 @@ import PromptLibrary from "./PromptLibrary";
 import { applyComposerHeight } from "./composerSize";
 import { isImeEnter } from "./imeEnter";
 import { AssistantBody } from "./AssistantBody";
+import { snippetTitle, type ChatSnippet } from "./chatBlockPane";
+import { ChatSnippetPane } from "./ChatSnippetPane";
 import { shouldReusePrompt, shouldSteer } from "./chatSend";
 import { UserPromptBody } from "./UserPromptBody";
-import { ANSWER_DISCLOSURE_ATTR } from "./answerSections";
 import {
   foreignCharNoticeForAssistant,
   hanMapNote,
@@ -52,9 +53,9 @@ import {
   useTimelineHighlight,
 } from "./chatTimeline";
 import {
-  PREVIEW_PANE_MAX,
   PREVIEW_PANE_MIN,
   PREVIEW_PANE_WIDTH_KEY,
+  previewPaneMaxWidth,
   chatGridColumns,
   clampPreviewPaneWidth,
   emptyOutputWatch,
@@ -382,11 +383,13 @@ function noteIdOf(s: { path: string }): string {
 type ChatPreviewItem =
   | { kind: "output"; file: OfficeCardFile }
   | { kind: "source"; target: PreviewTarget }
-  | { kind: "timeline" };
+  | { kind: "timeline" }
+  | { kind: "snippet"; snippet: ChatSnippet };
 
 function previewItemTitle(item: ChatPreviewItem): string {
   if (item.kind === "timeline") return TIMELINE_PANE_TITLE;
   if (item.kind === "output") return item.file.name;
+  if (item.kind === "snippet") return snippetTitle(item.snippet);
   const title = item.target.title?.trim();
   if (title) return title;
   return fileBaseName(item.target.path) || "プレビュー";
@@ -771,6 +774,7 @@ export default function Chat() {
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [paneWidth, setPaneWidth] = useState(readStoredPaneWidth);
+  const [paneContainerWidth, setPaneContainerWidth] = useState(0);
   const [resizingPane, setResizingPane] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [chatPreview, setChatPreview] = useState<ChatPreviewItem | null>(null);
@@ -852,16 +856,16 @@ export default function Chat() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  useLayoutEffect(() => {
+    const container = rootRef.current?.clientWidth ?? 0;
+    if (container > 0) setPaneContainerWidth(container);
+  }, [chatPreview, sidebarWidth, sidebarCollapsed]);
+
   useEffect(() => {
     const onResize = () => {
       const width = readChatWindowWidth(rootRef.current);
       const container = rootRef.current?.clientWidth ?? 0;
-      if (container > 0) {
-        setPaneWidth((current) => {
-          const next = clampPreviewPaneWidth(current, container);
-          return next === current ? current : next;
-        });
-      }
+      if (container > 0) setPaneContainerWidth(container);
       if (width >= CHAT_PREVIEW_NARROW_WIDTH) {
         setSidebarCollapsed(false);
       } else if (chatPreviewRef.current) {
@@ -871,6 +875,15 @@ export default function Chat() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  const visiblePaneWidth = clampPreviewPaneWidth(
+    paneWidth,
+    paneContainerWidth > 0 ? paneContainerWidth : undefined,
+    {
+      sidebarWidth,
+      sidebarCollapsed,
+    },
+  );
 
   const previewThreadRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
@@ -1410,12 +1423,6 @@ export default function Chat() {
       if (!showLiveRef.current || !followRef.current) return;
       const target = event.target;
       if (!(target instanceof Element)) return;
-      const disclosure = target.closest(`[${ANSWER_DISCLOSURE_ATTR}]`);
-      if (disclosure) {
-        const live = liveMessageRef.current;
-        if (!live || !live.contains(disclosure)) pauseFollow();
-        return;
-      }
       const summary = target.closest("summary");
       if (!summary || !outsideLiveDetails(summary.closest("details"))) return;
       pauseFollow();
@@ -1866,8 +1873,12 @@ export default function Chat() {
     });
   }
 
+  function openSnippetInPane(snippet: ChatSnippet) {
+    openChatPreview({ kind: "snippet", snippet }, true);
+  }
+
   async function openPreviewItem(item: ChatPreviewItem) {
-    if (item.kind === "timeline") return;
+    if (item.kind === "timeline" || item.kind === "snippet") return;
     if (item.kind === "output") {
       await openSavedFile(item.file.name);
       return;
@@ -2418,10 +2429,13 @@ export default function Chat() {
     e.preventDefault();
     setResizingPane(true);
     const startX = e.clientX;
-    const startW = paneWidth;
+    const startW = visiblePaneWidth;
     const containerW = rootRef.current?.clientWidth ?? 0;
     const onMove = (ev: MouseEvent) => {
-      const next = clampPreviewPaneWidth(startW - (ev.clientX - startX), containerW);
+      const next = clampPreviewPaneWidth(startW - (ev.clientX - startX), containerW, {
+        sidebarWidth,
+        sidebarCollapsed,
+      });
       setPaneWidth(next);
     };
     const onUp = () => {
@@ -2433,7 +2447,7 @@ export default function Chat() {
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     window.addEventListener("blur", onUp);
-  }, [paneWidth]);
+  }, [visiblePaneWidth, sidebarWidth, sidebarCollapsed]);
 
   const clearThreadDrag = useCallback(() => {
     const drag = threadDragRef.current;
@@ -2593,7 +2607,7 @@ export default function Chat() {
         gridTemplateColumns: chatGridColumns({
           sidebarWidth,
           sidebarCollapsed,
-          paneWidth: chatPreview ? paneWidth : null,
+          paneWidth: chatPreview ? visiblePaneWidth : null,
         }),
       }}
     >
@@ -3064,6 +3078,7 @@ export default function Chat() {
                           choicesDisabled={blocked}
                           onLayout={scrollAfterLayout}
                           onCopy={(text) => void copyMessage(text)}
+                          onOpenInPane={openSnippetInPane}
                         />
                       ) : null}
                       {isNotice ? null : (
@@ -3205,6 +3220,7 @@ export default function Chat() {
                         choicesDisabled
                         onLayout={scrollAfterLayout}
                         onCopy={(text) => void copyMessage(text)}
+                        onOpenInPane={openSnippetInPane}
                       />
                     </article>
                   );
@@ -3277,9 +3293,9 @@ export default function Chat() {
                       onChoice={applyTemplate}
                       choicesDisabled
                       streaming={!!stream}
-                      showCaret={!!stream || (!thinking && !toolHint && !status && !quick)}
                       onLayout={scrollAfterLayout}
                       onCopy={(text) => void copyMessage(text)}
+                      onOpenInPane={openSnippetInPane}
                     />
                     {stream.trim() ? (
                       <div className="chat-msg-actions">
@@ -3600,8 +3616,13 @@ export default function Chat() {
               chatPreview.kind === "timeline" ? "タイムラインの幅を変更" : "プレビューの幅を変更"
             }
             aria-valuemin={PREVIEW_PANE_MIN}
-            aria-valuemax={PREVIEW_PANE_MAX}
-            aria-valuenow={paneWidth}
+            aria-valuemax={
+              previewPaneMaxWidth(rootRef.current?.clientWidth, {
+                sidebarWidth,
+                sidebarCollapsed,
+              }) ?? paneWidth
+            }
+            aria-valuenow={visiblePaneWidth}
             onMouseDown={onPaneResizeStart}
           />
           <aside
@@ -3623,7 +3644,7 @@ export default function Chat() {
           >
             <div className="chat-preview-head">
               <div className="chat-preview-title">{previewItemTitle(chatPreview)}</div>
-              {chatPreview.kind === "timeline" ? null : (
+              {chatPreview.kind === "timeline" || chatPreview.kind === "snippet" ? null : (
                 <button
                   type="button"
                   className="chat-preview-open"
@@ -3645,6 +3666,8 @@ export default function Chat() {
                 <OutputPaneBody file={chatPreview.file} />
               ) : chatPreview.kind === "timeline" ? (
                 <ChatTimelinePane entries={timelineItems} onJump={onTimelineJump} />
+              ) : chatPreview.kind === "snippet" ? (
+                <ChatSnippetPane snippet={chatPreview.snippet} />
               ) : (
                 <PreviewView
                   embedded

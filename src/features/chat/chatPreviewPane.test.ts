@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   CHAT_PREVIEW_NARROW_WIDTH,
+  PREVIEW_CHAT_MIN,
   PREVIEW_PANE_DEFAULT,
-  PREVIEW_PANE_MAX,
+  PREVIEW_PANE_MAX_RATIO,
   PREVIEW_PANE_MIN,
+  previewPaneMaxWidth,
   chatGridColumns,
   clampPreviewPaneWidth,
   emptyOutputWatch,
@@ -78,11 +80,50 @@ describe("chat preview pane state", () => {
   });
 
   it("clamps the stored pane width and builds the chat grid", () => {
+    expect(PREVIEW_PANE_MAX_RATIO).toBe(0.75);
     expect(loadPreviewPaneWidth(null)).toBe(PREVIEW_PANE_DEFAULT);
     expect(loadPreviewPaneWidth("nope")).toBe(PREVIEW_PANE_DEFAULT);
     expect(loadPreviewPaneWidth("80")).toBe(PREVIEW_PANE_MIN);
-    expect(loadPreviewPaneWidth("900")).toBe(PREVIEW_PANE_MAX);
-    expect(clampPreviewPaneWidth(500, 800)).toBe(440);
+    expect(loadPreviewPaneWidth("900")).toBe(900);
+    expect(clampPreviewPaneWidth(500, 800)).toBe(500);
+    expect(clampPreviewPaneWidth(700, 800)).toBe(600);
+    expect(clampPreviewPaneWidth(2000, 1600)).toBe(1200);
+    expect(clampPreviewPaneWidth(900, 1000)).toBe(750);
+    expect(PREVIEW_CHAT_MIN).toBe(280);
+    expect(
+      previewPaneMaxWidth(1100, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(590);
+    expect(
+      clampPreviewPaneWidth(819, 1100, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(590);
+    expect(
+      clampPreviewPaneWidth(825, 1100, { sidebarWidth: 360, sidebarCollapsed: false }),
+    ).toBe(450);
+    expect(
+      clampPreviewPaneWidth(1080, 1440, { sidebarWidth: 420, sidebarCollapsed: false }),
+    ).toBe(730);
+    expect(
+      clampPreviewPaneWidth(900, 1070, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(560);
+    expect(
+      previewPaneMaxWidth(1600, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(1090);
+    expect(
+      clampPreviewPaneWidth(700, 1000, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(490);
+    expect(
+      clampPreviewPaneWidth(700, 1920, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(700);
+    expect(
+      clampPreviewPaneWidth(700, 960, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(450);
+    expect(
+      clampPreviewPaneWidth(700, 1280, { sidebarWidth: 418, sidebarCollapsed: false }),
+    ).toBe(572);
+    expect(
+      clampPreviewPaneWidth(900, 560, { sidebarWidth: 220, sidebarCollapsed: true }),
+    ).toBe(275);
+    expect(560 - 5 - 275).toBe(PREVIEW_CHAT_MIN);
     expect(
       chatGridColumns({ sidebarWidth: 220, sidebarCollapsed: false, paneWidth: null }),
     ).toBe("220px 5px minmax(0, 1fr)");
