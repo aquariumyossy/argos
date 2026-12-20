@@ -563,6 +563,15 @@ pub struct LlmMessageRow {
     /// JSON `{fixes, rewritten}` for the chat notice. Empty when there is nothing to show.
     #[serde(default)]
     pub script_fix: String,
+    /// Wall time of the send that produced this answer, in milliseconds. 0 when unknown.
+    #[serde(default)]
+    pub elapsed_ms: i64,
+    /// Generated tokens for that send. 0 when unknown.
+    #[serde(default)]
+    pub generated_tokens: i64,
+    /// True when `generated_tokens` was estimated from character counts.
+    #[serde(default)]
+    pub tokens_estimated: bool,
     /// Set by `prepare_model_history` on the injected summary. Not stored.
     #[serde(skip, default)]
     pub carries_summary: bool,
@@ -1486,6 +1495,9 @@ impl Db {
               kind TEXT NOT NULL DEFAULT '',
               original_content TEXT NOT NULL DEFAULT '',
               script_fix TEXT NOT NULL DEFAULT '',
+              elapsed_ms INTEGER NOT NULL DEFAULT 0,
+              generated_tokens INTEGER NOT NULL DEFAULT 0,
+              tokens_estimated INTEGER NOT NULL DEFAULT 0,
               created_at INTEGER NOT NULL,
               FOREIGN KEY(thread_id) REFERENCES llm_threads(id) ON DELETE CASCADE
             );
@@ -1646,6 +1658,18 @@ impl Db {
         );
         let _ = conn.execute(
             "ALTER TABLE llm_messages ADD COLUMN script_fix TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE llm_messages ADD COLUMN elapsed_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE llm_messages ADD COLUMN generated_tokens INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE llm_messages ADD COLUMN tokens_estimated INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = conn.execute(
@@ -5551,7 +5575,7 @@ impl Db {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, thread_id, role, content, created_at, reasoning, tool_calls, tool_call_id, tool_name, kind,
-                    original_content, script_fix
+                    original_content, script_fix, elapsed_ms, generated_tokens, tokens_estimated
              FROM llm_messages WHERE thread_id=?1 ORDER BY created_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map([thread_id], |row| {
@@ -5568,6 +5592,9 @@ impl Db {
                 kind: row.get(9)?,
                 original_content: row.get(10)?,
                 script_fix: row.get(11)?,
+                elapsed_ms: row.get(12)?,
+                generated_tokens: row.get(13)?,
+                tokens_estimated: row.get::<_, i64>(14)? != 0,
                 carries_summary: false,
             })
         })?;
@@ -6005,8 +6032,34 @@ impl Db {
             kind: kind.to_string(),
             original_content: original_content.to_string(),
             script_fix: script_fix.to_string(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         })
+    }
+
+    /// Store elapsed time and generated-token counts on a finished assistant answer.
+    pub fn set_llm_answer_metrics(
+        &self,
+        id: &str,
+        elapsed_ms: i64,
+        generated_tokens: i64,
+        tokens_estimated: bool,
+    ) -> Result<usize, rusqlite::Error> {
+        if id.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE llm_messages SET elapsed_ms=?1, generated_tokens=?2, tokens_estimated=?3 WHERE id=?4",
+            rusqlite::params![
+                elapsed_ms.max(0),
+                generated_tokens.max(0),
+                if tokens_estimated { 1 } else { 0 },
+                id
+            ],
+        )
     }
 
     pub fn list_llm_sources(&self, thread_id: &str) -> Result<Vec<LlmSourceRow>, rusqlite::Error> {
@@ -8741,6 +8794,9 @@ mod folder_index_status_tests {
         assert_eq!(messages[0].tool_calls, "");
         assert_eq!(messages[0].tool_call_id, "");
         assert_eq!(messages[0].tool_name, "");
+        assert_eq!(messages[0].elapsed_ms, 0);
+        assert_eq!(messages[0].generated_tokens, 0);
+        assert!(!messages[0].tokens_estimated);
         db.insert_llm_message_full(
             "t1",
             "assistant",
@@ -8842,6 +8898,48 @@ mod folder_index_status_tests {
         assert_eq!(listed[0].content, "現在の契約です。");
         assert_eq!(listed[0].original_content, "现在の契約です。");
         assert!(listed[0].script_fix.contains("现"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_metrics_survive_reopen_and_stay_off_legacy_rows() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let thread_id;
+        let answer_id;
+        {
+            let db = Db::open(&path).unwrap();
+            let thread = db.create_llm_thread("会話", true).unwrap();
+            thread_id = thread.id.clone();
+            db.insert_llm_message(&thread.id, "user", "質問").unwrap();
+            let saved = db
+                .insert_llm_message_stored(
+                    &thread.id,
+                    "assistant",
+                    "答えです。",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap();
+            answer_id = saved.id.clone();
+            assert_eq!(saved.elapsed_ms, 0);
+            db.set_llm_answer_metrics(&saved.id, 83_000, 120, true)
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let messages = db.list_llm_messages(&thread_id).unwrap();
+        let answer = messages.iter().find(|row| row.id == answer_id).unwrap();
+        assert_eq!(answer.elapsed_ms, 83_000);
+        assert_eq!(answer.generated_tokens, 120);
+        assert!(answer.tokens_estimated);
+        let user = messages.iter().find(|row| row.role == "user").unwrap();
+        assert_eq!(user.elapsed_ms, 0);
+        assert_eq!(user.generated_tokens, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1680,6 +1680,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         };
         let user = crate::db::LlmMessageRow {
@@ -1695,6 +1698,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         };
         let (turns, _) = crate::llm::context::assemble_turns("", &[], &[user, row], 50_000);
@@ -1723,6 +1729,9 @@ mod tests {
             kind: String::new(),
             original_content: String::new(),
             script_fix: String::new(),
+            elapsed_ms: 0,
+            generated_tokens: 0,
+            tokens_estimated: false,
             carries_summary: false,
         });
         assert!(again.content.contains("ページ画像2枚を確認しました"));
