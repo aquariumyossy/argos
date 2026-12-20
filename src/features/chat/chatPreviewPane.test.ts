@@ -109,6 +109,18 @@ describe("chat preview pane state", () => {
       previewPaneMaxWidth(1600, { sidebarWidth: 220, sidebarCollapsed: false }),
     ).toBe(1090);
     expect(
+      clampPreviewPaneWidth(700, 1000, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(490);
+    expect(
+      clampPreviewPaneWidth(700, 1920, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(700);
+    expect(
+      clampPreviewPaneWidth(700, 960, { sidebarWidth: 220, sidebarCollapsed: false }),
+    ).toBe(450);
+    expect(
+      clampPreviewPaneWidth(700, 1280, { sidebarWidth: 418, sidebarCollapsed: false }),
+    ).toBe(572);
+    expect(
       chatGridColumns({ sidebarWidth: 220, sidebarCollapsed: false, paneWidth: null }),
     ).toBe("220px 5px minmax(0, 1fr)");
     expect(

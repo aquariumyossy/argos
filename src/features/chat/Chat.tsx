@@ -774,12 +774,9 @@ export default function Chat() {
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [paneWidth, setPaneWidth] = useState(readStoredPaneWidth);
+  const [paneContainerWidth, setPaneContainerWidth] = useState(0);
   const [resizingPane, setResizingPane] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const sidebarWidthRef = useRef(sidebarWidth);
-  const sidebarCollapsedRef = useRef(sidebarCollapsed);
-  sidebarWidthRef.current = sidebarWidth;
-  sidebarCollapsedRef.current = sidebarCollapsed;
   const [chatPreview, setChatPreview] = useState<ChatPreviewItem | null>(null);
   const chatPreviewRef = useRef<ChatPreviewItem | null>(null);
   chatPreviewRef.current = chatPreview;
@@ -861,29 +858,14 @@ export default function Chat() {
 
   useLayoutEffect(() => {
     const container = rootRef.current?.clientWidth ?? 0;
-    if (container <= 0) return;
-    setPaneWidth((current) => {
-      const next = clampPreviewPaneWidth(current, container, {
-        sidebarWidth,
-        sidebarCollapsed,
-      });
-      return next === current ? current : next;
-    });
+    if (container > 0) setPaneContainerWidth(container);
   }, [chatPreview, sidebarWidth, sidebarCollapsed]);
 
   useEffect(() => {
     const onResize = () => {
       const width = readChatWindowWidth(rootRef.current);
       const container = rootRef.current?.clientWidth ?? 0;
-      if (container > 0) {
-        setPaneWidth((current) => {
-          const next = clampPreviewPaneWidth(current, container, {
-            sidebarWidth: sidebarWidthRef.current,
-            sidebarCollapsed: sidebarCollapsedRef.current,
-          });
-          return next === current ? current : next;
-        });
-      }
+      if (container > 0) setPaneContainerWidth(container);
       if (width >= CHAT_PREVIEW_NARROW_WIDTH) {
         setSidebarCollapsed(false);
       } else if (chatPreviewRef.current) {
@@ -893,6 +875,15 @@ export default function Chat() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  const visiblePaneWidth = clampPreviewPaneWidth(
+    paneWidth,
+    paneContainerWidth > 0 ? paneContainerWidth : undefined,
+    {
+      sidebarWidth,
+      sidebarCollapsed,
+    },
+  );
 
   const previewThreadRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
@@ -2438,7 +2429,7 @@ export default function Chat() {
     e.preventDefault();
     setResizingPane(true);
     const startX = e.clientX;
-    const startW = paneWidth;
+    const startW = visiblePaneWidth;
     const containerW = rootRef.current?.clientWidth ?? 0;
     const onMove = (ev: MouseEvent) => {
       const next = clampPreviewPaneWidth(startW - (ev.clientX - startX), containerW, {
@@ -2456,7 +2447,7 @@ export default function Chat() {
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     window.addEventListener("blur", onUp);
-  }, [paneWidth, sidebarWidth, sidebarCollapsed]);
+  }, [visiblePaneWidth, sidebarWidth, sidebarCollapsed]);
 
   const clearThreadDrag = useCallback(() => {
     const drag = threadDragRef.current;
@@ -2616,7 +2607,7 @@ export default function Chat() {
         gridTemplateColumns: chatGridColumns({
           sidebarWidth,
           sidebarCollapsed,
-          paneWidth: chatPreview ? paneWidth : null,
+          paneWidth: chatPreview ? visiblePaneWidth : null,
         }),
       }}
     >
@@ -3632,7 +3623,7 @@ export default function Chat() {
                 sidebarCollapsed,
               }) ?? paneWidth
             }
-            aria-valuenow={paneWidth}
+            aria-valuenow={visiblePaneWidth}
             onMouseDown={onPaneResizeStart}
           />
           <aside

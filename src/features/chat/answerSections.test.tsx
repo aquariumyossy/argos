@@ -285,6 +285,27 @@ describe("copy controls on an answer", () => {
   });
 });
 
+describe("streaming caret", () => {
+  it("places the caret at the end of the centered answer text", () => {
+    render(
+      <AssistantBody
+        text="生成中の本文です。"
+        citeNos={new Set()}
+        onCite={() => {}}
+        onChoice={() => {}}
+        onCopy={() => {}}
+        streaming
+        showCaret
+      />,
+    );
+    const caret = document.querySelector(".chat-caret");
+    expect(caret).toBeTruthy();
+    expect(caret?.parentElement?.tagName).toBe("P");
+    expect(caret?.parentElement?.textContent).toContain("生成中の本文です。");
+    expect(caret?.closest(".chat-msg-body")?.lastElementChild).not.toBe(caret);
+  });
+});
+
 describe("open tables and code in the right pane", () => {
   const sample = `比較です。
 

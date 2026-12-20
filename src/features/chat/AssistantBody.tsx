@@ -144,18 +144,37 @@ function MermaidBlock({
   );
 }
 
+function caretHost(root: HTMLElement): HTMLElement {
+  const last = root.lastElementChild;
+  if (!(last instanceof HTMLElement)) return root;
+  if (last.matches("p, li, h1, h2, h3, h4, h5, h6, blockquote, pre")) return last;
+  const nested = last.querySelector("p:last-child, li:last-child, pre:last-child");
+  return nested instanceof HTMLElement ? nested : last;
+}
+
+function placeAnswerCaret(root: HTMLElement | null, show: boolean): void {
+  if (!root) return;
+  for (const node of Array.from(root.querySelectorAll(".chat-caret"))) node.remove();
+  if (!show) return;
+  const caret = root.ownerDocument.createElement("span");
+  caret.className = "chat-caret";
+  caretHost(root).appendChild(caret);
+}
+
 function MdHtml({
   text,
   citeNos,
   onCite,
   onOpenNote,
   onOpenInPane,
+  showCaret,
 }: {
   text: string;
   citeNos: ReadonlySet<number>;
   onCite: (n: number) => void;
   onOpenNote?: (id: string) => void;
   onOpenInPane?: (snippet: ChatSnippet) => void;
+  showCaret?: boolean;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const citeKey = [...citeNos].sort((a, b) => a - b).join(",");
@@ -176,7 +195,8 @@ function MdHtml({
   useLayoutEffect(() => {
     if (onOpenInPane) attachChatTableFrames(rootRef.current);
     attachResizableChatTables(rootRef.current);
-  }, [html, onOpenInPane]);
+    placeAnswerCaret(rootRef.current, !!showCaret);
+  }, [html, onOpenInPane, showCaret]);
 
   return (
     <div
@@ -319,6 +339,7 @@ function MdWithHeadingCopy({
   onOpenNote,
   onOpenInPane,
   copy,
+  showCaret,
 }: {
   text: string;
   citeNos: ReadonlySet<number>;
@@ -326,6 +347,7 @@ function MdWithHeadingCopy({
   onOpenNote?: (id: string) => void;
   onOpenInPane?: (snippet: ChatSnippet) => void;
   copy: CopyContext;
+  showCaret?: boolean;
 }) {
   if (!copy.onCopy) {
     return (
@@ -335,6 +357,7 @@ function MdWithHeadingCopy({
         onCite={onCite}
         onOpenNote={onOpenNote}
         onOpenInPane={onOpenInPane}
+        showCaret={showCaret}
       />
     );
   }
@@ -360,9 +383,11 @@ function MdWithHeadingCopy({
   }
   flush();
   let assignedIndex = 0;
+  const lastIndex = pieces.length - 1;
   return (
     <>
       {pieces.map((piece, index) => {
+        const caretHere = !!showCaret && index === lastIndex;
         if (piece.kind === "prose") {
           if (!piece.text) return null;
           return (
@@ -373,6 +398,7 @@ function MdWithHeadingCopy({
               onCite={onCite}
               onOpenNote={onOpenNote}
               onOpenInPane={onOpenInPane}
+              showCaret={caretHere}
             />
           );
         }
@@ -391,6 +417,7 @@ function MdWithHeadingCopy({
               onCite={onCite}
               onOpenNote={onOpenNote}
               onOpenInPane={onOpenInPane}
+              showCaret={caretHere}
             />
             {matched ? (
               <CopyButton
@@ -416,6 +443,7 @@ function BlockView({
   onLayout,
   onOpenInPane,
   copy,
+  showCaret,
 }: {
   block: AssistantBlock;
   citeNos: ReadonlySet<number>;
@@ -426,6 +454,7 @@ function BlockView({
   onLayout?: () => void;
   onOpenInPane?: (snippet: ChatSnippet) => void;
   copy: CopyContext;
+  showCaret?: boolean;
 }) {
   if (block.type === "md") {
     return (
@@ -436,17 +465,34 @@ function BlockView({
         onOpenNote={onOpenNote}
         onOpenInPane={onOpenInPane}
         copy={copy}
+        showCaret={showCaret}
       />
     );
   }
   if (block.type === "mermaid") {
-    if (!block.closed) return <FenceFallback text={block.text} />;
-    return <MermaidBlock source={block.text} onLayout={onLayout} />;
+    const diagram = !block.closed ? (
+      <FenceFallback text={block.text} />
+    ) : (
+      <MermaidBlock source={block.text} onLayout={onLayout} />
+    );
+    return (
+      <>
+        {diagram}
+        {showCaret ? <span className="chat-caret" /> : null}
+      </>
+    );
   }
   if (block.type === "choices") {
-    if (!block.closed) return <FenceFallback text={block.text} />;
+    if (!block.closed) {
+      return (
+        <>
+          <FenceFallback text={block.text} />
+          {showCaret ? <span className="chat-caret" /> : null}
+        </>
+      );
+    }
     const lines = parseChoiceLines(block.text);
-    if (lines.length === 0) return null;
+    if (lines.length === 0) return showCaret ? <span className="chat-caret" /> : null;
     return (
       <div className="chat-choices">
         {lines.map((line, i) => (
@@ -465,6 +511,7 @@ function BlockView({
             </span>
           </button>
         ))}
+        {showCaret ? <span className="chat-caret" /> : null}
       </div>
     );
   }
@@ -485,6 +532,7 @@ function BlockView({
         </div>
       ) : null}
       <FenceFallback text={block.text} />
+      {showCaret ? <span className="chat-caret" /> : null}
     </div>
   );
 }
@@ -558,9 +606,10 @@ export function AssistantBody({
           onLayout={onLayout}
           onOpenInPane={onOpenInPane}
           copy={{ onCopy, assigned: headingAssign[i] }}
+          showCaret={!!showCaret && i === blocks.length - 1}
         />
       ))}
-      {showCaret ? <span className="chat-caret" /> : null}
+      {showCaret && blocks.length === 0 ? <span className="chat-caret" /> : null}
     </div>
   );
 }

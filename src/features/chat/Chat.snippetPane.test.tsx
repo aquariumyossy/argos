@@ -157,6 +157,43 @@ describe("chat snippet pane", () => {
     fireEvent.click(screen.getByRole("button", { name: "tsのコードをコピー" }));
   });
 
+  it("keeps the remembered pane width when the pane is closed or the window is narrow", async () => {
+    localStorage.setItem(PREVIEW_PANE_WIDTH_KEY, "700");
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1100 });
+    const proto = HTMLElement.prototype;
+    const previous = Object.getOwnPropertyDescriptor(proto, "clientWidth");
+    Object.defineProperty(proto, "clientWidth", {
+      configurable: true,
+      get() {
+        if (this instanceof HTMLElement && this.classList.contains("chat")) return 1100;
+        return previous?.get ? previous.get.call(this) : 0;
+      },
+    });
+    try {
+      render(<Chat />);
+      await screen.findByRole("table");
+      expect(localStorage.getItem(PREVIEW_PANE_WIDTH_KEY)).toBe("700");
+
+      fireEvent.click(screen.getAllByRole("button", { name: OPEN_IN_PANE_LABEL })[0]!);
+      const splitter = screen.getByRole("separator", { name: "プレビューの幅を変更" });
+      expect(Number(splitter.getAttribute("aria-valuenow"))).toBe(590);
+      expect(localStorage.getItem(PREVIEW_PANE_WIDTH_KEY)).toBe("700");
+
+      fireEvent.click(pane()!.querySelector(".chat-preview-close")!);
+      expect(pane()).toBeNull();
+      expect(localStorage.getItem(PREVIEW_PANE_WIDTH_KEY)).toBe("700");
+
+      fireEvent.click(screen.getAllByRole("button", { name: OPEN_IN_PANE_LABEL })[0]!);
+      expect(
+        Number(screen.getByRole("separator", { name: "プレビューの幅を変更" }).getAttribute("aria-valuenow")),
+      ).toBe(590);
+      expect(localStorage.getItem(PREVIEW_PANE_WIDTH_KEY)).toBe("700");
+    } finally {
+      if (previous) Object.defineProperty(proto, "clientWidth", previous);
+      else delete (proto as { clientWidth?: number }).clientWidth;
+    }
+  });
+
   it("lets a stored pane width stay above the old 720px cap until the window clamps it", async () => {
     localStorage.setItem(PREVIEW_PANE_WIDTH_KEY, "900");
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1600 });

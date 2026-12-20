@@ -1314,6 +1314,10 @@ body.md-col-resizing {
   cursor: pointer;
 }
 
+.chat-caret {
+  display: inline;
+}
+
 .chat-caret::after {
   content: "▍";
   margin-left: 1px;
