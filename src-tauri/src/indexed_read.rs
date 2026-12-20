@@ -84,7 +84,7 @@ fn sanitize_request(raw: &str) -> Result<String, String> {
         return Err("索引フォルダの外は読めません。".into());
     }
     let simplified = pathutil::simplify_windows_path(trimmed);
-    if simplified.is_empty() || simplified.split('\\').any(|part| part == "..") {
+    if simplified.is_empty() || simplified.split(['\\', '/']).any(|part| part == "..") {
         return Err("索引フォルダの外は読めません。".into());
     }
     Ok(simplified)
@@ -116,16 +116,15 @@ fn relative_parts(stored: &str, folder: &FolderRow) -> Result<Vec<String>, Strin
     } else {
         return Err("索引フォルダの外は読めません。".into());
     };
-    let rest = stored[root.len()..].trim_start_matches('\\');
+    let rest = stored[root.len()..].trim_start_matches(['\\', '/']);
     if rest.is_empty() {
         return Err("ファイルが見つかりません。".into());
     }
     let mut parts = Vec::new();
-    for part in rest.split('\\') {
+    for part in rest.split(['\\', '/']) {
         if part.is_empty()
             || part == "."
             || part == ".."
-            || part.contains('/')
             || part.contains(':')
             || part.contains('\0')
         {

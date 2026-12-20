@@ -216,10 +216,7 @@ fn needs_shrink(width: u32, height: u32, max_edge: u32) -> bool {
     max_edge != 0 && long > max_edge && long != 0
 }
 
-fn shrink_long_edge(
-    image: &impl GenericImageView<Pixel = Rgb<u8>>,
-    max_edge: u32,
-) -> RgbImage {
+fn shrink_long_edge(image: &impl GenericImageView<Pixel = Rgb<u8>>, max_edge: u32) -> RgbImage {
     let scale = max_edge as f32 / image.width().max(image.height()) as f32;
     let width = ((image.width() as f32) * scale).round().max(1.0) as u32;
     let height = ((image.height() as f32) * scale).round().max(1.0) as u32;
@@ -301,9 +298,7 @@ pub fn decode_too_large(width: u32, height: u32) -> Option<&'static str> {
 
 fn image_exceeds_decode_limit(width: u32, height: u32) -> bool {
     let pixels = u64::from(width).saturating_mul(u64::from(height));
-    width > LOOK_DECODE_MAX_EDGE
-        || height > LOOK_DECODE_MAX_EDGE
-        || pixels > LOOK_DECODE_MAX_PIXELS
+    width > LOOK_DECODE_MAX_EDGE || height > LOOK_DECODE_MAX_EDGE || pixels > LOOK_DECODE_MAX_PIXELS
 }
 
 /// A quadrant can say which range failed. A rotated or deskewed full page cannot.
@@ -356,6 +351,17 @@ fn image_reader(bytes: &[u8]) -> Result<image::ImageReader<std::io::Cursor<&[u8]
 /// slightly tilted text lines become horizontal. Zero when the page is already
 /// straight, or the tilt is larger than a small skew.
 pub fn deskew_degrees(image: &RgbImage) -> f32 {
+    deskew_degrees_upto(image, DESKEW_MAX_DEG)
+}
+
+/// Same estimate as [`deskew_degrees`], with a caller-chosen search range.
+/// Scan editing uses a wider range than the vision look.
+pub fn deskew_degrees_upto(image: &RgbImage, max_deg: f32) -> f32 {
+    let max_deg = if max_deg.is_finite() {
+        max_deg.abs().clamp(0.5, 15.0)
+    } else {
+        DESKEW_MAX_DEG
+    };
     if image.width() < 24 || image.height() < 24 {
         return 0.0;
     }
@@ -374,8 +380,8 @@ pub fn deskew_degrees(image: &RgbImage) -> f32 {
     let score0 = projection_score(&ink, width, height, 0.0);
     let mut best = 0.0f32;
     let mut best_score = score0;
-    let mut degrees = -DESKEW_MAX_DEG;
-    while degrees <= DESKEW_MAX_DEG + 0.001 {
+    let mut degrees = -max_deg;
+    while degrees <= max_deg + 0.001 {
         let score = projection_score(&ink, width, height, degrees);
         if score > best_score {
             best_score = score;
@@ -791,7 +797,9 @@ mod tests {
         assert_eq!(quadrant.as_raw(), expected.as_raw());
         assert_eq!(*quadrant.get_pixel(36 - x, 6 - y), Rgb([9, 8, 7]));
 
-        let wide = RgbImage::from_fn(1800, 900, |x, y| Rgb([(x % 200) as u8, (y % 150) as u8, 20]));
+        let wide = RgbImage::from_fn(1800, 900, |x, y| {
+            Rgb([(x % 200) as u8, (y % 150) as u8, 20])
+        });
         let fitted = raster_for_look(&wide, &LookView::default());
         let expected = image::imageops::resize(&wide, 1600, 800, FilterType::Triangle);
         assert_eq!(fitted.dimensions(), (1600, 800));
@@ -861,10 +869,7 @@ mod tests {
         let wide = RgbImage::from_pixel(8, 8, Rgb([10, 20, 30]));
         let mut png = Vec::new();
         image::DynamicImage::ImageRgb8(wide)
-            .write_to(
-                &mut std::io::Cursor::new(&mut png),
-                image::ImageFormat::Png,
-            )
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let decoded = decode_rgb(&png).unwrap();
         assert_eq!(decoded.dimensions(), (8, 8));

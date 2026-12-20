@@ -21,7 +21,7 @@ export function editOfficeFileLink(
   content: string,
 ): EditOfficeFile | null {
   const tool = (toolName ?? "").trim();
-  if (tool !== "edit_office" && tool !== "edit_html") return null;
+  if (tool !== "edit_office" && tool !== "edit_html" && tool !== "edit_scan") return null;
   const lines = content.split(/\r?\n/);
   let name = "";
   let sourceName = "";

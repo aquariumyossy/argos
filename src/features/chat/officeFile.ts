@@ -1,7 +1,7 @@
 /** Kept in step with `OFFICE_MARKER` in `src-tauri/src/llm/create_office.rs`. */
 export const OFFICE_MARKER = "[[argos-office]]";
 
-export type OfficeKind = "docx" | "xlsx" | "html";
+export type OfficeKind = "docx" | "xlsx" | "html" | "pdf" | "png" | "jpeg";
 
 export type OfficeFileLink = {
   kind: OfficeKind;
@@ -38,6 +38,9 @@ export function bareOfficeKind(name: string): OfficeKind | null {
   if (lower.endsWith(".xlsx")) return "xlsx";
   if (lower.endsWith(".html")) return "html";
   if (lower.endsWith(".docx")) return "docx";
+  if (lower.endsWith(".pdf")) return "pdf";
+  if (lower.endsWith(".png")) return "png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "jpeg";
   return null;
 }
 
@@ -50,6 +53,8 @@ function officeKind(kind: string, name: string): OfficeKind | null {
 function savedLabel(kind: OfficeKind): string {
   if (kind === "docx") return "Wordファイルを保存しました";
   if (kind === "html") return "HTMLファイルを保存しました";
+  if (kind === "pdf") return "PDFファイルを保存しました";
+  if (kind === "png" || kind === "jpeg") return "画像ファイルを保存しました";
   return "Excelファイルを保存しました";
 }
 
@@ -59,6 +64,12 @@ function isBareOutputName(name: string): boolean {
   if ([...name].some((ch) => ch.charCodeAt(0) < 32)) return false;
   const lower = name.toLowerCase();
   return (
-    lower.endsWith(".docx") || lower.endsWith(".xlsx") || lower.endsWith(".html")
+    lower.endsWith(".docx") ||
+    lower.endsWith(".xlsx") ||
+    lower.endsWith(".html") ||
+    lower.endsWith(".pdf") ||
+    lower.endsWith(".png") ||
+    lower.endsWith(".jpg") ||
+    lower.endsWith(".jpeg")
   );
 }

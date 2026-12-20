@@ -351,8 +351,15 @@ fn bare_output_name(raw: &str) -> Result<&str, String> {
         return Err("ファイル名だけを指定してください。".into());
     }
     let lower = name.to_ascii_lowercase();
-    if !lower.ends_with(".docx") && !lower.ends_with(".xlsx") && !lower.ends_with(".html") {
-        return Err("Word、Excel、HTML のファイル名を指定してください。".into());
+    if !lower.ends_with(".docx")
+        && !lower.ends_with(".xlsx")
+        && !lower.ends_with(".html")
+        && !lower.ends_with(".pdf")
+        && !lower.ends_with(".png")
+        && !lower.ends_with(".jpg")
+        && !lower.ends_with(".jpeg")
+    {
+        return Err("Word、Excel、HTML、PDF、画像のファイル名を指定してください。".into());
     }
     Ok(name)
 }
@@ -697,9 +704,7 @@ fn parse_block(item: &Value, used: &mut usize, fallback_hp: u32) -> Result<Block
         return Err("ブロックの type がありません。".into());
     }
     if obj.contains_key("heading_numbers") || obj.contains_key("headingNumbers") {
-        return Err(
-            "heading_numbers は文書全体の項目です。blocks の中には書けません。".into(),
-        );
+        return Err("heading_numbers は文書全体の項目です。blocks の中には書けません。".into());
     }
     let key = fold_width(ty).trim().to_ascii_lowercase();
     match key.as_str() {
@@ -3382,7 +3387,7 @@ fn save_package(
     Ok(dest)
 }
 
-/// Bare `.docx` / `.xlsx` / `.html` names in `dir`, skipping dotfiles.
+/// Bare output names in `dir`, skipping dotfiles.
 pub(crate) fn output_document_names(dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -3405,7 +3410,13 @@ pub(crate) fn output_document_names(dir: &Path) -> Vec<String> {
 
 pub(crate) fn is_output_document(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".docx") || lower.ends_with(".xlsx") || lower.ends_with(".html")
+    lower.ends_with(".docx")
+        || lower.ends_with(".xlsx")
+        || lower.ends_with(".html")
+        || lower.ends_with(".pdf")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
 }
 
 pub(crate) fn name_taken_message(requested: &str, names: &[String]) -> String {
@@ -3986,9 +3997,15 @@ mod tests {
         assert_eq!(preview.rows[1][0].text, "令和8年4月1日");
         assert_eq!(preview.rows[2][0].text, "令和元年5月1日");
         let a2 = cell_xml_at(&sheet, "A2");
-        assert!(a2.contains("<v>46113</v>") && !a2.contains("t=\"s\""), "{a2}");
+        assert!(
+            a2.contains("<v>46113</v>") && !a2.contains("t=\"s\""),
+            "{a2}"
+        );
         let a3 = cell_xml_at(&sheet, "A3");
-        assert!(a3.contains("<v>43586</v>") && !a3.contains("t=\"s\""), "{a3}");
+        assert!(
+            a3.contains("<v>43586</v>") && !a3.contains("t=\"s\""),
+            "{a3}"
+        );
         assert!(preview.rows[1][1].text.contains('¥') || preview.rows[1][1].text.contains(','));
     }
 
@@ -4019,11 +4036,20 @@ mod tests {
         let path = Path::new(&saved.path);
         let sheet = zip_text(path, "xl/worksheets/sheet1.xml");
         let gannen = cell_xml_at(&sheet, "A2");
-        assert!(gannen.contains("<v>43586</v>") && !gannen.contains("t=\"s\""), "{gannen}");
+        assert!(
+            gannen.contains("<v>43586</v>") && !gannen.contains("t=\"s\""),
+            "{gannen}"
+        );
         let timed = cell_xml_at(&sheet, "A3");
-        assert!(timed.contains("<v>46113</v>") && !timed.contains("t=\"s\""), "{timed}");
+        assert!(
+            timed.contains("<v>46113</v>") && !timed.contains("t=\"s\""),
+            "{timed}"
+        );
         let iso_t = cell_xml_at(&sheet, "A4");
-        assert!(iso_t.contains("<v>43586</v>") && !iso_t.contains("t=\"s\""), "{iso_t}");
+        assert!(
+            iso_t.contains("<v>43586</v>") && !iso_t.contains("t=\"s\""),
+            "{iso_t}"
+        );
         let header = cell_xml_at(&sheet, "A1");
         assert!(header.contains("t=\"s\""), "{header}");
         assert!(sheet.contains("paperSize=\"9\""), "{sheet}");
@@ -4756,11 +4782,7 @@ mod tests {
     fn ppr_xml_of(paragraph: &str) -> &str {
         // `paragraph_xml` may start at `pStyle`, because `<w:pStyle` also matches `<w:p`.
         let start = paragraph.find("<w:pPr").unwrap_or(0);
-        let end = paragraph[start..]
-            .find("</w:pPr>")
-            .expect(paragraph)
-            + start
-            + "</w:pPr>".len();
+        let end = paragraph[start..].find("</w:pPr>").expect(paragraph) + start + "</w:pPr>".len();
         &paragraph[start..end]
     }
 

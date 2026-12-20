@@ -77,6 +77,18 @@ describe("editOfficeFileLink", () => {
       sourceName: "手数料.html",
       leftovers: [],
     });
+    const scanName = "証拠_編集済み（2026-11-13 02-50-00）.pdf";
+    const scanReport = [
+      `出力ファイル: ${scanName}`,
+      `[[argos-office]]\tpdf\t${scanName}`,
+      "元ファイル: 証拠.pdf",
+    ].join("\n");
+    expect(editOfficeFileLink("edit_scan", scanReport)).toEqual({
+      kind: "pdf",
+      name: scanName,
+      sourceName: "証拠.pdf",
+      leftovers: [],
+    });
     expect(editOfficeFileLink("search_index", report)).toBeNull();
   });
 

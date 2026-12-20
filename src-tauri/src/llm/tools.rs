@@ -11,6 +11,7 @@ pub use crate::llm::create_office::{TOOL_CREATE_DOCX, TOOL_CREATE_XLSX};
 pub use crate::llm::folder_list::TOOL_LIST_FOLDERS;
 pub use crate::llm::indexed_office::TOOL_COPY_INDEXED_OFFICE;
 pub use crate::llm::output_files::TOOL_OUTPUT_FILE;
+pub use crate::llm::scan_edit::TOOL_EDIT_SCAN;
 use crate::search::{self, SearchHit};
 use crate::state::AppState;
 
@@ -643,6 +644,7 @@ pub fn tools_schema_with(
     tools.extend(crate::llm::created_files::tool_schemas());
     tools.extend(crate::llm::create_office::tool_schemas());
     tools.extend(crate::llm::create_html::tool_schemas());
+    tools.extend(crate::llm::scan_edit::tool_schemas());
     tools.extend(usage_and_setting_tools());
     Value::Array(tools)
 }
@@ -650,9 +652,8 @@ pub fn tools_schema_with(
 pub const TOOL_READ_USAGE: &str = "read_usage";
 pub const TOOL_UPDATE_SETTING: &str = "update_setting";
 
-const OFFICE_TOPIC_ALIASES: &[&str] = &[
-    "office", "word", "excel", "docx", "xlsx", "format", "書式",
-];
+const OFFICE_TOPIC_ALIASES: &[&str] =
+    &["office", "word", "excel", "docx", "xlsx", "format", "書式"];
 const UNKNOWN_TOPIC_LINE: &str = "指定できる topic は office と status です。";
 
 /// No topic is the usage guide. Office aliases return the format guide.
@@ -779,7 +780,7 @@ pub struct ToolExec {
     pub wrote_note_id: Option<String>,
     /// Paragraph ids removed by this `write_note`. Auto-keep must not add them back.
     pub removed_keep_keys: Vec<String>,
-    /// Set only by `create_docx` / `create_xlsx` / `create_html` / `copy_indexed_office`.
+    /// Set only by `create_docx` / `create_xlsx` / `create_html` / `copy_indexed_office` / `edit_scan`.
     /// Never parsed out of tool text.
     pub saved_file: Option<crate::llm::create_office::SavedOfficeFile>,
 }
@@ -4532,6 +4533,16 @@ fn execute_tool_inner(
             &state.data_dir,
             &args,
         ))),
+        TOOL_EDIT_SCAN => {
+            let edited = crate::llm::scan_edit::exec_from_tool(state, thread_id, &args);
+            Ok(ToolExec {
+                content: edited.message,
+                consumed: Vec::new(),
+                saved_file: edited.saved,
+                wrote_note_id: None,
+                removed_keep_keys: Vec::new(),
+            })
+        }
         TOOL_READ_USAGE => Ok(ToolExec::text(read_usage_for_state(state, &args))),
         TOOL_UPDATE_SETTING => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
@@ -4742,11 +4753,8 @@ mod tests {
         );
         assert_eq!(kept.outer, vec![search::REMOTE_ONLY_SCOPE.to_string()]);
         for variant in ["source:remote/sub", "SOURCE:REMOTE", r"source:remote\sub"] {
-            let restricted = resolve_scopes(
-                Some(search::REMOTE_ONLY_SCOPE),
-                &folders(&[variant]),
-                true,
-            );
+            let restricted =
+                resolve_scopes(Some(search::REMOTE_ONLY_SCOPE), &folders(&[variant]), true);
             assert_eq!(
                 restricted.outer,
                 vec![search::REMOTE_ONLY_SCOPE.to_string()],
@@ -4780,7 +4788,7 @@ mod tests {
     fn file_hit(path: &str, score: f32) -> SearchHit {
         SearchHit {
             id: format!("{path}#1"),
-            title: path.rsplit('\\').next().unwrap_or(path).to_string(),
+            title: path.rsplit(['\\', '/']).next().unwrap_or(path).to_string(),
             snippet: String::new(),
             path: path.into(),
             page: None,
@@ -6004,7 +6012,7 @@ mod tests {
             carries_summary: false,
         }];
         let mut saw = false;
-        for budget in [400usize, 600, 800, 1_000, 1_400] {
+        for budget in [200usize, 300, 400, 600, 800, 1_000, 1_400] {
             let (turns, _) =
                 crate::llm::context::assemble_turns("役割", &[row.clone()], &history, budget);
             let user = turns.iter().find(|turn| turn.role == "user").unwrap();
@@ -6912,9 +6920,10 @@ mod tests {
             .chars()
             .count();
         // create_html のひな形引数と、壊れた図の直し方の説明分。
-        // list_folders と search_index の種類・フォルダ限定を足した分。1字の余裕にはしない。
+        // list_folders と search_index の種類・フォルダ限定を足した分。
+        // edit_scan の引数分。1字の余裕にはしない。
         assert!(
-            fullest < 20_400,
+            fullest < 21_800,
             "tool definitions grew to {fullest} characters"
         );
     }
@@ -7626,8 +7635,7 @@ mod tests {
                 scope,
             );
             assert!(
-                without_from.contains("リモート検索に失敗")
-                    || without_from.contains("ホスト URL"),
+                without_from.contains("リモート検索に失敗") || without_from.contains("ホスト URL"),
                 "{prefix} must keep the remote-only search: {without_from}"
             );
             assert!(

@@ -22,6 +22,7 @@ const MAX_LIVE_IMAGES = 6;
  */
 export function PdfPages({
   path,
+  outputName,
   scrollRef,
   onError,
   page = null,
@@ -31,6 +32,8 @@ export function PdfPages({
   marks = [],
 }: {
   path: string;
+  /** Bare name of a PDF in the output folder. When set, indexed-path preview is not used. */
+  outputName?: string;
   scrollRef: RefObject<HTMLDivElement | null>;
   onError: (message: string) => void;
   /** 1-based PDF page to bring into view. Null stays at the top. */
@@ -64,7 +67,10 @@ export function PdfPages({
     setPages(null);
     setUrls([]);
     setErrors([]);
-    void invoke<PdfInfo>("pdf_preview_info", { path })
+    const infoCall = outputName
+      ? invoke<PdfInfo>("output_pdf_preview_info", { name: outputName })
+      : invoke<PdfInfo>("pdf_preview_info", { path });
+    void infoCall
       .then((info) => {
         if (cancelled || docGen.current !== mine) return;
         const count = info.pageCount ?? info.pages?.length ?? 0;
@@ -84,9 +90,9 @@ export function PdfPages({
     return () => {
       cancelled = true;
       inflight.current = new Map();
-      void invoke("pdf_preview_close", { path }).catch(() => {});
+      if (!outputName) void invoke("pdf_preview_close", { path }).catch(() => {});
     };
-  }, [path]);
+  }, [path, outputName]);
 
   useLayoutEffect(() => {
     if (quiet || !pages || page == null || page < 1) return;
@@ -131,11 +137,18 @@ export function PdfPages({
         (scrollRef.current?.clientWidth || 800) * (window.devicePixelRatio || 1),
       ),
     );
-    void invoke<PageImage>("pdf_preview_page", {
-      path,
-      index,
-      targetWidth: width,
-    })
+    const pageCall = outputName
+      ? invoke<PageImage>("output_pdf_preview_page", {
+          name: outputName,
+          index,
+          targetWidth: width,
+        })
+      : invoke<PageImage>("pdf_preview_page", {
+          path,
+          index,
+          targetWidth: width,
+        });
+    void pageCall
       .then((img) => {
         if (flights.get(index) === token) flights.delete(index);
         if (cancelled || docGen.current !== seenDoc || gen.current[index] !== token) return;
@@ -160,7 +173,7 @@ export function PdfPages({
       cancelled = true;
       if (flights.get(index) === token) flights.delete(index);
     };
-  }, [pages, path, focusIndex, scrollRef]);
+  }, [pages, path, outputName, focusIndex, scrollRef]);
 
   useEffect(() => {
     const root = scrollRef.current;
@@ -196,11 +209,18 @@ export function PdfPages({
       const width = Math.round(
         Math.min(1600, (host.clientWidth || 800) * (window.devicePixelRatio || 1)),
       );
-      void invoke<PageImage>("pdf_preview_page", {
-        path,
-        index,
-        targetWidth: width,
-      })
+      const pageCall = outputName
+        ? invoke<PageImage>("output_pdf_preview_page", {
+            name: outputName,
+            index,
+            targetWidth: width,
+          })
+        : invoke<PageImage>("pdf_preview_page", {
+            path,
+            index,
+            targetWidth: width,
+          });
+      void pageCall
         .then((img) => {
           if (flights.get(index) === token) flights.delete(index);
           if (docGen.current !== seenDoc || gen.current[index] !== token) return;
@@ -271,7 +291,7 @@ export function PdfPages({
     );
     for (const node of nodes) observer.observe(node);
     return () => observer.disconnect();
-  }, [pages, path, scrollRef]);
+  }, [pages, path, outputName, scrollRef]);
 
   if (quiet || !pages) {
     if (!pages && !quiet) return <div className="preview-empty">読み込み中…</div>;

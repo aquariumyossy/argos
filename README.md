@@ -64,7 +64,7 @@ flowchart LR
 
 PDF / Word（DOCX・DOC） / 一太郎（JTD） / Excel（XLS・XLSX） / テキスト / Markdown / HTML / JSON / JPG / PNG（文字の読み取り後） / Outlook クラシックのメール
 
-DOC と XLS は検索できます。チャットから編集できる Office は DOCX と XLSX です。
+DOC と XLS は検索できます。チャットから編集できる Office は DOCX と XLSX です。スキャンPDFと JPEG / PNG は、回転、傾き補正、拡大縮小、証拠番号を付けて出力フォルダへ保存できます。原本は変えません。
 
 ## ダウンロードと動作環境
 

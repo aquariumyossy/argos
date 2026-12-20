@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { OfficeLayout } from "../preview/OfficeLayout";
 import type { OfficePreview } from "../preview/officePreview";
+import { PdfPages } from "../preview/PdfPages";
 import "../preview/preview.css";
 import type { OfficeCardFile } from "./officeCards";
 import { htmlPreviewSrc } from "./htmlPreviewPolicy";
@@ -18,6 +19,8 @@ function invokeMessage(err: unknown): string {
 
 export function OutputPaneBody({ file }: { file: OfficeCardFile }) {
   if (file.kind === "html") return <OutputHtmlFrame name={file.name} />;
+  if (file.kind === "pdf") return <OutputPdfBody name={file.name} />;
+  if (file.kind === "png" || file.kind === "jpeg") return <OutputImageBody name={file.name} />;
   return <OutputOfficeBody name={file.name} />;
 }
 
@@ -33,6 +36,66 @@ function OutputHtmlFrame({ name }: { name: string }) {
       referrerPolicy="no-referrer"
       src={htmlPreviewSrc(name, windows)}
     />
+  );
+}
+
+function OutputPdfBody({ name }: { name: string }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [message, setMessage] = useState("");
+  return (
+    <div className="chat-preview-office" ref={scrollRef}>
+      {message ? <p className="chat-preview-status">{message}</p> : null}
+      <PdfPages
+        path=""
+        outputName={name}
+        scrollRef={scrollRef}
+        onError={setMessage}
+      />
+    </div>
+  );
+}
+
+function OutputImageBody({ name }: { name: string }) {
+  const [url, setUrl] = useState("");
+  const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    setPhase("loading");
+    setUrl("");
+    setMessage("");
+    void invoke<{ mime: string; dataUrl: string }>("output_image_preview", { name })
+      .then((next) => {
+        if (cancelled) return;
+        if (!next?.dataUrl) {
+          setPhase("error");
+          setMessage("プレビューを表示できません。");
+          return;
+        }
+        setUrl(next.dataUrl);
+        setPhase("ready");
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPhase("error");
+        setMessage(invokeMessage(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [name]);
+
+  if (phase === "loading") {
+    return <p className="chat-preview-status">読み込み中…</p>;
+  }
+  if (phase === "error" || !url) {
+    return <p className="chat-preview-status">{message || "プレビューを表示できません。"}</p>;
+  }
+  return (
+    <div className="chat-preview-office">
+      <img className="chat-preview-image" alt={`${name} のプレビュー`} src={url} />
+    </div>
   );
 }
 

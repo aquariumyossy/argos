@@ -136,8 +136,8 @@ pub fn extract_pdf_pages_from_bytes(bytes: &[u8]) -> Result<Vec<String>, String>
 /// match the document, is an error. Stopping at the first page and returning
 /// the pages already collected would index the rest with the wrong page number.
 fn pdf_pages_checked(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let mut doc = pdf_extract::Document::load_mem(bytes)
-        .map_err(|e| format!("pdf extract failed: {e}"))?;
+    let mut doc =
+        pdf_extract::Document::load_mem(bytes).map_err(|e| format!("pdf extract failed: {e}"))?;
     if doc.is_encrypted() {
         doc.decrypt("")
             .map_err(|e| format!("pdf extract failed: {e}"))?;
@@ -309,10 +309,17 @@ fn extract_spreadsheet(path: &Path) -> Result<ExtractedDoc, String> {
 }
 
 pub(super) fn file_title(path: &Path) -> String {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("untitled")
-        .to_string()
+    let raw = path.to_string_lossy();
+    let name = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw.as_ref())
+        .trim();
+    if name.is_empty() {
+        "untitled".into()
+    } else {
+        name.to_string()
+    }
 }
 
 #[derive(Debug, Clone)]

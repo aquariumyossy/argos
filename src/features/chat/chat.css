@@ -1198,6 +1198,12 @@ body.md-col-resizing {
   min-width: 0;
 }
 
+.chat-preview-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
 .chat-preview-status {
   margin: 16px;
   color: var(--muted);

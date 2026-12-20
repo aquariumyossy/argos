@@ -2859,7 +2859,7 @@ export default function Chat() {
             transcript.map((item, itemIndex) => {
               if (item.kind === "process") {
                 const leftovers: string[] = [];
-                const files: { kind: "docx" | "xlsx" | "html"; name: string; sourceName?: string }[] = [];
+                const files: OfficeCardFile[] = [];
                 const seenFiles = new Set<string>();
                 const notes: { id: string; title: string }[] = [];
                 const seenNotes = new Set<string>();
