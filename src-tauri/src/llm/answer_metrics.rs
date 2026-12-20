@@ -60,7 +60,7 @@ pub fn completion_tokens_from_payload(value: &Value) -> Option<u32> {
     if usage.is_null() {
         return None;
     }
-    json_u32(usage.get("completion_tokens")?)
+    json_u32(usage.get("completion_tokens")?).filter(|&n| n > 0)
 }
 
 fn json_u32(value: &Value) -> Option<u32> {
@@ -140,6 +140,37 @@ mod tests {
             completion_tokens_from_payload(&json!({ "usage": { "prompt_tokens": 3 } })),
             None
         );
+    }
+
+    #[test]
+    fn zero_completion_tokens_are_missing_and_do_not_replace_a_real_count() {
+        assert_eq!(
+            completion_tokens_from_payload(&json!({
+                "usage": { "completion_tokens": 0 }
+            })),
+            None
+        );
+        let mut kept = None;
+        for payload in [
+            json!({ "usage": { "completion_tokens": 21 } }),
+            json!({ "usage": { "completion_tokens": 0 } }),
+        ] {
+            if let Some(tokens) = completion_tokens_from_payload(&payload) {
+                kept = Some(tokens);
+            }
+        }
+        assert_eq!(kept, Some(21));
+
+        let mut tally = AnswerTokenTally::default();
+        tally.record_round(
+            completion_tokens_from_payload(&json!({ "usage": { "completion_tokens": 0 } })),
+            "",
+            "あいうえ",
+            &[],
+        );
+        let (tokens, estimated) = tally.finish();
+        assert!(estimated);
+        assert_eq!(tokens, estimate_generated_tokens("あいうえ"));
     }
 
     #[test]

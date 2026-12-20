@@ -8935,8 +8935,7 @@ mod tests {
     #[tokio::test]
     async fn image_400_resends_once_without_page_images() {
         let _pages = lock_page_render();
-        // The first 400 drops stream_options, the second drops thinking fields,
-        // and the third is the image failure that drops them. The last call has none.
+        // An image rejection is not retried as a parameter error. The next call has no images.
         let rejected = http_status(
             400,
             "Bad Request",
@@ -8947,8 +8946,6 @@ mod tests {
             8,
             vec![
                 create_docx_call(),
-                rejected.clone(),
-                rejected.clone(),
                 rejected,
                 content_stop("できました。"),
             ],
@@ -8958,29 +8955,24 @@ mod tests {
         .await;
         crate::llm::office_check::set_test_render(None);
         assert!(result.error.is_none(), "{:?}", result.error);
-        assert_eq!(requests.len(), 5, "resend once: {requests:?}");
+        assert_eq!(requests.len(), 3, "resend once: {requests:?}");
         assert!(requests[1].contains("image_url"), "first image try");
         assert!(
-            requests[2].contains("image_url"),
-            "stream_options retry still has images"
-        );
-        assert!(requests[3].contains("image_url"), "thinking retry still has images");
-        assert!(
-            !requests[4].contains("image_url"),
+            !requests[2].contains("image_url"),
             "the one resend has no images: {}",
-            requests[4]
+            requests[2]
         );
         assert!(
-            requests[4].contains("このモデルは画像を確認できません"),
+            requests[2].contains("このモデルは画像を確認できません"),
             "the retry tells the model the images were not checked: {}",
-            requests[4]
+            requests[2]
         );
         assert!(
-            !requests[4].contains("確認しました"),
+            !requests[2].contains("確認しました"),
             "the failed image send is not recorded as checked: {}",
-            requests[4]
+            requests[2]
         );
-        assert!(requests[4].contains("role\":\"tool") || requests[4].contains("\"role\":\"tool\""));
+        assert!(requests[2].contains("role\":\"tool") || requests[2].contains("\"role\":\"tool\""));
         let messages = db.list_llm_messages(&thread.id).unwrap();
         assert!(messages
             .iter()
@@ -9092,8 +9084,6 @@ mod tests {
         );
         let script = vec![
             create_docx_call(),
-            rejected.clone(),
-            rejected.clone(),
             rejected,
             content_stop("できました。"),
             create_docx_call(),
@@ -9127,14 +9117,14 @@ mod tests {
         let requests = seen.lock().unwrap().clone();
         assert!(requests[1].contains("image_url"), "the first send still tries images");
         assert!(
-            !requests[6].contains("image_url"),
+            !requests[4].contains("image_url"),
             "the next send does not render: {}",
-            requests[6]
+            requests[4]
         );
         assert!(
-            requests[5].contains("このモデルは画像を確認できません"),
+            requests[3].contains("このモデルは画像を確認できません"),
             "a later turn still sees why the images were not checked: {}",
-            requests[5]
+            requests[3]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9349,8 +9339,6 @@ mod tests {
             8,
             vec![
                 http_status(400, "Bad Request", rejected),
-                http_status(400, "Bad Request", rejected),
-                http_status(400, "Bad Request", rejected),
                 reasoning_over_cap(),
                 content_stop("根拠は [9] です。"),
                 content_stop(embedded),
@@ -9414,8 +9402,6 @@ mod tests {
             "phantom-reason",
             8,
             vec![
-                http_status(400, "Bad Request", rejected),
-                http_status(400, "Bad Request", rejected),
                 http_status(400, "Bad Request", rejected),
                 content_stop("根拠は [9] です。"),
                 reasoning_only_tool_call("結論は三か月です。"),
