@@ -235,7 +235,9 @@ fn folder_visible(path: &str, thread_scopes: &[String]) -> bool {
         if scope.starts_with("mailfolder:") {
             return false;
         }
-        pathutil::path_starts_with(path, scope) || pathutil::path_starts_with(scope, path)
+        // The thread scope is a hard limit. Ancestors sit outside it and would
+        // expose sibling folders and their document counts.
+        pathutil::path_starts_with(path, scope)
     })
 }
 
@@ -344,6 +346,15 @@ mod tests {
         assert!(text.contains(r"C:\docs\案件A"), "{text}");
         assert!(text.contains(r"C:\docs\案件A\準備書面"), "{text}");
         assert!(!text.contains(r"C:\docs\案件B"), "{text}");
+        assert!(
+            !text.contains(r"- C:\docs （"),
+            "parent folder must stay outside the thread scope: {text}"
+        );
+        assert!(
+            !text.contains("文書 4件"),
+            "parent count would include folders outside the scope: {text}"
+        );
+        assert!(text.contains("文書 2件"), "{text}");
         let outside = format_folder_list(
             &scopes,
             &paths,
@@ -354,6 +365,33 @@ mod tests {
             &[r"C:\docs\案件A".into()],
         );
         assert!(outside.contains("検索範囲の外"), "{outside}");
+        let parent = format_folder_list(
+            &scopes,
+            &paths,
+            &[],
+            &[],
+            Some(r"C:\docs"),
+            None,
+            &[r"C:\docs\案件A".into()],
+        );
+        assert!(parent.contains("検索範囲の外"), "{parent}");
+        let recent = vec![RecentSearchScope {
+            path: r"C:\docs".into(),
+            label: "docs".into(),
+        }];
+        let hinted = format_folder_list(
+            &scopes,
+            &paths,
+            &recent,
+            &[],
+            None,
+            None,
+            &[r"C:\docs\案件A".into()],
+        );
+        assert!(
+            !hinted.contains("最近使った検索範囲"),
+            "a parent recent scope is outside the thread limit: {hinted}"
+        );
     }
 
     #[test]
