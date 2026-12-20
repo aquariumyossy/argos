@@ -2168,13 +2168,20 @@ fn expand_search_ext(ext: &str) -> &'static [&'static str] {
     }
 }
 
-/// The model may narrow folders, but it must not switch the search to the other PC.
-/// `source:remote` is honoured only when the user already chose that thread scope.
+/// True for the remote-only mark and for model-supplied variants of it.
+/// `source:remote` is not a filesystem folder, so `source:remote/sub` and
+/// `SOURCE:REMOTE` must not be treated as local path prefixes.
+fn is_remote_scope_variant(folder: &str) -> bool {
+    let lower = folder.trim().to_ascii_lowercase();
+    lower == search::REMOTE_ONLY_SCOPE
+        || lower.starts_with("source:remote/")
+        || lower.starts_with("source:remote\\")
+}
+
+/// The model may narrow folders, but it must not switch the search to the other PC
+/// or rewrite the user's remote-only scope into a local path.
 fn model_scope_allowed(folder: &str, thread: &[String]) -> bool {
-    if search::is_remote_only_scope(folder) {
-        return scopes_are_remote_only(thread);
-    }
-    folder_inside_thread(folder, thread)
+    !is_remote_scope_variant(folder) && folder_inside_thread(folder, thread)
 }
 
 fn folder_inside_thread(folder: &str, thread: &[String]) -> bool {
@@ -2211,7 +2218,7 @@ fn resolve_scopes(
     restrict: bool,
 ) -> SearchScopes {
     let mut thread = thread_scope.map(parse_thread_scopes).unwrap_or_default();
-    if scopes_are_remote_only(&thread) {
+    if thread.iter().any(|scope| is_remote_scope_variant(scope)) {
         thread = vec![search::REMOTE_ONLY_SCOPE.to_string()];
     }
     let requested: Vec<String> = requested
@@ -4734,6 +4741,24 @@ mod tests {
             true,
         );
         assert_eq!(kept.outer, vec![search::REMOTE_ONLY_SCOPE.to_string()]);
+        for variant in ["source:remote/sub", "SOURCE:REMOTE", r"source:remote\sub"] {
+            let restricted = resolve_scopes(
+                Some(search::REMOTE_ONLY_SCOPE),
+                &folders(&[variant]),
+                true,
+            );
+            assert_eq!(
+                restricted.outer,
+                vec![search::REMOTE_ONLY_SCOPE.to_string()],
+                "{variant} must not replace the user's remote-only scope"
+            );
+            let local = resolve_scopes(None, &folders(&[variant]), true);
+            assert_eq!(
+                local.outer,
+                Vec::<String>::new(),
+                "{variant} must not become a local path prefix"
+            );
+        }
     }
 
     #[test]
@@ -7507,6 +7532,109 @@ mod tests {
             both.contains(mail_path) || both.contains("メール本文"),
             "restrict must keep the mail folder as well as the file folder: {both}"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remote_only_thread_scope_ignores_model_remote_variants() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-remote-scope-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let mail_path = "outlook:store/sender-a";
+        let mail_body = "ZephyrClause のこのPCのメール本文";
+        state
+            .db
+            .upsert_email_message(
+                mail_path,
+                "store",
+                "entry",
+                "",
+                "受信トレイ",
+                "SenderA",
+                "ZephyrClause",
+                1_700_000_000,
+                "h",
+                "indexed",
+            )
+            .unwrap();
+        let units = crate::extractor::segment_pages(&[mail_body.into()]);
+        state
+            .mail_backend
+            .index_email(
+                mail_path,
+                "ZephyrClause",
+                1,
+                20,
+                &units,
+                &crate::search::tantivy_backend::EmailDocMeta {
+                    from: "SenderA".into(),
+                    date_unix: 1_700_000_000,
+                    conversation_id: String::new(),
+                    folder: "受信トレイ".into(),
+                },
+            )
+            .unwrap();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let scope = Some(search::REMOTE_ONLY_SCOPE);
+
+        let baseline = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ZephyrClause","k":16,"from":"SenderA"}"#,
+            scope,
+        );
+        assert!(
+            baseline.contains("メールはこの検索範囲の対象外です"),
+            "{baseline}"
+        );
+        assert!(!baseline.contains(mail_body), "{baseline}");
+
+        for prefix in ["source:remote/sub", "SOURCE:REMOTE"] {
+            let with_from = run_search_tool(
+                &state,
+                &thread.id,
+                &format!(
+                    r#"{{"query":"ZephyrClause","k":16,"from":"SenderA","path_prefix":{},"restrict":true}}"#,
+                    serde_json::to_string(prefix).unwrap()
+                ),
+                scope,
+            );
+            assert!(
+                with_from.contains("メールはこの検索範囲の対象外です"),
+                "{prefix}: {with_from}"
+            );
+            assert!(
+                !with_from.contains(mail_body),
+                "{prefix} must not return local mail: {with_from}"
+            );
+
+            let without_from = run_search_tool(
+                &state,
+                &thread.id,
+                &format!(
+                    r#"{{"query":"ZephyrClause","k":16,"path_prefix":{},"restrict":true}}"#,
+                    serde_json::to_string(prefix).unwrap()
+                ),
+                scope,
+            );
+            assert!(
+                without_from.contains("リモート検索に失敗")
+                    || without_from.contains("ホスト URL"),
+                "{prefix} must keep the remote-only search: {without_from}"
+            );
+            assert!(
+                !without_from.contains(mail_body),
+                "{prefix}: {without_from}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }
