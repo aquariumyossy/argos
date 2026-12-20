@@ -3293,7 +3293,6 @@ export default function Chat() {
                       onChoice={applyTemplate}
                       choicesDisabled
                       streaming={!!stream}
-                      showCaret={!!stream || (!thinking && !toolHint && !status && !quick)}
                       onLayout={scrollAfterLayout}
                       onCopy={(text) => void copyMessage(text)}
                       onOpenInPane={openSnippetInPane}

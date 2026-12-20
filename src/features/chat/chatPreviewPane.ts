@@ -134,9 +134,7 @@ export function previewPaneMaxWidth(
   const side = sidebarOccupied(layout);
   const remaining = containerWidth - side.width - side.splitter - CHAT_SPLITTER_WIDTH;
   const chatSafeMax = remaining - PREVIEW_CHAT_MIN;
-  const capped = Math.min(ratioMax, remaining, chatSafeMax);
-  if (capped >= PREVIEW_PANE_MIN) return capped;
-  return Math.max(0, Math.min(PREVIEW_PANE_MIN, remaining));
+  return Math.max(0, Math.min(ratioMax, remaining, chatSafeMax));
 }
 
 export function clampPreviewPaneWidth(

@@ -1314,16 +1314,6 @@ body.md-col-resizing {
   cursor: pointer;
 }
 
-.chat-caret {
-  display: inline;
-}
-
-.chat-caret::after {
-  content: "▍";
-  margin-left: 1px;
-  animation: chat-caret-blink 1s step-end infinite;
-}
-
 .chat-msg-cites {
   display: flex;
   flex-wrap: wrap;
@@ -1409,12 +1399,6 @@ body.md-col-resizing {
   margin-top: 6px;
   white-space: pre-wrap;
   color: var(--ink);
-}
-
-@keyframes chat-caret-blink {
-  50% {
-    opacity: 0;
-  }
 }
 
 .chat-error {
