@@ -144,21 +144,35 @@ function MermaidBlock({
   );
 }
 
-function caretHost(root: HTMLElement): HTMLElement {
-  const last = root.lastElementChild;
-  if (!(last instanceof HTMLElement)) return root;
-  if (last.matches("p, li, h1, h2, h3, h4, h5, h6, blockquote, pre")) return last;
-  const nested = last.querySelector("p:last-child, li:last-child, pre:last-child");
-  return nested instanceof HTMLElement ? nested : last;
+function caretHost(root: HTMLElement): HTMLElement | null {
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent || parent.closest(".chat-caret")) return NodeFilter.FILTER_REJECT;
+      return node.textContent?.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  let last: Node | null = null;
+  while (walker.nextNode()) last = walker.currentNode;
+  const parent = last?.parentElement;
+  if (parent && parent !== root) return parent;
+  const fallback = root.querySelector("h1, h2, h3, h4, h5, h6, p, li, pre");
+  return fallback instanceof HTMLElement ? fallback : null;
 }
 
 function placeAnswerCaret(root: HTMLElement | null, show: boolean): void {
   if (!root) return;
   for (const node of Array.from(root.querySelectorAll(".chat-caret"))) node.remove();
   if (!show) return;
+  const host = caretHost(root);
+  if (!host) return;
   const caret = root.ownerDocument.createElement("span");
   caret.className = "chat-caret";
-  caretHost(root).appendChild(caret);
+  host.appendChild(caret);
+}
+
+function pieceHasVisibleText(piece: { kind: "prose"; text: string } | { kind: "heading" }): boolean {
+  return piece.kind === "heading" || piece.text.trim() !== "";
 }
 
 function MdHtml({
@@ -383,13 +397,16 @@ function MdWithHeadingCopy({
   }
   flush();
   let assignedIndex = 0;
-  const lastIndex = pieces.length - 1;
+  let lastVisible = -1;
+  pieces.forEach((piece, index) => {
+    if (pieceHasVisibleText(piece)) lastVisible = index;
+  });
   return (
     <>
       {pieces.map((piece, index) => {
-        const caretHere = !!showCaret && index === lastIndex;
+        const caretHere = !!showCaret && index === lastVisible;
         if (piece.kind === "prose") {
-          if (!piece.text) return null;
+          if (!piece.text.trim()) return null;
           return (
             <MdHtml
               key={`p-${index}`}

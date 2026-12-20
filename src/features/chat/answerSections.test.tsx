@@ -304,6 +304,52 @@ describe("streaming caret", () => {
     expect(caret?.parentElement?.textContent).toContain("生成中の本文です。");
     expect(caret?.closest(".chat-msg-body")?.lastElementChild).not.toBe(caret);
   });
+
+  it("keeps the caret on the heading when the next streamed chunk is only whitespace", () => {
+    for (const text of ["## 見出し\n", "## 見出し\n\n", "## 見出し\n   "]) {
+      const { unmount } = render(
+        <AssistantBody
+          text={text}
+          citeNos={new Set()}
+          onCite={() => {}}
+          onChoice={() => {}}
+          onCopy={() => {}}
+          streaming
+          showCaret
+        />,
+      );
+      const caret = document.querySelector(".chat-caret");
+      expect(caret).toBeTruthy();
+      expect(caret?.parentElement?.tagName).toBe("H2");
+      expect(caret?.parentElement?.textContent).toContain("見出し");
+      unmount();
+    }
+  });
+
+  it("places the caret at the end of lists and quotes", () => {
+    const cases = [
+      { text: "- 項目1\n\n- 項目2の途中", parent: "P", snippet: "項目2の途中" },
+      { text: "- 親1\n  - 子1\n- 親2の途中", parent: "LI", snippet: "親2の途中" },
+      { text: "> 引用の本文です。", parent: "P", snippet: "引用の本文です。" },
+    ];
+    for (const sample of cases) {
+      const { unmount } = render(
+        <AssistantBody
+          text={sample.text}
+          citeNos={new Set()}
+          onCite={() => {}}
+          onChoice={() => {}}
+          onCopy={() => {}}
+          streaming
+          showCaret
+        />,
+      );
+      const caret = document.querySelector(".chat-caret");
+      expect(caret?.parentElement?.tagName).toBe(sample.parent);
+      expect(caret?.parentElement?.textContent).toContain(sample.snippet);
+      unmount();
+    }
+  });
 });
 
 describe("open tables and code in the right pane", () => {
