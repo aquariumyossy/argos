@@ -1638,6 +1638,7 @@ fn plan_chat_request(
         ));
     }
     if index_search {
+        system.push_str(&tools::format_search_folder_system_line());
         system.push_str(&tools::format_search_date_system_line(
             settings.mail_days_back,
         ));
@@ -7395,6 +7396,7 @@ mod tests {
             &note.title,
             &note.memo,
         ));
+        expected.push_str(&tools::format_search_folder_system_line());
         expected.push_str(&tools::format_search_date_system_line(
             settings.mail_days_back,
         ));
@@ -7445,7 +7447,9 @@ mod tests {
                 .unwrap();
             names[at] = tools::TOOL_SEARCH_WEB.to_string();
             names.retain(|name| {
-                name != tools::TOOL_COPY_INDEXED_OFFICE && name != tools::TOOL_LIST_CALENDAR
+                name != tools::TOOL_COPY_INDEXED_OFFICE
+                    && name != tools::TOOL_LIST_CALENDAR
+                    && name != tools::TOOL_LIST_FOLDERS
             });
             names
         });

@@ -8,6 +8,7 @@ use crate::db::LlmSourceRow;
 use crate::llm::context::format_sources;
 pub use crate::llm::create_html::{TOOL_CREATE_HTML, TOOL_EDIT_HTML};
 pub use crate::llm::create_office::{TOOL_CREATE_DOCX, TOOL_CREATE_XLSX};
+pub use crate::llm::folder_list::TOOL_LIST_FOLDERS;
 pub use crate::llm::indexed_office::TOOL_COPY_INDEXED_OFFICE;
 pub use crate::llm::output_files::TOOL_OUTPUT_FILE;
 use crate::search::{self, SearchHit};
@@ -258,9 +259,11 @@ pub fn tools_schema_with(
             "別PCの共有フォルダも検索する。その出典には（リモート）が付く。メールと送信者はこのPCだけ。期間はホストが対応しているときだけ別PCにも効く。",
         );
     }
+    search_desc.push_str("exts と restrict は任意。類似文書は横断検索。");
     let calendar_desc = calendar_tool_description(index_search);
     let mut tools = Vec::new();
     if index_search {
+        tools.push(crate::llm::folder_list::tool_schema());
         tools.push(json!({
             "type": "function",
             "function": {
@@ -272,7 +275,21 @@ pub fn tools_schema_with(
                         "query": { "type": "string", "description": "検索語（単語を空白区切り。\"...\" で完全一致、-語 で除外）" },
                         "path_prefix": {
                             "type": "string",
-                            "description": "利用者が案件やフォルダを指したとき、そのフルパスを渡す。スレッドに検索範囲があるときは、その配下だけが有効。検索語にフォルダ名があるだけなら渡さない。"
+                            "description": "フォルダのフルパス。省略時は横断。"
+                        },
+                        "path_prefixes": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "複数フォルダ。"
+                        },
+                        "restrict": {
+                            "type": "boolean",
+                            "description": "true なら指定フォルダだけ。省略時は優先。"
+                        },
+                        "exts": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "pdf, docx, doc, xlsx, xls, txt, md, markdown, html, htm, json, jtd"
                         },
                         "k": { "type": "integer", "description": "件数（1〜16）" },
                         "after": {
@@ -1051,6 +1068,12 @@ pub fn calendar_data_ready(enabled: bool, last_sync_at: &str) -> bool {
     enabled && !last_sync_at.trim().is_empty()
 }
 
+/// Optional folder listing, file-type filter, and folder restriction. The model decides.
+pub fn format_search_folder_system_line() -> String {
+    "\nフォルダの一覧（list_folders）と、search_index のファイル種類（exts）やフォルダ限定（restrict）は任意です。必要なときだけ使ってください。利用者が過去の類似文書や書式を探すときは、フォルダを横断して検索してください。検索語に案件名やフォルダ名が含まれるだけでは、フォルダを限定しないでください。フォルダを限定するか横断するかは、質問の目的に合わせて判断してください。"
+        .into()
+}
+
 pub fn format_search_date_system_line(mail_days_back: u32) -> String {
     format!(
         "\n本日は {}（ローカル日付）です。時期や「直近」「最近」があるときだけ search_index の after / before を YYYY-MM-DD で渡してください。無いときは期間で絞らないでください。送信者は from に表示名を入れてください。「直近」は after を今日の30日前、sort は date にしてください。0件や件数不足なら after を90日前、次に1年前へ広げて再検索してください。新着をスコアで優遇しないでください。メールの同期範囲は過去{}日です。",
@@ -1560,6 +1583,7 @@ fn run_index_search(
     k: usize,
     filter: &search::SearchFilter,
     list_mail: bool,
+    exts: Option<&[String]>,
 ) -> Result<Vec<SearchHit>, String> {
     let mut settings = state.settings.read().clone();
     let mode = settings.search_mode.clone();
@@ -1587,7 +1611,7 @@ fn run_index_search(
         query,
         unit_limit_for(k),
         path_prefix,
-        None,
+        exts,
         &user_dict,
         UNITS_PER_FILE,
         &filter,
@@ -1615,6 +1639,7 @@ fn run_index_search_multi(
     mail_from: Option<&str>,
     sort_date: bool,
     list_mail: bool,
+    exts: Option<&[String]>,
 ) -> Result<Vec<SearchHit>, String> {
     // The mark is not a folder. Searching it locally would miss, and mail stays off too.
     if scopes_are_remote_only(&scopes.outer) {
@@ -1628,9 +1653,9 @@ fn run_index_search_multi(
     let mut all = Vec::new();
     for prefix in prefixes {
         let filter =
-            search::build_search_filter(&state.db, date, mail_from, prefix, None, sort_date)?;
+            search::build_search_filter(&state.db, date, mail_from, prefix, exts, sort_date)?;
         all.extend(run_index_search(
-            state, query, prefix, k, &filter, list_mail,
+            state, query, prefix, k, &filter, list_mail, exts,
         )?);
     }
     if sort_date || list_mail {
@@ -1646,15 +1671,27 @@ fn run_index_search_multi(
     }
 
     let limit = unit_limit_for(k);
-    let Some(preferred) = scopes.mixing_prefix(mail_from, sort_date, list_mail) else {
+    let preferred = scopes.mixing_prefixes(mail_from, sort_date, list_mail);
+    if preferred.is_empty() {
         return Ok(merge_hits_diversified(all, limit));
-    };
+    }
 
-    let base =
-        search::build_search_filter(&state.db, date, mail_from, Some(preferred), None, sort_date)?;
-    let filter = search::narrow_filter_to_prefix(&state.db, &base, preferred)?;
-    let scoped = run_index_search(state, query, Some(preferred), k, &filter, list_mail)?;
-    Ok(merge_with_folder_quota(scoped, all, preferred, limit))
+    let mut scoped = Vec::new();
+    for folder in &preferred {
+        let base =
+            search::build_search_filter(&state.db, date, mail_from, Some(folder), exts, sort_date)?;
+        let filter = search::narrow_filter_to_prefix(&state.db, &base, folder)?;
+        scoped.extend(run_index_search(
+            state,
+            query,
+            Some(folder),
+            k,
+            &filter,
+            list_mail,
+            exts,
+        )?);
+    }
+    Ok(merge_with_folder_quota(scoped, all, &preferred, limit))
 }
 
 fn sort_and_dedupe_by_path(hits: &mut Vec<SearchHit>) {
@@ -1731,13 +1768,13 @@ fn merge_hits_diversified(mut hits: Vec<SearchHit>, limit: usize) -> Vec<SearchH
 fn merge_with_folder_quota(
     scoped: Vec<SearchHit>,
     outer: Vec<SearchHit>,
-    prefix: &str,
+    prefixes: &[String],
     limit: usize,
 ) -> Vec<SearchHit> {
     let mut preferred: Vec<SearchHit> = Vec::new();
     let mut others: Vec<SearchHit> = Vec::new();
     for hit in scoped.into_iter().chain(outer) {
-        if crate::pathutil::path_starts_with(&hit.path, prefix) {
+        if path_in_any_folder(&hit.path, prefixes) {
             preferred.push(hit);
         } else {
             others.push(hit);
@@ -1778,6 +1815,12 @@ fn merge_with_folder_quota(
 
 fn preferred_quota(limit: usize) -> usize {
     (((limit as f32) * PREFERRED_FOLDER_SHARE).round() as usize).clamp(1, limit.max(1))
+}
+
+fn path_in_any_folder(path: &str, prefixes: &[String]) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| crate::pathutil::path_starts_with(path, prefix))
 }
 
 /// Split a persisted `path_prefix` (newline-separated) into folder paths.
@@ -1938,48 +1981,69 @@ fn date_reaches_before_sync(date: search::DateFilter, mail_days_back: u32) -> bo
 /// Folder scoping for one search round.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SearchScopes {
-    /// Hard boundary. Empty means the whole index. Only the user sets this.
+    /// Hard boundary. Empty means the whole index. The user sets the thread scope; the
+    /// model may narrow it further only by asking for `restrict`.
     pub outer: Vec<String>,
-    /// Folder the model asked to favour. Not a boundary: hits outside it still come back
+    /// Folders the model asked to favour. Not a boundary: hits outside them still come back
     /// through the other-folder quota, because the model can pick the wrong folder and a
     /// case's answer often sits partly in shared statute or evidence folders.
-    pub preferred: Option<String>,
+    pub preferred: Vec<String>,
 }
 
 impl SearchScopes {
-    /// The folder to favour for this round, or `None` when the round blends nothing.
+    /// The folders to favour for this round. Empty when the round blends nothing.
     ///
     /// Date listings and sender lookups order their results themselves, and a sender filter
     /// searches mail only, so none of them has file paths to weigh.
-    fn mixing_prefix(
+    fn mixing_prefixes(
         &self,
         mail_from: Option<&str>,
         sort_date: bool,
         list_mail: bool,
-    ) -> Option<&str> {
+    ) -> Vec<String> {
         if sort_date || list_mail || mail_from.is_some() {
-            return None;
+            return Vec::new();
         }
         self.preferred_for_mixing()
     }
 
-    /// The folder to favour, when favouring it would actually change the retrieval.
+    /// Folders to favour, when favouring them would actually change the retrieval.
     ///
     /// A preferred folder equal to the boundary would run the same query twice, and a mail
     /// folder is not a path prefix, so both fall back to the single-search path.
-    fn preferred_for_mixing(&self) -> Option<&str> {
-        let preferred = self.preferred.as_deref()?;
-        if preferred.starts_with("mailfolder:") {
-            return None;
+    fn preferred_for_mixing(&self) -> Vec<String> {
+        if self.preferred.is_empty() {
+            return Vec::new();
         }
-        let same_as_boundary = self
-            .outer
+        if self
+            .preferred
             .iter()
-            .any(|outer| same_folder_path(outer, preferred));
-        if same_as_boundary {
-            return None;
+            .any(|preferred| preferred.starts_with("mailfolder:"))
+        {
+            return Vec::new();
         }
-        Some(preferred)
+        if self.preferred.len() == 1 {
+            let preferred = &self.preferred[0];
+            let same_as_boundary = self
+                .outer
+                .iter()
+                .any(|outer| same_folder_path(outer, preferred));
+            if same_as_boundary {
+                return Vec::new();
+            }
+            return self.preferred.clone();
+        }
+        let preferred = crate::pathutil::collapse_path_prefixes(&self.preferred);
+        let outer = crate::pathutil::collapse_path_prefixes(&self.outer);
+        if !outer.is_empty()
+            && preferred.len() == outer.len()
+            && preferred
+                .iter()
+                .all(|folder| outer.iter().any(|limit| same_folder_path(limit, folder)))
+        {
+            return Vec::new();
+        }
+        preferred
     }
 }
 
@@ -1988,50 +2052,213 @@ fn same_folder_path(a: &str, b: &str) -> bool {
         .eq_ignore_ascii_case(&crate::pathutil::simplify_windows_path(b))
 }
 
+/// Folders the model named on this call. `path_prefix` may be a string or an array.
+pub fn requested_folders_from_args(args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    push_folder_arg(&mut out, args.get("path_prefix"));
+    push_folder_arg(&mut out, args.get("path_prefixes"));
+    crate::pathutil::collapse_path_prefixes(&out)
+        .into_iter()
+        .take(MAX_THREAD_SCOPES)
+        .collect()
+}
+
+fn push_folder_arg(out: &mut Vec<String>, value: Option<&Value>) {
+    let Some(value) = value else {
+        return;
+    };
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+        return;
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// True only when the model explicitly asked to keep results inside the named folders.
+pub fn restrict_requested(args: &Value) -> bool {
+    match args.get("restrict") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => text.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+const SUPPORTED_SEARCH_EXTS: &str =
+    "pdf, docx, doc, xlsx, xls, txt, md, markdown, html, htm, json, jtd";
+
+/// File-type filter matching manual search.
+///
+/// `Ok(None)` means the model did not ask for a type filter. An explicit `exts`
+/// value that contains no supported extension is an error, so the search does
+/// not silently run unfiltered.
+pub fn search_exts_from_args(args: &Value) -> Result<Option<Vec<String>>, String> {
+    let mut raw = Vec::new();
+    push_ext_arg(&mut raw, args.get("exts"));
+    push_ext_arg(&mut raw, args.get("ext"));
+    let Some(normalized) = search::normalize_exts(Some(raw)) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for ext in normalized {
+        for alias in expand_search_ext(&ext) {
+            if !out.iter().any(|kept| kept == alias) {
+                out.push(alias.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        Err(format!(
+            "指定できるファイル種類は {SUPPORTED_SEARCH_EXTS} です。"
+        ))
+    } else {
+        Ok(Some(out))
+    }
+}
+
+fn push_ext_arg(out: &mut Vec<String>, value: Option<&Value>) {
+    let Some(value) = value else {
+        return;
+    };
+    if let Some(text) = value.as_str() {
+        push_ext_tokens(out, text);
+        return;
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                push_ext_tokens(out, text);
+            }
+        }
+    }
+}
+
+fn push_ext_tokens(out: &mut Vec<String>, text: &str) {
+    for part in text.split(|c: char| c == ',' || c.is_whitespace()) {
+        if !part.trim().is_empty() {
+            out.push(part.to_string());
+        }
+    }
+}
+
+fn expand_search_ext(ext: &str) -> &'static [&'static str] {
+    match ext {
+        "pdf" => &["pdf"],
+        "docx" => &["docx"],
+        "doc" => &["doc"],
+        "xlsx" => &["xlsx"],
+        "xls" => &["xls"],
+        "txt" => &["txt"],
+        "md" | "markdown" => &["md", "markdown"],
+        "html" | "htm" => &["html", "htm"],
+        "json" => &["json"],
+        "jtd" => &["jtd"],
+        _ => &[],
+    }
+}
+
+/// True for the remote-only mark and for model-supplied variants of it.
+/// `source:remote` is not a filesystem folder, so `source:remote/sub` and
+/// `SOURCE:REMOTE` must not be treated as local path prefixes.
+fn is_remote_scope_variant(folder: &str) -> bool {
+    let lower = folder.trim().to_ascii_lowercase();
+    lower == search::REMOTE_ONLY_SCOPE
+        || lower.starts_with("source:remote/")
+        || lower.starts_with("source:remote\\")
+}
+
+/// The model may narrow folders, but it must not switch the search to the other PC
+/// or rewrite the user's remote-only scope into a local path.
+fn model_scope_allowed(folder: &str, thread: &[String]) -> bool {
+    !is_remote_scope_variant(folder) && folder_inside_thread(folder, thread)
+}
+
+fn folder_inside_thread(folder: &str, thread: &[String]) -> bool {
+    if thread.is_empty() {
+        return true;
+    }
+    if folder.starts_with("mailfolder:") {
+        return thread
+            .iter()
+            .any(|limit| limit.eq_ignore_ascii_case(folder));
+    }
+    thread.iter().any(|limit| {
+        !limit.starts_with("mailfolder:") && crate::pathutil::path_starts_with(folder, limit)
+    })
+}
+
 /// Resolve the folder scoping for a tool call.
 ///
 /// The thread scope is a user instruction, so it stays a hard boundary and a model-supplied
-/// `path_prefix` outside it is discarded rather than honoured — otherwise the model could
+/// folder outside it is discarded rather than honoured — otherwise the model could
 /// silently search folders the user excluded.
 ///
-/// Inside the boundary the model's prefix is only a preference. Making it a filter trades
-/// one kind of miss for another: the folder-name signal is real, but so is the answer that
-/// lives one folder over.
+/// Inside the boundary the model's folders are only a preference, unless `restrict` is
+/// true. Making every prefix a filter trades one kind of miss for another: the folder-name
+/// signal is real, but so is the answer that lives one folder over.
 ///
 /// A `mailfolder:` request is a hard scope, not a preference. Outlook folders are not a
 /// path hierarchy, so there is no "nearby folder" to fall back to.
-fn resolve_scopes(thread_scope: Option<&str>, requested: Option<&str>) -> SearchScopes {
+///
+/// Query wording is not an input. Folder names in the question never narrow the search.
+fn resolve_scopes(
+    thread_scope: Option<&str>,
+    requested: &[String],
+    restrict: bool,
+) -> SearchScopes {
     let mut thread = thread_scope.map(parse_thread_scopes).unwrap_or_default();
-    if scopes_are_remote_only(&thread) {
+    if thread.iter().any(|scope| is_remote_scope_variant(scope)) {
         thread = vec![search::REMOTE_ONLY_SCOPE.to_string()];
     }
-    let requested = requested.map(str::trim).filter(|s| !s.is_empty());
+    let requested: Vec<String> = requested
+        .iter()
+        .map(|folder| folder.trim().to_string())
+        .filter(|folder| !folder.is_empty())
+        .filter(|folder| model_scope_allowed(folder, &thread))
+        .collect();
+    let requested = crate::pathutil::collapse_path_prefixes(&requested)
+        .into_iter()
+        .take(MAX_THREAD_SCOPES)
+        .collect::<Vec<_>>();
 
-    let Some(requested) = requested else {
+    if requested.is_empty() {
         return SearchScopes {
             outer: thread,
-            preferred: None,
-        };
-    };
-    let inside = thread.is_empty()
-        || thread
-            .iter()
-            .any(|t| crate::pathutil::path_starts_with(requested, t));
-    if !inside {
-        return SearchScopes {
-            outer: thread,
-            preferred: None,
+            preferred: Vec::new(),
         };
     }
-    if requested.starts_with("mailfolder:") {
+    if requested
+        .iter()
+        .all(|folder| folder.starts_with("mailfolder:"))
+    {
         return SearchScopes {
-            outer: vec![requested.to_string()],
-            preferred: None,
+            outer: requested,
+            preferred: Vec::new(),
+        };
+    }
+    if restrict {
+        return SearchScopes {
+            outer: requested,
+            preferred: Vec::new(),
         };
     }
     SearchScopes {
         outer: thread,
-        preferred: Some(requested.to_string()),
+        preferred: requested
+            .into_iter()
+            .filter(|folder| !folder.starts_with("mailfolder:"))
+            .collect(),
     }
 }
 
@@ -2040,19 +2267,21 @@ fn resolve_scopes(thread_scope: Option<&str>, requested: Option<&str>) -> Search
 ///
 /// Carried in the tool reply instead of a source column: `llm_thread_sources` would need a
 /// migration for something only this round cares about.
-fn outside_folder_note(prefix: &str, rows: &[crate::db::LlmSourceRow]) -> Option<String> {
+fn outside_folder_note(prefixes: &[String], rows: &[crate::db::LlmSourceRow]) -> Option<String> {
+    if prefixes.is_empty() {
+        return None;
+    }
     let outside: Vec<String> = rows
         .iter()
-        .filter(|r| {
-            !r.is_web() && !r.is_remote() && !crate::pathutil::path_starts_with(&r.path, prefix)
-        })
+        .filter(|r| !r.is_web() && !r.is_remote() && !path_in_any_folder(&r.path, prefixes))
         .map(|r| format!("[{}]", r.cite_no))
         .collect();
     if outside.is_empty() {
         return None;
     }
+    let label = prefixes.join("、");
     Some(format!(
-        "{} は「{prefix}」の外にある関連候補です。",
+        "{} は「{label}」の外にある関連候補です。",
         outside.join("")
     ))
 }
@@ -3784,6 +4013,18 @@ fn execute_tool_inner(
         TOOL_LAW => Ok(tool_law_article(state, &args)),
         TOOL_LIST_CALENDAR => Ok(tool_list_calendar(state, &args)),
         TOOL_SEARCH_WEB => tool_search_web(state, thread_id, &args, web_search),
+        TOOL_LIST_FOLDERS => {
+            if !thread_index_search_enabled(state, thread_id) {
+                return Ok(ToolExec::text(
+                    "インデックス検索はオフです。添付・ノート・出典は読めます。",
+                ));
+            }
+            Ok(ToolExec::text(crate::llm::folder_list::list_folders_text(
+                state,
+                &args,
+                thread_scope,
+            )))
+        }
         TOOL_SEARCH => {
             if !thread_index_search_enabled(state, thread_id) {
                 return Ok(ToolExec::text(
@@ -3805,8 +4046,12 @@ fn execute_tool_inner(
                     removed_keep_keys: Vec::new(),
                 });
             }
-            let requested = args.get("path_prefix").and_then(|v| v.as_str());
-            let scopes = resolve_scopes(thread_scope, requested);
+            let requested = requested_folders_from_args(&args);
+            let scopes = resolve_scopes(thread_scope, &requested, restrict_requested(&args));
+            let exts = match search_exts_from_args(&args) {
+                Ok(exts) => exts,
+                Err(message) => return Ok(ToolExec::text(message)),
+            };
             let settings_k = state
                 .settings
                 .read()
@@ -3882,6 +4127,7 @@ fn execute_tool_inner(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 let k_remote = k;
+                let exts_remote = exts.clone();
                 Some(std::thread::spawn(move || {
                     let rewritten = search::apply_user_dictionary(&q, &user_dict);
                     let remote = search::RemoteArgosBackend::from_settings(&settings)?;
@@ -3892,14 +4138,22 @@ fn execute_tool_inner(
                         search::SearchOpts::for_llm(UNITS_PER_FILE),
                         after_s.as_deref(),
                         before_s.as_deref(),
-                        None,
+                        exts_remote.as_deref(),
                     )
                 }))
             } else {
                 None
             };
             let hits = run_index_search_multi(
-                state, search_q, &scopes, k, date, mail_from, sort_date, list_mail,
+                state,
+                search_q,
+                &scopes,
+                k,
+                date,
+                mail_from,
+                sort_date,
+                list_mail,
+                exts.as_deref(),
             )?;
             let (remote_hits, remote_note) = match remote_job {
                 Some(job) => match job.join() {
@@ -3921,7 +4175,7 @@ fn execute_tool_inner(
                 },
                 None => (Vec::new(), None),
             };
-            let outside_prefix = scopes.mixing_prefix(mail_from, sort_date, list_mail);
+            let outside_prefixes = scopes.mixing_prefixes(mail_from, sort_date, list_mail);
             let web_outcome = match web_job {
                 Some(job) => match job.join() {
                     Ok(r) => Some(r),
@@ -3956,7 +4210,7 @@ fn execute_tool_inner(
                     &mut consumed,
                 )?;
             }
-            let folder_note = outside_prefix.and_then(|p| outside_folder_note(p, &new_rows));
+            let folder_note = outside_folder_note(&outside_prefixes, &new_rows);
             let mut web_note = String::new();
             match web_outcome {
                 Some(Ok(web_hits)) => {
@@ -4309,29 +4563,33 @@ mod tests {
     fn scopes(outer: &[&str], preferred: Option<&str>) -> SearchScopes {
         SearchScopes {
             outer: outer.iter().map(|s| s.to_string()).collect(),
-            preferred: preferred.map(|s| s.to_string()),
+            preferred: preferred.map(|s| vec![s.to_string()]).unwrap_or_default(),
         }
+    }
+
+    fn folders(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
     fn thread_scope_is_a_hard_boundary() {
         let thread = Some(r"C:\cases\alpha");
         assert_eq!(
-            resolve_scopes(thread, Some(r"C:\cases\alpha\pleadings")),
+            resolve_scopes(thread, &folders(&[r"C:\cases\alpha\pleadings"]), false),
             scopes(&[r"C:\cases\alpha"], Some(r"C:\cases\alpha\pleadings")),
             "a narrower request only sets a preference; the boundary is unchanged"
         );
         assert_eq!(
-            resolve_scopes(thread, Some(r"C:\cases\beta")),
+            resolve_scopes(thread, &folders(&[r"C:\cases\beta"]), false),
             scopes(&[r"C:\cases\alpha"], None),
             "a request outside the thread scope must be discarded, not followed"
         );
         assert_eq!(
-            resolve_scopes(thread, None),
+            resolve_scopes(thread, &[], false),
             scopes(&[r"C:\cases\alpha"], None)
         );
         assert_eq!(
-            resolve_scopes(None, None),
+            resolve_scopes(None, &[], false),
             scopes(&[], None),
             "unscoped stays unscoped"
         );
@@ -4341,18 +4599,24 @@ mod tests {
     fn model_prefix_prefers_a_folder_without_excluding_the_rest() {
         // Without a thread scope the model may still steer, but it must not shrink the
         // searched universe: the answer often sits in a shared statute folder.
-        let resolved = resolve_scopes(None, Some(r"C:\cases\beta"));
+        let resolved = resolve_scopes(None, &folders(&[r"C:\cases\beta"]), false);
         assert_eq!(resolved, scopes(&[], Some(r"C:\cases\beta")));
-        assert_eq!(resolved.preferred_for_mixing(), Some(r"C:\cases\beta"));
+        assert_eq!(
+            resolved.preferred_for_mixing(),
+            vec![r"C:\cases\beta".to_string()]
+        );
     }
 
     #[test]
     fn preferred_equal_to_the_boundary_does_not_run_twice() {
-        let resolved = resolve_scopes(Some(r"C:\cases\alpha"), Some(r"C:\cases\alpha/"));
+        let resolved = resolve_scopes(
+            Some(r"C:\cases\alpha"),
+            &folders(&[r"C:\cases\alpha/"]),
+            false,
+        );
         assert_eq!(resolved.outer, vec![r"C:\cases\alpha".to_string()]);
-        assert_eq!(
-            resolved.preferred_for_mixing(),
-            None,
+        assert!(
+            resolved.preferred_for_mixing().is_empty(),
             "the two halves would issue the same query"
         );
     }
@@ -4361,16 +4625,16 @@ mod tests {
     fn mail_folder_request_stays_a_hard_scope() {
         // Outlook folders are not a path hierarchy, so there is no neighbouring folder to
         // fall back to and nothing to blend.
-        let resolved = resolve_scopes(None, Some("mailfolder:受信トレイ"));
+        let resolved = resolve_scopes(None, &folders(&["mailfolder:受信トレイ"]), false);
         assert_eq!(resolved.outer, vec!["mailfolder:受信トレイ".to_string()]);
-        assert_eq!(resolved.preferred_for_mixing(), None);
+        assert!(resolved.preferred_for_mixing().is_empty());
     }
 
     #[test]
     fn multi_thread_scope_allows_narrowing_into_any_folder() {
         let thread = Some("C:\\cases\\alpha\nC:\\cases\\beta");
         assert_eq!(
-            resolve_scopes(thread, Some(r"C:\cases\beta\exhibits")),
+            resolve_scopes(thread, &folders(&[r"C:\cases\beta\exhibits"]), false),
             scopes(
                 &[r"C:\cases\alpha", r"C:\cases\beta"],
                 Some(r"C:\cases\beta\exhibits")
@@ -4378,13 +4642,138 @@ mod tests {
             "both user folders stay searchable; one is merely favoured"
         );
         assert_eq!(
-            resolve_scopes(thread, Some(r"C:\cases\gamma")),
+            resolve_scopes(thread, &folders(&[r"C:\cases\gamma"]), false),
             scopes(&[r"C:\cases\alpha", r"C:\cases\beta"], None),
             "outside the union, keep every thread folder"
         );
         assert_eq!(
-            resolve_scopes(thread, None),
+            resolve_scopes(thread, &[], false),
             scopes(&[r"C:\cases\alpha", r"C:\cases\beta"], None)
+        );
+    }
+
+    #[test]
+    fn restrict_keeps_only_the_requested_folders() {
+        let resolved = resolve_scopes(None, &folders(&[r"C:\cases\alpha", r"C:\cases\beta"]), true);
+        assert_eq!(
+            resolved.outer,
+            vec![r"C:\cases\alpha".to_string(), r"C:\cases\beta".to_string()]
+        );
+        assert!(resolved.preferred.is_empty());
+        assert!(resolved.preferred_for_mixing().is_empty());
+    }
+
+    #[test]
+    fn restrict_cannot_leave_the_thread_scope() {
+        let thread = Some(r"C:\cases\alpha");
+        let resolved = resolve_scopes(thread, &folders(&[r"C:\cases\beta"]), true);
+        assert_eq!(resolved, scopes(&[r"C:\cases\alpha"], None));
+        let mixed = resolve_scopes(
+            thread,
+            &folders(&[r"C:\cases\alpha\pleadings", r"C:\cases\beta"]),
+            true,
+        );
+        assert_eq!(mixed.outer, vec![r"C:\cases\alpha\pleadings".to_string()]);
+        assert!(mixed.preferred.is_empty());
+    }
+
+    #[test]
+    fn query_wording_is_not_an_input_to_folder_scope() {
+        // resolve_scopes never sees the query. A case name in the question cannot narrow.
+        let resolved = resolve_scopes(None, &[], false);
+        assert_eq!(resolved, scopes(&[], None));
+        let args = serde_json::json!({ "query": "案件アルファ 準備書面" });
+        assert!(requested_folders_from_args(&args).is_empty());
+        assert!(!restrict_requested(&args));
+    }
+
+    #[test]
+    fn search_exts_match_manual_search_and_expand_aliases() {
+        let args = serde_json::json!({ "exts": ["PDF", ".md", "htm", "exe"] });
+        assert_eq!(
+            search_exts_from_args(&args).unwrap(),
+            Some(vec![
+                "pdf".into(),
+                "md".into(),
+                "markdown".into(),
+                "html".into(),
+                "htm".into()
+            ])
+        );
+        assert_eq!(search_exts_from_args(&serde_json::json!({})).unwrap(), None);
+        let comma = serde_json::json!({ "exts": ["pdf, docx"] });
+        assert_eq!(
+            search_exts_from_args(&comma).unwrap(),
+            Some(vec!["pdf".into(), "docx".into()])
+        );
+        let unsupported = search_exts_from_args(&serde_json::json!({ "exts": ["pptx"] }))
+            .expect_err("unsupported filter must not disappear");
+        assert!(unsupported.contains("pdf"), "{unsupported}");
+        assert!(unsupported.contains("jtd"), "{unsupported}");
+    }
+
+    #[test]
+    fn restrict_keeps_a_file_folder_and_a_mail_folder_together() {
+        let resolved = resolve_scopes(
+            None,
+            &folders(&[r"C:\cases\alpha", "mailfolder:受信トレイ"]),
+            true,
+        );
+        assert_eq!(
+            resolved.outer,
+            vec![
+                r"C:\cases\alpha".to_string(),
+                "mailfolder:受信トレイ".to_string()
+            ]
+        );
+        assert!(resolved.preferred.is_empty());
+    }
+
+    #[test]
+    fn model_remote_mark_does_not_leave_the_local_index() {
+        let resolved = resolve_scopes(None, &folders(&[search::REMOTE_ONLY_SCOPE]), true);
+        assert_eq!(resolved, scopes(&[], None));
+        let preferred = resolve_scopes(None, &folders(&[search::REMOTE_ONLY_SCOPE]), false);
+        assert_eq!(preferred, scopes(&[], None));
+        let kept = resolve_scopes(
+            Some(search::REMOTE_ONLY_SCOPE),
+            &folders(&[search::REMOTE_ONLY_SCOPE]),
+            true,
+        );
+        assert_eq!(kept.outer, vec![search::REMOTE_ONLY_SCOPE.to_string()]);
+        for variant in ["source:remote/sub", "SOURCE:REMOTE", r"source:remote\sub"] {
+            let restricted = resolve_scopes(
+                Some(search::REMOTE_ONLY_SCOPE),
+                &folders(&[variant]),
+                true,
+            );
+            assert_eq!(
+                restricted.outer,
+                vec![search::REMOTE_ONLY_SCOPE.to_string()],
+                "{variant} must not replace the user's remote-only scope"
+            );
+            let local = resolve_scopes(None, &folders(&[variant]), true);
+            assert_eq!(
+                local.outer,
+                Vec::<String>::new(),
+                "{variant} must not become a local path prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn path_prefix_accepts_one_or_many_folders() {
+        let one = serde_json::json!({ "path_prefix": r"C:\cases\alpha" });
+        assert_eq!(
+            requested_folders_from_args(&one),
+            vec![r"C:\cases\alpha".to_string()]
+        );
+        let many = serde_json::json!({
+            "path_prefixes": [r"C:\cases\alpha", r"C:\cases\beta"]
+        });
+        assert_eq!(
+            requested_folders_from_args(&many),
+            vec![r"C:\cases\alpha".to_string(), r"C:\cases\beta".to_string()]
         );
     }
 
@@ -4426,7 +4815,7 @@ mod tests {
             file_hit(r"C:\cases\alpha\a4.txt", 7.0),
         ];
         let outer = vec![file_hit(r"C:\law\minpo.txt", 8.5)];
-        let merged = merge_with_folder_quota(scoped, outer, r"C:\cases\alpha", 4);
+        let merged = merge_with_folder_quota(scoped, outer, &folders(&[r"C:\cases\alpha"]), 4);
         assert!(
             merged.iter().any(|h| h.path == r"C:\law\minpo.txt"),
             "outside hit above the floor must survive: {:?}",
@@ -4451,7 +4840,7 @@ mod tests {
             file_hit(r"C:\cases\alpha\a4.txt", 7.0),
         ];
         let outer = vec![file_hit(r"C:\other\weak.txt", 1.0)];
-        let merged = merge_with_folder_quota(scoped, outer, r"C:\cases\alpha", 4);
+        let merged = merge_with_folder_quota(scoped, outer, &folders(&[r"C:\cases\alpha"]), 4);
         assert_eq!(
             paths_of(&merged),
             vec![
@@ -4471,7 +4860,7 @@ mod tests {
             file_hit(r"C:\law\a.txt", 5.0),
             file_hit(r"C:\law\b.txt", 4.0),
         ];
-        let merged = merge_with_folder_quota(Vec::new(), outer, r"C:\cases\alpha", 4);
+        let merged = merge_with_folder_quota(Vec::new(), outer, &folders(&[r"C:\cases\alpha"]), 4);
         assert_eq!(paths_of(&merged), vec![r"C:\law\a.txt", r"C:\law\b.txt"]);
     }
 
@@ -4482,7 +4871,7 @@ mod tests {
             file_hit(r"C:\cases\alpha\a1.txt", 6.0),
             file_hit(r"C:\law\x.txt", 8.0),
         ];
-        let merged = merge_with_folder_quota(scoped, outer, r"C:\cases\alpha", 4);
+        let merged = merge_with_folder_quota(scoped, outer, &folders(&[r"C:\cases\alpha"]), 4);
         assert_eq!(
             paths_of(&merged),
             vec![r"C:\cases\alpha\a1.txt", r"C:\law\x.txt"]
@@ -4662,7 +5051,7 @@ mod tests {
             &[mark.to_string()]
         ));
         assert_eq!(
-            resolve_scopes(Some(mark), Some(r"C:\cases")),
+            resolve_scopes(Some(mark), &folders(&[r"C:\cases"]), false),
             scopes(&[mark], None),
             "a local folder from the model is outside this scope"
         );
@@ -4733,7 +5122,7 @@ mod tests {
             source_row("remote", r"D:\host\b.txt", 2),
             source_row("web", "https://example.com", 3),
         ];
-        let note = outside_folder_note(r"C:\cases", &rows).expect("local outside");
+        let note = outside_folder_note(&folders(&[r"C:\cases"]), &rows).expect("local outside");
         assert!(note.contains("[1]"), "{note}");
         assert!(!note.contains("[2]"), "{note}");
         assert!(!note.contains("[3]"), "{note}");
@@ -6522,9 +6911,10 @@ mod tests {
             .to_string()
             .chars()
             .count();
-        // create_html のひな形引数と、壊れた図の直し方の説明分。1字の余裕にはしない。
+        // create_html のひな形引数と、壊れた図の直し方の説明分。
+        // list_folders と search_index の種類・フォルダ限定を足した分。1字の余裕にはしない。
         assert!(
-            fullest < 20_000,
+            fullest < 20_400,
             "tool definitions grew to {fullest} characters"
         );
     }
@@ -6595,7 +6985,7 @@ mod tests {
             .position(|name| name == TOOL_SEARCH)
             .unwrap();
         web_expected[at] = TOOL_SEARCH_WEB.to_string();
-        web_expected.retain(|name| name != TOOL_COPY_INDEXED_OFFICE);
+        web_expected.retain(|name| name != TOOL_COPY_INDEXED_OFFICE && name != TOOL_LIST_FOLDERS);
         assert_eq!(web_names, web_expected);
         assert!(both_names.contains(&TOOL_COPY_INDEXED_OFFICE.to_string()));
         assert!(!web_names.contains(&TOOL_COPY_INDEXED_OFFICE.to_string()));
@@ -6611,7 +7001,9 @@ mod tests {
         assert!(web_text.contains(TOOL_LIST_CALENDAR));
 
         let mut off_expected = index_names.clone();
-        off_expected.retain(|name| name != TOOL_SEARCH && name != TOOL_COPY_INDEXED_OFFICE);
+        off_expected.retain(|name| {
+            name != TOOL_SEARCH && name != TOOL_COPY_INDEXED_OFFICE && name != TOOL_LIST_FOLDERS
+        });
         assert_eq!(neither_names, off_expected);
         assert!(index_names.contains(&TOOL_COPY_INDEXED_OFFICE.to_string()));
         assert!(!neither_names.contains(&TOOL_COPY_INDEXED_OFFICE.to_string()));
@@ -6699,5 +7091,551 @@ mod tests {
         assert!(line.contains("対象ノートは「準備書面」"));
         assert!(line.contains("argos://note/01234567-89ab-4def-8123-456789abcdef"));
         assert!(!format_note_target_system_line("n1", "準備書面", "").contains("argos://"));
+    }
+
+    #[test]
+    fn search_schema_and_guidance_keep_cross_folder_search_available() {
+        let schema = tools_schema(false, false, false, false);
+        let names = tool_names(&schema);
+        assert!(names.contains(&TOOL_LIST_FOLDERS.to_string()), "{names:?}");
+        let text = schema.to_string();
+        assert!(text.contains("\"restrict\""), "{text}");
+        assert!(text.contains("\"exts\""), "{text}");
+        assert!(text.contains("pdf, docx, doc, xlsx, xls, txt, md, markdown, html, htm, json, jtd"));
+        assert!(text.contains("restrict"), "{text}");
+        let line = format_search_folder_system_line();
+        assert!(line.contains("過去の類似文書"), "{line}");
+        assert!(line.contains("任意"), "{line}");
+        assert!(line.contains("横断"), "{line}");
+        assert!(
+            line.contains("検索語に案件名やフォルダ名が含まれるだけでは"),
+            "{line}"
+        );
+        assert!(line.contains("判断してください"), "{line}");
+        let listed = crate::llm::folder_list::tool_schema().to_string();
+        assert!(listed.contains("任意"), "{listed}");
+        assert!(listed.contains("検索は絞らない"), "{listed}");
+    }
+
+    fn search_test_state(dir: &std::path::Path) -> std::sync::Arc<crate::state::AppState> {
+        let db = std::sync::Arc::new(crate::db::Db::open(&dir.join("argos.db")).unwrap());
+        let mut settings = crate::db::Settings::default();
+        settings.search_mode = "local".into();
+        settings.mail_enabled = false;
+        let backend = std::sync::Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open(&dir.join("index"))
+                .unwrap()
+                .backend,
+        );
+        let mail_backend = std::sync::Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open_mail(&dir.join("index-mail"))
+                .unwrap()
+                .backend,
+        );
+        let indexer =
+            std::sync::Arc::new(crate::indexer::Indexer::new(db.clone(), backend.clone()));
+        let mail = crate::mail::MailStaHandle::start(db.clone(), mail_backend.clone()).unwrap();
+        let statute = std::sync::Arc::new(
+            crate::statute::StatuteService::open_offline(dir).expect("statute"),
+        );
+        std::sync::Arc::new(crate::state::AppState {
+            db,
+            settings: std::sync::Arc::new(parking_lot::RwLock::new(settings)),
+            data_dir: dir.to_path_buf(),
+            backend,
+            mail_backend,
+            indexer,
+            remote_server: crate::remote_server::RemoteServerHandle::new(),
+            watcher: parking_lot::RwLock::new(None),
+            user_dict: std::sync::Arc::new(parking_lot::RwLock::new(
+                crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
+            )),
+            mail,
+            statute,
+            calendar_sync: parking_lot::Mutex::new(()),
+            llm_job: parking_lot::RwLock::new(None),
+            preview_target: parking_lot::RwLock::new(None),
+        })
+    }
+
+    fn index_search_doc(
+        state: &crate::state::AppState,
+        folder_id: i64,
+        path: &std::path::Path,
+        body: &str,
+    ) {
+        let path_str = path.to_string_lossy().to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string();
+        state
+            .db
+            .upsert_file(folder_id, &path_str, &ext, body.len() as i64, 1, "hash")
+            .unwrap();
+        state
+            .backend
+            .index_file(
+                path,
+                &path_str,
+                "",
+                1,
+                body.len() as u64,
+                &crate::extractor::ExtractedDoc {
+                    title: path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("doc")
+                        .into(),
+                    pages: vec![body.into()],
+                },
+            )
+            .unwrap();
+    }
+
+    fn run_search_tool(
+        state: &crate::state::AppState,
+        thread_id: &str,
+        args: &str,
+        scope: Option<&str>,
+    ) -> String {
+        execute_tool(
+            state,
+            thread_id,
+            TOOL_SEARCH,
+            args,
+            scope,
+            false,
+            "req",
+            &HashMap::new(),
+        )
+        .content
+    }
+
+    #[test]
+    fn chat_search_filters_file_types_restricts_folders_and_ignores_query_wording() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-scope-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let alpha = root.join("案件アルファ").join("準備書面");
+        let beta = root.join("案件ベータ");
+        let shared = root.join("共有");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let alpha_txt = alpha.join("memo.txt");
+        let alpha_pdf = alpha.join("brief.pdf");
+        let beta_txt = beta.join("note.txt");
+        let shared_txt = shared.join("民法.txt");
+        std::fs::write(&alpha_txt, "ZephyrClause 案件アルファのメモ").unwrap();
+        std::fs::write(&alpha_pdf, "pdf").unwrap();
+        std::fs::write(&beta_txt, "ZephyrClause 案件アルファ 案件ベータのメモ").unwrap();
+        std::fs::write(&shared_txt, "ZephyrClause 案件アルファ 共有フォルダの法令").unwrap();
+        index_search_doc(
+            &state,
+            folder.id,
+            &alpha_txt,
+            "ZephyrClause 案件アルファのメモ",
+        );
+        index_search_doc(
+            &state,
+            folder.id,
+            &alpha_pdf,
+            "ZephyrClause 案件アルファのPDF",
+        );
+        index_search_doc(
+            &state,
+            folder.id,
+            &beta_txt,
+            "ZephyrClause 案件アルファ 案件ベータのメモ",
+        );
+        index_search_doc(
+            &state,
+            folder.id,
+            &shared_txt,
+            "ZephyrClause 案件アルファ 共有フォルダの法令",
+        );
+
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let alpha_prefix = root.join("案件アルファ").to_string_lossy().to_string();
+        let beta_prefix = beta.to_string_lossy().to_string();
+        let shared_hit = shared_txt.to_string_lossy().to_string();
+        let beta_hit = beta_txt.to_string_lossy().to_string();
+        let pdf_hit = alpha_pdf.to_string_lossy().to_string();
+        let txt_hit = alpha_txt.to_string_lossy().to_string();
+
+        let broad = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ZephyrClause","k":16}"#,
+            None,
+        );
+        assert!(
+            broad.contains(&shared_hit) || broad.contains("共有フォルダ"),
+            "{broad}"
+        );
+        assert!(
+            broad.contains(&beta_hit) || broad.contains("案件ベータ"),
+            "{broad}"
+        );
+
+        let typed = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ZephyrClause","k":16,"exts":["pdf"]}"#,
+            None,
+        );
+        assert!(
+            typed.contains(&pdf_hit) || typed.contains("brief.pdf"),
+            "{typed}"
+        );
+        assert!(!typed.contains(&txt_hit), "{typed}");
+        assert!(!typed.contains(&beta_hit), "{typed}");
+        assert!(!typed.contains(&shared_hit), "{typed}");
+
+        let preferred = run_search_tool(
+            &state,
+            &thread.id,
+            &format!(
+                r#"{{"query":"ZephyrClause","k":16,"path_prefix":{}}}"#,
+                serde_json::to_string(&alpha_prefix).unwrap()
+            ),
+            None,
+        );
+        assert!(
+            preferred.contains(&shared_hit)
+                || preferred.contains(&beta_hit)
+                || preferred.contains("共有フォルダ")
+                || preferred.contains("案件ベータ"),
+            "preference must still allow hits outside the folder: {preferred}"
+        );
+
+        let restricted = run_search_tool(
+            &state,
+            &thread.id,
+            &format!(
+                r#"{{"query":"ZephyrClause","k":16,"path_prefix":{},"restrict":true}}"#,
+                serde_json::to_string(&alpha_prefix).unwrap()
+            ),
+            None,
+        );
+        assert!(
+            restricted.contains(&txt_hit) || restricted.contains("案件アルファ"),
+            "{restricted}"
+        );
+        assert!(!restricted.contains(&beta_hit), "{restricted}");
+        assert!(!restricted.contains(&shared_hit), "{restricted}");
+
+        let multi = run_search_tool(
+            &state,
+            &thread.id,
+            &format!(
+                r#"{{"query":"ZephyrClause","k":16,"path_prefixes":[{},{}],"restrict":true}}"#,
+                serde_json::to_string(&alpha_prefix).unwrap(),
+                serde_json::to_string(&beta_prefix).unwrap()
+            ),
+            None,
+        );
+        assert!(
+            multi.contains(&beta_hit) || multi.contains("案件ベータ"),
+            "{multi}"
+        );
+        assert!(!multi.contains(&shared_hit), "{multi}");
+
+        let wording = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"案件アルファ ZephyrClause","k":16}"#,
+            None,
+        );
+        assert!(
+            wording.contains(&shared_hit)
+                || wording.contains(&beta_hit)
+                || wording.contains("共有フォルダ")
+                || wording.contains("案件ベータ"),
+            "a folder name in the query must not restrict search: {wording}"
+        );
+
+        let scoped = run_search_tool(
+            &state,
+            &thread.id,
+            &format!(
+                r#"{{"query":"ZephyrClause","k":16,"path_prefix":{},"restrict":true}}"#,
+                serde_json::to_string(&beta_prefix).unwrap()
+            ),
+            Some(&alpha_prefix),
+        );
+        assert!(
+            !scoped.contains(&beta_hit),
+            "thread scope must stay a hard limit: {scoped}"
+        );
+        assert!(
+            scoped.contains(&txt_hit)
+                || scoped.contains(&pdf_hit)
+                || scoped.contains("案件アルファ")
+                || scoped.contains("一致する索引ヒットはありません"),
+            "{scoped}"
+        );
+
+        let listed = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_LIST_FOLDERS,
+            r#"{"query":"準備書面"}"#,
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(listed.content.contains("準備書面"), "{}", listed.content);
+        assert!(listed.content.contains("文書"), "{}", listed.content);
+        assert!(
+            listed.content.contains("検索範囲は変わりません"),
+            "{}",
+            listed.content
+        );
+
+        let unsupported = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ZephyrClause","k":16,"exts":["pptx"]}"#,
+            None,
+        );
+        assert!(
+            unsupported.contains("指定できるファイル種類"),
+            "{unsupported}"
+        );
+        assert!(!unsupported.contains(&txt_hit), "{unsupported}");
+        assert!(!unsupported.contains("【出典】"), "{unsupported}");
+
+        let comma = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ZephyrClause","k":16,"exts":["pdf, docx"]}"#,
+            None,
+        );
+        assert!(
+            comma.contains(&pdf_hit) || comma.contains("brief.pdf"),
+            "{comma}"
+        );
+        assert!(!comma.contains(&txt_hit), "{comma}");
+
+        let remote_mark = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ZephyrClause","k":16,"path_prefix":"source:remote","restrict":true}"#,
+            None,
+        );
+        assert!(
+            remote_mark.contains(&txt_hit) || remote_mark.contains("案件アルファ"),
+            "model remote mark must not skip the local index: {remote_mark}"
+        );
+        assert!(!remote_mark.contains("検索範囲: リモート"), "{remote_mark}");
+        assert!(!remote_mark.contains("リモート検索に失敗"), "{remote_mark}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restrict_searches_a_file_folder_and_a_mail_folder_together() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-mail-scope-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        let alpha = root.join("案件アルファ");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let file = alpha.join("memo.txt");
+        std::fs::write(&file, "ZephyrClause 案件アルファのメモ").unwrap();
+        index_search_doc(&state, folder.id, &file, "ZephyrClause 案件アルファのメモ");
+
+        let mail_path = "outlook:store/zephyr";
+        state
+            .db
+            .upsert_email_message(
+                mail_path,
+                "store",
+                "entry",
+                "",
+                "受信トレイ",
+                "送信者",
+                "ZephyrClause のメール",
+                1_700_000_000,
+                "h",
+                "indexed",
+            )
+            .unwrap();
+        let units = crate::extractor::segment_pages(&["ZephyrClause のメール本文".into()]);
+        state
+            .mail_backend
+            .index_email(
+                mail_path,
+                "ZephyrClause のメール",
+                1,
+                20,
+                &units,
+                &crate::search::tantivy_backend::EmailDocMeta {
+                    from: "送信者".into(),
+                    date_unix: 1_700_000_000,
+                    conversation_id: String::new(),
+                    folder: "受信トレイ".into(),
+                },
+            )
+            .unwrap();
+
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let alpha_prefix = alpha.to_string_lossy().to_string();
+        let file_hit = file.to_string_lossy().to_string();
+
+        let mail_only = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ZephyrClause","k":16,"path_prefix":"mailfolder:受信トレイ","restrict":true}"#,
+            None,
+        );
+        assert!(
+            mail_only.contains(mail_path) || mail_only.contains("メール本文"),
+            "{mail_only}"
+        );
+        assert!(!mail_only.contains(&file_hit), "{mail_only}");
+
+        let both = run_search_tool(
+            &state,
+            &thread.id,
+            &format!(
+                r#"{{"query":"ZephyrClause","k":16,"path_prefixes":[{},"mailfolder:受信トレイ"],"restrict":true}}"#,
+                serde_json::to_string(&alpha_prefix).unwrap()
+            ),
+            None,
+        );
+        assert!(
+            both.contains(&file_hit) || both.contains("案件アルファのメモ"),
+            "{both}"
+        );
+        assert!(
+            both.contains(mail_path) || both.contains("メール本文"),
+            "restrict must keep the mail folder as well as the file folder: {both}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remote_only_thread_scope_ignores_model_remote_variants() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-chat-remote-scope-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let mail_path = "outlook:store/sender-a";
+        let mail_body = "ZephyrClause のこのPCのメール本文";
+        state
+            .db
+            .upsert_email_message(
+                mail_path,
+                "store",
+                "entry",
+                "",
+                "受信トレイ",
+                "SenderA",
+                "ZephyrClause",
+                1_700_000_000,
+                "h",
+                "indexed",
+            )
+            .unwrap();
+        let units = crate::extractor::segment_pages(&[mail_body.into()]);
+        state
+            .mail_backend
+            .index_email(
+                mail_path,
+                "ZephyrClause",
+                1,
+                20,
+                &units,
+                &crate::search::tantivy_backend::EmailDocMeta {
+                    from: "SenderA".into(),
+                    date_unix: 1_700_000_000,
+                    conversation_id: String::new(),
+                    folder: "受信トレイ".into(),
+                },
+            )
+            .unwrap();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let scope = Some(search::REMOTE_ONLY_SCOPE);
+
+        let baseline = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ZephyrClause","k":16,"from":"SenderA"}"#,
+            scope,
+        );
+        assert!(
+            baseline.contains("メールはこの検索範囲の対象外です"),
+            "{baseline}"
+        );
+        assert!(!baseline.contains(mail_body), "{baseline}");
+
+        for prefix in ["source:remote/sub", "SOURCE:REMOTE"] {
+            let with_from = run_search_tool(
+                &state,
+                &thread.id,
+                &format!(
+                    r#"{{"query":"ZephyrClause","k":16,"from":"SenderA","path_prefix":{},"restrict":true}}"#,
+                    serde_json::to_string(prefix).unwrap()
+                ),
+                scope,
+            );
+            assert!(
+                with_from.contains("メールはこの検索範囲の対象外です"),
+                "{prefix}: {with_from}"
+            );
+            assert!(
+                !with_from.contains(mail_body),
+                "{prefix} must not return local mail: {with_from}"
+            );
+
+            let without_from = run_search_tool(
+                &state,
+                &thread.id,
+                &format!(
+                    r#"{{"query":"ZephyrClause","k":16,"path_prefix":{},"restrict":true}}"#,
+                    serde_json::to_string(prefix).unwrap()
+                ),
+                scope,
+            );
+            assert!(
+                without_from.contains("リモート検索に失敗")
+                    || without_from.contains("ホスト URL"),
+                "{prefix} must keep the remote-only search: {without_from}"
+            );
+            assert!(
+                !without_from.contains(mail_body),
+                "{prefix}: {without_from}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
