@@ -7997,6 +7997,56 @@ mod tests {
         (port, seen)
     }
 
+    /// Records every request. Quick replies can be refused once, or whenever they
+    /// still carry `stream_options`. Later quick replies are answered normally.
+    fn serve_quick_with_first_refusal(
+        answers: Vec<Vec<u8>>,
+        refuse_stream_options: bool,
+        busy_once: bool,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            let mut answers = answers.into_iter();
+            let mut quick_seen = 0usize;
+            for _ in 0..10 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let buf = read_http_request(&mut sock);
+                let body = http_body(&buf);
+                record.lock().unwrap().push(body.clone());
+                if is_quick_reply_request(&body) {
+                    quick_seen += 1;
+                    if refuse_stream_options && body.contains("stream_options") {
+                        let bytes = http_status(
+                            400,
+                            "Bad Request",
+                            r#"{"error":"Extra inputs are not permitted"}"#,
+                        );
+                        let _ = std::io::Write::write_all(&mut sock, &bytes);
+                    } else if busy_once && quick_seen == 1 {
+                        let bytes =
+                            http_status(400, "Bad Request", r#"{"error":"server is busy"}"#);
+                        let _ = std::io::Write::write_all(&mut sock, &bytes);
+                    } else {
+                        write_quick_reply(&mut sock);
+                    }
+                    let _ = std::io::Write::flush(&mut sock);
+                    continue;
+                }
+                let Some(answer) = answers.next() else {
+                    return;
+                };
+                let _ = std::io::Write::write_all(&mut sock, &answer);
+                let _ = std::io::Write::flush(&mut sock);
+            }
+        });
+        (port, seen)
+    }
+
     /// Like `serve_script`, but runs `on_first` once the first real request has been read
     /// and before its scripted response is written. Quick replies are answered aside.
     fn serve_script_on_index(
@@ -8558,6 +8608,137 @@ mod tests {
         );
         assert_eq!(final_answer(&messages).content, "二度目の本文です。");
         let settings = state.settings.read().clone();
+        forget_quick_reply_rejection(&settings);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_keeps_quick_replies_when_stream_options_are_rejected_generically() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-quick-usage-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_quick_with_first_refusal(
+            vec![
+                content_stop("一度目の本文です。"),
+                content_stop("二度目の本文です。"),
+            ],
+            true,
+            false,
+        );
+        let state = test_state(&dir, port, 4);
+        let app = tauri::test::mock_app();
+        let first = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "明日の予定は？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("first send");
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let second = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(first.thread.id.clone()),
+            "さっきの続きは？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("second send");
+        assert!(second.error.is_none(), "{:?}", second.error);
+        let requests = seen.lock().unwrap().clone();
+        let quick: Vec<_> = requests
+            .iter()
+            .filter(|body| body.contains("argos-quick-reply"))
+            .collect();
+        assert_eq!(quick.len(), 2, "{requests:?}");
+        assert!(
+            quick.iter().all(|body| !body.contains("stream_options")),
+            "{quick:?}"
+        );
+        let messages = state.db.list_llm_messages(&first.thread.id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.kind == crate::db::LLM_MESSAGE_QUICK)
+                .count(),
+            2,
+            "{messages:?}"
+        );
+        let settings = state.settings.read().clone();
+        forget_quick_reply_rejection(&settings);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_does_not_cache_a_busy_quick_reply() {
+        let dir = std::env::temp_dir().join(format!("argos-quick-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_quick_with_first_refusal(
+            vec![
+                content_stop("一度目の本文です。"),
+                content_stop("二度目の本文です。"),
+            ],
+            false,
+            true,
+        );
+        let state = test_state(&dir, port, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_model = "busy-quick-model".into();
+        }
+        let app = tauri::test::mock_app();
+        let first = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "明日の予定は？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("first send");
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let second = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(first.thread.id.clone()),
+            "さっきの続きは？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("second send");
+        assert!(second.error.is_none(), "{:?}", second.error);
+        let requests = seen.lock().unwrap().clone();
+        let quick: Vec<_> = requests
+            .iter()
+            .filter(|body| body.contains("argos-quick-reply"))
+            .collect();
+        assert!(
+            quick.len() >= 2,
+            "a busy instant reply must not skip the next turn: {requests:?}"
+        );
+        let messages = state.db.list_llm_messages(&first.thread.id).unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.kind == crate::db::LLM_MESSAGE_QUICK),
+            "the retry or the next turn still stores a quick reply: {messages:?}"
+        );
+        assert_eq!(final_answer(&messages).content, "二度目の本文です。");
+        let settings = state.settings.read().clone();
+        assert!(
+            !skip_quick_reply(&settings),
+            "a busy refusal must not stay in the rejection cache"
+        );
         forget_quick_reply_rejection(&settings);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
