@@ -813,11 +813,6 @@ export default function Chat() {
   const attachingRef = useRef(false);
   const liveRef = useRef<LiveGeneration | null>(null);
   const liveBatcherRef = useRef<LiveStreamBatcher | null>(null);
-  if (!liveBatcherRef.current) {
-    liveBatcherRef.current = createLiveStreamBatcher({
-      publish: () => setLive(liveRef.current),
-    });
-  }
   /** Message ids already on screen when this generation started. */
   const generationMessageIds = useRef<Set<string>>(new Set());
   const generationPromptRef = useRef("");
@@ -1248,9 +1243,13 @@ export default function Chat() {
   }, [loadThreads]);
 
   useEffect(() => {
+    const batcher = createLiveStreamBatcher({
+      publish: () => setLive(liveRef.current),
+    });
+    liveBatcherRef.current = batcher;
     return () => {
-      liveBatcherRef.current?.dispose();
-      liveBatcherRef.current = null;
+      batcher.dispose();
+      if (liveBatcherRef.current === batcher) liveBatcherRef.current = null;
     };
   }, []);
 

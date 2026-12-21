@@ -179,4 +179,22 @@ describe("StrictMode streaming", () => {
       expect([name, listenerCount(name)]).toEqual([name, 0]);
     }
   });
+
+  it("still renders stream deltas after StrictMode remounts the chat", async () => {
+    render(
+      <StrictMode>
+        <Chat />
+      </StrictMode>,
+    );
+    await screen.findByRole("button", { name: "再送" });
+    await waitFor(() => {
+      expect(listenerCount("llm-chat-delta")).toBe(1);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    await emitDelta("再マウント後");
+    await waitFor(() => {
+      expect(streamingText()).toBe("再マウント後");
+    });
+  });
 });

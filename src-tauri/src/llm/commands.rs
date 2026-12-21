@@ -8,7 +8,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::db::{LlmMessageRow, LlmSourceRow, LlmThreadRow, NoteReview};
 use crate::llm::context::{
-    answer_has_phantom_cites, append_turn_hints_to_latest_user, assemble_turns, cap_chars,
+    answer_has_phantom_cites, assemble_turns, assemble_turns_with_suffix, cap_chars,
     citation_retry_warranted, consumed_cited_in_answer, context_budget, estimate_tokens,
     fit_injected_turn, fit_tool_text, is_synthetic_user_turn, meter_question, meter_request_tokens,
     meter_usage_tokens_with_suffix, parse_cited_nos, sent_usage_tokens_with_suffix,
@@ -2705,7 +2705,13 @@ async fn llm_send_inner<R: Runtime>(
     }
     thread.summary = folded.summary;
     thread.summary_through_id = folded.through_id;
-    let (mut assembled, stats) = assemble_turns(&system, &sources, &folded.messages, prompt_budget);
+    let (assembled, stats) = assemble_turns_with_suffix(
+        &system,
+        &sources,
+        &folded.messages,
+        prompt_budget,
+        &user_suffix,
+    );
     // A long question may clip the summary inside this request. That clip is not stored.
     if stats.question_exceeds {
         discard_unfitted_question(&state.db, &user_message.id, reused_id.is_some());
@@ -2716,10 +2722,9 @@ async fn llm_send_inner<R: Runtime>(
             crate::llm::http_error::QUESTION_DOES_NOT_FIT_ERROR,
         ));
     }
-    append_turn_hints_to_latest_user(&mut assembled, &user_suffix);
     let turns_for_plain = assembled.clone();
     let truncated = stats.truncated;
-    let context_tokens = assembled.iter().map(crate::llm::context::turn_tokens).sum();
+    let context_tokens = stats.total_tokens;
     let mut consumed: Vec<(String, i64)> = stats
         .consumed
         .iter()
@@ -4522,8 +4527,13 @@ fn file_grain_reading(
     user_suffix: &str,
 ) -> FileGrainReading {
     let history = history_with_meter_draft(history, draft);
-    let (mut turns, _) = assemble_turns(system, sources, &history, message_budget.max(1));
-    append_turn_hints_to_latest_user(&mut turns, user_suffix);
+    let (turns, _) = assemble_turns_with_suffix(
+        system,
+        sources,
+        &history,
+        message_budget.max(1),
+        user_suffix,
+    );
     let full = sources
         .iter()
         .find(|source| source.id == source_id)
@@ -7339,9 +7349,13 @@ mod tests {
             )
         );
         let folded = history_with_meter_draft(&history, draft);
-        let (mut turns, _) =
-            assemble_turns(&plan.system, &sources, &folded, plan.prompt_budget.max(1));
-        append_turn_hints_to_latest_user(&mut turns, &plan.user_suffix);
+        let (turns, _) = assemble_turns_with_suffix(
+            &plan.system,
+            &sources,
+            &folded,
+            plan.prompt_budget.max(1),
+            &plan.user_suffix,
+        );
         assert_eq!(tokens, meter_request_tokens(&turns, plan.schema_tokens));
         assert_eq!(turns.iter().filter(|turn| turn.role == "system").count(), 1);
         let system_tokens: usize = turns
@@ -12040,10 +12054,13 @@ mod tests {
             &sources,
             extra_system,
         );
-        let (mut turns, _) =
-            assemble_turns(&plan.system, &sources, &history, plan.prompt_budget.max(1));
-        append_turn_hints_to_latest_user(&mut turns, &plan.user_suffix);
-        append_turn_hints_to_latest_user(&mut turns, &plan.user_suffix);
+        let (turns, _) = assemble_turns_with_suffix(
+            &plan.system,
+            &sources,
+            &history,
+            plan.prompt_budget.max(1),
+            &plan.user_suffix,
+        );
         let system = turns
             .iter()
             .find(|turn| turn.role == "system")
