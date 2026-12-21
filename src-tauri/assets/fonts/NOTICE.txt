@@ -1,0 +1,9 @@
+Noto Sans JP Regular
+File: NotoSansJP-Regular.otf
+Source: https://github.com/notofonts/noto-cjk
+  Sans/SubsetOTF/JP/NotoSansJP-Regular.otf
+License: SIL Open Font License, Version 1.1 (see OFL.txt)
+
+This copy is the unmodified Japanese subset distributed by the Noto
+project. Argos uses it only to rasterize exhibit-stamp text onto
+scanned page images. The font is not embedded into output PDFs.

@@ -2,11 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::{run_search, RemoteShareSnapshot, SearchHit, TantivyBackend, UserDictMatcher};
 use crate::db::{Db, FolderRow, Settings};
 use crate::pathutil;
-use super::{
-    run_search, RemoteShareSnapshot, SearchHit, TantivyBackend, UserDictMatcher,
-};
 
 /// Wider than typical UI `max_results` so the picker can see more matching folders.
 const SCOPE_QUERY_HIT_LIMIT: usize = 200;
@@ -34,7 +32,7 @@ pub struct ScopeListOpts {
 fn folder_display_name(path: &str) -> String {
     let simplified = pathutil::simplify_windows_path(path);
     simplified
-        .rsplit('\\')
+        .rsplit(['\\', '/'])
         .find(|s| !s.is_empty())
         .unwrap_or(path)
         .to_string()
@@ -42,8 +40,8 @@ fn folder_display_name(path: &str) -> String {
 
 fn parent_dir(path: &str) -> Option<String> {
     let simplified = pathutil::simplify_windows_path(path);
-    let truncated = simplified.trim_end_matches('\\');
-    let (parent, name) = match truncated.rfind('\\') {
+    let truncated = simplified.trim_end_matches(['\\', '/']);
+    let (parent, name) = match truncated.rfind(['\\', '/']) {
         Some(i) => (&truncated[..i], &truncated[i + 1..]),
         None => return None,
     };
@@ -69,7 +67,7 @@ fn relative_label(root: &str, dir: &str) -> String {
     if !pathutil::path_starts_with(&dir, &root) {
         return folder_display_name(&dir);
     }
-    let rest = dir[root.len()..].trim_start_matches('\\');
+    let rest = dir[root.len()..].trim_start_matches(['\\', '/']);
     if rest.is_empty() {
         folder_display_name(&root)
     } else {
@@ -218,11 +216,7 @@ pub fn assemble_search_scopes(
 
     let mut scopes: Vec<SearchScopeRow> = filtered
         .into_iter()
-        .filter(|scope| {
-            !recent
-                .iter()
-                .any(|r| same_scope_path(&r.path, &scope.path))
-        })
+        .filter(|scope| !recent.iter().any(|r| same_scope_path(&r.path, &scope.path)))
         .collect();
 
     if opts.include_mail {
@@ -265,9 +259,8 @@ fn mail_scope_rows(
             let Some(folder) = row.path.strip_prefix("mailfolder:") else {
                 return false;
             };
-            hits.iter().any(|h| {
-                h.doc_kind == "email" && h.mail_folder.eq_ignore_ascii_case(folder)
-            })
+            hits.iter()
+                .any(|h| h.doc_kind == "email" && h.mail_folder.eq_ignore_ascii_case(folder))
         })
         .collect())
 }

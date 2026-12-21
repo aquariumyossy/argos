@@ -142,7 +142,11 @@ pub fn created_output_name(
     content: &str,
 ) -> Option<String> {
     let from_saved = match tool {
-        TOOL_CREATE_DOCX | TOOL_CREATE_XLSX | TOOL_CREATE_HTML | TOOL_COPY_INDEXED_OFFICE => {
+        TOOL_CREATE_DOCX
+        | TOOL_CREATE_XLSX
+        | TOOL_CREATE_HTML
+        | TOOL_COPY_INDEXED_OFFICE
+        | crate::llm::scan_edit::TOOL_EDIT_SCAN => {
             saved.and_then(|file| bare_output_name_owned(&file.name).ok())
         }
         _ => None,
@@ -150,7 +154,10 @@ pub fn created_output_name(
     if from_saved.is_some() {
         return from_saved;
     }
-    if tool == "edit_office" || tool == TOOL_EDIT_HTML {
+    if tool == "edit_office"
+        || tool == TOOL_EDIT_HTML
+        || tool == crate::llm::scan_edit::TOOL_EDIT_SCAN
+    {
         return marker_output_name(content);
     }
     None
@@ -326,7 +333,8 @@ fn prepare_delete_path(
     record: &crate::db::CreatedFileRecord,
 ) -> Result<PathBuf, String> {
     let path = output_file_for_delete(data_dir, name)?;
-    let stamp = file_stamp(&path).ok_or_else(|| "削除できませんでした。その他のエラー".to_string())?;
+    let stamp =
+        file_stamp(&path).ok_or_else(|| "削除できませんでした。その他のエラー".to_string())?;
     if stamp.size != record.size || stamp.mtime_secs != record.mtime_secs {
         return Err(
             "同じ名前のファイルですが、大きさか更新日時が記録と違うため、削除せずそのまま残しています。"
@@ -367,7 +375,8 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 fn output_file_for_delete(data_dir: &Path, name: &str) -> Result<PathBuf, String> {
     let name = bare_output_name_owned(name)?;
     let joined = crate::llm::create_office::output_dir(data_dir).join(&name);
-    let meta = std::fs::symlink_metadata(&joined).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    let meta =
+        std::fs::symlink_metadata(&joined).map_err(|_| "ファイルが見つかりません。".to_string())?;
     if is_reparse(&meta) {
         return Err(LINK_LEFT_AS_IS.into());
     }
@@ -377,7 +386,8 @@ fn output_file_for_delete(data_dir: &Path, name: &str) -> Result<PathBuf, String
     let parent = joined
         .parent()
         .ok_or_else(|| "ファイルが見つかりません。".to_string())?;
-    let parent_canon = std::fs::canonicalize(parent).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    let parent_canon =
+        std::fs::canonicalize(parent).map_err(|_| "ファイルが見つかりません。".to_string())?;
     let output = crate::llm::create_office::contained_output_dir(data_dir)?;
     if parent_canon != output {
         return Err("出力フォルダの外は開けません。".into());
@@ -552,18 +562,22 @@ mod tests {
             mixed.contains("この会話で作ったファイルではありません"),
             "{mixed}"
         );
-        assert!(mixed.contains("ファイル名だけを指定してください"), "{mixed}");
+        assert!(
+            mixed.contains("ファイル名だけを指定してください"),
+            "{mixed}"
+        );
         assert!(!mixed.contains("Yoshida"), "{mixed}");
         assert!(!mixed.contains("吉田"), "{mixed}");
         assert!(!dir.join("契約.docx").exists());
         assert!(dir.join("利用者の原本.docx").is_file());
         assert!(dir.join("別紙.docx").is_file());
         assert!(outside.is_file());
-        assert!(db
-            .created_file_record(&thread, "契約.docx")
-            .unwrap()
-            .unwrap()
-            .removed);
+        assert!(
+            db.created_file_record(&thread, "契約.docx")
+                .unwrap()
+                .unwrap()
+                .removed
+        );
         assert!(db
             .created_file_record(&other, "別紙.docx")
             .unwrap()
@@ -571,7 +585,10 @@ mod tests {
 
         let again = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "契約.docx"}));
         assert!(again.contains(ALREADY_REMOVED), "{again}");
-        assert!(!again.contains("この会話で作ったファイルではありません"), "{again}");
+        assert!(
+            !again.contains("この会話で作ったファイルではありません"),
+            "{again}"
+        );
         assert!(outside.is_file());
     }
 
@@ -593,7 +610,10 @@ mod tests {
             delete_error_message(&std::io::Error::from_raw_os_error(13)),
             "削除できませんでした。アクセスが拒否されました"
         );
-        assert!(delete_error_message(&std::io::Error::from_raw_os_error(1)).contains("その他のエラー"));
+        assert!(
+            delete_error_message(&std::io::Error::from_raw_os_error(999))
+                .contains("その他のエラー")
+        );
         let (tmp, db, thread, _other, dir) = setup();
         fs::write(dir.join("下書き.docx"), b"draft").unwrap();
         track_written(&db, &thread, &dir, "下書き.docx");
@@ -616,11 +636,12 @@ mod tests {
             );
             assert!(!text.contains("[[argos-deleted]]"), "{text}");
             assert!(blocked.is_file());
-            assert!(!db
-                .created_file_record(&thread, "下書き.docx")
-                .unwrap()
-                .unwrap()
-                .removed);
+            assert!(
+                !db.created_file_record(&thread, "下書き.docx")
+                    .unwrap()
+                    .unwrap()
+                    .removed
+            );
             drop(held);
         }
         #[cfg(not(windows))]
@@ -638,11 +659,12 @@ mod tests {
         let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
         assert!(text.contains("大きさか更新日時が記録と違う"), "{text}");
         assert!(dir.join("下書き.docx").is_file());
-        assert!(!db
-            .created_file_record(&thread, "下書き.docx")
-            .unwrap()
-            .unwrap()
-            .removed);
+        assert!(
+            !db.created_file_record(&thread, "下書き.docx")
+                .unwrap()
+                .unwrap()
+                .removed
+        );
         let _ = tmp;
     }
 
@@ -652,8 +674,14 @@ mod tests {
         fs::write(dir.join("契約.docx"), b"new").unwrap();
         db.track_created_file(&other, "契約.docx", 1, 1).unwrap();
         track_written(&db, &thread, &dir, "契約.docx");
-        assert!(db.created_file_record(&other, "契約.docx").unwrap().is_none());
-        assert!(db.created_file_record(&thread, "契約.docx").unwrap().is_some());
+        assert!(db
+            .created_file_record(&other, "契約.docx")
+            .unwrap()
+            .is_none());
+        assert!(db
+            .created_file_record(&thread, "契約.docx")
+            .unwrap()
+            .is_some());
         let _ = tmp;
     }
 
@@ -695,11 +723,12 @@ mod tests {
         let next = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "メモ改.docx"}));
         assert!(next.contains("削除しました: メモ改.docx"), "{next}");
         assert!(!dir.join("メモ改.docx").exists());
-        assert!(db
-            .created_file_record(&thread, "メモ改.docx")
-            .unwrap()
-            .unwrap()
-            .removed);
+        assert!(
+            db.created_file_record(&thread, "メモ改.docx")
+                .unwrap()
+                .unwrap()
+                .removed
+        );
     }
 
     #[test]
@@ -711,11 +740,12 @@ mod tests {
         let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
         assert!(text.contains("ファイルが見つかりません"), "{text}");
         assert!(!text.contains(ALREADY_REMOVED), "{text}");
-        assert!(!db
-            .created_file_record(&thread, "下書き.docx")
-            .unwrap()
-            .unwrap()
-            .removed);
+        assert!(
+            !db.created_file_record(&thread, "下書き.docx")
+                .unwrap()
+                .unwrap()
+                .removed
+        );
         let _ = tmp;
     }
 
@@ -725,8 +755,14 @@ mod tests {
         fs::write(dir.join("下書き.docx"), b"draft").unwrap();
         track_written(&db, &thread, &dir, "下書き.docx");
         for flag in [1_i64, 2, 3] {
-            db.set_created_file_flag_for_test(&thread, "下書き.docx", flag).unwrap();
-            assert!(db.created_file_record(&thread, "下書き.docx").unwrap().unwrap().removed);
+            db.set_created_file_flag_for_test(&thread, "下書き.docx", flag)
+                .unwrap();
+            assert!(
+                db.created_file_record(&thread, "下書き.docx")
+                    .unwrap()
+                    .unwrap()
+                    .removed
+            );
         }
         let text = exec_delete(&db, &tmp.0, &thread, &json!({"filename": "下書き.docx"}));
         assert!(text.contains(ALREADY_REMOVED), "{text}");

@@ -1,4 +1,4 @@
-//! List and read Word, Excel, and HTML files that already sit in the output folder.
+//! List and read Word, Excel, HTML, PDF, and image files that already sit in the output folder.
 //!
 //! The model uses the list (name, kind, modified time) to choose a file. Reading
 //! stays inside that folder: bare names only, and both the folder and the file
@@ -185,11 +185,16 @@ fn read_output_file(
     if !meta.is_file() {
         return Err("ファイルが見つかりません。".into());
     }
-    let kind = kind_label(name)
-        .ok_or_else(|| "Word、Excel、HTML のファイル名を指定してください。".to_string())?;
+    let kind = kind_label(name).ok_or_else(|| {
+        "Word、Excel、HTML、PDF、画像のファイル名を指定してください。".to_string()
+    })?;
     let html = is_html_name(name);
+    let scan = kind == "PDF" || kind == "画像";
     let body = if html {
         read_html(data_dir, name, meta.len())?
+    } else if scan {
+        "スキャンまたは画像です。画素の確認は look_image、編集は edit_scan を使ってください。"
+            .into()
     } else {
         if meta.len() > MAX_OFFICE_BYTES {
             return Err("ファイルが大きすぎます。".into());
@@ -373,6 +378,10 @@ fn kind_label(name: &str) -> Option<&'static str> {
         Some("Excel")
     } else if is_html_name(name) {
         Some("HTML")
+    } else if lower.ends_with(".pdf") {
+        Some("PDF")
+    } else if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("画像")
     } else {
         None
     }
@@ -428,7 +437,7 @@ fn schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_OUTPUT_FILE,
-            "description": "出力フォルダの Word・Excel・HTML を list / read / rename する。パスは渡さない。候補が複数なら名前・種類・更新日時を挙げて利用者に聞き、決まるまで読まない。rename は拡張子を変えない。overwrite は利用者が同意したときだけ true にする。結果にはリネームしたことと旧名と新名を書く。編集は edit_office か edit_html。",
+            "description": "出力フォルダの Word・Excel・HTML・PDF・画像を list / read / rename する。パスは渡さない。候補が複数なら名前・種類・更新日時を挙げて利用者に聞き、決まるまで読まない。rename は拡張子を変えない。overwrite は利用者が同意したときだけ true にする。結果にはリネームしたことと旧名と新名を書く。編集は edit_office か edit_html か edit_scan。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1030,7 +1039,11 @@ mod tests {
         assert!(schema.contains(TOOL_OUTPUT_FILE), "{schema}");
         assert!(!schema.contains("list_output_files"), "{schema}");
         assert!(!schema.contains("read_output_file"), "{schema}");
-        assert_eq!(schema.matches("利用者が同意したときだけ").count(), 2, "{schema}");
+        assert_eq!(
+            schema.matches("利用者が同意したときだけ").count(),
+            2,
+            "{schema}"
+        );
         assert!(schema.contains("更新日時"), "{schema}");
         assert!(schema.contains("候補が複数"), "{schema}");
         assert!(schema.contains("検索フォルダ"), "{schema}");
@@ -1378,7 +1391,10 @@ mod tests {
         let sources = db.list_llm_sources(&thread.id).unwrap();
         let titled = sources.iter().find(|row| row.title == new).unwrap();
         assert!(titled.path.ends_with(new), "{}", titled.path);
-        let custom = sources.iter().find(|row| row.title == "手元のメモ").unwrap();
+        let custom = sources
+            .iter()
+            .find(|row| row.title == "手元のメモ")
+            .unwrap();
         assert!(custom.path.ends_with(new), "{}", custom.path);
         assert_eq!(
             db.get_note(&note.id).unwrap().unwrap().memo,
@@ -1899,7 +1915,12 @@ mod tests {
         docx_with(&dir, "メモ.docx", "甲乙");
         let thread = db.create_llm_thread("dots", false).unwrap();
         let before = fs::read(dir.join("メモ.docx")).unwrap();
-        for name in ["CON.v2.docx", "aux.v2.docx", "COM1.extra.docx", "lpt2.backup.docx"] {
+        for name in [
+            "CON.v2.docx",
+            "aux.v2.docx",
+            "COM1.extra.docx",
+            "lpt2.backup.docx",
+        ] {
             let renamed = rename_for_tool(
                 &db,
                 &tmp.0,

@@ -13,7 +13,9 @@ use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
 };
 use tantivy::tokenizer::TokenStream;
-use tantivy::{doc, DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
+use tantivy::{
+    doc, DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term,
+};
 
 use crate::pathutil;
 
@@ -1658,7 +1660,7 @@ fn path_match_strength(path: &str, tokens: &[String]) -> f32 {
         return 0.0;
     }
     let normalized = pathutil::simplify_windows_path(path);
-    let mut segments: Vec<&str> = normalized.split('\\').collect();
+    let mut segments: Vec<&str> = normalized.split(['\\', '/']).collect();
     // Drop the file name; keep only directories.
     segments.pop();
 
@@ -1894,8 +1896,7 @@ impl TantivyBackend {
         let require_most = opts.precision || parsed.includes.len() >= 2;
         let units = self.search_units_for(&parsed, pos_filter_enabled, drop_intent)?;
 
-        let highlight_terms =
-            self.highlight_terms_for(&parsed, pos_filter_enabled, drop_intent)?;
+        let highlight_terms = self.highlight_terms_for(&parsed, pos_filter_enabled, drop_intent)?;
         let mut proximity_tokens =
             self.proximity_tokens_for(&parsed, pos_filter_enabled, drop_intent, cite_norm)?;
         if kana_dual {
@@ -3295,9 +3296,8 @@ mod tests {
         let filler_b: String = (0..80)
             .map(|i| char::from_u32(0x30a2 + (i % 40) as u32).unwrap())
             .collect();
-        let body = format!(
-            "第1条 損害賠償について。{filler_a}\n\n第2条 次に損害賠償を述べる。{filler_b}"
-        );
+        let body =
+            format!("第1条 損害賠償について。{filler_a}\n\n第2条 次に損害賠償を述べる。{filler_b}");
         let path = dir.join("multi.txt");
         let path_str = path.to_str().unwrap().to_string();
         std::fs::write(&path, &body).unwrap();
@@ -3389,13 +3389,16 @@ mod tests {
         let head_chunks: Vec<u32> = head.iter().map(|h| h.chunk_id.unwrap_or(0)).collect();
         assert_eq!(head_chunks, (0..10).collect::<Vec<u32>>());
         assert!(
-            !head.iter().any(|h| h.preview_text.contains("弁済による代位")),
+            !head
+                .iter()
+                .any(|h| h.preview_text.contains("弁済による代位")),
             "small window is the start of the file, not score-top docs"
         );
 
         let all = backend.units_for_path(&path_str, 200).expect("all");
         assert!(
-            all.iter().any(|h| h.preview_text.contains("弁済による代位")),
+            all.iter()
+                .any(|h| h.preview_text.contains("弁済による代位")),
             "late unit must be present once the window covers the file"
         );
         let chunks: Vec<u32> = all.iter().map(|h| h.chunk_id.unwrap_or(0)).collect();
@@ -3496,10 +3499,7 @@ mod tests {
             0.5,
             "a folder that merely contains the unit counts for half"
         );
-        assert_eq!(
-            path_match_strength(r"C:\cases\alpha\a.txt", &tokens),
-            0.0
-        );
+        assert_eq!(path_match_strength(r"C:\cases\alpha\a.txt", &tokens), 0.0);
         assert_eq!(
             path_match_strength(r"C:\cases\alpha\準備書面.txt", &tokens),
             0.0,
@@ -3652,13 +3652,19 @@ mod tests {
     fn kanji_query_still_finds_kanji_article() {
         // Normalizing the proximity haystack must not break the direct spelling.
         let idx = TestIndex::new("cite-kanji-query");
-        idx.add("civil", "第五百五十五条　売買は当事者の一方が財産権を移転する。");
+        idx.add(
+            "civil",
+            "第五百五十五条　売買は当事者の一方が財産権を移転する。",
+        );
 
         let hits = idx
             .backend
             .search("第五百五十五条", 10, None, None, true)
             .expect("search");
-        assert!(!hits.is_empty(), "kanji query must keep matching kanji text");
+        assert!(
+            !hits.is_empty(),
+            "kanji query must keep matching kanji text"
+        );
     }
 
     #[test]
@@ -3711,8 +3717,14 @@ mod tests {
     #[test]
     fn dates_are_not_expanded_as_articles() {
         let idx = TestIndex::new("cite-date");
-        idx.add("memo", "打合せは2026年5月15日に実施した。議事録は別紙のとおり。");
-        idx.add("other", "第十五条　この契約は当事者の合意により変更できる。");
+        idx.add(
+            "memo",
+            "打合せは2026年5月15日に実施した。議事録は別紙のとおり。",
+        );
+        idx.add(
+            "other",
+            "第十五条　この契約は当事者の合意により変更できる。",
+        );
 
         let hits = idx
             .backend
@@ -3746,7 +3758,14 @@ mod tests {
 
         let hits = idx
             .backend
-            .search_opts("この件に関する裁判例を調べて", 10, None, None, true, llm_opts())
+            .search_opts(
+                "この件に関する裁判例を調べて",
+                10,
+                None,
+                None,
+                true,
+                llm_opts(),
+            )
             .expect("search");
         assert!(!hits.is_empty(), "裁判例 must match the case-law document");
         assert!(
@@ -3814,7 +3833,11 @@ mod tests {
             .backend
             .search("解除", 10, None, None, true)
             .expect("search");
-        assert_eq!(one.len(), 1, "default retrieval aggregates to one unit/file");
+        assert_eq!(
+            one.len(),
+            1,
+            "default retrieval aggregates to one unit/file"
+        );
         assert!(one[0].match_count > 1, "match_count reports the rest");
 
         let many = idx
@@ -4018,7 +4041,12 @@ mod tests {
                 Some(&[cold_path.clone()]),
             )
             .expect("filtered");
-        assert_eq!(filtered.len(), 1, "{:?}", filtered.iter().map(|h| &h.path).collect::<Vec<_>>());
+        assert_eq!(
+            filtered.len(),
+            1,
+            "{:?}",
+            filtered.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
         assert_eq!(filtered[0].path, cold_path);
         assert!(!filtered.iter().any(|h| h.path == hot_path));
     }
@@ -4026,7 +4054,10 @@ mod tests {
     #[test]
     fn empty_path_allowlist_returns_no_hits() {
         let idx = TestIndex::new("empty-allow");
-        idx.add("doc", "契約についての短いメモです。追加の本文を足して長さを確保する。");
+        idx.add(
+            "doc",
+            "契約についての短いメモです。追加の本文を足して長さを確保する。",
+        );
         let hits = idx
             .backend
             .search_filtered(
@@ -4102,7 +4133,9 @@ mod tests {
                 scoped.iter().map(|h| &h.path).collect::<Vec<_>>()
             );
             assert!(
-                scoped.iter().all(|h| h.path != sibling_path && !h.path.contains(r"\noise\")),
+                scoped
+                    .iter()
+                    .all(|h| h.path != sibling_path && !h.path.contains(r"\noise\")),
                 "scope {prefix} must not leak sibling or noise hits: {:?}",
                 scoped.iter().map(|h| &h.path).collect::<Vec<_>>()
             );
@@ -4139,7 +4172,12 @@ mod tests {
             .backend
             .matches_for_path("損害賠償", r"\\?\C:\Cases\Alpha\File.txt", 5, false)
             .unwrap();
-        assert_eq!(extended.len(), 1, "{:?}", extended.iter().map(|h| &h.path).collect::<Vec<_>>());
+        assert_eq!(
+            extended.len(),
+            1,
+            "{:?}",
+            extended.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
         assert_eq!(extended[0].path, r"C:\Cases\Alpha\File.txt");
 
         for prefix in [
@@ -4157,16 +4195,26 @@ mod tests {
                 hits.iter().map(|h| &h.path).collect::<Vec<_>>()
             );
             assert!(
-                hits.iter().all(|h| !h.path.contains("Cases2") && !h.path.contains("Alpha2")),
+                hits.iter()
+                    .all(|h| !h.path.contains("Cases2") && !h.path.contains("Alpha2")),
                 "scope {prefix} leaked a sibling: {:?}",
                 hits.iter().map(|h| &h.path).collect::<Vec<_>>()
             );
         }
 
         let scored = TestIndex::new("score-same");
-        scored.add("one", "契約について詳しく述べた文書。本文を足して長さを確保する。");
-        scored.add("two", "契約に一度だけ触れる短いメモ。別の話題が中心で長さを足す。");
-        let unscoped = scored.backend.search("契約", 10, None, None, false).unwrap();
+        scored.add(
+            "one",
+            "契約について詳しく述べた文書。本文を足して長さを確保する。",
+        );
+        scored.add(
+            "two",
+            "契約に一度だけ触れる短いメモ。別の話題が中心で長さを足す。",
+        );
+        let unscoped = scored
+            .backend
+            .search("契約", 10, None, None, false)
+            .unwrap();
         let parent = scored.dir.to_str().unwrap();
         let scoped = scored
             .backend
@@ -4174,7 +4222,10 @@ mod tests {
             .unwrap();
         assert_eq!(unscoped.len(), scoped.len());
         for hit in &unscoped {
-            let same = scoped.iter().find(|h| h.path == hit.path).expect("same path");
+            let same = scoped
+                .iter()
+                .find(|h| h.path == hit.path)
+                .expect("same path");
             assert_eq!(
                 same.score, hit.score,
                 "folder scope must not change the score of {}",

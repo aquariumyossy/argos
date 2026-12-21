@@ -78,10 +78,7 @@ fn pdf_custom_font() -> Vec<u8> {
 
 #[test]
 fn worker_frames_survive_pdf_extract_stdout_warning() {
-    let dir = std::env::temp_dir().join(format!(
-        "argos-worker-frame-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("argos-worker-frame-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let pdf = dir.join("widths.pdf");
@@ -140,15 +137,19 @@ fn worker_frames_survive_pdf_extract_stdout_warning() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(windows)]
 const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
 
+#[cfg(windows)]
 extern "system" {
     fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
     fn SetStdHandle(n_std_handle: u32, handle: *mut core::ffi::c_void) -> i32;
 }
 
+#[cfg(windows)]
 struct RestoreStderr(*mut core::ffi::c_void);
 
+#[cfg(windows)]
 impl Drop for RestoreStderr {
     fn drop(&mut self) {
         unsafe {
@@ -161,28 +162,36 @@ impl Drop for RestoreStderr {
 /// the same PDF to come back as a frame, not as `println!` bytes on stdout.
 #[test]
 fn worker_frames_survive_null_stderr() {
-    let dir = std::env::temp_dir().join(format!(
-        "argos-worker-null-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("argos-worker-null-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let pdf = dir.join("widths.pdf");
     std::fs::write(&pdf, pdf_custom_font()).unwrap();
 
-    let mut child = unsafe {
-        let old = GetStdHandle(STD_ERROR_HANDLE);
-        let _restore = RestoreStderr(old);
-        assert_ne!(
-            SetStdHandle(STD_ERROR_HANDLE, core::ptr::null_mut()),
-            0,
-            "could not clear the test process stderr handle"
-        );
+    let mut child = {
+        #[cfg(windows)]
+        unsafe {
+            let old = GetStdHandle(STD_ERROR_HANDLE);
+            let _restore = RestoreStderr(old);
+            assert_ne!(
+                SetStdHandle(STD_ERROR_HANDLE, core::ptr::null_mut()),
+                0,
+                "could not clear the test process stderr handle"
+            );
+            Command::new(worker_bin())
+                .arg("--extract-worker")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap()
+        }
+        #[cfg(not(windows))]
         Command::new(worker_bin())
             .arg("--extract-worker")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap()
     };
@@ -263,10 +272,7 @@ fn worker_timeout_kills_the_child() {
         .unwrap_or_else(|err| panic!("worker did not recover after kill: {err:?}"));
     match loaded.outcome {
         ExtractOutcome::Text { pages, .. } => {
-            assert!(
-                pages.iter().any(|page| page.contains("契約")),
-                "{pages:?}"
-            );
+            assert!(pages.iter().any(|page| page.contains("契約")), "{pages:?}");
         }
         other => panic!("expected text, got {other:?}"),
     }

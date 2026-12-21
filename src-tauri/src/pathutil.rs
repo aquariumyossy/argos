@@ -2,9 +2,20 @@
 
 /// Strip `\\?\` / `\\?\UNC\` prefixes and normalize separators to `\`.
 /// Leaves virtual document keys (e.g. `outlook:…`) unchanged.
+/// On non-Windows, a POSIX path that already uses `/` is left as `/` so
+/// local tests can open the same files.
 pub fn simplify_windows_path(s: &str) -> String {
     if crate::mail::is_outlook_path(s) {
         return s.to_string();
+    }
+    #[cfg(not(windows))]
+    if !looks_like_windows_path(s) {
+        let trimmed = s.trim_end_matches('/');
+        return if trimmed.is_empty() {
+            s.to_string()
+        } else {
+            trimmed.to_string()
+        };
     }
     let mut out = s.replace('/', "\\");
     if let Some(rest) = out.strip_prefix(r"\\?\UNC\") {
@@ -15,6 +26,15 @@ pub fn simplify_windows_path(s: &str) -> String {
     // Collapse duplicate backslashes except the leading `\\` of a UNC path.
     out = collapse_slashes(&out);
     trim_trailing_slash(&out)
+}
+
+#[cfg(not(windows))]
+fn looks_like_windows_path(s: &str) -> bool {
+    if s.contains('\\') || s.starts_with("//") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
 }
 
 fn collapse_slashes(s: &str) -> String {
@@ -58,10 +78,13 @@ pub fn path_starts_with(path: &str, prefix: &str) -> bool {
         return true;
     }
     // `D:\` already ends with the separator, so the next character is the child name.
-    if prefix.ends_with('\\') {
+    if prefix.ends_with('\\') || prefix.ends_with('/') {
         return true;
     }
-    path.as_bytes().get(prefix.len()) == Some(&b'\\')
+    matches!(
+        path.as_bytes().get(prefix.len()),
+        Some(&b'\\') | Some(&b'/')
+    )
 }
 
 /// Drop children when a parent is already selected. Order of first appearance is kept.
@@ -92,13 +115,15 @@ pub fn rewrite_prefix(path: &str, from: &str, to: &str) -> String {
     if !path_starts_with(&path, &from) {
         return path;
     }
-    let rest = path[from.len()..].trim_start_matches('\\');
+    let rest = path[from.len()..].trim_start_matches(['\\', '/']);
     if rest.is_empty() {
         return to;
     }
     // Drive roots such as `Z:\` already include the separator, so `rest` does not.
-    if to.ends_with('\\') {
+    if to.ends_with('\\') || to.ends_with('/') {
         format!("{to}{rest}")
+    } else if to.contains('/') && !to.contains('\\') {
+        format!("{to}/{rest}")
     } else {
         format!("{to}\\{rest}")
     }
@@ -129,7 +154,10 @@ pub fn mapped_drive_to_unc(path: &str) -> Option<String> {
         if status != ERROR_SUCCESS {
             return None;
         }
-        let end = buf.iter().position(|&c| c == 0).unwrap_or((len as usize).min(buf.len()));
+        let end = buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or((len as usize).min(buf.len()));
         let unc = simplify_windows_path(&String::from_utf16_lossy(&buf[..end]));
         if unc.starts_with(r"\\") {
             Some(unc)
@@ -164,11 +192,7 @@ pub fn suggest_public_path(folder_path: &str) -> Option<String> {
     }
     let drive = drive_letter(&simplified)?;
     let unc_root = mapped_drive_to_unc(&format!("{drive}:\\"))?;
-    Some(rewrite_prefix(
-        &simplified,
-        &format!("{drive}:"),
-        &unc_root,
-    ))
+    Some(rewrite_prefix(&simplified, &format!("{drive}:"), &unc_root))
 }
 
 /// Normalize a filesystem path for comparison / watcher matching.
@@ -217,9 +241,7 @@ pub fn path_for_explorer(path: &str) -> String {
 pub fn open_folder_and_select(path: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
-    use windows::Win32::System::Com::{
-        CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
-    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
 
     let cleaned = path_for_explorer(path);
@@ -305,6 +327,9 @@ mod tests {
             r"C:\cases\alpha\pleadings".into(),
             r"C:\cases\beta".into(),
         ]);
-        assert_eq!(out, vec![r"C:\cases\alpha".to_string(), r"C:\cases\beta".into()]);
+        assert_eq!(
+            out,
+            vec![r"C:\cases\alpha".to_string(), r"C:\cases\beta".into()]
+        );
     }
 }

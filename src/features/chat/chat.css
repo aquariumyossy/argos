@@ -1195,7 +1195,17 @@ body.md-col-resizing {
 }
 
 .chat-preview-office {
+  flex: 1;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: auto;
+}
+
+.chat-preview-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
 }
 
 .chat-preview-status {

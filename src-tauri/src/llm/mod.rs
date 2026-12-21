@@ -6,9 +6,9 @@ pub mod chat_settings;
 pub mod commands;
 pub mod completeness;
 pub mod context;
-pub mod created_files;
 pub mod create_html;
 pub mod create_office;
+pub mod created_files;
 pub mod endpoints;
 pub mod fetch_url;
 pub mod files;
@@ -26,6 +26,7 @@ pub mod office_raster;
 pub mod output_files;
 pub mod page_view;
 pub mod pdf_win;
+pub mod scan_edit;
 pub mod searxng;
 pub mod server_context;
 pub mod status;
@@ -147,7 +148,10 @@ fn map_job_reqwest_error(settings: &Settings, err: &reqwest::Error) -> String {
         .message
 }
 
-pub(crate) fn apply_auth(mut req: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
+pub(crate) fn apply_auth(
+    mut req: reqwest::RequestBuilder,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
     let key = api_key.trim();
     if !key.is_empty() {
         req = req.bearer_auth(key).header("X-API-Key", key);
@@ -252,6 +256,14 @@ pub fn system_for_request(settings: &Settings) -> String {
             s.push('\n');
         }
         s.push_str(crate::llm::create_html::LLM_HTML_HINT);
+    }
+    if !s.contains(crate::llm::scan_edit::LLM_SCAN_SENTINEL)
+        && !s.contains(crate::llm::scan_edit::LLM_SCAN_HINT)
+    {
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        s.push_str(crate::llm::scan_edit::LLM_SCAN_HINT);
     }
     if !s.contains(crate::llm::output_files::LLM_OUTPUT_SENTINEL)
         && !s.contains(crate::llm::output_files::LLM_OUTPUT_HINT)
@@ -767,8 +779,12 @@ impl StreamStop {
         reset_partial: bool,
     ) -> Self {
         let classified = http_error::classify_transport(&error_chain(err), answer_started);
-        let classified =
-            endpoints::map_pinned_transport(settings, err.is_connect(), err.is_timeout(), classified);
+        let classified = endpoints::map_pinned_transport(
+            settings,
+            err.is_connect(),
+            err.is_timeout(),
+            classified,
+        );
         Self::from_classified(classified, reset_partial)
     }
 
@@ -785,12 +801,7 @@ impl StreamStop {
         }
     }
 
-    fn from_http(
-        status: u16,
-        body: &str,
-        retry_after: Option<Duration>,
-        had_images: bool,
-    ) -> Self {
+    fn from_http(status: u16, body: &str, retry_after: Option<Duration>, had_images: bool) -> Self {
         let message = http_error::chat_failure_for(status, body, had_images);
         let class = if status == 503 {
             Some(http_error::FailureClass::Loading)
@@ -1553,7 +1564,8 @@ async fn probe_thinking_budget(
                 match fetch_metrics(settings).await {
                     MetricsProbe::Json(value) => {
                         let mtplx = mtplx || thinking::metrics_are_mtplx(&value);
-                        if let Some(budget) = apply(thinking::budget_from_metrics(&value, request_id))
+                        if let Some(budget) =
+                            apply(thinking::budget_from_metrics(&value, request_id))
                         {
                             return (budget, true);
                         }
@@ -1632,7 +1644,14 @@ pub async fn transcribe_image(
     bytes: &[u8],
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
-    ask_vision(settings, mime, bytes, &with_reading_hint(OCR_PROMPT), cancel).await
+    ask_vision(
+        settings,
+        mime,
+        bytes,
+        &with_reading_hint(OCR_PROMPT),
+        cancel,
+    )
+    .await
 }
 
 /// Literal transcription of a whole page. This is what AI補正 stores.
@@ -1997,16 +2016,16 @@ mod tests {
         assert!(!list.contains("見つかりません"), "{list}");
         let image_without_pixels =
             http_error::chat_failure(400, "this model does not support image input");
-        assert!(image_without_pixels.contains("HTTP 400"), "{image_without_pixels}");
+        assert!(
+            image_without_pixels.contains("HTTP 400"),
+            "{image_without_pixels}"
+        );
         assert!(
             !image_without_pixels.contains("画像を読めません"),
             "{image_without_pixels}"
         );
-        let image_on_chat = http_error::chat_failure_for(
-            400,
-            "this model does not support image input",
-            true,
-        );
+        let image_on_chat =
+            http_error::chat_failure_for(400, "this model does not support image input", true);
         assert_eq!(image_on_chat, http_error::VISION_UNSUPPORTED_ERROR);
         assert!(!image_on_chat.contains("image input"), "{image_on_chat}");
         let llama = http_error::chat_failure_for(500, "image input is not supported", true);
@@ -2014,7 +2033,10 @@ mod tests {
         assert!(!llama.contains("image input"), "{llama}");
         let projector_only = http_error::chat_failure_for(500, "failed to load mmproj", true);
         assert!(projector_only.contains("HTTP 500"), "{projector_only}");
-        assert!(!projector_only.contains("画像を読めません"), "{projector_only}");
+        assert!(
+            !projector_only.contains("画像を読めません"),
+            "{projector_only}"
+        );
         let projector = http_error::chat_failure_for(500, "failed to load image mmproj", true);
         assert_eq!(projector, http_error::VISION_UNSUPPORTED_ERROR);
         assert!(!projector.contains("mmproj"), "{projector}");
@@ -2152,13 +2174,14 @@ mod tests {
 
         let tokens = thinking_budget_sentence(thinking::KnownBudget::Tokens(2048), true);
         assert!(tokens.contains("MTPLX"), "{tokens}");
-        assert!(tokens.contains("2,048") || tokens.contains("2048"), "{tokens}");
+        assert!(
+            tokens.contains("2,048") || tokens.contains("2048"),
+            "{tokens}"
+        );
 
         let unset = thinking_budget_sentence(thinking::KnownBudget::Unset, true);
         assert!(unset.contains("MTPLX"), "{unset}");
-        assert!(
-            thinking_budget_sentence(thinking::KnownBudget::Tokens(2048), false).is_empty()
-        );
+        assert!(thinking_budget_sentence(thinking::KnownBudget::Tokens(2048), false).is_empty());
         assert!(thinking_budget_sentence(thinking::KnownBudget::Unset, false).is_empty());
     }
 
@@ -3188,19 +3211,26 @@ mod tests {
         settings.llm_model = "first".into();
         store_reported_context(&mut settings, &models);
         assert!(settings.llm_context_from_server);
-        assert_eq!(settings.llm_max_context_tokens, crate::db::DEFAULT_LLM_MAX_CONTEXT_TOKENS);
+        assert_eq!(
+            settings.llm_max_context_tokens,
+            crate::db::DEFAULT_LLM_MAX_CONTEXT_TOKENS
+        );
         assert_eq!(crate::db::effective_context_tokens(&settings), 131_072);
         settings.llm_context_user_set = true;
         settings.llm_max_context_tokens = 20_000;
         store_reported_context(&mut settings, &models);
         assert_eq!(settings.llm_max_context_tokens, 20_000);
         assert_eq!(crate::db::effective_context_tokens(&settings), 20_000);
-        let short = parse_models_json(r#"{"data":[{"id":"first","context_length":8192}]}"#).unwrap();
+        let short =
+            parse_models_json(r#"{"data":[{"id":"first","context_length":8192}]}"#).unwrap();
         settings.llm_context_user_set = false;
         settings.llm_max_context_tokens = crate::db::DEFAULT_LLM_MAX_CONTEXT_TOKENS;
         store_reported_context(&mut settings, &short);
         assert_eq!(crate::db::effective_context_tokens(&settings), 8192);
-        assert_eq!(settings.llm_max_context_tokens, crate::db::DEFAULT_LLM_MAX_CONTEXT_TOKENS);
+        assert_eq!(
+            settings.llm_max_context_tokens,
+            crate::db::DEFAULT_LLM_MAX_CONTEXT_TOKENS
+        );
     }
 
     #[tokio::test]

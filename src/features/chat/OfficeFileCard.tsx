@@ -65,9 +65,18 @@ function OfficeFileCard({
   );
 }
 
-function OfficeKindIcon({ kind }: { kind: "docx" | "xlsx" | "html" }) {
+function OfficeKindIcon({ kind }: { kind: OfficeCardFile["kind"] }) {
   const word = kind === "docx";
-  const ink = kind === "docx" ? "#185ABD" : kind === "html" ? "#E44D26" : "#107C41";
+  const ink =
+    kind === "docx"
+      ? "#185ABD"
+      : kind === "html"
+        ? "#E44D26"
+        : kind === "pdf"
+          ? "#C62828"
+          : kind === "png" || kind === "jpeg"
+            ? "#6A1B9A"
+            : "#107C41";
   return (
     <svg
       className="chat-office-icon"
@@ -82,7 +91,16 @@ function OfficeKindIcon({ kind }: { kind: "docx" | "xlsx" | "html" }) {
         fill="#fff"
       />
       <path d="M18.1 7.6 23 12.2h-4.9V7.6Z" fill={ink} />
-      {kind === "html" ? (
+      {kind === "pdf" || kind === "png" || kind === "jpeg" ? (
+        <path
+          d="M11 20.5 14.2 16l2.3 2.8 1.6-1.8L21 20.5"
+          fill="none"
+          stroke={ink}
+          strokeWidth="1.4"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+        />
+      ) : kind === "html" ? (
         <path
           d="M12.2 16.6 10.2 19.1l2 2.5M17.4 16.6l2 2.5-2 2.5M15.4 16.2l-1.2 5.6"
           fill="none"
