@@ -443,4 +443,150 @@ describe("local LLM endpoints", () => {
       true,
     );
   });
+
+  function cardByModel(model: string): HTMLElement {
+    const inputs = screen.getAllByRole("combobox").filter((node) => {
+      const label = node.getAttribute("aria-label") ?? "";
+      return label.endsWith("のモデル") && (node as HTMLInputElement).value === model;
+    });
+    const card = inputs[0]?.closest(".llm-endpoint");
+    if (!(card instanceof HTMLElement)) throw new Error(`missing card for model ${model}`);
+    return card;
+  }
+
+  function mockSharedUrlEndpoints() {
+    const pending = new Map<
+      string,
+      (value: { message: string; loopback: boolean; models: [] }) => void
+    >();
+    mockInvoke.mockImplementation(
+      async (
+        cmd: string,
+        args?: {
+          settings?: typeof baseSettings;
+          endpoint?: { url: string; model: string };
+        },
+      ) => {
+        if (cmd === "get_settings") {
+          return {
+            ...baseSettings,
+            calendarIcalFeeds: [],
+            llmEndpoints: [
+              { url: "http://127.0.0.1:11434/v1", apiKey: "", model: "other" },
+              { url: "http://127.0.0.1:8080/v1", apiKey: "", model: "m1" },
+              { url: "http://127.0.0.1:8080/v1", apiKey: "", model: "m2" },
+            ],
+          };
+        }
+        if (cmd === "update_settings") return { ...args?.settings, calendarIcalFeeds: [] };
+        if (cmd === "llm_test_connection") {
+          const model = args?.endpoint?.model ?? "";
+          if (model === "m2") {
+            return { message: "接続先 m2 は応答しました。", loopback: true, models: [] };
+          }
+          return await new Promise<{ message: string; loopback: boolean; models: [] }>((resolve) => {
+            pending.set(model, resolve);
+          });
+        }
+        if (
+          cmd === "list_folders" ||
+          cmd === "list_exclude_paths" ||
+          cmd === "list_search_words" ||
+          cmd === "mail_list_folders" ||
+          cmd === "calendar_list_folders"
+        ) {
+          return [];
+        }
+        if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
+        if (cmd === "get_lan_ip_hint") return null;
+        return null;
+      },
+    );
+    return pending;
+  }
+
+  it("keeps a mid-test result on the same shared-URL row after deleting an earlier row", async () => {
+    const pending = mockSharedUrlEndpoints();
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    fireEvent.click(await screen.findByRole("button", { name: "接続先 2 の接続テスト" }));
+    await screen.findByRole("status", { name: "接続先 2 の接続テスト結果" });
+    expect(
+      (screen.getByRole("button", { name: "接続先 2 の接続テスト" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    fireEvent.click(screen.getAllByRole("button", { name: "削除" })[0]);
+    await waitFor(() => {
+      expect(screen.queryByRole("textbox", { name: "接続先 3 のベース URL" })).toBeNull();
+    });
+    const testingCard = cardByModel("m1");
+    const otherCard = cardByModel("m2");
+    expect(testingCard.textContent).toContain("テスト中…");
+    expect(
+      (testingCard.querySelector('button[aria-label$="の接続テスト"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (otherCard.querySelector('button[aria-label$="の接続テスト"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(otherCard.textContent).not.toContain("テスト中…");
+
+    await waitFor(() => {
+      expect(pending.has("m1")).toBe(true);
+    });
+    pending.get("m1")?.({
+      message: "接続先 m1 は応答しました。",
+      loopback: true,
+      models: [],
+    });
+    await waitFor(() => {
+      expect(cardByModel("m1").textContent).toContain("接続先 m1 は応答しました。");
+    });
+    expect(cardByModel("m2").textContent).not.toContain("接続先 m1 は応答しました。");
+    expect(
+      (cardByModel("m1").querySelector('button[aria-label$="の接続テスト"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+    expect(cardByModel("m1").textContent).not.toContain("テスト中…");
+  });
+
+  it("does not move a finished shared-URL result when deleting a row during another test", async () => {
+    const pending = mockSharedUrlEndpoints();
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    fireEvent.click(await screen.findByRole("button", { name: "接続先 3 の接続テスト" }));
+    await screen.findByText("接続先 m2 は応答しました。");
+
+    fireEvent.click(screen.getByRole("button", { name: "接続先 2 の接続テスト" }));
+    await screen.findByRole("status", { name: "接続先 2 の接続テスト結果" });
+    fireEvent.click(screen.getAllByRole("button", { name: "削除" })[0]);
+    await waitFor(() => {
+      expect(screen.queryByRole("combobox", { name: "接続先 3 のモデル" })).toBeNull();
+    });
+
+    expect(cardByModel("m2").textContent).toContain("接続先 m2 は応答しました。");
+    expect(cardByModel("m1").textContent).toContain("テスト中…");
+    expect(cardByModel("m1").textContent).not.toContain("接続先 m2 は応答しました。");
+    expect(
+      (cardByModel("m2").querySelector('button[aria-label$="の接続テスト"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+
+    await waitFor(() => {
+      expect(pending.has("m1")).toBe(true);
+    });
+    pending.get("m1")?.({
+      message: "接続先 m1 は応答しました。",
+      loopback: true,
+      models: [],
+    });
+    await waitFor(() => {
+      expect(cardByModel("m1").textContent).toContain("接続先 m1 は応答しました。");
+    });
+    expect(cardByModel("m2").textContent).toContain("接続先 m2 は応答しました。");
+    expect(cardByModel("m2").textContent).not.toContain("接続先 m1 は応答しました。");
+    expect(
+      (cardByModel("m1").querySelector('button[aria-label$="の接続テスト"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
 });
