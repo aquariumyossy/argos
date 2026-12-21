@@ -1,5 +1,6 @@
 //! Outlook Classic COM mail sync (separate from FS indexer).
 
+pub mod attach;
 pub mod calendar;
 pub mod ical;
 pub mod ole_date;
@@ -32,8 +33,16 @@ pub mod outlook_com {
         _store_id: &str,
         _since_unix: i64,
         _allow_launch: bool,
+        _index_attachments: bool,
     ) -> Result<Vec<OutlookMessage>, String> {
         Err("Outlook 連携は Windows のみ対応です".into())
+    }
+
+    pub fn fill_attachment_texts(
+        _msg: &mut OutlookMessage,
+        _host: &mut crate::extract_host::ExtractHost,
+        _temp_dir: &std::path::Path,
+    ) {
     }
 
     pub fn open_mail_item(_store_id: &str, _entry_id: &str) -> Result<(), String> {

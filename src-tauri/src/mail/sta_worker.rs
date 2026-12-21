@@ -13,7 +13,8 @@ use crate::mail::calendar::{self, CalendarFolderInfo};
 use crate::mail::outlook_com;
 use crate::mail::path::{make_calendar_path, make_outlook_path};
 use crate::mail::sync::{
-    content_fingerprint, index_message, MailSyncProgress, MailSyncStats, OutlookFolderInfo,
+    content_fingerprint, decide_mail_sync, index_message, ExistingMailState, MailSyncDecision,
+    MailSyncProgress, MailSyncStats, OutlookFolderInfo, ThreadWinnerState,
 };
 use crate::search::tantivy_backend::TantivyBackend;
 
@@ -344,6 +345,20 @@ where
     let days = settings.mail_days_back.max(1) as i64;
     let since = chrono::Utc::now().timestamp() - days * 86400;
     let latest_only = settings.mail_latest_only;
+    let index_attachments = settings.mail_index_attachments;
+    let temp_dir = if index_attachments {
+        match crate::mail::attach::prepare_temp_dir() {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                eprintln!("argos: mail attachment temp dir: {err}");
+                None
+            }
+        }
+    } else {
+        crate::mail::attach::cleanup_default_temp_dir();
+        None
+    };
+    let mut extract_host = crate::extract_host::ExtractHost::new();
 
     let mut stats = MailSyncStats::default();
     stats.folders = folders.len() as u32;
@@ -375,6 +390,7 @@ where
             &folder.store_id,
             since,
             false,
+            index_attachments,
         ) {
             Ok(m) => m,
             Err(e) => {
@@ -390,76 +406,94 @@ where
             let path = make_outlook_path(&msg.store_id, &msg.entry_id);
             let mut msg = msg;
             msg.folder_name = folder.path_label.clone();
-            let hash = content_fingerprint(&msg);
+            let hash = content_fingerprint(&msg, index_attachments);
 
-            let mut skip_index = false;
-            if let Ok(Some(existing)) = db.get_email_message_by_path(&path) {
-                if existing.content_hash == hash
-                    && existing.status == "indexed"
-                    && existing.folder_name == msg.folder_name
-                    && (existing.date_unix > 0 || msg.received_unix <= 0)
-                    && backend.has_path(&path).unwrap_or(false)
-                {
+            let existing = db.get_email_message_by_path(&path).ok().flatten();
+            let existing_state = existing.as_ref().map(|row| ExistingMailState {
+                content_hash: row.content_hash.clone(),
+                status: row.status.clone(),
+                folder_name: row.folder_name.clone(),
+                date_unix: row.date_unix,
+                indexed_in_search: backend.has_path(&path).unwrap_or(false),
+            });
+            let winner = if latest_only && !msg.conversation_id.is_empty() {
+                db.get_email_thread_winner(&msg.conversation_id)
+                    .ok()
+                    .flatten()
+                    .map(|row| ThreadWinnerState {
+                        path: row.path,
+                        date_unix: row.date_unix,
+                    })
+            } else {
+                None
+            };
+            match decide_mail_sync(
+                &path,
+                msg.received_unix,
+                &msg.conversation_id,
+                &hash,
+                &msg.folder_name,
+                existing_state.as_ref(),
+                latest_only,
+                winner.as_ref(),
+            ) {
+                MailSyncDecision::SkipUnchanged => {
                     stats.skipped += 1;
                     folder_indexed += 1;
-                    skip_index = true;
                 }
-            }
-
-            if !skip_index && latest_only && !msg.conversation_id.is_empty() {
-                if let Ok(Some(winner)) = db.get_email_thread_winner(&msg.conversation_id) {
-                    if msg.received_unix < winner.date_unix
-                        || (msg.received_unix == winner.date_unix && path != winner.path)
-                    {
-                        let _ = db.upsert_email_message(
-                            &path,
-                            &msg.store_id,
-                            &msg.entry_id,
-                            &msg.conversation_id,
-                            &msg.folder_name,
-                            &msg.from,
-                            &msg.subject,
-                            msg.received_unix,
-                            &hash,
-                            "superseded",
-                        );
-                        stats.superseded += 1;
-                        skip_index = true;
-                    } else if winner.path != path {
-                        let _ = backend.delete_by_path(&winner.path);
-                        let _ = db.set_email_message_status(&winner.path, "superseded");
+                MailSyncDecision::Superseded => {
+                    let _ = db.upsert_email_message(
+                        &path,
+                        &msg.store_id,
+                        &msg.entry_id,
+                        &msg.conversation_id,
+                        &msg.folder_name,
+                        &msg.from,
+                        &msg.subject,
+                        msg.received_unix,
+                        &hash,
+                        "superseded",
+                    );
+                    stats.superseded += 1;
+                }
+                MailSyncDecision::Index { retire_path } => {
+                    if let Some(old_path) = retire_path {
+                        let _ = backend.delete_by_path(&old_path);
+                        let _ = db.set_email_message_status(&old_path, "superseded");
                     }
-                }
-            }
-
-            if !skip_index {
-                match index_message(backend, &msg) {
-                    Ok(_) => {
-                        let _ = db.upsert_email_message(
-                            &path,
-                            &msg.store_id,
-                            &msg.entry_id,
-                            &msg.conversation_id,
-                            &msg.folder_name,
-                            &msg.from,
-                            &msg.subject,
-                            msg.received_unix,
-                            &hash,
-                            "indexed",
-                        );
-                        if !msg.conversation_id.is_empty() {
-                            let _ = db.upsert_email_thread(
-                                &msg.conversation_id,
-                                &path,
-                                msg.received_unix,
-                            );
+                    if index_attachments {
+                        if let Some(dir) = temp_dir.as_ref() {
+                            outlook_com::fill_attachment_texts(&mut msg, &mut extract_host, dir);
                         }
-                        stats.indexed += 1;
-                        folder_indexed += 1;
                     }
-                    Err(e) => {
-                        eprintln!("argos: index email failed ({path}): {e}");
-                        stats.errors += 1;
+                    match index_message(backend, &msg, index_attachments) {
+                        Ok(_) => {
+                            let _ = db.upsert_email_message(
+                                &path,
+                                &msg.store_id,
+                                &msg.entry_id,
+                                &msg.conversation_id,
+                                &msg.folder_name,
+                                &msg.from,
+                                &msg.subject,
+                                msg.received_unix,
+                                &hash,
+                                "indexed",
+                            );
+                            if !msg.conversation_id.is_empty() {
+                                let _ = db.upsert_email_thread(
+                                    &msg.conversation_id,
+                                    &path,
+                                    msg.received_unix,
+                                );
+                            }
+                            stats.indexed += 1;
+                            folder_indexed += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("argos: index email failed ({path}): {e}");
+                            stats.errors += 1;
+                        }
                     }
                 }
             }

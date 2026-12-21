@@ -236,6 +236,10 @@ describe("settings numeric fields", () => {
     await openTab("メール設定");
     expect(field("同期対象の期間（日）").value).toBe("3650");
     expect(field("自動同期間隔（秒・0 で手動のみ）").value).toBe("604800");
+    const attachments = screen.getByRole("combobox", {
+      name: "添付ファイルも読み込む",
+    }) as HTMLSelectElement;
+    expect(attachments.value).toBe("on");
 
     await openTab("予定表");
     expect(field("過去（日）").value).toBe("365");
@@ -245,5 +249,24 @@ describe("settings numeric fields", () => {
     await openTab("インデックス共有");
     expect(field("ポート").value).toBe("1");
     expect(field("タイムアウト（ms）").value).toBe("500");
+  });
+
+  it("defaults attachment indexing on and saves the mail toggle", async () => {
+    install();
+    render(<Settings />);
+    await openTab("メール設定");
+
+    const attachments = screen.getByRole("combobox", {
+      name: "添付ファイルも読み込む",
+    }) as HTMLSelectElement;
+    expect(attachments.value).toBe("on");
+    fireEvent.change(attachments, { target: { value: "off" } });
+    fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
+
+    const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
+    const saved = saves[saves.length - 1];
+    expect(saved?.[1]).toMatchObject({
+      settings: { mailIndexAttachments: false },
+    });
   });
 });

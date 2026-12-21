@@ -24,7 +24,20 @@ use crate::mail::calendar::{
     OutlookAppointment, WindowWalk, BODY_CAP_CHARS, MAX_APPOINTMENTS_PER_FOLDER, OL_APPOINTMENT,
     OL_APPOINTMENT_ITEM, OL_FOLDER_CALENDAR, OL_MEETING_CANCELED, OL_SENSITIVITY_PRIVATE,
 };
+use crate::mail::attach::{
+    fill_attachment_texts as extract_saved_attachments, skip_inline_attachment, AttachmentSignals,
+    MailAttachment, OL_BY_VALUE,
+};
 use crate::mail::sync::{normalize_mail_body, OutlookFolderInfo, OutlookMessage};
+
+/// `PR_ATTACHMENT_HIDDEN` (PT_BOOLEAN). True for attachments Outlook hides from the list.
+const SCHEMA_ATTACH_HIDDEN: &str = "http://schemas.microsoft.com/mapi/proptag/0x7FFE000B";
+/// `PR_ATTACH_CONTENT_ID` (PT_UNICODE).
+const SCHEMA_ATTACH_CONTENT_ID: &str = "http://schemas.microsoft.com/mapi/proptag/0x3712001F";
+/// `PR_ATTACH_CONTENT_ID` (PT_STRING8). Used when the Unicode property is absent.
+const SCHEMA_ATTACH_CONTENT_ID_ANSI: &str = "http://schemas.microsoft.com/mapi/proptag/0x3712001E";
+/// `PR_ATTACH_FLAGS` (PT_LONG). Bit 0x4 is `ATT_MHTML_REF`.
+const SCHEMA_ATTACH_FLAGS: &str = "http://schemas.microsoft.com/mapi/proptag/0x37140003";
 
 /// Result of connecting to classic Outlook via COM.
 #[derive(Debug, Clone, Copy)]
@@ -386,6 +399,7 @@ pub fn fetch_messages_in_folder(
     store_id: &str,
     since_unix: i64,
     allow_launch: bool,
+    index_attachments: bool,
 ) -> Result<Vec<OutlookMessage>, String> {
     let (app, _) = connect_outlook(allow_launch)?;
     let session = get_session(&app)?;
@@ -441,6 +455,11 @@ pub fn fetch_messages_in_folder(
         }
 
         let _ = last_mod_unix;
+        let attachments = if index_attachments {
+            collect_attachments(&item, &html_body)
+        } else {
+            Vec::new()
+        };
         out.push(OutlookMessage {
             store_id: store_id.to_string(),
             entry_id,
@@ -451,6 +470,7 @@ pub fn fetch_messages_in_folder(
             folder_name: folder_name.clone(),
             received_unix,
             last_mod_unix,
+            attachments,
         });
     }
     if missing_dates > 0 {
@@ -459,6 +479,138 @@ pub fn fetch_messages_in_folder(
         );
     }
     Ok(out)
+}
+
+/// Save and extract supported attachments for a message already listed by fetch.
+/// One bad attachment is recorded as filename-only and does not fail the message.
+pub fn fill_attachment_texts(
+    msg: &mut OutlookMessage,
+    host: &mut crate::extract_host::ExtractHost,
+    temp_dir: &std::path::Path,
+) {
+    if msg.attachments.is_empty() {
+        return;
+    }
+    let (app, _) = match connect_outlook(false) {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("argos: mail attachment extract skipped (Outlook): {err}");
+            return;
+        }
+    };
+    let session = match get_session(&app) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("argos: mail attachment extract skipped (session): {err}");
+            return;
+        }
+    };
+    let item = match get_item_from_id(&session, &msg.entry_id, Some(&msg.store_id)) {
+        Ok(item) => item,
+        Err(err) => {
+            eprintln!("argos: mail attachment extract skipped (item): {err}");
+            return;
+        }
+    };
+    let attachments = match get_dispatch_prop(&item, "Attachments") {
+        Ok(attachments) => attachments,
+        Err(err) => {
+            eprintln!("argos: mail attachment extract skipped (Attachments): {err}");
+            return;
+        }
+    };
+    extract_saved_attachments(
+        &mut msg.attachments,
+        |index, dest| {
+            let att = get_item_dispatch(&attachments, index)?;
+            save_attachment_file(&att, dest)
+        },
+        host,
+        temp_dir,
+    );
+}
+
+fn collect_attachments(item: &IDispatch, html_body: &str) -> Vec<MailAttachment> {
+    let Ok(attachments) = get_dispatch_prop(item, "Attachments") else {
+        return Vec::new();
+    };
+    let count = get_i32_prop(&attachments, "Count").unwrap_or(0);
+    if count <= 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for index in 1..=count {
+        let Ok(att) = get_item_dispatch(&attachments, index) else {
+            continue;
+        };
+        let mut file_name = get_string_prop(&att, "FileName").unwrap_or_default();
+        if file_name.trim().is_empty() {
+            file_name = get_string_prop(&att, "DisplayName").unwrap_or_default();
+        }
+        let file_name = file_name.trim().to_string();
+        if file_name.is_empty() {
+            continue;
+        }
+        let attach_type = get_i32_prop(&att, "Type").unwrap_or(OL_BY_VALUE);
+        let size = get_i32_prop(&att, "Size").unwrap_or(0).max(0) as u64;
+        let hidden = mapi_bool(&att, SCHEMA_ATTACH_HIDDEN).unwrap_or(false);
+        let content_id = mapi_string(&att, SCHEMA_ATTACH_CONTENT_ID)
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| mapi_string(&att, SCHEMA_ATTACH_CONTENT_ID_ANSI))
+            .unwrap_or_default();
+        let attach_flags = mapi_i32(&att, SCHEMA_ATTACH_FLAGS).unwrap_or(0);
+        if skip_inline_attachment(&AttachmentSignals {
+            file_name: file_name.clone(),
+            attach_type,
+            hidden,
+            content_id,
+            attach_flags,
+            html_body: html_body.to_string(),
+        }) {
+            continue;
+        }
+        out.push(MailAttachment {
+            index,
+            file_name,
+            size,
+            attach_type,
+            text: String::new(),
+        });
+    }
+    out
+}
+
+fn save_attachment_file(att: &IDispatch, dest: &std::path::Path) -> Result<(), String> {
+    let path = dest.to_string_lossy().replace('/', "\\");
+    invoke(att, "SaveAsFile", DISPATCH_METHOD, &[bstr_variant(&path)])?;
+    Ok(())
+}
+
+fn mapi_bool(obj: &IDispatch, schema: &str) -> Option<bool> {
+    let v = mapi_property(obj, schema)?;
+    variant_as_bool(&v)
+}
+
+fn mapi_i32(obj: &IDispatch, schema: &str) -> Option<i32> {
+    let v = mapi_property(obj, schema)?;
+    i32_from_variant(&v).ok()
+}
+
+fn mapi_string(obj: &IDispatch, schema: &str) -> Option<String> {
+    let v = mapi_property(obj, schema)?;
+    string_from_variant(&v).ok()
+}
+
+fn mapi_property(obj: &IDispatch, schema: &str) -> Option<VARIANT> {
+    let pa = get_dispatch_prop(obj, "PropertyAccessor").ok()?;
+    invoke(&pa, "GetProperty", DISPATCH_METHOD, &[bstr_variant(schema)]).ok()
+}
+
+fn variant_as_bool(v: &VARIANT) -> Option<bool> {
+    if let Ok(value) = bool::try_from(v) {
+        return Some(value);
+    }
+    i32_from_variant(v).ok().map(|n| n != 0)
 }
 
 pub fn open_mail_item(store_id: &str, entry_id: &str) -> Result<(), String> {

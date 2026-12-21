@@ -35,6 +35,8 @@ pub struct Settings {
     pub mail_sync_interval_secs: u64,
     /// If true, only the newest message per ConversationID is kept in the index.
     pub mail_latest_only: bool,
+    /// If true, index Outlook attachment filenames and extract supported file text.
+    pub mail_index_attachments: bool,
     /// If true, search results collapse hits that share a conversation id.
     pub mail_thread_collapse: bool,
     /// Last successful mail sync (RFC3339), empty if never.
@@ -478,6 +480,7 @@ impl Default for Settings {
             mail_days_back: 730,
             mail_sync_interval_secs: 3600,
             mail_latest_only: false,
+            mail_index_attachments: true,
             mail_thread_collapse: true,
             mail_last_sync_at: String::new(),
             calendar_enabled: false,
@@ -1972,6 +1975,9 @@ impl Db {
                         s.mail_sync_interval_secs = row.1.parse().unwrap_or(3600)
                     }
                     "mail_latest_only" => s.mail_latest_only = row.1 == "1" || row.1 == "true",
+                    "mail_index_attachments" => {
+                        s.mail_index_attachments = !(row.1 == "0" || row.1 == "false")
+                    }
                     "mail_thread_collapse" => {
                         s.mail_thread_collapse = !(row.1 == "0" || row.1 == "false")
                     }
@@ -2132,6 +2138,10 @@ impl Db {
             (
                 "mail_latest_only",
                 if s.mail_latest_only { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "mail_index_attachments",
+                if s.mail_index_attachments { "1" } else { "0" }.to_string(),
             ),
             (
                 "mail_thread_collapse",
