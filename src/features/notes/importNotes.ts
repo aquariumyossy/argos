@@ -4,6 +4,52 @@ export type ImportedNoteText = {
   memo: string;
 };
 
+export const MAX_IMPORT_FILE_BYTES = 1024 * 1024;
+
+export type ImportFileRead =
+  | { ok: true; filename: string; text: string }
+  | { ok: false; filename: string; reason: string };
+
+export function importExtensionAllowed(filename: string): boolean {
+  const lower = filename.toLowerCase();
+  return lower.endsWith(".md") || lower.endsWith(".txt");
+}
+
+export function decodeImportBytes(bytes: Uint8Array): { ok: true; text: string } | { ok: false; reason: string } {
+  if (bytes.includes(0)) {
+    return { ok: false, reason: "バイナリファイルは取り込めません" };
+  }
+  try {
+    return { ok: true, text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+  } catch {
+    try {
+      return { ok: true, text: new TextDecoder("shift_jis", { fatal: true }).decode(bytes) };
+    } catch {
+      return { ok: false, reason: "文字コードを判定できませんでした" };
+    }
+  }
+}
+
+export async function readImportFile(file: {
+  name: string;
+  size: number;
+  arrayBuffer: () => Promise<ArrayBuffer>;
+}): Promise<ImportFileRead> {
+  const filename = file.name;
+  if (!importExtensionAllowed(filename)) {
+    return { ok: false, filename, reason: "取り込めるのは .md と .txt だけです" };
+  }
+  if (file.size > MAX_IMPORT_FILE_BYTES) {
+    return { ok: false, filename, reason: "ファイルが大きすぎます（上限 1 MiB）" };
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const decoded = decodeImportBytes(bytes);
+  if (!decoded.ok) {
+    return { ok: false, filename, reason: decoded.reason };
+  }
+  return { ok: true, filename, text: decoded.text };
+}
+
 function stripBom(text: string): string {
   return text.replace(/^\uFEFF/, "");
 }
@@ -134,9 +180,16 @@ export function formatFileImportResult(
   imported: number,
   skipped: number,
   empty: number,
+  rejected: { filename: string; reason: string }[] = [],
 ): string {
   const parts = [`${imported}件のノートを取り込みました`];
   if (skipped > 0) parts.push(`${skipped}件は同名のため取り込みませんでした`);
   if (empty > 0) parts.push(`${empty}件は空のため取り込みませんでした`);
+  if (rejected.length > 0) {
+    const detail = rejected
+      .map((item) => `${item.filename}（${item.reason}）`)
+      .join("、");
+    parts.push(`${rejected.length}件は取り込めませんでした: ${detail}`);
+  }
   return parts.join("。");
 }

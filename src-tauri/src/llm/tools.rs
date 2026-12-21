@@ -4001,9 +4001,18 @@ fn dispatch_create_html(
                 ));
             }
         };
+        let exclude_paths = match state.db.list_exclude_paths() {
+            Ok(rows) => rows.into_iter().map(|row| row.path).collect::<Vec<_>>(),
+            Err(err) => {
+                return Err(format!(
+                    "除外パスを読めませんでした（{err}）。保存しません。"
+                ));
+            }
+        };
         let html = match crate::llm::create_html::read_html_template_file(
             &state.data_dir,
             &folders,
+            &exclude_paths,
             path,
         ) {
             Ok(html) => html,

@@ -473,13 +473,33 @@ fn replace_embedded_data(original: &str, data: &Value) -> Result<String, String>
     Ok(html)
 }
 
+const TEMPLATE_EXCLUDED: &str = "除外されたパスはひな形にできません。";
+
+fn template_path_is_excluded(path: &str, exclude_paths: &[String]) -> bool {
+    exclude_paths
+        .iter()
+        .any(|prefix| crate::pathutil::path_starts_with(path, prefix))
+}
+
+fn reject_excluded_template_path(path: &str, exclude_paths: &[String]) -> Result<(), String> {
+    if template_path_is_excluded(path, exclude_paths) {
+        Err(TEMPLATE_EXCLUDED.into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Read a `.html` / `.htm` template that sits in the output folder or a search folder.
 pub fn read_html_template_file(
     data_dir: &Path,
     search_folders: &[PathBuf],
+    exclude_paths: &[String],
     raw: &str,
 ) -> Result<String, String> {
+    let requested = sanitize_template_path(raw)?;
+    reject_excluded_template_path(&requested, exclude_paths)?;
     let path = resolve_html_template_file(data_dir, search_folders, raw)?;
+    reject_excluded_template_path(&path.to_string_lossy(), exclude_paths)?;
     let meta = fs::metadata(&path).map_err(|_| "ファイルが見つかりません。".to_string())?;
     if !meta.is_file() {
         return Err("ファイルが見つかりません。".into());
@@ -1972,7 +1992,7 @@ mod tests {
         fs::create_dir_all(&output).unwrap();
         let template = "<script>const data = /*ARGOS_DATA*/;</script>";
         fs::write(output.join("ひな形.html"), template).unwrap();
-        let html = read_html_template_file(&tmp.0, &[], "ひな形.html").unwrap();
+        let html = read_html_template_file(&tmp.0, &[], &[], "ひな形.html").unwrap();
         assert_eq!(html, template);
         let saved = write_html_with_template(
             &tmp.0,
@@ -1995,7 +2015,7 @@ mod tests {
         let search = docs.join("chart.htm");
         fs::write(&search, template).unwrap();
         let from_search =
-            read_html_template_file(&tmp.0, &[docs.clone()], search.to_str().unwrap()).unwrap();
+            read_html_template_file(&tmp.0, &[docs.clone()], &[], search.to_str().unwrap()).unwrap();
         assert_eq!(from_search, template);
         let saved_search = write_html_with_template(
             &tmp.0,
@@ -2018,18 +2038,18 @@ mod tests {
         let output = output_dir(&tmp.0);
         fs::create_dir_all(&output).unwrap();
         fs::write(output.join("メモ.txt"), "<p>x</p>").unwrap();
-        let missing = read_html_template_file(&tmp.0, &[], "ない.html").unwrap_err();
+        let missing = read_html_template_file(&tmp.0, &[], &[], "ない.html").unwrap_err();
         assert!(missing.contains("見つかりません"), "{missing}");
-        let txt = read_html_template_file(&tmp.0, &[], "メモ.txt").unwrap_err();
+        let txt = read_html_template_file(&tmp.0, &[], &[], "メモ.txt").unwrap_err();
         assert!(txt.contains(".html"), "{txt}");
         let dotted = output.join("..").join("outside.html");
         fs::write(tmp.0.join("outside.html"), "<script>/*ARGOS_DATA*/</script>").unwrap();
         let traversal =
-            read_html_template_file(&tmp.0, &[], dotted.to_str().unwrap()).unwrap_err();
+            read_html_template_file(&tmp.0, &[], &[], dotted.to_str().unwrap()).unwrap_err();
         assert!(traversal.contains("外"), "{traversal}");
         let outside = tmp.0.join("outside.html");
         let outside_err =
-            read_html_template_file(&tmp.0, &[], outside.to_str().unwrap()).unwrap_err();
+            read_html_template_file(&tmp.0, &[], &[], outside.to_str().unwrap()).unwrap_err();
         assert!(outside_err.contains("外"), "{outside_err}");
         let both = write_html(
             &tmp.0,
@@ -2057,6 +2077,49 @@ mod tests {
         assert!(!output.join("両方.html").exists());
     }
 
+    #[test]
+    fn template_path_rejects_excluded_subdirectory_but_allows_siblings() {
+        let tmp = Tmp::new();
+        let docs = tmp.0.join("docs");
+        let secret = docs.join("secret");
+        fs::create_dir_all(&secret).unwrap();
+        let template = "<script>const data = /*ARGOS_DATA*/;</script>";
+        let hidden = secret.join("hidden.html");
+        let visible = docs.join("open.html");
+        fs::write(&hidden, template).unwrap();
+        fs::write(&visible, template).unwrap();
+        let excludes = vec![secret.to_string_lossy().into_owned()];
+        let hidden_err = read_html_template_file(
+            &tmp.0,
+            &[docs.clone()],
+            &excludes,
+            hidden.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(hidden_err.contains("除外"), "{hidden_err}");
+        let allowed = read_html_template_file(
+            &tmp.0,
+            &[docs.clone()],
+            &excludes,
+            visible.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(allowed, template);
+        let canon_hidden = fs::canonicalize(&hidden).unwrap();
+        let canon_err = read_html_template_file(
+            &tmp.0,
+            &[docs.clone()],
+            &[canon_hidden
+                .parent()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()],
+            hidden.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(canon_err.contains("除外"), "{canon_err}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn template_path_rejects_a_symlink_outside_allowed_folders() {
@@ -2066,7 +2129,7 @@ mod tests {
         let outside = tmp.0.join("outside.html");
         fs::write(&outside, "<script>/*ARGOS_DATA*/</script>").unwrap();
         std::os::unix::fs::symlink(&outside, output.join("link.html")).unwrap();
-        let err = read_html_template_file(&tmp.0, &[], "link.html").unwrap_err();
+        let err = read_html_template_file(&tmp.0, &[], &[], "link.html").unwrap_err();
         assert!(err.contains("外"), "{err}");
     }
 

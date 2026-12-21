@@ -5,6 +5,7 @@ import {
   formatFileImportResult,
   planBundledAdds,
   planFileImports,
+  readImportFile,
 } from "./importNotes";
 
 type Mode = "bundled" | "files";
@@ -76,8 +77,14 @@ export default function NotesImportDialog({ existingTitles, onClose, onCreateNot
     setMessage("");
     try {
       const files: { filename: string; text: string }[] = [];
+      const rejected: { filename: string; reason: string }[] = [];
       for (const file of Array.from(list)) {
-        files.push({ filename: file.name, text: await file.text() });
+        const read = await readImportFile(file);
+        if (!read.ok) {
+          rejected.push({ filename: read.filename, reason: read.reason });
+          continue;
+        }
+        files.push({ filename: read.filename, text: read.text });
       }
       const plans = planFileImports(files, existingTitles);
       let imported = 0;
@@ -92,7 +99,7 @@ export default function NotesImportDialog({ existingTitles, onClose, onCreateNot
         await onCreateNote(plan.title, plan.memo);
         imported += 1;
       }
-      setMessage(formatFileImportResult(imported, skipped, empty));
+      setMessage(formatFileImportResult(imported, skipped, empty, rejected));
     } catch (err) {
       setMessage(String(err));
     } finally {
