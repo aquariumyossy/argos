@@ -67,6 +67,7 @@ type SettingsData = {
   mailDaysBack: number;
   mailSyncIntervalSecs: number;
   mailLatestOnly: boolean;
+  mailIndexAttachments: boolean;
   mailThreadCollapse: boolean;
   mailLastSyncAt: string;
   calendarEnabled: boolean;
@@ -670,6 +671,7 @@ function normalizeSettings(s: SettingsData): SettingsData {
   if (typeof s.mailDaysBack !== "number") s.mailDaysBack = 730;
   if (typeof s.mailSyncIntervalSecs !== "number") s.mailSyncIntervalSecs = 3600;
   if (typeof s.mailLatestOnly !== "boolean") s.mailLatestOnly = false;
+  if (typeof s.mailIndexAttachments !== "boolean") s.mailIndexAttachments = true;
   if (typeof s.mailThreadCollapse !== "boolean") s.mailThreadCollapse = true;
   if (typeof s.mailLastSyncAt !== "string") s.mailLastSyncAt = "";
   if (typeof s.calendarEnabled !== "boolean") s.calendarEnabled = false;
@@ -2684,6 +2686,11 @@ export default function Settings() {
                 label="インデックスはスレッド最新通のみ残す（容量節約・古い固有文が欠ける可能性）"
                 checked={!!settings.mailLatestOnly}
                 onChange={(on) => setSettings({ ...settings, mailLatestOnly: on })}
+              />
+              <OnOffField
+                label="添付ファイルも読み込む"
+                checked={!!settings.mailIndexAttachments}
+                onChange={(on) => setSettings({ ...settings, mailIndexAttachments: on })}
               />
             </div>
             <div className="row">

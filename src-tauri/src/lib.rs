@@ -232,6 +232,9 @@ pub fn run() {
             let _ = std::thread::Builder::new()
                 .name("office-temp-clean".into())
                 .spawn(crate::llm::office_raster::clean_all_check_dirs);
+            let _ = std::thread::Builder::new()
+                .name("mail-attach-temp-clean".into())
+                .spawn(crate::mail::attach::cleanup_default_temp_dir);
             let (state, needs_full_reindex) = AppState::open().map_err(|e| {
                 eprintln!("failed to open app state: {e}");
                 Box::<dyn std::error::Error>::from(e)
