@@ -496,7 +496,6 @@ export function AssistantBody({
   onOpenNote,
   onChoice,
   choicesDisabled,
-  streaming,
   onLayout,
   hanFixes,
   onCopy,
@@ -514,29 +513,18 @@ export function AssistantBody({
   onCopy?: (text: string) => void;
   onOpenInPane?: (snippet: ChatSnippet) => void;
 }) {
-  const [shown, setShown] = useState(text);
-
-  useEffect(() => {
-    if (!streaming) {
-      setShown(text);
-      return;
-    }
-    const t = window.setTimeout(() => setShown(text), 50);
-    return () => window.clearTimeout(t);
-  }, [text, streaming]);
-
   const fixKey = (hanFixes ?? [])
     .map((fix) => `${fix.at}\u0000${fix.from}\u0000${fix.to}`)
     .join("\n");
   const marked = useMemo(
-    () => markHanFixes(shown, hanFixes),
+    () => markHanFixes(text, hanFixes),
     // The parent builds a fresh fixes array on each chat render. Key on the
     // positions so an unchanged reply does not rebuild the markdown HTML.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shown, fixKey],
+    [text, fixKey],
   );
   const blocks = useMemo(() => splitAssistantBlocks(marked), [marked]);
-  const copySections = useMemo(() => headingSections(shown), [shown]);
+  const copySections = useMemo(() => headingSections(text), [text]);
   const headingAssign = useMemo(
     () => assignHeadingCopies(blocks, copySections),
     [blocks, copySections],

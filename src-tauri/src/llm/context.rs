@@ -1182,7 +1182,8 @@ pub fn meter_question(draft: &str) -> &str {
 /// arguments, and trimming at `message_budget`. An empty draft still appends
 /// [`METER_PLACEHOLDER_QUESTION`], so the recent window matches a real send.
 /// The system turn is the prompt that would be sent, including parts added for
-/// this chat (citation guide, diagram hint, folder scope, and tool lines). Reply headroom and
+/// this chat (citation guide, folder scope, and tool lines). Per-turn hints sit
+/// on the latest user turn, not in the system prefix. Reply headroom and
 /// the tool-result allowance are not included. Callers that have a stored
 /// summary pass history already folded by `prepare_model_history`.
 pub fn meter_usage_tokens(
@@ -1193,9 +1194,52 @@ pub fn meter_usage_tokens(
     schema_tokens: usize,
     message_budget: usize,
 ) -> usize {
+    meter_usage_tokens_with_suffix(
+        system,
+        sources,
+        history,
+        draft,
+        schema_tokens,
+        message_budget,
+        "",
+    )
+}
+
+/// Same count as [`meter_usage_tokens`], plus per-turn hints on the latest user turn.
+pub fn meter_usage_tokens_with_suffix(
+    system: &str,
+    sources: &[LlmSourceRow],
+    history: &[LlmMessageRow],
+    draft: &str,
+    schema_tokens: usize,
+    message_budget: usize,
+    user_suffix: &str,
+) -> usize {
     let history = history_including_draft(history, draft);
-    let (turns, _) = assemble_turns(system, sources, &history, message_budget.max(1));
+    let (turns, _) = assemble_turns_with_suffix(
+        system,
+        sources,
+        &history,
+        message_budget.max(1),
+        user_suffix,
+    );
     meter_request_tokens(&turns, schema_tokens)
+}
+
+/// Join a user question and the per-turn hints that must not enter the system prefix.
+pub fn with_turn_hints(question: &str, suffix: &str) -> String {
+    let suffix = suffix.trim();
+    if suffix.is_empty() {
+        return question.to_string();
+    }
+    if question.is_empty() {
+        return suffix.to_string();
+    }
+    if question.ends_with('\n') {
+        format!("{question}{suffix}")
+    } else {
+        format!("{question}\n{suffix}")
+    }
 }
 
 /// Assembled turns plus the tool schema. The system prompt is included.
@@ -1214,7 +1258,20 @@ pub fn sent_usage_tokens(
     schema_tokens: usize,
     message_budget: usize,
 ) -> usize {
-    let (turns, _) = assemble_turns(system, sources, history, message_budget.max(1));
+    sent_usage_tokens_with_suffix(system, sources, history, schema_tokens, message_budget, "")
+}
+
+/// Same count as [`sent_usage_tokens`], plus per-turn hints on the latest user turn.
+pub fn sent_usage_tokens_with_suffix(
+    system: &str,
+    sources: &[LlmSourceRow],
+    history: &[LlmMessageRow],
+    schema_tokens: usize,
+    message_budget: usize,
+    user_suffix: &str,
+) -> usize {
+    let (turns, _) =
+        assemble_turns_with_suffix(system, sources, history, message_budget.max(1), user_suffix);
     let sent: usize = turns
         .iter()
         .filter(|turn| turn.role != "system")
@@ -1265,6 +1322,20 @@ pub fn assemble_turns(
     sources: &[LlmSourceRow],
     history: &[LlmMessageRow],
     max_tokens: usize,
+) -> (Vec<ChatTurn>, AssembleStats) {
+    assemble_turns_with_suffix(system, sources, history, max_tokens, "")
+}
+
+/// Same assembly as [`assemble_turns`], with this send's hints on the latest user message.
+/// The suffix is part of that turn before trimming, so the budget, `question_exceeds`,
+/// and `total_tokens` all count it. The latest user is the last replayed row whose
+/// role is `user` and whose id is not [`SUMMARY_TURN_ID`].
+pub fn assemble_turns_with_suffix(
+    system: &str,
+    sources: &[LlmSourceRow],
+    history: &[LlmMessageRow],
+    max_tokens: usize,
+    user_suffix: &str,
 ) -> (Vec<ChatTurn>, AssembleStats) {
     let injectable: Vec<LlmSourceRow> = sources
         .iter()
@@ -1330,13 +1401,20 @@ pub fn assemble_turns(
             (String::new(), String::new())
         };
         let mut turn = history_turn(m);
-        let question = if summary || m.role != "user" {
+        let mut question = if summary || m.role != "user" {
             String::new()
         } else if merged {
             user_text.clone()
         } else {
             m.content.clone()
         };
+        let hint_latest_user = !summary
+            && m.role == "user"
+            && latest_user_id == Some(m.id.as_str())
+            && !user_suffix.trim().is_empty();
+        if hint_latest_user {
+            question = with_turn_hints(&question, user_suffix);
+        }
         let mut attached = if summary {
             covered_sources(&kept, &hist)
         } else if m.role == "user" {
@@ -1361,7 +1439,7 @@ pub fn assemble_turns(
             append_summary_stubs(&mut turn.content, &attached);
         } else if merged {
             let user_part = if attached.is_empty() {
-                user_text
+                question.clone()
             } else {
                 render_user_content(&question, &attached, pool, false)
             };
@@ -1378,6 +1456,8 @@ pub fn assemble_turns(
             attached.extend(orphans);
         } else if !attached.is_empty() {
             turn.content = render_user_content(&question, &attached, pool, false);
+        } else if hint_latest_user {
+            turn.content = question.clone();
         }
         let tool_backup = if m.role == "tool" {
             Some(m.content.clone())
@@ -2500,8 +2580,7 @@ pub fn is_synthetic_user_turn(content: &str) -> bool {
 /// Past turns keep tool calls and tool results, and drop the reasoning channel.
 /// A tool message with an empty body is still a reply the server expects.
 pub(crate) fn message_is_replayed(message: &LlmMessageRow) -> bool {
-    if message.kind == crate::db::LLM_MESSAGE_NOTICE
-        || message.kind == crate::db::LLM_MESSAGE_QUICK
+    if message.kind == crate::db::LLM_MESSAGE_NOTICE || message.kind == crate::db::LLM_MESSAGE_QUICK
     {
         return false;
     }
@@ -2959,7 +3038,11 @@ mod tests {
             &sources,
             "ノートに沿って更新しました [1]"
         ));
-        assert!(citation_retry_warranted(&consumed, &sources, "更新しました"));
+        assert!(citation_retry_warranted(
+            &consumed,
+            &sources,
+            "更新しました"
+        ));
         assert!(!citation_retry_warranted(
             &consumed,
             &sources,
@@ -5769,5 +5852,104 @@ mod tests {
         let mut turns = vec![ChatTurn::text("user", body.clone())];
         fit_injected_turn(&mut turns, 10);
         assert_eq!(turns[0].content, body);
+    }
+
+    #[test]
+    fn turn_hints_stay_inside_the_assembly_budget() {
+        let body = "添".repeat(20_000);
+        let mut file = src_file("big", "attach", 0, &body);
+        file.cite_no = 5;
+        file.path = r"C:\docs\添付.txt".into();
+        file.title = "添付.txt".into();
+        file.paragraph_id.clear();
+        let suffix = format!("図のヒント{}", "あ".repeat(400));
+        let history = [msg("u1", "user", "見て")];
+        let budget = 2_000;
+        let (plain, _) = assemble_turns("役割", std::slice::from_ref(&file), &history, budget);
+        let (turns, stats) = assemble_turns_with_suffix(
+            "役割",
+            std::slice::from_ref(&file),
+            &history,
+            budget,
+            &suffix,
+        );
+        let tokens: usize = turns.iter().map(turn_tokens).sum();
+        assert!(
+            tokens <= budget,
+            "suffix must be counted before packing: {tokens} > {budget}"
+        );
+        assert_eq!(stats.total_tokens, tokens);
+        assert_eq!(
+            stats.total_chars,
+            turns
+                .iter()
+                .map(|turn| turn.content.chars().count() + turn.role.chars().count() + 8)
+                .sum::<usize>()
+        );
+        assert!(!stats.question_exceeds);
+        assert!(stats.truncated);
+        let user = turns.iter().find(|turn| turn.role == "user").unwrap();
+        assert!(user.content.contains("見て"), "{}", user.content);
+        assert!(user.content.contains(&suffix), "{}", user.content);
+        assert!(
+            !user.content.contains(&body),
+            "the attachment is cut so the hinted question still fits"
+        );
+        let plain_user = plain.iter().find(|turn| turn.role == "user").unwrap();
+        assert!(
+            plain_user.content.matches('添').count() >= user.content.matches('添').count(),
+            "counting the suffix leaves no more room for the attachment body"
+        );
+
+        let long_suffix = "図".repeat(8_000);
+        let (_, overflow) = assemble_turns_with_suffix(
+            "役割",
+            &[],
+            &[msg("u1", "user", "見て")],
+            200,
+            &long_suffix,
+        );
+        assert!(
+            overflow.question_exceeds,
+            "a suffix that cannot fit marks the question as too large"
+        );
+        let (_, fits) = assemble_turns("役割", &[], &[msg("u1", "user", "見て")], 200);
+        assert!(!fits.question_exceeds);
+    }
+
+    #[test]
+    fn turn_hints_attach_to_the_latest_user_id_even_when_the_text_says_source() {
+        let history = vec![
+            msg("u1", "user", "前の質問"),
+            msg("a1", "assistant", "前の答え"),
+            msg("u2", "user", "【出典】について教えて"),
+        ];
+        let suffix = "対象ノートは「準備書面」。";
+        let (turns, _) = assemble_turns_with_suffix("役割", &[], &history, 80_000, suffix);
+        let users: Vec<_> = turns.iter().filter(|turn| turn.role == "user").collect();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].content, "前の質問");
+        assert!(
+            users[1].content.contains("【出典】について教えて"),
+            "{}",
+            users[1].content
+        );
+        assert!(users[1].content.contains(suffix), "{}", users[1].content);
+        assert!(!users[0].content.contains(suffix));
+
+        let (first, _) = assemble_turns_with_suffix(
+            "役割",
+            &[],
+            &[msg("u1", "user", "【出典】の意味は")],
+            80_000,
+            suffix,
+        );
+        let only = first.iter().find(|turn| turn.role == "user").unwrap();
+        assert!(
+            only.content.contains("【出典】の意味は"),
+            "{}",
+            only.content
+        );
+        assert!(only.content.contains(suffix), "{}", only.content);
     }
 }

@@ -300,6 +300,40 @@ describe("streaming answer", () => {
     expect(screen.getByText(/生成中の本文です/)).toBeTruthy();
     expect(document.querySelector(".chat-caret")).toBeNull();
   });
+
+  it("shows the first streaming chunk immediately and keeps later text exact", () => {
+    vi.useFakeTimers();
+    const { rerender } = render(
+      <AssistantBody
+        text="最初"
+        citeNos={new Set()}
+        onCite={() => {}}
+        onChoice={() => {}}
+        streaming
+      />,
+    );
+    expect(screen.getByText("最初")).toBeTruthy();
+    rerender(
+      <AssistantBody
+        text="最初の続き"
+        citeNos={new Set()}
+        onCite={() => {}}
+        onChoice={() => {}}
+        streaming
+      />,
+    );
+    expect(screen.getByText("最初の続き")).toBeTruthy();
+    rerender(
+      <AssistantBody
+        text="最初の続き"
+        citeNos={new Set()}
+        onCite={() => {}}
+        onChoice={() => {}}
+        streaming={false}
+      />,
+    );
+    expect(screen.getByText("最初の続き")).toBeTruthy();
+  });
 });
 
 describe("open tables and code in the right pane", () => {

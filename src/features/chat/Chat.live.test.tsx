@@ -129,6 +129,12 @@ async function emitDelta(threadId: string, text: string, kind = "content") {
       payload: { requestId: "req-1", threadId, text, kind },
     });
   });
+  if (kind === "content" || kind === "reasoning" || kind === "quick") {
+    await act(async () => {
+      if (vi.isFakeTimers()) vi.advanceTimersByTime(90);
+      else await new Promise((resolve) => setTimeout(resolve, 90));
+    });
+  }
 }
 
 type ObservedResize = {
@@ -2333,5 +2339,79 @@ describe("index search toggle", () => {
     expect(
       screen.getByRole("button", { name: "インデックス検索オン" }).getAttribute("aria-pressed"),
     ).toBe("true");
+  });
+});
+
+describe("stream batching", () => {
+  async function emitNow(text: string, kind = "content") {
+    const handler = listeners.get("llm-chat-delta");
+    if (!handler) throw new Error("llm-chat-delta is not listening");
+    await act(async () => {
+      handler({
+        payload: { requestId: "req-1", threadId: "thread-a", text, kind },
+      });
+    });
+  }
+
+  async function waitForFlush() {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 90));
+    });
+  }
+
+  it("shows the first chunk immediately and batches later chunks", async () => {
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    await emitNow("最初");
+    expect(screen.getByText("最初")).toBeTruthy();
+    await emitNow("の続き");
+    expect(screen.queryByText("最初の続き")).toBeNull();
+    expect(screen.getByText("最初")).toBeTruthy();
+    await waitForFlush();
+    expect(screen.getByText("最初の続き")).toBeTruthy();
+  });
+
+  it("keeps thinking and content text exact across the phase change", async () => {
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    await emitNow("考え", "reasoning");
+    expect(document.querySelector(".chat-thinking-body")?.textContent).toBe("考え");
+    await emitNow("中", "reasoning");
+    expect(document.querySelector(".chat-thinking-body")?.textContent).toBe("考え");
+    await waitForFlush();
+    expect(document.querySelector(".chat-thinking-body")?.textContent).toBe("考え中");
+    await emitNow("答え");
+    expect(screen.getByText("答え")).toBeTruthy();
+    await emitNow("です");
+    expect(screen.queryByText("答えです")).toBeNull();
+    await waitForFlush();
+    expect(screen.getByText("答えです")).toBeTruthy();
+    fireEvent.click(screen.getByText("処理の過程（思考 1回）"));
+    expect(screen.getByText("考え中")).toBeTruthy();
+  });
+
+  it("flushes buffered text when generation finishes or the view unmounts", async () => {
+    const view = render(<Chat />);
+    await screen.findByRole("button", { name: "コピー" });
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    await emitNow("途中");
+    await emitNow("の文");
+    expect(screen.queryByText("途中の文")).toBeNull();
+    await act(async () => {
+      releaseSend();
+    });
+    await waitFor(() => {
+      expect(screen.getByText("完成した回答")).toBeTruthy();
+    });
+    expect(screen.queryByText("途中の文")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    await emitNow("残す");
+    await emitNow("文字");
+    view.unmount();
   });
 });
