@@ -87,7 +87,7 @@ export const BUNDLED_NOTE_TEMPLATES: BundledNoteTemplate[] = [
   {
     id: "shoko-setsumei",
     title: "【手順】証拠説明書（案）の作り方",
-    description: "民事訴訟規則137条の証拠説明書（案）を作る手順ノートです。",
+    description: "書証と電子証拠を兼ねた証拠説明書（案）を作る手順ノートです。",
     kind: "procedure",
     memo: shokoSetsumei,
   },

@@ -63,4 +63,30 @@ describe("bundled note templates", () => {
       expect(htmlFences(item.memo), item.id).toHaveLength(0);
     }
   });
+
+  it("keeps the combined documentary and electronic evidence-statement format", () => {
+    const item = BUNDLED_NOTE_TEMPLATES.find((row) => row.id === "shoko-setsumei");
+    expect(item).toBeDefined();
+    const memo = item?.memo ?? "";
+    expect(memo).toContain("民訴規則137条");
+    expect(memo).toContain("民訴規則149条の2");
+    expect(memo).toContain("裁判所・事件番号");
+    expect(memo).toContain("証拠説明書（１）");
+    expect(memo).toContain("提出日");
+    expect(memo).toContain("肩書・氏名等");
+    expect(memo).toContain(
+      "※「標目」欄に原本・写しの記載がないものは、民事訴訟法２３１条の２の電磁的記録として提出するものである。",
+    );
+    expect(memo).toContain("| 号証 | 標目 | 作成年月日 | 作成者 | 立証趣旨 | 備考 |");
+    expect(memo).not.toContain("原本・写しの別");
+    expect(memo).toContain("甲001");
+    expect(memo).toContain("甲002-1");
+    expect(memo).toContain("乙A001");
+    expect(memo).toContain("R5.10.1");
+    expect(memo).toContain("H30.12.1");
+    expect(memo).toContain("R5.10.1頃作成");
+    expect(memo).toContain("R5.10頃作成");
+    expect(memo).toContain("紙を電子化");
+    expect(memo).toContain("もともとの証拠の作成者と作成年月日");
+  });
 });
