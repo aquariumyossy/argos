@@ -327,7 +327,15 @@ fn decode_rgb_limited(bytes: &[u8], whole_page: bool) -> Result<RgbImage, String
     limits.max_image_height = Some(LOOK_DECODE_MAX_EDGE);
     let mut reader = image_reader(bytes)?;
     reader.limits(limits);
-    let image = reader.decode().map_err(|err| {
+    let decoded = (|| {
+        let mut decoder = reader.into_decoder()?;
+        let orientation = image::ImageDecoder::orientation(&mut decoder)
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut image = image::DynamicImage::from_decoder(decoder)?;
+        image.apply_orientation(orientation);
+        Ok::<_, image::ImageError>(image)
+    })();
+    let image = decoded.map_err(|err| {
         if image_exceeds_decode_limit(width, height) {
             return too_large_message(whole_page).to_string();
         }
@@ -881,5 +889,58 @@ mod tests {
             },
         )
         .is_ok());
+    }
+
+    #[test]
+    fn encode_look_applies_jpeg_exif_orientation_6() {
+        let image = RgbImage::from_pixel(80, 40, Rgb([255, 255, 255]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode(image.as_raw(), 80, 40, ExtendedColorType::Rgb8)
+            .unwrap();
+        let oriented = jpeg_with_orientation(&jpeg, 6);
+        let decoded = decode_rgb(&oriented).unwrap();
+        assert_eq!(decoded.dimensions(), (40, 80));
+        let looked = encode_look(&oriented, &LookView::default()).unwrap();
+        let shown = decode_rgb(&looked).unwrap();
+        assert_eq!(shown.dimensions(), (40, 80));
+    }
+
+    fn jpeg_with_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&[
+            b'I',
+            b'I',
+            42,
+            0,
+            8,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0x12,
+            0x01,
+            3,
+            0,
+            1,
+            0,
+            0,
+            0,
+            orientation,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        let len = (payload.len() + 2) as u16;
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1, (len >> 8) as u8, (len & 0xFF) as u8];
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&jpeg[2..]);
+        out
     }
 }

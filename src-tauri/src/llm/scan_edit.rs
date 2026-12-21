@@ -5,6 +5,7 @@
 //! Windows.Data.Pdf on Windows. Linux can still open image-only PDFs that
 //! Argos itself wrote, so tests do not need the Windows rasterizer.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -384,21 +385,16 @@ fn parse_pages(value: Option<&Value>, default: PagePick) -> Result<PagePick, Str
     let Some(value) = value else {
         return Ok(default);
     };
-    if let Some(number) = json_i64(Some(value)) {
-        if number < 1 {
-            return Err("pages は 1 以上です。".into());
-        }
-        return Ok(PagePick::List(vec![number as u32]));
+    if let Some(number) = json_page_number(value) {
+        return Ok(PagePick::List(vec![number?]));
     }
     if let Some(items) = value.as_array() {
         let mut pages = Vec::new();
         for item in items {
-            let number =
-                json_i64(Some(item)).ok_or_else(|| "pages の番号が読めません。".to_string())?;
-            if number < 1 {
-                return Err("pages は 1 以上です。".into());
-            }
-            pages.push(number as u32);
+            pages.push(
+                json_page_number(item)
+                    .ok_or_else(|| "pages の番号が読めません。".to_string())??,
+            );
         }
         if pages.is_empty() {
             return Err("pages が空です。".into());
@@ -419,13 +415,10 @@ fn parse_pages(value: Option<&Value>, default: PagePick) -> Result<PagePick, Str
                 if part.is_empty() {
                     continue;
                 }
-                let number: u32 = part
+                let number: u64 = part
                     .parse()
                     .map_err(|_| "pages は all、first、またはページ番号です。".to_string())?;
-                if number < 1 {
-                    return Err("pages は 1 以上です。".into());
-                }
-                pages.push(number);
+                pages.push(page_number_from_u64(number)?);
             }
             if pages.is_empty() {
                 return Err("pages は all、first、またはページ番号です。".into());
@@ -433,6 +426,49 @@ fn parse_pages(value: Option<&Value>, default: PagePick) -> Result<PagePick, Str
             Ok(PagePick::List(pages))
         }
     }
+}
+
+fn json_page_number(value: &Value) -> Option<Result<u32, String>> {
+    if let Some(number) = value.as_i64() {
+        return Some(page_number_from_i64(number));
+    }
+    if let Some(number) = value.as_u64() {
+        return Some(page_number_from_u64(number));
+    }
+    if let Some(number) = value.as_f64() {
+        if number.is_finite() && number.fract() == 0.0 {
+            if number < 0.0 || number > u64::MAX as f64 {
+                return Some(Err("pages の番号が大きすぎます。".into()));
+            }
+            return Some(page_number_from_u64(number as u64));
+        }
+    }
+    if let Some(text) = value.as_str() {
+        let text = text.trim();
+        if text.is_empty() || !text.chars().all(|ch| ch.is_ascii_digit()) {
+            return None;
+        }
+        return Some(
+            text.parse::<u64>()
+                .map_err(|_| "pages の番号が大きすぎます。".to_string())
+                .and_then(page_number_from_u64),
+        );
+    }
+    None
+}
+
+fn page_number_from_i64(number: i64) -> Result<u32, String> {
+    if number < 1 {
+        return Err("pages は 1 以上です。".into());
+    }
+    u32::try_from(number).map_err(|_| "pages の番号が大きすぎます。".into())
+}
+
+fn page_number_from_u64(number: u64) -> Result<u32, String> {
+    if number < 1 {
+        return Err("pages は 1 以上です。".into());
+    }
+    u32::try_from(number).map_err(|_| "pages の番号が大きすぎます。".into())
 }
 
 fn validate_page_picks(spec: &EditSpec, total: u32) -> Result<(), String> {
@@ -1118,21 +1154,26 @@ fn stored_pages_for_path(
     path: &Path,
 ) -> Option<Vec<PathBuf>> {
     let key = path.to_string_lossy();
-    let mut pages: Vec<(u32, PathBuf)> = sources
+    let mut pages = BTreeMap::new();
+    for row in sources
         .iter()
         .filter(|row| row.path == key && is_pdf_page_source(row))
-        .filter_map(|row| {
-            let page = pdf_page_no(&row.paragraph_id)?;
-            let stored =
-                crate::llm::files::resolve_stored(&state.data_dir, &row.stored_relpath).ok()?;
-            Some((page, stored))
-        })
-        .collect();
+    {
+        let Some(page) = pdf_page_no(&row.paragraph_id) else {
+            continue;
+        };
+        let Ok(stored) = crate::llm::files::resolve_stored(&state.data_dir, &row.stored_relpath)
+        else {
+            continue;
+        };
+        // A later attach of the same PDF adds another row for each page.
+        // Keep the newest stored image so a 2-page file stays 2 pages.
+        pages.insert(page, stored);
+    }
     if pages.is_empty() {
         return None;
     }
-    pages.sort_by_key(|(page, _)| *page);
-    Some(pages.into_iter().map(|(_, path)| path).collect())
+    Some(pages.into_values().collect())
 }
 
 fn contained_output_path(data_dir: &Path, raw: &str) -> Result<PathBuf, String> {
@@ -1175,7 +1216,7 @@ fn load_from_path(path: &Path, stored_pages: Option<&[PathBuf]>) -> Result<Loade
         let bytes = fs::read(path).map_err(|_| "ファイルを読めませんでした。".to_string())?;
         vec![PageImage {
             page_no: 1,
-            image: decode_scan_image(&bytes)?,
+            image: decode_rgb(&bytes)?,
         }]
     };
     if pages.is_empty() {
@@ -1206,7 +1247,7 @@ fn load_stored_pdf(path: &Path, stored_pages: Option<&[PathBuf]>) -> Result<Load
             .map_err(|_| "保存したページ画像を読めませんでした。".to_string())?;
         pages.push(PageImage {
             page_no: (index as u32) + 1,
-            image: decode_scan_image(&bytes)?,
+            image: decode_rgb(&bytes)?,
         });
     }
     let source_name = path
@@ -1221,21 +1262,6 @@ fn load_stored_pdf(path: &Path, stored_pages: Option<&[PathBuf]>) -> Result<Load
         input_ext: "pdf".into(),
         pages,
     })
-}
-
-fn decode_scan_image(bytes: &[u8]) -> Result<RgbImage, String> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|err| format!("画像を読めません（{err}）。"))?;
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|err| format!("画像を読めません（{err}）。"))?;
-    let orientation = image::ImageDecoder::orientation(&mut decoder)
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut image = image::DynamicImage::from_decoder(decoder)
-        .map_err(|err| format!("画像を読めません（{err}）。"))?;
-    image.apply_orientation(orientation);
-    Ok(image.into_rgb8())
 }
 
 fn load_pdf_pages(path: &Path, stored_pages: Option<&[PathBuf]>) -> Result<Vec<PageImage>, String> {
@@ -1277,7 +1303,7 @@ fn raster_pdf_pages(path: &Path) -> Result<Vec<PageImage>, String> {
         )?;
         pages.push(PageImage {
             page_no: index + 1,
-            image: decode_scan_image(&jpeg)?,
+            image: decode_rgb(&jpeg)?,
         });
     }
     Ok(pages)
@@ -1321,7 +1347,7 @@ pub(crate) fn extract_image_pdf_bytes(bytes: &[u8]) -> Result<Vec<PageImage>, St
         if jpeg.starts_with(&[0xFF, 0xD8]) {
             pages.push(PageImage {
                 page_no: (pages.len() as u32) + 1,
-                image: decode_scan_image(jpeg)?,
+                image: decode_rgb(jpeg)?,
             });
         }
         search = start + end_rel + 9;
@@ -1974,8 +2000,14 @@ mod tests {
         image.put_pixel(2, 2, Rgb([10, 20, 30]));
         let jpeg = encode_jpeg(&image).unwrap();
         fs::write(&src, jpeg_with_orientation(&jpeg, 6)).unwrap();
-        let decoded = decode_scan_image(&fs::read(&src).unwrap()).unwrap();
+        let decoded = decode_rgb(&fs::read(&src).unwrap()).unwrap();
         assert_eq!(decoded.dimensions(), (40, 80));
+        let looked = crate::llm::page_view::encode_look(
+            &fs::read(&src).unwrap(),
+            &crate::llm::page_view::LookView::default(),
+        )
+        .unwrap();
+        assert_eq!(decode_rgb(&looked).unwrap().dimensions(), (40, 80));
 
         let result = edit_file_to_output(
             &tmp.0,
@@ -2035,6 +2067,133 @@ mod tests {
         let out = decode_rgb(&fs::read(output_dir(&tmp.0).join(&saved.name)).unwrap()).unwrap();
         assert_eq!(out.dimensions(), (48, 32));
         assert!(result.message.contains("原本は変更していません"));
+    }
+
+    #[test]
+    fn oversized_page_numbers_are_rejected_instead_of_wrapping() {
+        let array_err = parse_spec(&json!({"rotate": 90, "pages": [4294967297u64]})).unwrap_err();
+        assert!(
+            array_err.contains("大きすぎ") || array_err.contains("pages"),
+            "{array_err}"
+        );
+        let text_err = parse_spec(&json!({"rotate": 90, "pages": "4294967297"})).unwrap_err();
+        assert!(
+            text_err.contains("大きすぎ") || text_err.contains("pages"),
+            "{text_err}"
+        );
+
+        let tmp = Tmp::new();
+        let src = tmp.0.join("一頁.png");
+        write_png(&src, &marker_page(24, 16));
+        let edit_err = edit_file_to_output(
+            &tmp.0,
+            &src,
+            &json!({"rotate": 90, "pages": [4294967297u64], "fit_a4": false}),
+        )
+        .unwrap_err();
+        assert!(
+            edit_err.contains("大きすぎ") || edit_err.contains("pages"),
+            "{edit_err}"
+        );
+    }
+
+    #[test]
+    fn edit_scan_rejects_images_over_the_look_decode_limit() {
+        let tmp = Tmp::new();
+        let src = tmp.0.join("巨大.png");
+        let wide = RgbImage::from_pixel(
+            crate::llm::page_view::LOOK_DECODE_MAX_EDGE + 1,
+            2,
+            Rgb([1, 2, 3]),
+        );
+        write_png(&src, &wide);
+        let err =
+            edit_file_to_output(&tmp.0, &src, &json!({"rotate": 90, "fit_a4": false})).unwrap_err();
+        assert!(err.contains("大きすぎ"), "{err}");
+    }
+
+    #[test]
+    fn reattached_pdf_pages_are_not_duplicated_after_the_original_is_gone() {
+        let tmp = Tmp::new();
+        let state = test_state(&tmp.0);
+        let thread = state.db.create_llm_thread("再添付", false).unwrap();
+        let original = tmp.0.join("二頁.pdf");
+        let page_a = encode_jpeg(&marker_page(40, 30)).unwrap();
+        let page_b = encode_jpeg(&marker_page(36, 28)).unwrap();
+        fs::write(
+            &original,
+            write_pdf_from_jpegs(&[page_a.clone(), page_b.clone()]).unwrap(),
+        )
+        .unwrap();
+        let path = original.to_str().unwrap();
+
+        let attach = |suffix: &str| {
+            let mut rows = Vec::new();
+            for (page, jpeg) in [(1u32, page_a.as_slice()), (2, page_b.as_slice())] {
+                let id = format!("p{page}-{suffix}");
+                let rel = crate::llm::files::stored_relpath(&thread.id, &id, "jpg");
+                crate::llm::files::write_bytes_into_store(&tmp.0, &rel, jpeg).unwrap();
+                let (row, _) = state
+                    .db
+                    .insert_llm_source_full(
+                        &thread.id,
+                        "attach",
+                        path,
+                        "二頁.pdf",
+                        &format!("pdf-page:{page}"),
+                        "",
+                        "",
+                        "file",
+                        "image",
+                        &rel,
+                        "done",
+                        Some(&id),
+                    )
+                    .unwrap();
+                rows.push(row);
+            }
+            rows
+        };
+
+        let first = attach("a");
+        let user = state
+            .db
+            .insert_llm_message(&thread.id, "user", "見て")
+            .unwrap();
+        let assistant = state
+            .db
+            .insert_llm_message(&thread.id, "assistant", "見ました")
+            .unwrap();
+        let consumed: Vec<(String, i64)> = first
+            .iter()
+            .map(|row| (row.id.clone(), row.cite_no))
+            .collect();
+        state
+            .db
+            .consume_llm_sources(&consumed, &user.id, &assistant.id)
+            .unwrap();
+        let second = attach("b");
+        fs::remove_file(&original).unwrap();
+
+        let result = edit_from_tool(
+            &state,
+            &thread.id,
+            &json!({
+                "cite_no": second[0].cite_no,
+                "rotate": 180,
+                "format": "pdf",
+                "fit_a4": false
+            }),
+        )
+        .unwrap();
+        let saved = result.saved.expect("saved");
+        let pages = extract_image_pdf_pages(&output_dir(&tmp.0).join(&saved.name)).unwrap();
+        assert_eq!(pages.len(), 2, "{}", pages.len());
+        assert!(
+            result.message.contains("処理ページ: 2"),
+            "{}",
+            result.message
+        );
     }
 
     fn content_bounds(image: &RgbImage) -> (u32, u32, u32, u32) {
