@@ -508,6 +508,18 @@ function remapIndexedRecordByEndpoints<T>(
   return next;
 }
 
+/** Match the URL shape `update_settings` stores: trim, drop trailing `/`, add `/v1` when the path is empty. */
+function normalizeLlmEndpointUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (!trimmed) return trimmed;
+  const rest = trimmed.split("://")[1] ?? trimmed;
+  return rest.includes("/") ? trimmed : `${trimmed}/v1`;
+}
+
+function llmEndpointUrlsMatch(left: string, right: string): boolean {
+  return left === right || normalizeLlmEndpointUrl(left) === normalizeLlmEndpointUrl(right);
+}
+
 function reconcileLlmEndpointIds(
   before: LlmEndpoint[],
   beforeIds: string[],
@@ -515,16 +527,25 @@ function reconcileLlmEndpointIds(
   allocId: () => string,
 ): string[] {
   const used = new Set<number>();
+  const sameLength = before.length === after.length;
   return after.map((ep, index) => {
     const sameIndex = before[index];
-    if (sameIndex && !used.has(index) && sameIndex.url === ep.url) {
+    if (
+      sameIndex &&
+      !used.has(index) &&
+      (llmEndpointUrlsMatch(sameIndex.url, ep.url) ||
+        (sameLength &&
+          sameIndex.model === ep.model &&
+          sameIndex.apiKey === ep.apiKey &&
+          normalizeLlmEndpointUrl(sameIndex.url) === normalizeLlmEndpointUrl(ep.url)))
+    ) {
       used.add(index);
       return beforeIds[index] ?? allocId();
     }
     const found = before.findIndex(
       (candidate, candidateIndex) =>
         !used.has(candidateIndex) &&
-        candidate.url === ep.url &&
+        llmEndpointUrlsMatch(candidate.url, ep.url) &&
         candidate.model === ep.model &&
         candidate.apiKey === ep.apiKey,
     );
@@ -1895,7 +1916,10 @@ export default function Settings() {
       if (!row.model.trim() && ids.length > 0) {
         const latest = settingsRef.current;
         const fillIndex = llmEndpointIdsRef.current.indexOf(rowId);
-        const base = latest?.llmEndpoints[fillIndex]?.url === row.url ? latest : saved;
+        const base =
+          latest && llmEndpointUrlsMatch(latest.llmEndpoints[fillIndex]?.url ?? "", row.url)
+            ? latest
+            : saved;
         if (fillIndex >= 0 && base.llmEndpoints[fillIndex]) {
           const endpoints = base.llmEndpoints.map((ep, i) =>
             i === fillIndex ? { ...ep, model: ids[0] } : ep,

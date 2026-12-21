@@ -589,4 +589,86 @@ describe("local LLM endpoints", () => {
         .disabled,
     ).toBe(false);
   });
+
+  function normalizeSavedLlmUrl(url: string): string {
+    const trimmed = url.trim().replace(/\/+$/, "");
+    if (!trimmed) return trimmed;
+    const rest = trimmed.split("://")[1] ?? trimmed;
+    return rest.includes("/") ? trimmed : `${trimmed}/v1`;
+  }
+
+  it("tests on the first click when save normalizes the connection URL", async () => {
+    mockInvoke.mockImplementation(
+      async (
+        cmd: string,
+        args?: {
+          settings?: typeof baseSettings & {
+            llmEndpoints?: { url: string; apiKey: string; model: string }[];
+          };
+          endpoint?: { url: string; model: string };
+        },
+      ) => {
+        if (cmd === "get_settings") {
+          return {
+            ...baseSettings,
+            calendarIcalFeeds: [],
+            llmEndpoints: [{ url: "http://127.0.0.1:8000", apiKey: "", model: "local" }],
+          };
+        }
+        if (cmd === "update_settings") {
+          const endpoints = (args?.settings?.llmEndpoints ?? []).map((ep) => ({
+            ...ep,
+            url: normalizeSavedLlmUrl(ep.url),
+          }));
+          return {
+            ...args?.settings,
+            calendarIcalFeeds: [],
+            llmEndpoints: endpoints,
+            llmBaseUrl: endpoints[0]?.url ?? "",
+          };
+        }
+        if (cmd === "llm_test_connection") {
+          return { message: "接続できました。", loopback: true, models: [] };
+        }
+        if (
+          cmd === "list_folders" ||
+          cmd === "list_exclude_paths" ||
+          cmd === "list_search_words" ||
+          cmd === "mail_list_folders" ||
+          cmd === "calendar_list_folders"
+        ) {
+          return [];
+        }
+        if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
+        if (cmd === "get_lan_ip_hint") return null;
+        return null;
+      },
+    );
+
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    const url = (await screen.findByRole("textbox", {
+      name: "接続先 1 のベース URL",
+    })) as HTMLInputElement;
+    expect(url.value).toBe("http://127.0.0.1:8000");
+
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 の接続テスト" }));
+    const result = await screen.findByRole("status", { name: "接続先 1 の接続テスト結果" });
+    expect(result.textContent).toBe("接続できました。");
+    expect(endpointCard(1).contains(result)).toBe(true);
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "llm_test_connection")).toHaveLength(1);
+    expect(url.value).toBe("http://127.0.0.1:8000/v1");
+
+    fireEvent.change(url, { target: { value: "http://127.0.0.1:8000/v1/" } });
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 の接続テスト" }));
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.filter((call) => call[0] === "llm_test_connection")).toHaveLength(
+        2,
+      );
+    });
+    expect(screen.getByRole("status", { name: "接続先 1 の接続テスト結果" }).textContent).toBe(
+      "接続できました。",
+    );
+    expect(url.value).toBe("http://127.0.0.1:8000/v1");
+  });
 });
