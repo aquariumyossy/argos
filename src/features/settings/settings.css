@@ -1287,3 +1287,24 @@ h3.settings-heading {
   width: 100%;
   max-width: none;
 }
+
+.llm-endpoint-test {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.llm-endpoint-test-result {
+  flex: 1 1 12em;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9em;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.llm-endpoint-test-result.is-error {
+  color: var(--danger);
+}

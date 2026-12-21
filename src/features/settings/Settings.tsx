@@ -40,6 +40,11 @@ type LlmEndpoint = {
   priority: boolean;
 };
 
+type LlmRowTestState = {
+  phase: "testing" | "ok" | "error";
+  message: string;
+};
+
 type SettingsData = {
   shortcut: string;
   notesShortcut: string;
@@ -469,6 +474,89 @@ function sleep(ms: number) {
   });
 }
 
+function remapIndexedRecord<T>(prev: Record<number, T>, removed: number): Record<number, T> {
+  const next: Record<number, T> = {};
+  for (const [key, value] of Object.entries(prev)) {
+    const row = Number(key);
+    if (!Number.isInteger(row) || row === removed) continue;
+    next[row > removed ? row - 1 : row] = value;
+  }
+  return next;
+}
+
+function remapIndexedRecordByEndpoints<T>(
+  prev: Record<number, T>,
+  before: LlmEndpoint[],
+  after: LlmEndpoint[],
+): Record<number, T> {
+  const used = new Set<number>();
+  const next: Record<number, T> = {};
+  before.forEach((ep, oldIndex) => {
+    const value = prev[oldIndex];
+    if (value === undefined) return;
+    let found = after.findIndex(
+      (candidate, index) =>
+        !used.has(index) && candidate.url === ep.url && candidate.model === ep.model,
+    );
+    if (found < 0) {
+      found = after.findIndex((candidate, index) => !used.has(index) && candidate.url === ep.url);
+    }
+    if (found < 0) return;
+    used.add(found);
+    next[found] = value;
+  });
+  return next;
+}
+
+/** Match the URL shape `update_settings` stores: trim, drop trailing `/`, add `/v1` when the path is empty. */
+function normalizeLlmEndpointUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (!trimmed) return trimmed;
+  const rest = trimmed.split("://")[1] ?? trimmed;
+  return rest.includes("/") ? trimmed : `${trimmed}/v1`;
+}
+
+function llmEndpointUrlsMatch(left: string, right: string): boolean {
+  return left === right || normalizeLlmEndpointUrl(left) === normalizeLlmEndpointUrl(right);
+}
+
+function reconcileLlmEndpointIds(
+  before: LlmEndpoint[],
+  beforeIds: string[],
+  after: LlmEndpoint[],
+  allocId: () => string,
+): string[] {
+  const used = new Set<number>();
+  const sameLength = before.length === after.length;
+  return after.map((ep, index) => {
+    const sameIndex = before[index];
+    if (
+      sameIndex &&
+      !used.has(index) &&
+      (llmEndpointUrlsMatch(sameIndex.url, ep.url) ||
+        (sameLength &&
+          sameIndex.model === ep.model &&
+          sameIndex.apiKey === ep.apiKey &&
+          normalizeLlmEndpointUrl(sameIndex.url) === normalizeLlmEndpointUrl(ep.url)))
+    ) {
+      used.add(index);
+      return beforeIds[index] ?? allocId();
+    }
+    const found = before.findIndex(
+      (candidate, candidateIndex) =>
+        !used.has(candidateIndex) &&
+        llmEndpointUrlsMatch(candidate.url, ep.url) &&
+        candidate.model === ep.model &&
+        candidate.apiKey === ep.apiKey,
+    );
+    if (found >= 0) {
+      used.add(found);
+      return beforeIds[found] ?? allocId();
+    }
+    return allocId();
+  });
+}
+
 function formatInvokeError(e: unknown): string {
   if (e instanceof Error) return e.message || "操作に失敗しました。";
   if (typeof e === "string") return e;
@@ -720,9 +808,15 @@ export default function Settings() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [lanIp, setLanIp] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
-  const [testingLlmRow, setTestingLlmRow] = useState<number | null>(null);
+  const [llmTestByRow, setLlmTestByRow] = useState<Record<string, LlmRowTestState>>({});
   const [testingSearxng, setTestingSearxng] = useState(false);
   const [llmModelsByRow, setLlmModelsByRow] = useState<Record<number, string[]>>({});
+  const [llmEndpointIds, setLlmEndpointIds] = useState<string[]>([]);
+  const llmEndpointIdsRef = useRef<string[]>([]);
+  const llmEndpointIdSeq = useRef(0);
+  const llmTestGen = useRef<Record<string, number>>({});
+  const llmTestSaveChain = useRef(Promise.resolve());
+  const llmTestingRows = useRef<Set<string>>(new Set());
   const [windowsUser, setWindowsUser] = useState("");
   const listedModelKeys = useRef<Set<string>>(new Set());
   const autoPickedModel = useRef<Set<string>>(new Set());
@@ -810,6 +904,7 @@ export default function Settings() {
     dirtyChatFields.current.clear();
     setSettings(s);
     settingsRef.current = s;
+    replaceLlmEndpointIds(s.llmEndpoints.map(() => allocLlmEndpointId()));
     setLoadError(null);
     const nextFolders = await invoke<FolderRow[]>("list_folders");
     setFolders(nextFolders);
@@ -1317,6 +1412,7 @@ export default function Settings() {
       dirtyChatFields.current.clear();
       settingsRef.current = normalized;
       setSettings(normalized);
+      syncLlmEndpointIds(next.llmEndpoints, normalized.llmEndpoints);
       setMessage("設定を保存しました（ショートカット変更はすぐに反映されます）");
     } catch (e) {
       setMessage(`失敗: ${formatInvokeError(e)}`);
@@ -1684,12 +1780,41 @@ export default function Settings() {
     setSettings(withEndpoints(settings, endpoints));
   }
 
+  function allocLlmEndpointId(): string {
+    llmEndpointIdSeq.current += 1;
+    return `llm-endpoint-${llmEndpointIdSeq.current}`;
+  }
+
+  function replaceLlmEndpointIds(ids: string[]) {
+    llmEndpointIdsRef.current = ids;
+    setLlmEndpointIds(ids);
+  }
+
+  function syncLlmEndpointIds(before: LlmEndpoint[], after: LlmEndpoint[]) {
+    replaceLlmEndpointIds(
+      reconcileLlmEndpointIds(before, llmEndpointIdsRef.current, after, allocLlmEndpointId),
+    );
+  }
+
+  function dropLlmEndpointClientState(rowId: string | undefined) {
+    if (!rowId) return;
+    setLlmTestByRow((prev) => {
+      if (!(rowId in prev)) return prev;
+      const next = { ...prev };
+      delete next[rowId];
+      return next;
+    });
+    delete llmTestGen.current[rowId];
+    llmTestingRows.current.delete(rowId);
+  }
+
   function addLlmEndpoint() {
     if (!settings) return;
     const endpoints = [
       ...settings.llmEndpoints,
       { url: "", apiKey: "", model: "", priority: false },
     ];
+    replaceLlmEndpointIds([...llmEndpointIdsRef.current, allocLlmEndpointId()]);
     setSettings(withEndpoints(settings, endpoints));
   }
 
@@ -1705,29 +1830,72 @@ export default function Settings() {
   function removeLlmEndpoint(index: number) {
     if (!settings || settings.llmEndpoints.length <= 1) return;
     const endpoints = settings.llmEndpoints.filter((_, i) => i !== index);
+    const removedId = llmEndpointIdsRef.current[index];
+    replaceLlmEndpointIds(llmEndpointIdsRef.current.filter((_, i) => i !== index));
+    dropLlmEndpointClientState(removedId);
     setSettings(withEndpoints(settings, endpoints));
-    setLlmModelsByRow((prev) => {
-      const next: Record<number, string[]> = {};
-      for (const [key, models] of Object.entries(prev)) {
-        const row = Number(key);
-        if (!Number.isInteger(row) || row === index) continue;
-        next[row > index ? row - 1 : row] = models;
+    setLlmModelsByRow((prev) => remapIndexedRecord(prev, index));
+  }
+
+  function applySavedLlmSettings(saved: SettingsData) {
+    const before = settingsRef.current?.llmEndpoints ?? [];
+    syncLlmEndpointIds(before, saved.llmEndpoints);
+    setSettings(saved);
+    settingsRef.current = saved;
+    setLlmModelsByRow((prev) => remapIndexedRecordByEndpoints(prev, before, saved.llmEndpoints));
+    const alive = new Set(llmEndpointIdsRef.current);
+    setLlmTestByRow((prev) => {
+      const next: Record<string, LlmRowTestState> = {};
+      for (const [rowId, value] of Object.entries(prev)) {
+        if (alive.has(rowId)) next[rowId] = value;
       }
       return next;
     });
+    for (const rowId of Object.keys(llmTestGen.current)) {
+      if (!alive.has(rowId)) delete llmTestGen.current[rowId];
+    }
+    llmTestingRows.current = new Set(
+      [...llmTestingRows.current].filter((rowId) => alive.has(rowId)),
+    );
+  }
+
+  function persistSettingsForLlmTest(next: SettingsData): Promise<SettingsData> {
+    const run = llmTestSaveChain.current.then(async () =>
+      normalizeSettings(await invoke<SettingsData>("update_settings", { settings: next })),
+    );
+    llmTestSaveChain.current = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  function llmEndpointIdAt(index: number): string | undefined {
+    return llmEndpointIdsRef.current[index];
+  }
+
+  function llmTestStillCurrent(rowId: string, gen: number): boolean {
+    return llmEndpointIdsRef.current.includes(rowId) && llmTestGen.current[rowId] === gen;
   }
 
   async function testLlm(index: number) {
-    if (!settings) return;
-    const row = settings.llmEndpoints[index];
-    if (!row) return;
-    setTestingLlmRow(index);
-    setMessage(`接続先 ${index + 1} をテスト中…`);
+    const current = settingsRef.current;
+    if (!current) return;
+    const row = current.llmEndpoints[index];
+    const rowId = llmEndpointIdAt(index);
+    if (!row || !rowId) return;
+    if (llmTestingRows.current.has(rowId)) return;
+    const gen = (llmTestGen.current[rowId] ?? 0) + 1;
+    llmTestGen.current[rowId] = gen;
+    llmTestingRows.current.add(rowId);
+    setLlmTestByRow((prev) => ({
+      ...prev,
+      [rowId]: { phase: "testing", message: `接続先 ${index + 1} をテスト中…` },
+    }));
     try {
-      const saved = normalizeSettings(
-        await invoke<SettingsData>("update_settings", { settings }),
-      );
-      setSettings(saved);
+      const saved = await persistSettingsForLlmTest(settingsRef.current ?? current);
+      applySavedLlmSettings(saved);
+      if (!llmTestStillCurrent(rowId, gen)) return;
       const result = await invoke<{
         message: string;
         loopback: boolean;
@@ -1739,22 +1907,53 @@ export default function Settings() {
           model: row.model,
         },
       });
+      if (!llmTestStillCurrent(rowId, gen)) return;
       const ids = result.models.map((m) => m.id);
-      setLlmModelsByRow((prev) => ({ ...prev, [index]: ids }));
-      if (!row.model.trim() && ids.length > 0) {
-        const base = saved.llmEndpoints[index] ? saved : settings;
-        const endpoints = base.llmEndpoints.map((ep, i) =>
-          i === index ? { ...ep, model: ids[0] } : ep,
-        );
-        const next = withEndpoints(base, endpoints);
-        setSettings(next);
-        await invoke("update_settings", { settings: next });
+      const modelIndex = llmEndpointIdsRef.current.indexOf(rowId);
+      if (modelIndex >= 0) {
+        setLlmModelsByRow((prev) => ({ ...prev, [modelIndex]: ids }));
       }
-      setMessage(result.message);
+      if (!row.model.trim() && ids.length > 0) {
+        const latest = settingsRef.current;
+        const fillIndex = llmEndpointIdsRef.current.indexOf(rowId);
+        const base =
+          latest && llmEndpointUrlsMatch(latest.llmEndpoints[fillIndex]?.url ?? "", row.url)
+            ? latest
+            : saved;
+        if (fillIndex >= 0 && base.llmEndpoints[fillIndex]) {
+          const endpoints = base.llmEndpoints.map((ep, i) =>
+            i === fillIndex ? { ...ep, model: ids[0] } : ep,
+          );
+          const next = withEndpoints(base, endpoints);
+          applySavedLlmSettings(next);
+          await persistSettingsForLlmTest(next);
+        }
+      }
+      if (!llmTestStillCurrent(rowId, gen)) return;
+      setLlmTestByRow((prev) => ({
+        ...prev,
+        [rowId]: { phase: "ok", message: result.message },
+      }));
     } catch (e) {
-      setMessage(`LLM 接続テスト失敗: ${formatInvokeError(e)}`);
+      if (!llmTestStillCurrent(rowId, gen)) return;
+      setLlmTestByRow((prev) => ({
+        ...prev,
+        [rowId]: {
+          phase: "error",
+          message: `LLM 接続テスト失敗: ${formatInvokeError(e)}`,
+        },
+      }));
     } finally {
-      setTestingLlmRow(null);
+      llmTestingRows.current.delete(rowId);
+      if (llmTestGen.current[rowId] === gen) {
+        setLlmTestByRow((prev) => {
+          const currentResult = prev[rowId];
+          if (!currentResult || currentResult.phase !== "testing") return prev;
+          const next = { ...prev };
+          delete next[rowId];
+          return next;
+        });
+      }
     }
   }
 
@@ -3097,8 +3296,10 @@ export default function Settings() {
             <div className="llm-endpoints">
               {settings.llmEndpoints.map((ep, index) => {
                 const models = llmModelsByRow[index] ?? [];
+                const rowId = llmEndpointIds[index] ?? `llm-endpoint-fallback-${index}`;
+                const testState = llmTestByRow[rowId];
                 return (
-                  <div className="llm-endpoint" key={`llm-endpoint-${index}`}>
+                  <div className="llm-endpoint" key={rowId}>
                     <div className="llm-endpoint-head">
                       <span>接続先 {index + 1}</span>
                       <button
@@ -3169,15 +3370,28 @@ export default function Settings() {
                         </datalist>
                       ) : null}
                     </label>
-                    <div className="row">
+                    <div className="llm-endpoint-test">
                       <button
                         type="button"
                         aria-label={`接続先 ${index + 1} の接続テスト`}
-                        disabled={testingLlmRow !== null}
+                        disabled={testState?.phase === "testing"}
                         onClick={() => void testLlm(index)}
                       >
-                        {testingLlmRow === index ? "テスト中…" : "接続テスト"}
+                        {testState?.phase === "testing" ? "テスト中…" : "接続テスト"}
                       </button>
+                      {testState ? (
+                        <p
+                          className={
+                            testState.phase === "error"
+                              ? "llm-endpoint-test-result is-error"
+                              : "llm-endpoint-test-result"
+                          }
+                          role="status"
+                          aria-label={`接続先 ${index + 1} の接続テスト結果`}
+                        >
+                          {testState.message}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
                 );

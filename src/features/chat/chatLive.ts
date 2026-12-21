@@ -27,6 +27,8 @@ export type LiveInstruction = {
   batch: number;
   /** Pinned above the stream while a revision is still running. */
   held: boolean;
+  /** Unix seconds when the user sent this instruction. */
+  createdAt?: number;
 };
 
 /** Saved on a user row when generation ended before the instruction was applied. */
@@ -61,7 +63,15 @@ export function queueLiveInstruction(live: LiveGeneration, text: string): LiveGe
     ...live,
     instructions: [
       ...live.instructions,
-      { text, applied: false, before: null, answerBelow: "", batch: 0, held: false },
+      {
+        text,
+        applied: false,
+        before: null,
+        answerBelow: "",
+        batch: 0,
+        held: false,
+        createdAt: Math.floor(Date.now() / 1000),
+      },
     ],
   };
 }
@@ -202,7 +212,7 @@ export type LiveTailPiece =
   | { kind: "quick"; text: string }
   | { kind: "process"; steps: LiveStep[] }
   | { kind: "answer"; text: string }
-  | { kind: "instruction"; text: string; applied: boolean }
+  | { kind: "instruction"; text: string; applied: boolean; createdAt?: number }
   | { kind: "stream"; text: string };
 
 type TailMessage = {
@@ -345,6 +355,7 @@ export function planLiveTail(
         kind: "instruction",
         text: group.map((row) => row.text).join("\n"),
         applied: group.every((row) => row.applied),
+        ...(typeof group[0]?.createdAt === "number" ? { createdAt: group[0].createdAt } : {}),
       });
     }
     for (const row of group) pushAnswer(pieces, row.answerBelow, answers, usedAnswers);
@@ -354,7 +365,12 @@ export function planLiveTail(
   for (let pending = 0; pending < instructions.length; pending += 1) {
     const item = instructions[pending];
     if (!item || item.applied || item.held || covered.has(pending)) continue;
-    pieces.push({ kind: "instruction", text: item.text, applied: false });
+    pieces.push({
+      kind: "instruction",
+      text: item.text,
+      applied: false,
+      ...(typeof item.createdAt === "number" ? { createdAt: item.createdAt } : {}),
+    });
   }
   return pieces;
 }

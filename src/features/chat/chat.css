@@ -447,6 +447,14 @@
 
 .chat-msg.user .chat-msg-actions {
   margin-top: 0;
+  align-items: center;
+}
+
+.chat-msg-sent-at {
+  color: var(--muted);
+  font-size: 0.75em;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .chat-msg.assistant {
