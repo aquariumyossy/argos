@@ -723,6 +723,26 @@ fn requested_thinking(settings: &Settings, thinking: Option<bool>) -> bool {
     thinking.unwrap_or_else(|| thinking::thinking_enabled(settings))
 }
 
+/// Instant reply stopped because this endpoint rejected thinking-off.
+/// The short reply is skipped. The main answer still runs.
+pub(crate) const THINKING_OFF_REJECTED: &str = "thinking-off-rejected";
+
+pub(crate) fn is_thinking_off_rejected(error: &str) -> bool {
+    error == THINKING_OFF_REJECTED
+}
+
+/// 400/422 bodies that refuse `enable_thinking: false` or the template fields
+/// that carry it. Mistral 5 on sushi says thinking cannot be disabled. A Mistral
+/// tokenizer refuses `chat_template_kwargs` outright.
+fn body_rejects_thinking_off(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("enable_thinking")
+        || lower.contains("chat_template")
+        || lower.contains("thinking cannot be disabled")
+        || lower.contains("cannot disable thinking")
+        || (lower.contains("思考") && (lower.contains("無効") || lower.contains("オフにでき")))
+}
+
 /// One attempt's failure. Retries stay inside [`stream_chat`], so the caller's
 /// single `AppState.llm_job` lock is held and the same cancel flag stops the wait.
 #[derive(Debug)]
@@ -888,6 +908,59 @@ pub async fn stream_chat(
     runaway_chars: usize,
     thinking: Option<bool>,
     max_tokens: Option<u32>,
+    on_delta: impl FnMut(&str, &str),
+) -> Result<StreamOutcome, String> {
+    stream_chat_inner(
+        settings,
+        turns,
+        cancel,
+        tools,
+        runaway_chars,
+        thinking,
+        max_tokens,
+        true,
+        on_delta,
+    )
+    .await
+}
+
+/// Same as [`stream_chat`], except a 400/422 that rejects the thinking fields
+/// stops at once, and the request does not ask for stream usage. Instant replies
+/// use this so a model that cannot turn thinking off is not asked again without
+/// those fields.
+pub(crate) async fn stream_chat_keep_thinking_fields(
+    settings: &Settings,
+    turns: &[ChatTurn],
+    cancel: Arc<AtomicBool>,
+    tools: Option<&Value>,
+    runaway_chars: usize,
+    thinking: Option<bool>,
+    max_tokens: Option<u32>,
+    on_delta: impl FnMut(&str, &str),
+) -> Result<StreamOutcome, String> {
+    stream_chat_inner(
+        settings,
+        turns,
+        cancel,
+        tools,
+        runaway_chars,
+        thinking,
+        max_tokens,
+        false,
+        on_delta,
+    )
+    .await
+}
+
+async fn stream_chat_inner(
+    settings: &Settings,
+    turns: &[ChatTurn],
+    cancel: Arc<AtomicBool>,
+    tools: Option<&Value>,
+    runaway_chars: usize,
+    thinking: Option<bool>,
+    max_tokens: Option<u32>,
+    drop_thinking_on_reject: bool,
     mut on_delta: impl FnMut(&str, &str),
 ) -> Result<StreamOutcome, String> {
     let base = normalize_base_url(&settings.llm_base_url);
@@ -923,6 +996,7 @@ pub async fn stream_chat(
             runaway_chars,
             thinking,
             max_tokens,
+            drop_thinking_on_reject,
             &mut on_delta,
         )
         .await
@@ -955,12 +1029,14 @@ pub async fn stream_chat(
     }
 }
 
-/// Tools, context length, and image rejections are not fixed by dropping optional fields.
+/// Tools, context length, image, and busy rejections are not fixed by dropping optional fields.
 fn known_non_parameter_rejection(body: &str, had_images: bool) -> bool {
     let mapped = http_error::chat_failure_for(400, body, had_images);
     mapped == http_error::TOOLS_UNSUPPORTED_ERROR
         || mapped == http_error::CONTEXT_TOO_LONG_ERROR
         || mapped == http_error::VISION_UNSUPPORTED_ERROR
+        || mapped == http_error::BUSY_MESSAGE
+        || http_error::is_busy_failure(400, body)
         || body_rejects_images_phrase(body)
 }
 
@@ -994,15 +1070,18 @@ async fn stream_chat_once(
     runaway_chars: usize,
     thinking: Option<bool>,
     max_tokens: Option<u32>,
+    drop_thinking_on_reject: bool,
     on_delta: &mut impl FnMut(&str, &str),
 ) -> Result<StreamOutcome, StreamStop> {
     let url = join_url(&settings.llm_base_url, "chat/completions");
     let had_images = messages_include_images(messages);
     let thinking_on = requested_thinking(settings, thinking);
     let mut include_thinking = true;
-    // Ask for usage on the stream. Servers that reject `stream_options` get a
-    // second request without it, the same way unknown thinking fields are dropped.
-    let mut include_usage = true;
+    // Normal chat asks for usage on the stream. Servers that reject `stream_options`
+    // get a second request without it, the same way unknown thinking fields are dropped.
+    // Instant replies discard usage, so they never send `stream_options`. A server that
+    // rejects that field with a generic 400 must not look like a thinking-off refusal.
+    let mut include_usage = drop_thinking_on_reject;
     // First 400/422 body. If every parameter retry fails, classify that body.
     let mut original_reject: Option<(u16, String, Option<Duration>)> = None;
     let resp = loop {
@@ -1066,6 +1145,11 @@ async fn stream_chat_once(
                 original_reject = Some((status.as_u16(), text.clone(), retry_after));
             }
             let lower = text.to_lowercase();
+            // Instant replies keep the thinking switch and do not send stream usage.
+            // A 400/422 here is not followed by a request that omits the thinking fields.
+            if !drop_thinking_on_reject {
+                return Err(StreamStop::terminal(THINKING_OFF_REJECTED));
+            }
             if include_thinking
                 && (lower.contains("chat_template_kwargs") || lower.contains("enable_thinking"))
             {
@@ -2563,6 +2647,48 @@ mod tests {
         (port, seen)
     }
 
+    /// Refuse while the request still carries the thinking switch. A later
+    /// request without those fields is answered. Accepts stop after a short idle
+    /// so a client that does not retry does not leave the thread blocked.
+    fn serve_refusing_thinking_off(
+        status: u16,
+        reason: &str,
+        reject_body: &str,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let reason = reason.to_string();
+        let reject_body = reject_body.to_string();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let mut accepted = 0usize;
+            while accepted < 4 && start.elapsed() < std::time::Duration::from_secs(3) {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                };
+                let _ = sock.set_nonblocking(false);
+                let request = read_request_text(&mut sock);
+                record.lock().unwrap().push(request.clone());
+                accepted += 1;
+                if request.contains("chat_template_kwargs") || request.contains("enable_thinking") {
+                    write_json_response(&mut sock, status, &reason, &reject_body);
+                } else {
+                    write_json_response(
+                        &mut sock,
+                        200,
+                        "OK",
+                        r#"{"choices":[{"message":{"content":"再試行の答え"}}],"usage":{"completion_tokens":4}}"#,
+                    );
+                }
+            }
+        });
+        (port, seen)
+    }
+
     fn serve_counting_status(
         status: u16,
         reason: &str,
@@ -3467,6 +3593,184 @@ mod tests {
         );
         assert!(requests[1].contains("stream_options"), "{}", requests[1]);
         assert!(requests[1].contains("include_usage"), "{}", requests[1]);
+    }
+
+    #[test]
+    fn thinking_off_refusal_is_recognized_from_the_response_body() {
+        assert!(body_rejects_thinking_off(
+            r#"{"error":{"message":"Mistral 5 supports low, high and max reasoning effort. Thinking cannot be disabled."}}"#
+        ));
+        assert!(body_rejects_thinking_off(
+            r#"{"error":{"message":"chat_template is not supported for Mistral tokenizers."}}"#
+        ));
+        assert!(body_rejects_thinking_off(
+            r#"{"error":"unknown field chat_template_kwargs"}"#
+        ));
+        assert!(!body_rejects_thinking_off(
+            r#"{"error":"unknown field stream_options"}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_still_retries_when_thinking_off_is_rejected() {
+        let reject = r#"{"error":{"message":"Mistral 5 supports low, high and max reasoning effort. Thinking cannot be disabled.","type":"invalid_request_error"}}"#;
+        let (port, seen) = serve_refusing_thinking_off(400, "Bad Request", reject);
+        let mut settings = local_llm_settings(port);
+        settings.llm_thinking = "off".into();
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let out = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            Some(false),
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("normal chat retries without the thinking fields");
+        assert_eq!(out.content, "再試行の答え");
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.len() >= 2,
+            "normal chat still drops the refused thinking fields: {requests:?}"
+        );
+        assert!(
+            requests[0].contains("chat_template_kwargs"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            !requests.last().unwrap().contains("chat_template_kwargs"),
+            "{}",
+            requests.last().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_keep_thinking_fields_stops_when_thinking_off_is_rejected() {
+        for (status, reason) in [(400, "Bad Request"), (422, "Unprocessable Entity")] {
+            let reject = r#"{"error":{"message":"Mistral 5 supports low, high and max reasoning effort. Thinking cannot be disabled.","type":"invalid_request_error"}}"#;
+            let (port, seen) = serve_refusing_thinking_off(status, reason, reject);
+            let mut settings = local_llm_settings(port);
+            settings.llm_thinking = "off".into();
+            let turns = [ChatTurn::text("user", "こんにちは")];
+            let err = stream_chat_keep_thinking_fields(
+                &settings,
+                &turns,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                0,
+                Some(false),
+                Some(80),
+                |_, _| {},
+            )
+            .await
+            .expect_err("thinking-off refusal is not retried");
+            assert!(is_thinking_off_rejected(&err), "{err}");
+            let requests = seen.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1, "{status}: {requests:?}");
+            assert!(
+                requests[0].contains("\"enable_thinking\":false"),
+                "{}",
+                requests[0]
+            );
+        }
+    }
+
+    #[test]
+    fn busy_bodies_are_not_optional_parameter_rejections() {
+        assert!(known_non_parameter_rejection(
+            r#"{"error":"server is busy"}"#,
+            false
+        ));
+        assert!(known_non_parameter_rejection(
+            r#"{"error":"rate limit"}"#,
+            false
+        ));
+        assert!(http_error::is_busy_failure(
+            422,
+            r#"{"error":"server is busy"}"#
+        ));
+        assert!(!known_non_parameter_rejection(
+            r#"{"error":"invalid request"}"#,
+            false
+        ));
+        assert!(!known_non_parameter_rejection(
+            r#"{"error":"Extra inputs are not permitted"}"#,
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_keep_thinking_fields_omits_stream_options() {
+        let (port, seen) = serve_rejecting_optional_field(
+            400,
+            "Bad Request",
+            "stream_options",
+            r#"{"error":"Extra inputs are not permitted"}"#,
+        );
+        let settings = local_llm_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let out = stream_chat_keep_thinking_fields(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            Some(false),
+            Some(80),
+            |_, _| {},
+        )
+        .await
+        .expect("instant reply does not send stream_options");
+        assert_eq!(out.content, "再試行の答え");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(!requests[0].contains("stream_options"), "{}", requests[0]);
+        assert!(!requests[0].contains("include_usage"), "{}", requests[0]);
+        assert!(
+            requests[0].contains("\"enable_thinking\":false"),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_keep_thinking_fields_does_not_cache_a_busy_refusal() {
+        for (status, reason) in [(400, "Bad Request"), (422, "Unprocessable Entity")] {
+            let (port, seen) =
+                serve_counting_status(status, reason, r#"{"error":"server is busy"}"#);
+            let settings = local_llm_settings(port);
+            let turns = [ChatTurn::text("user", "こんにちは")];
+            let err = stream_chat_keep_thinking_fields(
+                &settings,
+                &turns,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                0,
+                Some(false),
+                Some(80),
+                |_, _| {},
+            )
+            .await
+            .expect_err("a busy server stays a busy failure");
+            assert_eq!(err, http_error::BUSY_MESSAGE, "{status}: {err}");
+            assert!(!is_thinking_off_rejected(&err), "{status}: {err}");
+            let requests = seen.lock().unwrap().clone();
+            assert_eq!(
+                requests.len(),
+                http_error::MAX_ATTEMPTS as usize,
+                "{status}: {requests:?}"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| !request.contains("stream_options")),
+                "{status}: {requests:?}"
+            );
+        }
     }
 
     #[tokio::test]
