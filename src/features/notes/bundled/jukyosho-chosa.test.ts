@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import memo from "./jukyosho-chosa.md?raw";
 
 function htmlFence(source: string): string {
-  const start = source.indexOf("```html\n");
-  const end = source.indexOf("\n```", start + 8);
+  const normalized = source.replace(/\r\n/g, "\n");
+  const start = normalized.indexOf("```html\n");
+  const end = normalized.indexOf("\n```", start + 8);
   if (start < 0 || end < 0) throw new Error("html fence missing");
-  return source.slice(start + 8, end);
+  return normalized.slice(start + 8, end);
 }
 
 function escapeJsonForScript(json: string): string {
