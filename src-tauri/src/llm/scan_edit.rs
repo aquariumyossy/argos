@@ -28,6 +28,10 @@ pub const LLM_SCAN_HINT: &str = "\
 スキャンPDFと画像を編集するツールがあります。回転・傾き補正・拡大縮小・証拠番号は edit_scan です。原本は変えず、出力フォルダに新しいファイルを保存します。";
 
 const STAMP_FONT: &[u8] = include_bytes!("../../assets/fonts/NotoSansJP-Regular.otf");
+/// Default stamp text is 15% smaller than the previous page-width size.
+const STAMP_SIZE_SCALE: f32 = 0.85;
+const STAMP_SIZE_MIN: f32 = 8.0;
+const STAMP_SIZE_MAX: f32 = 200.0;
 const MAX_PAGES: u32 = 40;
 const MAX_SOURCE_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_EDGE_PX: u32 = 8_000;
@@ -70,6 +74,9 @@ impl OutFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StampCorner {
     TopRight,
+    TopCenter,
+    Center,
+    BottomCenter,
     TopLeft,
     BottomRight,
     BottomLeft,
@@ -149,8 +156,8 @@ fn schema() -> Value {
                     "format": { "type": "string", "description": "pdf、png、jpeg。省略時は入力に合わせる。" },
                     "stamp": { "type": "string", "description": "証拠番号。例: 甲第1号証" },
                     "stamp_color": { "type": "string", "description": "red（既定）、black、blue、または #RRGGBB。" },
-                    "stamp_size": { "type": "number", "description": "文字サイズ。省略時はページ幅に合わせる。" },
-                    "stamp_position": { "type": "string", "description": "top_right（既定）、top_left、bottom_right、bottom_left。" },
+                    "stamp_size": { "type": "number", "description": "文字サイズ。省略時はページ幅に合わせた小さめ。" },
+                    "stamp_position": { "type": "string", "description": "top_right（既定）、top_center、center、bottom_center。" },
                     "stamp_pages": { "type": "string", "description": "first（既定）、all、または 1,2。" },
                     "new_filename": { "type": "string", "description": "保存するファイル名。拡張子は出力形式に合わせる。" }
                 }
@@ -330,10 +337,7 @@ fn parse_stamp(args: &Value) -> Result<Option<StampSpec>, String> {
         None => None,
         Some(value) => {
             let size = json_f32(value).ok_or_else(|| "stamp_size が読めません。".to_string())?;
-            if !(8.0..=200.0).contains(&size) {
-                return Err("stamp_size は 8〜200 です。".into());
-            }
-            Some(size)
+            Some(size.clamp(STAMP_SIZE_MIN, STAMP_SIZE_MAX))
         }
     };
     let corner = parse_corner(
@@ -374,10 +378,13 @@ fn parse_color(raw: &str) -> Result<Rgb<u8>, String> {
 fn parse_corner(raw: &str) -> Result<StampCorner, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "top_right" | "top-right" | "右上" => Ok(StampCorner::TopRight),
+        "top_center" | "top-center" | "上部中央" => Ok(StampCorner::TopCenter),
+        "center" | "中央" | "ページ中央" => Ok(StampCorner::Center),
+        "bottom_center" | "bottom-center" | "下部中央" => Ok(StampCorner::BottomCenter),
         "top_left" | "top-left" | "左上" => Ok(StampCorner::TopLeft),
         "bottom_right" | "bottom-right" | "右下" => Ok(StampCorner::BottomRight),
         "bottom_left" | "bottom-left" | "左下" => Ok(StampCorner::BottomLeft),
-        _ => Err("stamp_position は top_right、top_left、bottom_right、bottom_left です。".into()),
+        _ => Err("stamp_position は top_right、top_center、center、bottom_center です。".into()),
     }
 }
 
@@ -663,11 +670,43 @@ fn fit_a4(image: &RgbImage, content_scale: f32) -> RgbImage {
     canvas
 }
 
-fn stamp_page(image: &mut RgbImage, stamp: &StampSpec) -> Result<(), String> {
-    let font = FontRef::try_from_slice(STAMP_FONT).map_err(|_| "証拠番号の字体を読めません。")?;
-    let font_px = stamp
-        .font_px
-        .unwrap_or_else(|| (image.width() as f32 / 18.0).clamp(18.0, 72.0));
+fn stamp_legacy_default_font_px(image_width: u32) -> f32 {
+    (image_width as f32 / 18.0).clamp(18.0, 72.0)
+}
+
+fn stamp_font_px(image_width: u32, requested: Option<f32>) -> f32 {
+    match requested {
+        Some(size) => size.clamp(STAMP_SIZE_MIN, STAMP_SIZE_MAX),
+        None => stamp_legacy_default_font_px(image_width) * STAMP_SIZE_SCALE,
+    }
+}
+
+struct StampLayout {
+    font_px: f32,
+    box_w: u32,
+    box_h: u32,
+    x: u32,
+    y: u32,
+    pad_x: f32,
+    pad_y: f32,
+    ascent: f32,
+}
+
+fn stamp_layout(image: &RgbImage, stamp: &StampSpec, font: &FontRef<'_>) -> StampLayout {
+    stamp_layout_at(
+        image,
+        stamp,
+        font,
+        stamp_font_px(image.width(), stamp.font_px),
+    )
+}
+
+fn stamp_layout_at(
+    image: &RgbImage,
+    stamp: &StampSpec,
+    font: &FontRef<'_>,
+    font_px: f32,
+) -> StampLayout {
     let scaled = font.as_scaled(font_px);
     let mut width = 0.0f32;
     for ch in stamp.text.chars() {
@@ -686,6 +725,15 @@ fn stamp_page(image: &mut RgbImage, stamp: &StampSpec) -> Result<(), String> {
             image.width().saturating_sub(box_w.saturating_add(margin)),
             margin,
         ),
+        StampCorner::TopCenter => (image.width().saturating_sub(box_w) / 2, margin),
+        StampCorner::Center => (
+            image.width().saturating_sub(box_w) / 2,
+            image.height().saturating_sub(box_h) / 2,
+        ),
+        StampCorner::BottomCenter => (
+            image.width().saturating_sub(box_w) / 2,
+            image.height().saturating_sub(box_h.saturating_add(margin)),
+        ),
         StampCorner::TopLeft => (margin, margin),
         StampCorner::BottomRight => (
             image.width().saturating_sub(box_w.saturating_add(margin)),
@@ -696,13 +744,37 @@ fn stamp_page(image: &mut RgbImage, stamp: &StampSpec) -> Result<(), String> {
             image.height().saturating_sub(box_h.saturating_add(margin)),
         ),
     };
-    fill_rect(image, x, y, box_w, box_h, Rgb([255, 255, 255]));
-    stroke_rect(image, x, y, box_w, box_h, stamp.color);
-    let baseline = y as f32 + pad_y + ascent;
-    let mut cursor = x as f32 + pad_x;
+    StampLayout {
+        font_px,
+        box_w,
+        box_h,
+        x,
+        y,
+        pad_x,
+        pad_y,
+        ascent,
+    }
+}
+
+fn stamp_page(image: &mut RgbImage, stamp: &StampSpec) -> Result<(), String> {
+    let font = FontRef::try_from_slice(STAMP_FONT).map_err(|_| "証拠番号の字体を読めません。")?;
+    let layout = stamp_layout(image, stamp, &font);
+    // Keep the red outer border. Leave the interior unpainted so the page shows through.
+    stroke_rect(
+        image,
+        layout.x,
+        layout.y,
+        layout.box_w,
+        layout.box_h,
+        stamp.color,
+    );
+    let scaled = font.as_scaled(layout.font_px);
+    let baseline = layout.y as f32 + layout.pad_y + layout.ascent;
+    let mut cursor = layout.x as f32 + layout.pad_x;
     for ch in stamp.text.chars() {
         let glyph_id = scaled.glyph_id(ch);
-        let glyph = glyph_id.with_scale_and_position(font_px, ab_glyph::point(cursor, baseline));
+        let glyph =
+            glyph_id.with_scale_and_position(layout.font_px, ab_glyph::point(cursor, baseline));
         if let Some(outlined) = font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             outlined.draw(|gx, gy, coverage| {
@@ -718,16 +790,6 @@ fn stamp_page(image: &mut RgbImage, stamp: &StampSpec) -> Result<(), String> {
         cursor += scaled.h_advance(glyph_id);
     }
     Ok(())
-}
-
-fn fill_rect(image: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: Rgb<u8>) {
-    let max_x = image.width();
-    let max_y = image.height();
-    for py in y..y.saturating_add(h).min(max_y) {
-        for px in x..x.saturating_add(w).min(max_x) {
-            image.put_pixel(px, py, color);
-        }
-    }
 }
 
 fn stroke_rect(image: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: Rgb<u8>) {
@@ -1610,6 +1672,9 @@ mod tests {
         let h = image.height();
         let (x0, y0, x1, y1) = match corner {
             StampCorner::TopRight => (w * 2 / 3, 0, w, h / 4),
+            StampCorner::TopCenter => (w / 3, 0, w * 2 / 3, h / 4),
+            StampCorner::Center => (w / 3, h / 3, w * 2 / 3, h * 2 / 3),
+            StampCorner::BottomCenter => (w / 3, h * 3 / 4, w * 2 / 3, h),
             StampCorner::TopLeft => (0, 0, w / 3, h / 4),
             StampCorner::BottomRight => (w * 2 / 3, h * 3 / 4, w, h),
             StampCorner::BottomLeft => (0, h * 3 / 4, w / 3, h),
@@ -1791,6 +1856,402 @@ mod tests {
                 .unwrap();
         assert!(corner_ink(&first_pages[0].image, StampCorner::TopRight) > 10);
         assert_eq!(corner_ink(&first_pages[1].image, StampCorner::TopRight), 0);
+    }
+
+    #[test]
+    fn exhibit_stamp_keeps_page_pixels_inside_a_smaller_red_border() {
+        let tmp = Tmp::new();
+        let background = Rgb([36, 92, 148]);
+        let dark = Rgb([18, 18, 22]);
+        let stamp_red = Rgb([0xC6, 0x28, 0x28]);
+        let src = tmp.0.join("青地.png");
+        write_png(&src, &RgbImage::from_pixel(864, 600, background));
+        let stamped = stamp_png(&tmp, &src, "透明.png");
+        assert_stamp_shows_through(&stamped, background, stamp_red);
+
+        let dark_src = tmp.0.join("暗地.png");
+        write_png(&dark_src, &RgbImage::from_pixel(864, 600, dark));
+        let dark_stamped = stamp_png(&tmp, &dark_src, "暗地印.png");
+        assert_stamp_shows_through(&dark_stamped, dark, stamp_red);
+
+        let font = FontRef::try_from_slice(STAMP_FONT).unwrap();
+        let spec = parse_stamp(&json!({"stamp": "甲第1号証"}))
+            .unwrap()
+            .unwrap();
+        let previous = stamp_layout_at(
+            &stamped,
+            &spec,
+            &font,
+            stamp_legacy_default_font_px(stamped.width()),
+        );
+        let current = stamp_layout(&stamped, &spec, &font);
+        assert!(
+            (current.font_px / previous.font_px - STAMP_SIZE_SCALE).abs() < 0.001,
+            "font {} vs previous {}",
+            current.font_px,
+            previous.font_px
+        );
+        let width_ratio = current.box_w as f32 / previous.box_w as f32;
+        let height_ratio = current.box_h as f32 / previous.box_h as f32;
+        assert!(
+            (0.80..=0.90).contains(&width_ratio),
+            "box width ratio {width_ratio} ({} / {})",
+            current.box_w,
+            previous.box_w
+        );
+        assert!(
+            (0.80..=0.90).contains(&height_ratio),
+            "box height ratio {height_ratio} ({} / {})",
+            current.box_h,
+            previous.box_h
+        );
+
+        let (min_x, min_y, max_x, max_y) = changed_bounds(&stamped, background);
+        assert_eq!(
+            (min_x, min_y, max_x, max_y),
+            (
+                current.x,
+                current.y,
+                current.x + current.box_w - 1,
+                current.y + current.box_h - 1
+            )
+        );
+        assert_eq!(
+            current.x + current.box_w + stamp_margin(&stamped),
+            stamped.width()
+        );
+        assert_eq!(current.y, stamp_margin(&stamped));
+    }
+
+    #[test]
+    fn exhibit_stamp_uses_a_requested_font_size_and_clamps_extremes() {
+        let tmp = Tmp::new();
+        let background = Rgb([36, 92, 148]);
+        let stamp_red = Rgb([0xC6, 0x28, 0x28]);
+        let src = tmp.0.join("青地.png");
+        write_png(&src, &RgbImage::from_pixel(1240, 900, background));
+
+        let defaulted = parse_stamp(&json!({"stamp": "甲第1号証"}))
+            .unwrap()
+            .unwrap();
+        assert!(defaulted.font_px.is_none());
+
+        let custom = parse_stamp(&json!({"stamp": "甲第1号証", "stamp_size": 64}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(custom.font_px, Some(64.0));
+        let too_small = parse_stamp(&json!({"stamp": "甲第1号証", "stamp_size": 2}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(too_small.font_px, Some(STAMP_SIZE_MIN));
+        let too_large = parse_stamp(&json!({"stamp": "甲第1号証", "stamp_size": 480}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(too_large.font_px, Some(STAMP_SIZE_MAX));
+        let unread = parse_stamp(&json!({"stamp": "甲第1号証", "stamp_size": "大きい"}));
+        assert!(unread.unwrap_err().contains("stamp_size"));
+
+        let custom_img = stamp_png_with(
+            &tmp,
+            &src,
+            "指定サイズ.png",
+            json!({
+                "stamp": "甲第1号証",
+                "stamp_size": 64,
+                "format": "png",
+                "fit_a4": false,
+                "new_filename": "指定サイズ.png"
+            }),
+        );
+        assert_stamp_shows_through(&custom_img, background, stamp_red);
+
+        let font = FontRef::try_from_slice(STAMP_FONT).unwrap();
+        let default_layout = stamp_layout(&custom_img, &defaulted, &font);
+        let custom_layout = stamp_layout(&custom_img, &custom, &font);
+        assert!((custom_layout.font_px - 64.0).abs() < 0.001);
+        assert!(default_layout.font_px < custom_layout.font_px);
+        assert!(custom_layout.box_w > default_layout.box_w);
+        assert!(custom_layout.box_h > default_layout.box_h);
+        let (min_x, min_y, max_x, max_y) = changed_bounds(&custom_img, background);
+        assert_eq!(
+            (min_x, min_y, max_x, max_y),
+            (
+                custom_layout.x,
+                custom_layout.y,
+                custom_layout.x + custom_layout.box_w - 1,
+                custom_layout.y + custom_layout.box_h - 1
+            )
+        );
+
+        let small_layout = stamp_layout(&custom_img, &too_small, &font);
+        let large_layout = stamp_layout(&custom_img, &too_large, &font);
+        assert!((small_layout.font_px - STAMP_SIZE_MIN).abs() < 0.001);
+        assert!((large_layout.font_px - STAMP_SIZE_MAX).abs() < 0.001);
+        assert!(small_layout.box_w < custom_layout.box_w);
+        assert!(large_layout.box_w > custom_layout.box_w);
+        assert!(large_layout.box_w < custom_img.width());
+        assert!(large_layout.box_h < custom_img.height());
+    }
+
+    #[test]
+    fn exhibit_stamp_supports_the_four_requested_positions() {
+        let tmp = Tmp::new();
+        let background = Rgb([36, 92, 148]);
+        let src = tmp.0.join("青地.png");
+        write_png(&src, &RgbImage::from_pixel(864, 600, background));
+
+        let omitted = parse_stamp(&json!({"stamp": "甲第1号証"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(omitted.corner, StampCorner::TopRight);
+
+        let cases = [
+            ("top_right", "右上.png", StampCorner::TopRight),
+            ("top_center", "上中央.png", StampCorner::TopCenter),
+            ("center", "中央.png", StampCorner::Center),
+            ("bottom_center", "下中央.png", StampCorner::BottomCenter),
+        ];
+        let font = FontRef::try_from_slice(STAMP_FONT).unwrap();
+        for (position, filename, corner) in cases {
+            let spec = parse_stamp(&json!({"stamp": "甲第1号証", "stamp_position": position}))
+                .unwrap()
+                .unwrap();
+            assert_eq!(spec.corner, corner, "{position}");
+            let image = stamp_png_with(
+                &tmp,
+                &src,
+                filename,
+                json!({
+                    "stamp": "甲第1号証",
+                    "stamp_position": position,
+                    "format": "png",
+                    "fit_a4": false,
+                    "new_filename": filename
+                }),
+            );
+            let layout = stamp_layout(&image, &spec, &font);
+            let bounds = changed_bounds(&image, background);
+            let margin = stamp_margin(&image);
+            assert_eq!(
+                bounds,
+                (
+                    layout.x,
+                    layout.y,
+                    layout.x + layout.box_w - 1,
+                    layout.y + layout.box_h - 1
+                ),
+                "{position}"
+            );
+            match corner {
+                StampCorner::TopRight => {
+                    assert_eq!(layout.y, margin, "{position}");
+                    assert_eq!(
+                        layout.x + layout.box_w + margin,
+                        image.width(),
+                        "{position}"
+                    );
+                }
+                StampCorner::TopCenter => {
+                    assert_eq!(layout.y, margin, "{position}");
+                    assert_horizontally_centered(&image, bounds, position);
+                }
+                StampCorner::Center => {
+                    assert_horizontally_centered(&image, bounds, position);
+                    let top_gap = bounds.1;
+                    let bottom_gap = image.height() - 1 - bounds.3;
+                    assert!(
+                        top_gap.abs_diff(bottom_gap) <= 1,
+                        "center vertical gaps {top_gap} vs {bottom_gap}"
+                    );
+                    assert_eq!(layout.y, (image.height() - layout.box_h) / 2, "{position}");
+                }
+                StampCorner::BottomCenter => {
+                    assert_eq!(
+                        layout.y + layout.box_h + margin,
+                        image.height(),
+                        "{position}"
+                    );
+                    assert_horizontally_centered(&image, bounds, position);
+                }
+                _ => panic!("unexpected corner for {position}"),
+            }
+            assert!(corner_ink_on(&image, corner, background) > 20, "{position}");
+        }
+
+        let default_img = stamp_png(&tmp, &src, "省略.png");
+        let default_layout = stamp_layout(&default_img, &omitted, &font);
+        let margin = stamp_margin(&default_img);
+        assert_eq!(default_layout.y, margin);
+        assert_eq!(
+            default_layout.x + default_layout.box_w + margin,
+            default_img.width()
+        );
+        assert_eq!(
+            parse_stamp(&json!({"stamp": "甲第1号証", "stamp_position": "上部中央"}))
+                .unwrap()
+                .unwrap()
+                .corner,
+            StampCorner::TopCenter
+        );
+        assert_eq!(
+            parse_stamp(&json!({"stamp": "甲第1号証", "stamp_position": "ページ中央"}))
+                .unwrap()
+                .unwrap()
+                .corner,
+            StampCorner::Center
+        );
+        assert_eq!(
+            parse_stamp(&json!({"stamp": "甲第1号証", "stamp_position": "下部中央"}))
+                .unwrap()
+                .unwrap()
+                .corner,
+            StampCorner::BottomCenter
+        );
+    }
+
+    fn assert_horizontally_centered(
+        image: &RgbImage,
+        bounds: (u32, u32, u32, u32),
+        position: &str,
+    ) {
+        let left_gap = bounds.0;
+        let right_gap = image.width() - 1 - bounds.2;
+        assert!(
+            left_gap.abs_diff(right_gap) <= 1,
+            "{position} gaps {left_gap} vs {right_gap}"
+        );
+        assert_eq!(bounds.0, (image.width() - (bounds.2 - bounds.0 + 1)) / 2);
+    }
+
+    fn stamp_png(tmp: &Tmp, src: &Path, name: &str) -> RgbImage {
+        stamp_png_with(
+            tmp,
+            src,
+            name,
+            json!({
+                "stamp": "甲第1号証",
+                "format": "png",
+                "fit_a4": false,
+                "new_filename": name
+            }),
+        )
+    }
+
+    fn stamp_png_with(tmp: &Tmp, src: &Path, name: &str, args: Value) -> RgbImage {
+        let result = edit_file_to_output(&tmp.0, src, &args).unwrap();
+        let saved = result.saved.expect(name);
+        decode_rgb(&fs::read(output_dir(&tmp.0).join(&saved.name)).unwrap()).unwrap()
+    }
+
+    fn corner_ink_on(image: &RgbImage, corner: StampCorner, background: Rgb<u8>) -> u32 {
+        let w = image.width();
+        let h = image.height();
+        let (x0, y0, x1, y1) = match corner {
+            StampCorner::TopRight => (w * 2 / 3, 0, w, h / 4),
+            StampCorner::TopCenter => (w / 3, 0, w * 2 / 3, h / 4),
+            StampCorner::Center => (w / 3, h / 3, w * 2 / 3, h * 2 / 3),
+            StampCorner::BottomCenter => (w / 3, h * 3 / 4, w * 2 / 3, h),
+            StampCorner::TopLeft => (0, 0, w / 3, h / 4),
+            StampCorner::BottomRight => (w * 2 / 3, h * 3 / 4, w, h),
+            StampCorner::BottomLeft => (0, h * 3 / 4, w / 3, h),
+        };
+        let mut ink = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if image.get_pixel(x, y) != &background {
+                    ink += 1;
+                }
+            }
+        }
+        ink
+    }
+
+    fn stamp_margin(image: &RgbImage) -> u32 {
+        ((image.width().min(image.height()) as f32) * 0.03).max(8.0) as u32
+    }
+
+    fn changed_bounds(image: &RgbImage, background: Rgb<u8>) -> (u32, u32, u32, u32) {
+        let mut min_x = image.width();
+        let mut min_y = image.height();
+        let mut max_x = 0;
+        let mut max_y = 0;
+        for y in 0..image.height() {
+            for x in 0..image.width() {
+                if image.get_pixel(x, y) != &background {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    fn assert_stamp_shows_through(image: &RgbImage, background: Rgb<u8>, stamp_red: Rgb<u8>) {
+        let (min_x, min_y, max_x, max_y) = changed_bounds(image, background);
+        assert!(max_x > min_x && max_y > min_y, "stamp box missing");
+
+        for x in min_x..=max_x {
+            assert_eq!(
+                image.get_pixel(x, min_y),
+                &stamp_red,
+                "top border {x},{min_y}"
+            );
+            assert_eq!(
+                image.get_pixel(x, max_y),
+                &stamp_red,
+                "bottom border {x},{max_y}"
+            );
+        }
+        for y in min_y..=max_y {
+            assert_eq!(
+                image.get_pixel(min_x, y),
+                &stamp_red,
+                "left border {min_x},{y}"
+            );
+            assert_eq!(
+                image.get_pixel(max_x, y),
+                &stamp_red,
+                "right border {max_x},{y}"
+            );
+        }
+
+        let mut untouched = 0u32;
+        let mut glyph_core = 0u32;
+        let mut blended = 0u32;
+        for y in (min_y + 1)..max_y {
+            for x in (min_x + 1)..max_x {
+                let pixel = *image.get_pixel(x, y);
+                if pixel == background {
+                    untouched += 1;
+                    continue;
+                }
+                assert_ne!(pixel, Rgb([255, 255, 255]), "white fill at {x},{y}");
+                if pixel == stamp_red {
+                    glyph_core += 1;
+                    continue;
+                }
+                assert!(
+                    is_stamp_blend(pixel, background, stamp_red),
+                    "pixel {pixel:?} at {x},{y} is neither background nor a red blend"
+                );
+                blended += 1;
+            }
+        }
+        assert!(untouched > 40, "interior background pixels {untouched}");
+        assert!(glyph_core > 10, "solid red glyph pixels {glyph_core}");
+        assert!(blended > 10, "alpha-blended glyph pixels {blended}");
+    }
+
+    fn is_stamp_blend(pixel: Rgb<u8>, background: Rgb<u8>, stamp_red: Rgb<u8>) -> bool {
+        (0..3).all(|channel| {
+            let value = pixel[channel] as i16;
+            let low = background[channel].min(stamp_red[channel]) as i16 - 1;
+            let high = background[channel].max(stamp_red[channel]) as i16 + 1;
+            value >= low && value <= high
+        }) && pixel != background
+            && pixel != stamp_red
     }
 
     #[test]
