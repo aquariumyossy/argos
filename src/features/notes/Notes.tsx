@@ -40,6 +40,7 @@ import {
 } from "./noteTasks";
 import { noteHeadings, scrollTextareaToOffset, type NoteHeading } from "./noteToc";
 import { useWindowFontSize } from "../settings/windowFontSize";
+import NotesImportDialog from "./NotesImportDialog";
 import "./notes.css";
 
 const SIDEBAR_MIN = 160;
@@ -336,6 +337,7 @@ function IconSettings() {
 export default function Notes() {
   const fontSize = useWindowFontSize();
   const [notes, setNotes] = useState<NoteRow[]>([]);
+  const [importOpen, setImportOpen] = useState(false);
   const [active, setActive] = useState<NoteRow | null>(null);
   const [items, setItems] = useState<NoteItemRow[]>([]);
   const [error, setError] = useState("");
@@ -932,6 +934,14 @@ export default function Notes() {
     }
   }, [flushNoteMemo, refresh]);
 
+  const createImportedNote = useCallback(
+    async (title: string, memo: string) => {
+      const note = await invoke<NoteRow>("create_note", { title });
+      await invoke("update_note_memo", { id: note.id, memo });
+    },
+    [],
+  );
+
   const selectNote = useCallback(
     async (id: string) => {
       try {
@@ -1391,9 +1401,21 @@ export default function Notes() {
       <aside className="notes-sidebar">
         <div className="notes-sidebar-head">
           <h1>ノート</h1>
-          <button type="button" className="notes-btn" onClick={() => void createNote()}>
-            新規
-          </button>
+          <div className="notes-sidebar-head-actions">
+            <button
+              type="button"
+              className="notes-btn"
+              onClick={() => {
+                void flushNoteMemo();
+                setImportOpen(true);
+              }}
+            >
+              取込
+            </button>
+            <button type="button" className="notes-btn" onClick={() => void createNote()}>
+              新規
+            </button>
+          </div>
         </div>
         <div className="notes-sidebar-search">
           <span className="notes-sidebar-search-icon" aria-hidden="true">
@@ -1868,6 +1890,16 @@ export default function Notes() {
           </>
         )}
       </main>
+      {importOpen ? (
+        <NotesImportDialog
+          existingTitles={notes.map((n) => n.title)}
+          onClose={() => {
+            setImportOpen(false);
+            void refresh();
+          }}
+          onCreateNote={createImportedNote}
+        />
+      ) : null}
     </div>
   );
 }
