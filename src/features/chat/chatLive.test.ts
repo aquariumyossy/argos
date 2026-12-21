@@ -190,8 +190,8 @@ describe("stream routing", () => {
       "短くして",
     );
     expect(queued.instructions).toEqual([
-      { text: "結論を先に", applied: false, before: null, answerBelow: "", batch: 0, held: false },
-      { text: "短くして", applied: false, before: null, answerBelow: "", batch: 0, held: false },
+      { text: "結論を先に", applied: false, before: null, answerBelow: "", batch: 0, held: false, createdAt: expect.any(Number) },
+      { text: "短くして", applied: false, before: null, answerBelow: "", batch: 0, held: false, createdAt: expect.any(Number) },
     ]);
     const applied = applyChatDelta(queued, {
       threadId: "thread-a",
@@ -200,8 +200,8 @@ describe("stream routing", () => {
     });
     expect(applied.stream).toBe("");
     expect(applied.instructions).toEqual([
-      { text: "結論を先に", applied: true, before: { quick: "", steps: [], answer: "途中" }, answerBelow: "", batch: 1, held: false },
-      { text: "短くして", applied: false, before: null, answerBelow: "", batch: 0, held: false },
+      { text: "結論を先に", applied: true, before: { quick: "", steps: [], answer: "途中" }, answerBelow: "", batch: 1, held: false, createdAt: expect.any(Number) },
+      { text: "短くして", applied: false, before: null, answerBelow: "", batch: 0, held: false, createdAt: expect.any(Number) },
     ]);
     const followed = applyChatDelta(applied, {
       threadId: "thread-a",
@@ -219,8 +219,8 @@ describe("stream routing", () => {
     const again = markSteersApplied(resetAfter, ["短くして"]);
     expect(again.stream).toBe("");
     expect(again.instructions).toEqual([
-      { text: "結論を先に", applied: true, before: { quick: "", steps: [], answer: "途中" }, answerBelow: "", batch: 1, held: false },
-      { text: "短くして", applied: true, before: { quick: "", steps: [], answer: "" }, answerBelow: "", batch: 2, held: false },
+      { text: "結論を先に", applied: true, before: { quick: "", steps: [], answer: "途中" }, answerBelow: "", batch: 1, held: false, createdAt: expect.any(Number) },
+      { text: "短くして", applied: true, before: { quick: "", steps: [], answer: "" }, answerBelow: "", batch: 2, held: false, createdAt: expect.any(Number) },
     ]);
     const twins = queueLiveInstruction(
       queueLiveInstruction(live("thread-a"), "同じ"),
@@ -231,7 +231,7 @@ describe("stream routing", () => {
     expect(markSteersApplied(one, ["知らない指示"])).toBe(one);
     const dropped = dropLastLiveInstruction(one, "同じ");
     expect(dropped.instructions).toEqual([
-      { text: "同じ", applied: true, before: { quick: "", steps: [], answer: "" }, answerBelow: "", batch: 1, held: false },
+      { text: "同じ", applied: true, before: { quick: "", steps: [], answer: "" }, answerBelow: "", batch: 1, held: false, createdAt: expect.any(Number) },
     ]);
     expect(dropLastLiveInstruction(dropped, "別の文")).toBe(dropped);
   });
@@ -240,13 +240,13 @@ describe("stream routing", () => {
     const waiting = queueLiveInstruction(live("thread-a", "途中の答え"), "結論を先に書いて");
     expect(planLiveTail([], new Set(), waiting.instructions, waiting.stream)).toEqual([
       { kind: "stream", text: "途中の答え" },
-      { kind: "instruction", text: "結論を先に書いて", applied: false },
+      { kind: "instruction", text: "結論を先に書いて", applied: false, createdAt: expect.any(Number) },
     ]);
     const taken = markSteersApplied(waiting, ["結論を先に書いて"]);
     const followed = { ...taken, stream: "反映した答え" };
     expect(planLiveTail([], new Set(), followed.instructions, followed.stream)).toEqual([
       { kind: "answer", text: "途中の答え" },
-      { kind: "instruction", text: "結論を先に書いて", applied: true },
+      { kind: "instruction", text: "結論を先に書いて", applied: true, createdAt: expect.any(Number) },
       { kind: "stream", text: "反映した答え" },
     ]);
     const second = queueLiveInstruction(followed, "短くして");
@@ -283,7 +283,7 @@ describe("stream routing", () => {
       ),
     ).toEqual([
       { kind: "answer", text: "途中の答え" },
-      { kind: "instruction", text: "結論を先に書いて", applied: true },
+      { kind: "instruction", text: "結論を先に書いて", applied: true, createdAt: expect.any(Number) },
       { kind: "stream", text: "反映した答え" },
     ]);
     const batch = markSteersApplied(
@@ -322,7 +322,7 @@ describe("stream routing", () => {
       { kind: "quick", text: "確認します。" },
       { kind: "process", steps: [{ kind: "thinking", text: "考え" }] },
       { kind: "answer", text: "途中の答え" },
-      { kind: "instruction", text: "結論を先に書いて", applied: true },
+      { kind: "instruction", text: "結論を先に書いて", applied: true, createdAt: expect.any(Number) },
       { kind: "stream", text: "反映した答え" },
     ]);
   });
@@ -381,7 +381,7 @@ describe("stream routing", () => {
       text: "二つ目",
     });
     expect(planLiveTail([], new Set(), state.instructions, state.stream)).toEqual([
-      { kind: "instruction", text: "一つ目\n二つ目", applied: true },
+      { kind: "instruction", text: "一つ目\n二つ目", applied: true, createdAt: expect.any(Number) },
       { kind: "answer", text: "最初の答え" },
       { kind: "stream", text: "書き直した答え" },
     ]);
@@ -419,7 +419,7 @@ describe("stream routing", () => {
     });
     expect(planLiveTail([], new Set(), state.instructions, state.stream)).toEqual([
       { kind: "quick", text: "確認します。" },
-      { kind: "instruction", text: "結論を先に書いて", applied: true },
+      { kind: "instruction", text: "結論を先に書いて", applied: true, createdAt: expect.any(Number) },
       { kind: "answer", text: "最初の答え" },
       { kind: "stream", text: "書き直した答え" },
     ]);

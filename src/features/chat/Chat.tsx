@@ -101,6 +101,7 @@ import {
 } from "./chatReadability";
 import { ProcessDisclosure, SearchResultDisclosure } from "./chatTranscript";
 import { answerMetricsLabel } from "./answerMetrics";
+import { chatSentAtIso, formatChatSentAt } from "./chatSentAt";
 import { answerCompletenessLabel } from "./answerCompleteness";
 import { noticeFromSend, SummaryAfterMessage } from "./conversationSummary";
 import {
@@ -345,6 +346,17 @@ function formatInvokeError(e: unknown): string {
   } catch {
     return String(e);
   }
+}
+
+function UserPromptSentAt({ createdAt }: { createdAt?: number }) {
+  const label = formatChatSentAt(createdAt);
+  const iso = chatSentAtIso(createdAt);
+  if (!label || !iso) return null;
+  return (
+    <time className="chat-msg-sent-at" dateTime={iso}>
+      {label}
+    </time>
+  );
 }
 
 async function waitReady(maxAttempts = 50): Promise<void> {
@@ -3114,6 +3126,7 @@ export default function Chat() {
                   ) : null}
                   {m.role === "user" ? (
                     <div className="chat-msg-actions">
+                      <UserPromptSentAt createdAt={m.createdAt} />
                       <button
                         type="button"
                         className="chat-tpl"
@@ -3244,6 +3257,7 @@ export default function Chat() {
                     >
                       <UserPromptBody text={piece.text} />
                       <div className="chat-msg-actions">
+                        <UserPromptSentAt createdAt={piece.createdAt} />
                         <button
                           type="button"
                           className="chat-tpl"

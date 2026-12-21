@@ -40,6 +40,11 @@ type LlmEndpoint = {
   priority: boolean;
 };
 
+type LlmRowTestState = {
+  phase: "testing" | "ok" | "error";
+  message: string;
+};
+
 type SettingsData = {
   shortcut: string;
   notesShortcut: string;
@@ -469,6 +474,52 @@ function sleep(ms: number) {
   });
 }
 
+function remapIndexedRecord<T>(prev: Record<number, T>, removed: number): Record<number, T> {
+  const next: Record<number, T> = {};
+  for (const [key, value] of Object.entries(prev)) {
+    const row = Number(key);
+    if (!Number.isInteger(row) || row === removed) continue;
+    next[row > removed ? row - 1 : row] = value;
+  }
+  return next;
+}
+
+function remapIndexedRecordByEndpoints<T>(
+  prev: Record<number, T>,
+  before: LlmEndpoint[],
+  after: LlmEndpoint[],
+): Record<number, T> {
+  const used = new Set<number>();
+  const next: Record<number, T> = {};
+  before.forEach((ep, oldIndex) => {
+    const value = prev[oldIndex];
+    if (value === undefined) return;
+    let found = after.findIndex(
+      (candidate, index) =>
+        !used.has(index) && candidate.url === ep.url && candidate.model === ep.model,
+    );
+    if (found < 0) {
+      found = after.findIndex((candidate, index) => !used.has(index) && candidate.url === ep.url);
+    }
+    if (found < 0) return;
+    used.add(found);
+    next[found] = value;
+  });
+  return next;
+}
+
+function findLlmEndpointIndex(
+  endpoints: LlmEndpoint[],
+  preferred: number,
+  url: string,
+  model: string,
+): number {
+  if (endpoints[preferred]?.url === url) return preferred;
+  const byModel = endpoints.findIndex((ep) => ep.url === url && ep.model === model);
+  if (byModel >= 0) return byModel;
+  return endpoints.findIndex((ep) => ep.url === url);
+}
+
 function formatInvokeError(e: unknown): string {
   if (e instanceof Error) return e.message || "操作に失敗しました。";
   if (typeof e === "string") return e;
@@ -720,9 +771,12 @@ export default function Settings() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [lanIp, setLanIp] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
-  const [testingLlmRow, setTestingLlmRow] = useState<number | null>(null);
+  const [llmTestByRow, setLlmTestByRow] = useState<Record<number, LlmRowTestState>>({});
   const [testingSearxng, setTestingSearxng] = useState(false);
   const [llmModelsByRow, setLlmModelsByRow] = useState<Record<number, string[]>>({});
+  const llmTestGen = useRef<Record<number, number>>({});
+  const llmTestSaveChain = useRef(Promise.resolve());
+  const llmTestingRows = useRef<Set<number>>(new Set());
   const [windowsUser, setWindowsUser] = useState("");
   const listedModelKeys = useRef<Set<string>>(new Set());
   const autoPickedModel = useRef<Set<string>>(new Set());
@@ -1706,28 +1760,80 @@ export default function Settings() {
     if (!settings || settings.llmEndpoints.length <= 1) return;
     const endpoints = settings.llmEndpoints.filter((_, i) => i !== index);
     setSettings(withEndpoints(settings, endpoints));
-    setLlmModelsByRow((prev) => {
-      const next: Record<number, string[]> = {};
-      for (const [key, models] of Object.entries(prev)) {
-        const row = Number(key);
-        if (!Number.isInteger(row) || row === index) continue;
-        next[row > index ? row - 1 : row] = models;
-      }
-      return next;
-    });
+    setLlmModelsByRow((prev) => remapIndexedRecord(prev, index));
+    setLlmTestByRow((prev) => remapIndexedRecord(prev, index));
+    llmTestGen.current = remapIndexedRecord(llmTestGen.current, index);
+    llmTestingRows.current = new Set(
+      [...llmTestingRows.current]
+        .filter((row) => row !== index)
+        .map((row) => (row > index ? row - 1 : row)),
+    );
+  }
+
+  function applySavedLlmSettings(saved: SettingsData) {
+    const before = settingsRef.current?.llmEndpoints ?? [];
+    setSettings(saved);
+    settingsRef.current = saved;
+    setLlmModelsByRow((prev) => remapIndexedRecordByEndpoints(prev, before, saved.llmEndpoints));
+    setLlmTestByRow((prev) => remapIndexedRecordByEndpoints(prev, before, saved.llmEndpoints));
+    llmTestGen.current = remapIndexedRecordByEndpoints(
+      llmTestGen.current,
+      before,
+      saved.llmEndpoints,
+    );
+    const nextTesting = new Set<number>();
+    for (const oldIndex of llmTestingRows.current) {
+      const ep = before[oldIndex];
+      if (!ep) continue;
+      const found = findLlmEndpointIndex(saved.llmEndpoints, oldIndex, ep.url, ep.model);
+      if (found >= 0) nextTesting.add(found);
+    }
+    llmTestingRows.current = nextTesting;
+  }
+
+  function persistSettingsForLlmTest(next: SettingsData): Promise<SettingsData> {
+    const run = llmTestSaveChain.current.then(async () =>
+      normalizeSettings(await invoke<SettingsData>("update_settings", { settings: next })),
+    );
+    llmTestSaveChain.current = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  function llmTestStillCurrent(index: number, gen: number, url: string, model: string): number {
+    const endpoints = settingsRef.current?.llmEndpoints ?? [];
+    const currentIndex = findLlmEndpointIndex(endpoints, index, url, model);
+    if (currentIndex < 0) return -1;
+    if (llmTestGen.current[currentIndex] !== gen && llmTestGen.current[index] !== gen) {
+      return -1;
+    }
+    return currentIndex;
   }
 
   async function testLlm(index: number) {
-    if (!settings) return;
-    const row = settings.llmEndpoints[index];
+    const current = settingsRef.current;
+    if (!current) return;
+    const row = current.llmEndpoints[index];
     if (!row) return;
-    setTestingLlmRow(index);
-    setMessage(`接続先 ${index + 1} をテスト中…`);
+    if (llmTestingRows.current.has(index)) return;
+    const gen = (llmTestGen.current[index] ?? 0) + 1;
+    llmTestGen.current[index] = gen;
+    llmTestingRows.current.add(index);
+    let rowIndex = index;
+    setLlmTestByRow((prev) => ({
+      ...prev,
+      [index]: { phase: "testing", message: `接続先 ${index + 1} をテスト中…` },
+    }));
     try {
-      const saved = normalizeSettings(
-        await invoke<SettingsData>("update_settings", { settings }),
-      );
-      setSettings(saved);
+      const saved = await persistSettingsForLlmTest(settingsRef.current ?? current);
+      applySavedLlmSettings(saved);
+      rowIndex = llmTestStillCurrent(index, gen, row.url, row.model);
+      if (rowIndex < 0) {
+        rowIndex = findLlmEndpointIndex(saved.llmEndpoints, index, row.url, row.model);
+      }
+      if (rowIndex < 0) return;
       const result = await invoke<{
         message: string;
         loopback: boolean;
@@ -1739,22 +1845,59 @@ export default function Settings() {
           model: row.model,
         },
       });
+      rowIndex = llmTestStillCurrent(rowIndex, gen, row.url, row.model);
+      if (rowIndex < 0) return;
       const ids = result.models.map((m) => m.id);
-      setLlmModelsByRow((prev) => ({ ...prev, [index]: ids }));
+      setLlmModelsByRow((prev) => ({ ...prev, [rowIndex]: ids }));
       if (!row.model.trim() && ids.length > 0) {
-        const base = saved.llmEndpoints[index] ? saved : settings;
-        const endpoints = base.llmEndpoints.map((ep, i) =>
-          i === index ? { ...ep, model: ids[0] } : ep,
-        );
-        const next = withEndpoints(base, endpoints);
-        setSettings(next);
-        await invoke("update_settings", { settings: next });
+        const latest = settingsRef.current;
+        const base = latest?.llmEndpoints[rowIndex]?.url === row.url ? latest : saved;
+        if (base.llmEndpoints[rowIndex]) {
+          const endpoints = base.llmEndpoints.map((ep, i) =>
+            i === rowIndex ? { ...ep, model: ids[0] } : ep,
+          );
+          const next = withEndpoints(base, endpoints);
+          applySavedLlmSettings(next);
+          await persistSettingsForLlmTest(next);
+        }
       }
-      setMessage(result.message);
+      rowIndex = llmTestStillCurrent(rowIndex, gen, row.url, row.model);
+      if (rowIndex < 0) {
+        rowIndex = findLlmEndpointIndex(
+          settingsRef.current?.llmEndpoints ?? [],
+          index,
+          row.url,
+          ids[0] ?? row.model,
+        );
+      }
+      if (rowIndex < 0) return;
+      setLlmTestByRow((prev) => ({
+        ...prev,
+        [rowIndex]: { phase: "ok", message: result.message },
+      }));
     } catch (e) {
-      setMessage(`LLM 接続テスト失敗: ${formatInvokeError(e)}`);
+      rowIndex = llmTestStillCurrent(rowIndex, gen, row.url, row.model);
+      if (rowIndex < 0) return;
+      setLlmTestByRow((prev) => ({
+        ...prev,
+        [rowIndex]: {
+          phase: "error",
+          message: `LLM 接続テスト失敗: ${formatInvokeError(e)}`,
+        },
+      }));
     } finally {
-      setTestingLlmRow(null);
+      llmTestingRows.current.delete(rowIndex);
+      llmTestingRows.current.delete(index);
+      if (llmTestGen.current[rowIndex] === gen || llmTestGen.current[index] === gen) {
+        setLlmTestByRow((prev) => {
+          const currentResult = prev[rowIndex] ?? prev[index];
+          if (!currentResult || currentResult.phase !== "testing") return prev;
+          const next = { ...prev };
+          if (next[rowIndex]?.phase === "testing") delete next[rowIndex];
+          if (next[index]?.phase === "testing") delete next[index];
+          return next;
+        });
+      }
     }
   }
 
@@ -3169,15 +3312,28 @@ export default function Settings() {
                         </datalist>
                       ) : null}
                     </label>
-                    <div className="row">
+                    <div className="llm-endpoint-test">
                       <button
                         type="button"
                         aria-label={`接続先 ${index + 1} の接続テスト`}
-                        disabled={testingLlmRow !== null}
+                        disabled={llmTestByRow[index]?.phase === "testing"}
                         onClick={() => void testLlm(index)}
                       >
-                        {testingLlmRow === index ? "テスト中…" : "接続テスト"}
+                        {llmTestByRow[index]?.phase === "testing" ? "テスト中…" : "接続テスト"}
                       </button>
+                      {llmTestByRow[index] ? (
+                        <p
+                          className={
+                            llmTestByRow[index]?.phase === "error"
+                              ? "llm-endpoint-test-result is-error"
+                              : "llm-endpoint-test-result"
+                          }
+                          role="status"
+                          aria-label={`接続先 ${index + 1} の接続テスト結果`}
+                        >
+                          {llmTestByRow[index]?.message}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
                 );

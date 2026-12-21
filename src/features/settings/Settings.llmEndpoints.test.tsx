@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Settings from "./Settings";
 
@@ -285,5 +285,162 @@ describe("local LLM endpoints", () => {
     fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
     expect(priorityLabel("接続先 1 の優先")).toBe("優先");
     expect(priorityLabel("接続先 2 の優先")).toBe("優先なし");
+  });
+
+  function endpointCard(index: number): HTMLElement {
+    const field = screen.getByRole("textbox", { name: `接続先 ${index} のベース URL` });
+    const card = field.closest(".llm-endpoint");
+    if (!(card instanceof HTMLElement)) throw new Error(`missing card ${index}`);
+    return card;
+  }
+
+  it("shows each connection test result beside that row and not in the page banner", async () => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: { settings?: typeof baseSettings; endpoint?: { url: string } }) => {
+      if (cmd === "get_settings") {
+        return {
+          ...baseSettings,
+          calendarIcalFeeds: [],
+          llmEndpoints: [
+            { url: "http://127.0.0.1:11434/v1", apiKey: "", model: "local" },
+            { url: "http://127.0.0.1:8080/v1", apiKey: "", model: "other" },
+          ],
+        };
+      }
+      if (cmd === "update_settings") return { ...args?.settings, calendarIcalFeeds: [] };
+      if (cmd === "llm_test_connection") {
+        if (args?.endpoint?.url.includes("8080")) {
+          throw new Error("timeout");
+        }
+        return { message: "接続できました。", loopback: true, models: [] };
+      }
+      if (
+        cmd === "list_folders" ||
+        cmd === "list_exclude_paths" ||
+        cmd === "list_search_words" ||
+        cmd === "mail_list_folders" ||
+        cmd === "calendar_list_folders"
+      ) {
+        return [];
+      }
+      if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
+      if (cmd === "get_lan_ip_hint") return null;
+      return null;
+    });
+
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    fireEvent.click(await screen.findByRole("button", { name: "接続先 1 の接続テスト" }));
+    const first = await screen.findByRole("status", { name: "接続先 1 の接続テスト結果" });
+    expect(first.textContent).toBe("接続できました。");
+    const firstButton = screen.getByRole("button", { name: "接続先 1 の接続テスト" });
+    expect(firstButton.nextElementSibling).toBe(first);
+    expect(endpointCard(1).contains(first)).toBe(true);
+    expect(document.querySelector("#panel-llm > section > .msg")).toBeNull();
+    expect(
+      [...document.querySelectorAll("#panel-llm .msg")].some((node) =>
+        (node.textContent ?? "").includes("接続できました。"),
+      ),
+    ).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "接続先 2 の接続テスト" }));
+    const second = await screen.findByRole("status", { name: "接続先 2 の接続テスト結果" });
+    expect(second.textContent).toBe("LLM 接続テスト失敗: timeout");
+    expect(endpointCard(2).contains(second)).toBe(true);
+    expect(screen.getByRole("status", { name: "接続先 1 の接続テスト結果" }).textContent).toBe(
+      "接続できました。",
+    );
+  });
+
+  it("keeps overlapping connection tests on their own rows", async () => {
+    const pending = new Map<string, (value: { message: string; loopback: boolean; models: [] }) => void>();
+    mockInvoke.mockImplementation(async (cmd: string, args?: { settings?: typeof baseSettings; endpoint?: { url: string } }) => {
+      if (cmd === "get_settings") {
+        return {
+          ...baseSettings,
+          calendarIcalFeeds: [],
+          llmEndpoints: [
+            { url: "http://127.0.0.1:11434/v1", apiKey: "", model: "local" },
+            { url: "http://127.0.0.1:8080/v1", apiKey: "", model: "other" },
+          ],
+        };
+      }
+      if (cmd === "update_settings") return { ...args?.settings, calendarIcalFeeds: [] };
+      if (cmd === "llm_test_connection") {
+        const url = args?.endpoint?.url ?? "";
+        return await new Promise<{ message: string; loopback: boolean; models: [] }>((resolve) => {
+          pending.set(url, resolve);
+        });
+      }
+      if (
+        cmd === "list_folders" ||
+        cmd === "list_exclude_paths" ||
+        cmd === "list_search_words" ||
+        cmd === "mail_list_folders" ||
+        cmd === "calendar_list_folders"
+      ) {
+        return [];
+      }
+      if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
+      if (cmd === "get_lan_ip_hint") return null;
+      return null;
+    });
+
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    fireEvent.click(await screen.findByRole("button", { name: "接続先 1 の接続テスト" }));
+    await screen.findByRole("status", { name: "接続先 1 の接続テスト結果" });
+    expect(
+      (screen.getByRole("button", { name: "接続先 1 の接続テスト" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "接続先 2 の接続テスト" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "接続先 2 の接続テスト" }));
+    await screen.findByRole("status", { name: "接続先 2 の接続テスト結果" });
+    expect(screen.getByRole("status", { name: "接続先 1 の接続テスト結果" }).textContent).toBe(
+      "接続先 1 をテスト中…",
+    );
+    expect(screen.getByRole("status", { name: "接続先 2 の接続テスト結果" }).textContent).toBe(
+      "接続先 2 をテスト中…",
+    );
+
+    await waitFor(() => {
+      expect(pending.has("http://127.0.0.1:8080/v1")).toBe(true);
+      expect(pending.has("http://127.0.0.1:11434/v1")).toBe(true);
+    });
+    pending.get("http://127.0.0.1:8080/v1")?.({
+      message: "接続先 2 は応答しました。",
+      loopback: true,
+      models: [],
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("status", { name: "接続先 2 の接続テスト結果" }).textContent).toBe(
+        "接続先 2 は応答しました。",
+      );
+    });
+    expect(screen.getByRole("status", { name: "接続先 1 の接続テスト結果" }).textContent).toBe(
+      "接続先 1 をテスト中…",
+    );
+
+    pending.get("http://127.0.0.1:11434/v1")?.({
+      message: "接続先 1 は応答しました。",
+      loopback: true,
+      models: [],
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("status", { name: "接続先 1 の接続テスト結果" }).textContent).toBe(
+        "接続先 1 は応答しました。",
+      );
+    });
+    expect(screen.getByRole("status", { name: "接続先 2 の接続テスト結果" }).textContent).toBe(
+      "接続先 2 は応答しました。",
+    );
+    expect(endpointCard(1).contains(screen.getByRole("status", { name: "接続先 1 の接続テスト結果" }))).toBe(
+      true,
+    );
+    expect(endpointCard(2).contains(screen.getByRole("status", { name: "接続先 2 の接続テスト結果" }))).toBe(
+      true,
+    );
   });
 });
