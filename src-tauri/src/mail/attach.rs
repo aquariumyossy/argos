@@ -184,14 +184,43 @@ pub fn prepare_temp_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Result of reading attachment bodies for one email.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentFill {
+    /// Per-file skips are final. The email may be stored as indexed.
+    Complete,
+    /// Temp dir, COM, or extractor worker failed. Retry on the next sync.
+    Transient,
+}
+
+/// True when at least one attachment should be opened and extracted.
+pub fn needs_content_extract(attachments: &[MailAttachment]) -> bool {
+    attachments.iter().any(should_extract_content)
+}
+
+/// True when this email must not be stored as `indexed` yet.
+pub fn defer_attachment_index(
+    index_attachments: bool,
+    attachments: &[MailAttachment],
+    temp_ready: bool,
+    fill: AttachmentFill,
+) -> bool {
+    if !index_attachments || !needs_content_extract(attachments) {
+        return false;
+    }
+    !temp_ready || fill == AttachmentFill::Transient
+}
+
 /// Save each extractable attachment, extract text, and delete the temp file.
 /// A failure on one attachment leaves its filename and continues with the rest.
+/// A worker that cannot start is [`AttachmentFill::Transient`].
 pub fn fill_attachment_texts<F>(
     attachments: &mut [MailAttachment],
     save: F,
     host: &mut ExtractHost,
     temp_dir: &Path,
-) where
+) -> AttachmentFill
+where
     F: FnMut(i32, &Path) -> Result<(), String>,
 {
     fill_attachment_texts_limited(
@@ -201,7 +230,7 @@ pub fn fill_attachment_texts<F>(
         temp_dir,
         MAX_ATTACHMENT_BYTES,
         ATTACHMENT_EXTRACT_TIMEOUT,
-    );
+    )
 }
 
 pub fn fill_attachment_texts_limited<F>(
@@ -211,13 +240,15 @@ pub fn fill_attachment_texts_limited<F>(
     temp_dir: &Path,
     max_bytes: u64,
     timeout: Duration,
-) where
+) -> AttachmentFill
+where
     F: FnMut(i32, &Path) -> Result<(), String>,
 {
     if let Err(err) = ensure_temp_dir(temp_dir) {
         eprintln!("argos: mail attachment temp dir: {err}");
-        return;
+        return AttachmentFill::Transient;
     }
+    let mut transient = false;
     for att in attachments.iter_mut() {
         att.text.clear();
         if !should_extract_with_cap(att, max_bytes) {
@@ -226,9 +257,10 @@ pub fn fill_attachment_texts_limited<F>(
         let path = temp_file_path(temp_dir, &att.file_name);
         let guard = TempFileGuard(path.clone());
         match save(att.index, &path) {
-            Ok(()) => {
-                att.text = extract_saved_file(host, &path, max_bytes, timeout, &att.file_name);
-            }
+            Ok(()) => match extract_saved_file(host, &path, max_bytes, timeout, &att.file_name) {
+                Ok(text) => att.text = text,
+                Err(()) => transient = true,
+            },
             Err(err) => {
                 eprintln!(
                     "argos: mail attachment save failed ({}): {err}",
@@ -237,6 +269,11 @@ pub fn fill_attachment_texts_limited<F>(
             }
         }
         drop(guard);
+    }
+    if transient {
+        AttachmentFill::Transient
+    } else {
+        AttachmentFill::Complete
     }
 }
 
@@ -256,38 +293,42 @@ fn extract_saved_file(
     max_bytes: u64,
     timeout: Duration,
     file_name: &str,
-) -> String {
+) -> Result<String, ()> {
     let size = match fs::metadata(path) {
         Ok(meta) => meta.len(),
         Err(err) => {
             eprintln!("argos: mail attachment missing after save ({file_name}): {err}");
-            return String::new();
+            return Ok(String::new());
         }
     };
     if size > max_bytes {
-        return String::new();
+        return Ok(String::new());
     }
     // Text-based extraction only. Scanned PDFs that yield no text stay filename-only.
     // OCR is not used for mail attachments.
     match host.extract(path, timeout, max_bytes) {
-        Ok(loaded) => match loaded.outcome {
+        Ok(loaded) => Ok(match loaded.outcome {
             ExtractOutcome::Text { pages, .. } => join_pages(&pages),
             ExtractOutcome::NoText | ExtractOutcome::TooBig => String::new(),
             ExtractOutcome::Failed(err) => {
                 eprintln!("argos: mail attachment extract failed ({file_name}): {err}");
                 String::new()
             }
-        },
+        }),
         Err(IoFail::TimedOut) => {
             eprintln!("argos: mail attachment extract timed out ({file_name})");
-            String::new()
+            Ok(String::new())
+        }
+        Err(IoFail::Unavailable(err)) => {
+            eprintln!("argos: mail attachment extractor unavailable ({file_name}): {err}");
+            Err(())
         }
         Err(err) => {
             eprintln!(
                 "argos: mail attachment extract failed ({file_name}): {}",
                 io_fail_text(err)
             );
-            String::new()
+            Ok(String::new())
         }
     }
 }
@@ -591,12 +632,13 @@ mod tests {
         let dir = temp_dir("ok");
         let mut attachments = vec![att("memo.txt", 12)];
         let mut host = ExtractHost::new();
-        fill_attachment_texts(
+        let fill = fill_attachment_texts(
             &mut attachments,
             |_index, dest| fs::write(dest, "ArgosAttachProbeToken 本文").map_err(|e| e.to_string()),
             &mut host,
             &dir,
         );
+        assert_eq!(fill, AttachmentFill::Complete);
         assert!(
             attachments[0].text.contains("ArgosAttachProbeToken"),
             "{}",
@@ -622,7 +664,7 @@ mod tests {
         attachments[1].index = 2;
         attachments[2].index = 3;
         let mut host = ExtractHost::new();
-        fill_attachment_texts(
+        let fill = fill_attachment_texts(
             &mut attachments,
             move |index, dest| {
                 saves_cb.fetch_add(1, Ordering::SeqCst);
@@ -638,6 +680,7 @@ mod tests {
             &mut host,
             &dir,
         );
+        assert_eq!(fill, AttachmentFill::Complete);
         assert_eq!(
             saves.load(Ordering::SeqCst),
             2,
@@ -655,7 +698,7 @@ mod tests {
         let dir = temp_dir("big");
         let mut attachments = vec![att("note.txt", 0)];
         let mut host = ExtractHost::new();
-        fill_attachment_texts_limited(
+        let fill = fill_attachment_texts_limited(
             &mut attachments,
             |_index, dest| fs::write(dest, vec![b'a'; 64]).map_err(|e| e.to_string()),
             &mut host,
@@ -663,6 +706,7 @@ mod tests {
             32,
             Duration::from_secs(5),
         );
+        assert_eq!(fill, AttachmentFill::Complete);
         assert!(attachments[0].text.is_empty());
         assert!(dir_is_empty(&dir));
         let _ = fs::remove_dir_all(&dir);
@@ -679,7 +723,7 @@ mod tests {
         attachments[1].index = 2;
         let mut host = ExtractHost::new();
         host.set_block_name(Some(format!("{TEMP_FILE_PREFIX}*")));
-        fill_attachment_texts_limited(
+        let fill = fill_attachment_texts_limited(
             &mut attachments,
             |_index, dest| fs::write(dest, "timeout body").map_err(|e| e.to_string()),
             &mut host,
@@ -687,6 +731,7 @@ mod tests {
             MAX_ATTACHMENT_BYTES,
             Duration::from_millis(200),
         );
+        assert_eq!(fill, AttachmentFill::Complete);
         assert!(attachments[0].text.is_empty());
         assert!(attachments[1].text.is_empty());
         assert!(dir_is_empty(&dir), "timeout must still delete temp files");
@@ -699,7 +744,7 @@ mod tests {
         let mut attachments = vec![att("missing.txt", 4), att("present.txt", 4)];
         attachments[1].index = 2;
         let mut host = ExtractHost::new();
-        fill_attachment_texts(
+        let fill = fill_attachment_texts(
             &mut attachments,
             |index, dest| {
                 if index == 1 {
@@ -710,6 +755,7 @@ mod tests {
             &mut host,
             &dir,
         );
+        assert_eq!(fill, AttachmentFill::Complete);
         assert!(attachments[0].text.is_empty());
         assert!(attachments[1].text.contains("kept text"));
         assert!(dir_is_empty(&dir));
@@ -792,6 +838,94 @@ mod tests {
         db.save_settings(&saved).unwrap();
         assert!(db.load_settings().mail_index_attachments);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_extractor_is_transient_and_corrupt_file_is_final() {
+        let dir = temp_dir("transient");
+        let mut attachments = vec![att("memo.txt", 8)];
+        let mut host = ExtractHost::new();
+        host.set_extract_unavailable(true);
+        let fill = fill_attachment_texts(
+            &mut attachments,
+            |_index, dest| fs::write(dest, "retry later").map_err(|e| e.to_string()),
+            &mut host,
+            &dir,
+        );
+        assert_eq!(fill, AttachmentFill::Transient);
+        assert!(attachments[0].text.is_empty());
+        assert!(dir_is_empty(&dir));
+        assert!(defer_attachment_index(
+            true,
+            &attachments,
+            true,
+            fill
+        ));
+        assert!(defer_attachment_index(
+            true,
+            &attachments,
+            false,
+            AttachmentFill::Complete
+        ));
+
+        host.set_extract_unavailable(false);
+        host.set_extract_crash(true);
+        let crashed = fill_attachment_texts(
+            &mut attachments,
+            |_index, dest| fs::write(dest, "broken").map_err(|e| e.to_string()),
+            &mut host,
+            &dir,
+        );
+        assert_eq!(crashed, AttachmentFill::Complete);
+        assert!(!defer_attachment_index(true, &attachments, true, crashed));
+
+        let zip_only = vec![att("archive.zip", 8)];
+        assert!(!needs_content_extract(&zip_only));
+        assert!(!defer_attachment_index(
+            true,
+            &zip_only,
+            false,
+            AttachmentFill::Transient
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unfinalized_mail_is_retried_on_the_next_sync() {
+        let hash = "attach-v1";
+        assert_eq!(
+            crate::mail::sync::decide_mail_sync(
+                "outlook:STORE/ENTRY",
+                10,
+                "CONV",
+                hash,
+                "受信トレイ",
+                None,
+                false,
+                None,
+            ),
+            crate::mail::sync::MailSyncDecision::Index { retire_path: None }
+        );
+        let pending = crate::mail::sync::ExistingMailState {
+            content_hash: hash.into(),
+            status: "pending".into(),
+            folder_name: "受信トレイ".into(),
+            date_unix: 10,
+            indexed_in_search: false,
+        };
+        assert_eq!(
+            crate::mail::sync::decide_mail_sync(
+                "outlook:STORE/ENTRY",
+                10,
+                "CONV",
+                hash,
+                "受信トレイ",
+                Some(&pending),
+                false,
+                None,
+            ),
+            crate::mail::sync::MailSyncDecision::Index { retire_path: None }
+        );
     }
 
     fn dir_is_empty(dir: &Path) -> bool {

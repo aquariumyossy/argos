@@ -25,8 +25,8 @@ use crate::mail::calendar::{
     OL_APPOINTMENT_ITEM, OL_FOLDER_CALENDAR, OL_MEETING_CANCELED, OL_SENSITIVITY_PRIVATE,
 };
 use crate::mail::attach::{
-    fill_attachment_texts as extract_saved_attachments, skip_inline_attachment, AttachmentSignals,
-    MailAttachment, OL_BY_VALUE,
+    fill_attachment_texts as extract_saved_attachments, needs_content_extract,
+    skip_inline_attachment, AttachmentFill, AttachmentSignals, MailAttachment, OL_BY_VALUE,
 };
 use crate::mail::sync::{normalize_mail_body, OutlookFolderInfo, OutlookMessage};
 
@@ -483,40 +483,47 @@ pub fn fetch_messages_in_folder(
 
 /// Save and extract supported attachments for a message already listed by fetch.
 /// One bad attachment is recorded as filename-only and does not fail the message.
+/// COM connect, session, item, or Attachments failures are transient.
 pub fn fill_attachment_texts(
     msg: &mut OutlookMessage,
     host: &mut crate::extract_host::ExtractHost,
     temp_dir: &std::path::Path,
-) {
-    if msg.attachments.is_empty() {
-        return;
+) -> AttachmentFill {
+    if msg.attachments.is_empty() || !needs_content_extract(&msg.attachments) {
+        return AttachmentFill::Complete;
     }
     let (app, _) = match connect_outlook(false) {
         Ok(app) => app,
         Err(err) => {
             eprintln!("argos: mail attachment extract skipped (Outlook): {err}");
-            return;
+            return AttachmentFill::Transient;
         }
     };
     let session = match get_session(&app) {
         Ok(session) => session,
         Err(err) => {
             eprintln!("argos: mail attachment extract skipped (session): {err}");
-            return;
+            return AttachmentFill::Transient;
         }
     };
-    let item = match get_item_from_id(&session, &msg.entry_id, Some(&msg.store_id)) {
+    let item = match get_item_from_id(&session, &msg.entry_id, Some(&msg.store_id)).or_else(
+        |with_store| {
+            get_item_from_id(&session, &msg.entry_id, None).map_err(|without_store| {
+                format!("{with_store} / {without_store}")
+            })
+        },
+    ) {
         Ok(item) => item,
         Err(err) => {
             eprintln!("argos: mail attachment extract skipped (item): {err}");
-            return;
+            return AttachmentFill::Transient;
         }
     };
     let attachments = match get_dispatch_prop(&item, "Attachments") {
         Ok(attachments) => attachments,
         Err(err) => {
             eprintln!("argos: mail attachment extract skipped (Attachments): {err}");
-            return;
+            return AttachmentFill::Transient;
         }
     };
     extract_saved_attachments(
@@ -527,7 +534,7 @@ pub fn fill_attachment_texts(
         },
         host,
         temp_dir,
-    );
+    )
 }
 
 fn collect_attachments(item: &IDispatch, html_body: &str) -> Vec<MailAttachment> {

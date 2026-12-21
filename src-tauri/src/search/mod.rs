@@ -332,14 +332,26 @@ pub fn collapse_email_threads(hits: Vec<SearchHit>) -> Vec<SearchHit> {
         if let Some(&idx) = seen.get(&key) {
             let old_date: i64 = out[idx].mail_date.parse().unwrap_or(0);
             let new_date: i64 = hit.mail_date.parse().unwrap_or(0);
-            if new_date >= old_date {
-                let mut merged = hit;
-                merged.match_count = out[idx]
+            let same_path = hit.path == out[idx].path;
+            // Same-date units of one email arrive best-first. Keep the higher score.
+            let replace = new_date > old_date
+                || (new_date == old_date && hit.score > out[idx].score);
+            // Each unit already carries that email's match_count. Sum only across emails.
+            let match_count = if same_path {
+                out[idx].match_count.max(hit.match_count)
+            } else if replace {
+                out[idx]
                     .match_count
-                    .saturating_add(merged.match_count.max(1));
+                    .saturating_add(hit.match_count.max(1))
+            } else {
+                out[idx].match_count.saturating_add(1)
+            };
+            if replace {
+                let mut merged = hit;
+                merged.match_count = match_count;
                 out[idx] = merged;
             } else {
-                out[idx].match_count = out[idx].match_count.saturating_add(1);
+                out[idx].match_count = match_count;
             }
         } else {
             seen.insert(key, out.len());
@@ -1648,6 +1660,27 @@ mod tests {
         let collapsed = collapse_email_threads(hits);
         assert_eq!(collapsed.len(), 1);
         assert_eq!(collapsed[0].id, "new");
+    }
+
+    #[test]
+    fn collapse_keeps_best_unit_when_one_email_matches_twice() {
+        let mut body = mail_hit("body", "outlook:same", "A", "300", "conv", 9.0);
+        body.match_count = 2;
+        body.unit_label = "本文".into();
+        let mut attachment = mail_hit("attach", "outlook:same", "A", "300", "conv", 3.0);
+        attachment.match_count = 2;
+        attachment.unit_label = "見積.pdf".into();
+        let mut older = mail_hit("older", "outlook:older", "A", "100", "conv", 8.0);
+        older.match_count = 1;
+        let collapsed = collapse_email_threads(vec![body, attachment, older]);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].id, "body");
+        assert_eq!(collapsed[0].score, 9.0);
+        assert_eq!(collapsed[0].unit_label, "本文");
+        assert_eq!(
+            collapsed[0].match_count, 3,
+            "same-email units must not double the match count"
+        );
     }
 
     #[test]

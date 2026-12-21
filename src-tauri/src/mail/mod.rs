@@ -42,7 +42,8 @@ pub mod outlook_com {
         _msg: &mut OutlookMessage,
         _host: &mut crate::extract_host::ExtractHost,
         _temp_dir: &std::path::Path,
-    ) {
+    ) -> crate::mail::attach::AttachmentFill {
+        crate::mail::attach::AttachmentFill::Complete
     }
 
     pub fn open_mail_item(_store_id: &str, _entry_id: &str) -> Result<(), String> {

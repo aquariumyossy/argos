@@ -457,42 +457,63 @@ where
                     stats.superseded += 1;
                 }
                 MailSyncDecision::Index { retire_path } => {
-                    if let Some(old_path) = retire_path {
-                        let _ = backend.delete_by_path(&old_path);
-                        let _ = db.set_email_message_status(&old_path, "superseded");
-                    }
-                    if index_attachments {
-                        if let Some(dir) = temp_dir.as_ref() {
-                            outlook_com::fill_attachment_texts(&mut msg, &mut extract_host, dir);
+                    let fill = if index_attachments
+                        && crate::mail::attach::needs_content_extract(&msg.attachments)
+                    {
+                        match temp_dir.as_ref() {
+                            Some(dir) => outlook_com::fill_attachment_texts(
+                                &mut msg,
+                                &mut extract_host,
+                                dir,
+                            ),
+                            None => crate::mail::attach::AttachmentFill::Transient,
                         }
-                    }
-                    match index_message(backend, &msg, index_attachments) {
-                        Ok(_) => {
-                            let _ = db.upsert_email_message(
-                                &path,
-                                &msg.store_id,
-                                &msg.entry_id,
-                                &msg.conversation_id,
-                                &msg.folder_name,
-                                &msg.from,
-                                &msg.subject,
-                                msg.received_unix,
-                                &hash,
-                                "indexed",
-                            );
-                            if !msg.conversation_id.is_empty() {
-                                let _ = db.upsert_email_thread(
-                                    &msg.conversation_id,
+                    } else {
+                        crate::mail::attach::AttachmentFill::Complete
+                    };
+                    if crate::mail::attach::defer_attachment_index(
+                        index_attachments,
+                        &msg.attachments,
+                        temp_dir.is_some(),
+                        fill,
+                    ) {
+                        eprintln!(
+                            "argos: mail attachment extract deferred ({path}); will retry on the next sync"
+                        );
+                        stats.errors += 1;
+                    } else {
+                        if let Some(old_path) = retire_path {
+                            let _ = backend.delete_by_path(&old_path);
+                            let _ = db.set_email_message_status(&old_path, "superseded");
+                        }
+                        match index_message(backend, &msg, index_attachments) {
+                            Ok(_) => {
+                                let _ = db.upsert_email_message(
                                     &path,
+                                    &msg.store_id,
+                                    &msg.entry_id,
+                                    &msg.conversation_id,
+                                    &msg.folder_name,
+                                    &msg.from,
+                                    &msg.subject,
                                     msg.received_unix,
+                                    &hash,
+                                    "indexed",
                                 );
+                                if !msg.conversation_id.is_empty() {
+                                    let _ = db.upsert_email_thread(
+                                        &msg.conversation_id,
+                                        &path,
+                                        msg.received_unix,
+                                    );
+                                }
+                                stats.indexed += 1;
+                                folder_indexed += 1;
                             }
-                            stats.indexed += 1;
-                            folder_indexed += 1;
-                        }
-                        Err(e) => {
-                            eprintln!("argos: index email failed ({path}): {e}");
-                            stats.errors += 1;
+                            Err(e) => {
+                                eprintln!("argos: index email failed ({path}): {e}");
+                                stats.errors += 1;
+                            }
                         }
                     }
                 }

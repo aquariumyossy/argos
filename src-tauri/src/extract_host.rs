@@ -123,6 +123,9 @@ pub struct ExtractHost {
     /// Next `extract` returns `IoFail::Crashed` without reading the file.
     #[cfg(test)]
     extract_crash: bool,
+    /// Next `extract` returns `IoFail::Unavailable` without reading the file.
+    #[cfg(test)]
+    extract_unavailable: bool,
     #[cfg(not(test))]
     worker: Option<Worker>,
     /// Next time a failed spawn may be tried. Unset while a worker is healthy.
@@ -141,6 +144,8 @@ impl ExtractHost {
             block_extract_only: false,
             #[cfg(test)]
             extract_crash: false,
+            #[cfg(test)]
+            extract_unavailable: false,
             #[cfg(not(test))]
             worker: None,
             #[cfg(not(test))]
@@ -163,6 +168,11 @@ impl ExtractHost {
     #[cfg(test)]
     pub fn set_extract_crash(&mut self, crash: bool) {
         self.extract_crash = crash;
+    }
+
+    #[cfg(test)]
+    pub fn set_extract_unavailable(&mut self, unavailable: bool) {
+        self.extract_unavailable = unavailable;
     }
 
     pub fn stat(&mut self, path: &Path, timeout: Duration) -> Result<FileStat, IoFail> {
@@ -212,6 +222,9 @@ impl ExtractHost {
         {
             if self.extract_crash {
                 return Err(IoFail::Crashed("test crash".into()));
+            }
+            if self.extract_unavailable {
+                return Err(IoFail::Unavailable("test unavailable".into()));
             }
             let path = path.to_path_buf();
             let block = self.block_name.clone();
