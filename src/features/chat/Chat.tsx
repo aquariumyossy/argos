@@ -87,6 +87,7 @@ import {
   UNAPPLIED_INSTRUCTION_LABEL,
   type LiveGeneration,
 } from "./chatLive";
+import { createLiveStreamBatcher, type LiveStreamBatcher } from "./chatLiveBatch";
 import {
   countLiveSteps,
   danglingSearchSources,
@@ -811,6 +812,12 @@ export default function Chat() {
   const ocrBusyRef = useRef(false);
   const attachingRef = useRef(false);
   const liveRef = useRef<LiveGeneration | null>(null);
+  const liveBatcherRef = useRef<LiveStreamBatcher | null>(null);
+  if (!liveBatcherRef.current) {
+    liveBatcherRef.current = createLiveStreamBatcher({
+      publish: () => setLive(liveRef.current),
+    });
+  }
   /** Message ids already on screen when this generation started. */
   const generationMessageIds = useRef<Set<string>>(new Set());
   const generationPromptRef = useRef("");
@@ -1167,12 +1174,13 @@ export default function Chat() {
       const next = applyChatDelta(current, event.payload);
       if (next === current) return;
       liveRef.current = next;
-      setLive(next);
+      liveBatcherRef.current?.onDelta(event.payload.kind);
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenDelta = fn;
     });
     void listen<{ threadId: string; message: string }>("llm-chat-error", (event) => {
+      liveBatcherRef.current?.flush();
       const tid = event.payload.threadId;
       const generating = liveRef.current?.threadId;
       if (generating && tid !== generating) return;
@@ -1211,8 +1219,10 @@ export default function Chat() {
         .then(() => {
           if (tid !== prev) {
             setDraft("");
+            liveBatcherRef.current?.flush();
             liveRef.current = null;
             setLive(null);
+            liveBatcherRef.current?.reset();
             setError("");
           }
         })
@@ -1229,12 +1239,20 @@ export default function Chat() {
     });
     return () => {
       cancelled = true;
+      liveBatcherRef.current?.flush();
       unlistenDelta?.();
       unlistenError?.();
       unlistenSources?.();
       unlistenOcr?.();
     };
   }, [loadThreads]);
+
+  useEffect(() => {
+    return () => {
+      liveBatcherRef.current?.dispose();
+      liveBatcherRef.current = null;
+    };
+  }, []);
 
   const viewingLive = live && active?.id === live.threadId ? live : null;
   const stream = viewingLive?.stream ?? "";
@@ -1644,6 +1662,7 @@ export default function Chat() {
   async function selectThread(id: string) {
     // Generation keeps running. OCR and attach still belong to the open thread.
     if (ocrBusy || attaching || !id || id === activeIdRef.current) return;
+    liveBatcherRef.current?.flush();
     const prev = activeIdRef.current;
     pendingThreadId.current = id;
     activeIdRef.current = id;
@@ -1694,8 +1713,10 @@ export default function Chat() {
       activeIdRef.current = t.id;
       setMessages([]);
       setSources([]);
+      liveBatcherRef.current?.flush();
       liveRef.current = null;
       setLive(null);
+      liveBatcherRef.current?.reset();
       pinFollow();
       setError("");
       setChatNotice("");
@@ -1736,8 +1757,10 @@ export default function Chat() {
     try {
       await invoke("llm_delete_thread", { id });
       if (liveRef.current?.threadId === id) {
+        liveBatcherRef.current?.flush();
         liveRef.current = null;
         setLive(null);
+        liveBatcherRef.current?.reset();
       }
       heldBanners.current.delete(id);
       await loadThreads();
@@ -2280,6 +2303,7 @@ export default function Chat() {
       joining: false,
       batch: 0,
     };
+    liveBatcherRef.current?.reset();
     liveRef.current = started;
     setLive(started);
     const optimistic: LlmMessageRow = {
@@ -2358,10 +2382,12 @@ export default function Chat() {
         }
       }
     } finally {
+      liveBatcherRef.current?.flush();
       if (liveRef.current?.threadId === originId) {
         liveRef.current = null;
         setLive(null);
       }
+      liveBatcherRef.current?.reset();
       busyRef.current = false;
       setBusy(false);
     }

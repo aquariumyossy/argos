@@ -1182,7 +1182,8 @@ pub fn meter_question(draft: &str) -> &str {
 /// arguments, and trimming at `message_budget`. An empty draft still appends
 /// [`METER_PLACEHOLDER_QUESTION`], so the recent window matches a real send.
 /// The system turn is the prompt that would be sent, including parts added for
-/// this chat (citation guide, diagram hint, folder scope, and tool lines). Reply headroom and
+/// this chat (citation guide, folder scope, and tool lines). Per-turn hints sit
+/// on the latest user turn, not in the system prefix. Reply headroom and
 /// the tool-result allowance are not included. Callers that have a stored
 /// summary pass history already folded by `prepare_model_history`.
 pub fn meter_usage_tokens(
@@ -1193,9 +1194,67 @@ pub fn meter_usage_tokens(
     schema_tokens: usize,
     message_budget: usize,
 ) -> usize {
+    meter_usage_tokens_with_suffix(
+        system,
+        sources,
+        history,
+        draft,
+        schema_tokens,
+        message_budget,
+        "",
+    )
+}
+
+/// Same count as [`meter_usage_tokens`], plus per-turn hints on the latest user turn.
+pub fn meter_usage_tokens_with_suffix(
+    system: &str,
+    sources: &[LlmSourceRow],
+    history: &[LlmMessageRow],
+    draft: &str,
+    schema_tokens: usize,
+    message_budget: usize,
+    user_suffix: &str,
+) -> usize {
     let history = history_including_draft(history, draft);
-    let (turns, _) = assemble_turns(system, sources, &history, message_budget.max(1));
+    let (mut turns, _) = assemble_turns(system, sources, &history, message_budget.max(1));
+    append_turn_hints_to_latest_user(&mut turns, user_suffix);
     meter_request_tokens(&turns, schema_tokens)
+}
+
+/// Join a user question and the per-turn hints that must not enter the system prefix.
+pub fn with_turn_hints(question: &str, suffix: &str) -> String {
+    let suffix = suffix.trim();
+    if suffix.is_empty() {
+        return question.to_string();
+    }
+    if question.is_empty() {
+        return suffix.to_string();
+    }
+    if question.ends_with('\n') {
+        format!("{question}{suffix}")
+    } else {
+        format!("{question}\n{suffix}")
+    }
+}
+
+/// Put this send's dynamic hints on the latest real user turn of the outgoing request.
+/// Saved history is left unchanged. A second call with the same suffix is a no-op.
+pub fn append_turn_hints_to_latest_user(turns: &mut [ChatTurn], suffix: &str) {
+    let suffix = suffix.trim();
+    if suffix.is_empty() {
+        return;
+    }
+    let Some(turn) = turns
+        .iter_mut()
+        .rev()
+        .find(|turn| turn.role == "user" && !is_synthetic_user_turn(&turn.content))
+    else {
+        return;
+    };
+    if turn.content.ends_with(suffix) {
+        return;
+    }
+    turn.content = with_turn_hints(&turn.content, suffix);
 }
 
 /// Assembled turns plus the tool schema. The system prompt is included.
@@ -1214,7 +1273,20 @@ pub fn sent_usage_tokens(
     schema_tokens: usize,
     message_budget: usize,
 ) -> usize {
-    let (turns, _) = assemble_turns(system, sources, history, message_budget.max(1));
+    sent_usage_tokens_with_suffix(system, sources, history, schema_tokens, message_budget, "")
+}
+
+/// Same count as [`sent_usage_tokens`], plus per-turn hints on the latest user turn.
+pub fn sent_usage_tokens_with_suffix(
+    system: &str,
+    sources: &[LlmSourceRow],
+    history: &[LlmMessageRow],
+    schema_tokens: usize,
+    message_budget: usize,
+    user_suffix: &str,
+) -> usize {
+    let (mut turns, _) = assemble_turns(system, sources, history, message_budget.max(1));
+    append_turn_hints_to_latest_user(&mut turns, user_suffix);
     let sent: usize = turns
         .iter()
         .filter(|turn| turn.role != "system")
@@ -2500,8 +2572,7 @@ pub fn is_synthetic_user_turn(content: &str) -> bool {
 /// Past turns keep tool calls and tool results, and drop the reasoning channel.
 /// A tool message with an empty body is still a reply the server expects.
 pub(crate) fn message_is_replayed(message: &LlmMessageRow) -> bool {
-    if message.kind == crate::db::LLM_MESSAGE_NOTICE
-        || message.kind == crate::db::LLM_MESSAGE_QUICK
+    if message.kind == crate::db::LLM_MESSAGE_NOTICE || message.kind == crate::db::LLM_MESSAGE_QUICK
     {
         return false;
     }
@@ -2959,7 +3030,11 @@ mod tests {
             &sources,
             "ノートに沿って更新しました [1]"
         ));
-        assert!(citation_retry_warranted(&consumed, &sources, "更新しました"));
+        assert!(citation_retry_warranted(
+            &consumed,
+            &sources,
+            "更新しました"
+        ));
         assert!(!citation_retry_warranted(
             &consumed,
             &sources,
@@ -5769,5 +5844,21 @@ mod tests {
         let mut turns = vec![ChatTurn::text("user", body.clone())];
         fit_injected_turn(&mut turns, 10);
         assert_eq!(turns[0].content, body);
+    }
+
+    #[test]
+    fn turn_hints_land_on_the_latest_user_turn_once() {
+        let mut turns = vec![
+            ChatTurn::text("system", "役割"),
+            ChatTurn::text("user", "前の質問"),
+            ChatTurn::text("assistant", "前の答え"),
+            ChatTurn::text("user", "今回の質問"),
+        ];
+        append_turn_hints_to_latest_user(&mut turns, "\n図のヒント");
+        assert_eq!(turns[1].content, "前の質問");
+        assert_eq!(turns[3].content, "今回の質問\n図のヒント");
+        append_turn_hints_to_latest_user(&mut turns, "\n図のヒント");
+        assert_eq!(turns[3].content, "今回の質問\n図のヒント");
+        assert_eq!(turns[0].content, "役割");
     }
 }

@@ -8,13 +8,13 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::db::{LlmMessageRow, LlmSourceRow, LlmThreadRow, NoteReview};
 use crate::llm::context::{
-    answer_has_phantom_cites, assemble_turns, cap_chars, citation_retry_warranted,
-    consumed_cited_in_answer, context_budget, estimate_tokens, fit_injected_turn, fit_tool_text,
-    is_synthetic_user_turn, meter_question, meter_request_tokens, meter_usage_tokens,
-    parse_cited_nos, sent_usage_tokens, silent_end_notice, sources_for_citation_retry,
-    sources_for_consumed, summary_trigger_reached, thread_sources_cited_in_answer,
-    tool_schema_tokens, ChatTurn, ContextBudget, PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS,
-    REASONING_CARRY_CAP, STOP_TOOLS_HINT,
+    answer_has_phantom_cites, append_turn_hints_to_latest_user, assemble_turns, cap_chars,
+    citation_retry_warranted, consumed_cited_in_answer, context_budget, estimate_tokens,
+    fit_injected_turn, fit_tool_text, is_synthetic_user_turn, meter_question, meter_request_tokens,
+    meter_usage_tokens_with_suffix, parse_cited_nos, sent_usage_tokens_with_suffix,
+    silent_end_notice, sources_for_citation_retry, sources_for_consumed, summary_trigger_reached,
+    thread_sources_cited_in_answer, tool_schema_tokens, with_turn_hints, ChatTurn, ContextBudget,
+    PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS, REASONING_CARRY_CAP, STOP_TOOLS_HINT,
 };
 use crate::llm::summary::{self, SummaryAttempt};
 use crate::llm::tools::{self, ToolExec};
@@ -766,7 +766,12 @@ fn inject_final_source_turn(
     false
 }
 
-fn required_prompt_tokens(system: &str, question: &str, sources: &[LlmSourceRow]) -> usize {
+fn required_prompt_tokens(
+    system: &str,
+    question: &str,
+    sources: &[LlmSourceRow],
+    user_suffix: &str,
+) -> usize {
     let has_sources = sources.iter().any(|source| source.is_injectable());
     let mut sys = system.trim().to_string();
     if has_sources && !sys.contains("[n]") {
@@ -777,10 +782,11 @@ fn required_prompt_tokens(system: &str, question: &str, sources: &[LlmSourceRow]
     } else {
         estimate_tokens(&sys) + 4
     };
+    let question = with_turn_hints(question, user_suffix);
     let question_text = if has_sources {
         format!("【質問】\n{question}")
     } else {
-        question.to_string()
+        question
     };
     sys_tokens + estimate_tokens(&question_text) + 4
 }
@@ -1670,6 +1676,8 @@ fn confirm_chat_setting_blocking(
 
 struct ChatRequestPlan {
     system: String,
+    /// Per-turn hints appended to the latest user message of the outgoing request.
+    user_suffix: String,
     web_search: bool,
     tools_schema: serde_json::Value,
     schema_tokens: usize,
@@ -1679,6 +1687,7 @@ struct ChatRequestPlan {
 }
 
 /// System text, tool schema, and the message budget `llm_send` passes to `assemble_turns`.
+/// Per-turn hints stay off the system prefix so llama.cpp can reuse the KV cache.
 fn plan_chat_request(
     state: &AppState,
     settings: &crate::db::Settings,
@@ -1693,7 +1702,8 @@ fn plan_chat_request(
     if !index_search {
         tools::apply_index_search_off(&mut system);
     }
-    llm::append_diagram_hint(&mut system, content);
+    let mut user_suffix = String::new();
+    llm::append_diagram_hint(&mut user_suffix, content);
     // Without this the model reads an empty result as "nothing exists" and keeps
     // rephrasing, instead of reporting that the folder does not contain the answer.
     if index_search {
@@ -1710,7 +1720,7 @@ fn plan_chat_request(
         }
     };
     if let Some(note) = &bound_note {
-        system.push_str(&tools::format_note_target_system_line(
+        user_suffix.push_str(&tools::format_note_target_system_line(
             &note.id,
             &note.title,
             &note.memo,
@@ -1718,9 +1728,6 @@ fn plan_chat_request(
     }
     if index_search {
         system.push_str(&tools::format_search_folder_system_line());
-        system.push_str(&tools::format_search_date_system_line(
-            settings.mail_days_back,
-        ));
         if !system.contains(crate::llm::indexed_office::LLM_INDEXED_COPY_SENTINEL) {
             system.push_str(&crate::llm::indexed_office::format_system_line());
         }
@@ -1739,13 +1746,19 @@ fn plan_chat_request(
         system.push_str(&tools::format_remote_index_system_line());
     }
     if let Some(line) = extra_system {
-        system.push_str(line);
+        user_suffix.push_str(line);
     }
     let remote_only = tools::is_remote_only_thread(&thread.path_prefix);
     let look_image =
         tools::thread_has_relook_image(sources) || tools::thread_has_indexed_scan(sources);
     if look_image {
         system.push_str(&tools::format_look_image_system_line());
+    }
+    // The date line changes once a day. Keep it last so the prefix before it stays put.
+    if index_search {
+        system.push_str(&tools::format_search_date_system_line(
+            settings.mail_days_back,
+        ));
     }
     let tools_schema = tools::tools_schema_with(
         web_search,
@@ -1757,10 +1770,12 @@ fn plan_chat_request(
     );
     let schema_tokens = tool_schema_tokens(&tools_schema);
     let full_limit = crate::db::effective_context_tokens(settings) as usize;
-    let required = required_prompt_tokens(&system, content, sources);
+    let required = required_prompt_tokens(&system, content, sources, &user_suffix);
+    let counted_question = with_turn_hints(content, &user_suffix);
     let Some(split) = context_budget(full_limit, schema_tokens, required) else {
         return ChatRequestPlan {
             system,
+            user_suffix,
             web_search,
             tools_schema,
             schema_tokens,
@@ -1772,13 +1787,18 @@ fn plan_chat_request(
     // Reserves shrink when this question needs the room. The schema stays counted.
     let mut prompt_budget = split.messages;
     let mut tool_budget = split.tool_allowance;
-    let excerpt =
-        crate::llm::context::pending_attachment_borrow(&system, content, sources, prompt_budget)
-            .min(tool_budget);
+    let excerpt = crate::llm::context::pending_attachment_borrow(
+        &system,
+        &counted_question,
+        sources,
+        prompt_budget,
+    )
+    .min(tool_budget);
     prompt_budget = prompt_budget.saturating_add(excerpt);
     tool_budget = tool_budget.saturating_sub(excerpt);
     ChatRequestPlan {
         system,
+        user_suffix,
         web_search,
         tools_schema,
         schema_tokens,
@@ -2520,6 +2540,7 @@ async fn llm_send_inner<R: Runtime>(
         paste_line.as_deref(),
     );
     let system = plan.system;
+    let user_suffix = plan.user_suffix;
     let web_search = plan.web_search;
     let tools_schema = plan.tools_schema;
     let write_note_schema = tools::write_note_only_schema();
@@ -2542,7 +2563,14 @@ async fn llm_send_inner<R: Runtime>(
     // instruction does not by itself fold the thread.
     let baseline =
         summary::prepare_model_history(&history, &thread.summary, &thread.summary_through_id);
-    let usage = sent_usage_tokens(&system, &sources, &baseline, schema_tokens, prompt_budget);
+    let usage = sent_usage_tokens_with_suffix(
+        &system,
+        &sources,
+        &baseline,
+        schema_tokens,
+        prompt_budget,
+        &user_suffix,
+    );
     let mut summary_now = thread.summary.clone();
     let mut through_now = thread.summary_through_id.clone();
     let mut attempt = SummaryAttempt::NotRun;
@@ -2677,7 +2705,7 @@ async fn llm_send_inner<R: Runtime>(
     }
     thread.summary = folded.summary;
     thread.summary_through_id = folded.through_id;
-    let (assembled, stats) = assemble_turns(&system, &sources, &folded.messages, prompt_budget);
+    let (mut assembled, stats) = assemble_turns(&system, &sources, &folded.messages, prompt_budget);
     // A long question may clip the summary inside this request. That clip is not stored.
     if stats.question_exceeds {
         discard_unfitted_question(&state.db, &user_message.id, reused_id.is_some());
@@ -2688,9 +2716,10 @@ async fn llm_send_inner<R: Runtime>(
             crate::llm::http_error::QUESTION_DOES_NOT_FIT_ERROR,
         ));
     }
+    append_turn_hints_to_latest_user(&mut assembled, &user_suffix);
     let turns_for_plain = assembled.clone();
     let truncated = stats.truncated;
-    let context_tokens = stats.total_tokens;
+    let context_tokens = assembled.iter().map(crate::llm::context::turn_tokens).sum();
     let mut consumed: Vec<(String, i64)> = stats
         .consumed
         .iter()
@@ -4490,9 +4519,11 @@ fn file_grain_reading(
     schema_tokens: usize,
     message_budget: usize,
     source_id: &str,
+    user_suffix: &str,
 ) -> FileGrainReading {
     let history = history_with_meter_draft(history, draft);
-    let (turns, _) = assemble_turns(system, sources, &history, message_budget.max(1));
+    let (mut turns, _) = assemble_turns(system, sources, &history, message_budget.max(1));
+    append_turn_hints_to_latest_user(&mut turns, user_suffix);
     let full = sources
         .iter()
         .find(|source| source.id == source_id)
@@ -4616,17 +4647,19 @@ fn measure_context_meter(
             plan.schema_tokens,
             plan.prompt_budget,
             id,
+            &plan.user_suffix,
         );
         return Ok((reading.tokens, reading.body_trimmed));
     }
     Ok((
-        meter_usage_tokens(
+        meter_usage_tokens_with_suffix(
             &plan.system,
             &sources,
             &history,
             &draft,
             plan.schema_tokens,
             plan.prompt_budget,
+            &plan.user_suffix,
         ),
         false,
     ))
@@ -6505,12 +6538,12 @@ mod tests {
             stored_relpath: String::new(),
             ocr_status: String::new(),
         };
-        let with_file = required_prompt_tokens("役割", "見て", std::slice::from_ref(&file));
+        let with_file = required_prompt_tokens("役割", "見て", std::slice::from_ref(&file), "");
         assert!(with_file < estimate_tokens(&body), "{with_file}");
         assert!(context_budget(16_384, 2_105, with_file).is_some());
         file.body.clear();
         let question = "あ".repeat(40_000);
-        let too_big = required_prompt_tokens("役割", &question, &[]);
+        let too_big = required_prompt_tokens("役割", &question, &[], "");
         assert!(context_budget(16_384, 2_105, too_big).is_none());
     }
 
@@ -7160,7 +7193,7 @@ mod tests {
             sources_with_file_body(vec![pending_contract("段落")], "f1", "あ".repeat(100_000))
                 .unwrap();
         assert_eq!(expanded[0].grain, "file");
-        let reading = file_grain_reading("役割", &expanded, &[], "", 2_410, budget, "f1");
+        let reading = file_grain_reading("役割", &expanded, &[], "", 2_410, budget, "f1", "");
         assert!(!reading.body_trimmed);
         assert_eq!(
             reading.tokens, 64_983,
@@ -7168,7 +7201,7 @@ mod tests {
         );
         assert_eq!(
             reading.tokens,
-            meter_usage_tokens("役割", &expanded, &[], "", 2_410, budget)
+            crate::llm::context::meter_usage_tokens("役割", &expanded, &[], "", 2_410, budget)
         );
 
         let mut sibling = pending_contract("別段落");
@@ -7209,16 +7242,18 @@ mod tests {
         let small =
             sources_with_file_body(vec![pending_contract("段落")], "f1", "あ".repeat(3_000))
                 .unwrap();
-        let small_reading = file_grain_reading("役割", &small, &history, "", 2_410, budget, "f1");
+        let small_reading =
+            file_grain_reading("役割", &small, &history, "", 2_410, budget, "f1", "");
         assert!(
             !small_reading.body_trimmed,
             "a short file stays whole after old exchanges are dropped"
         );
         assert_eq!(
             small_reading.tokens,
-            meter_usage_tokens("役割", &small, &history, "", 2_410, budget)
+            crate::llm::context::meter_usage_tokens("役割", &small, &history, "", 2_410, budget)
         );
-        let whole_history = meter_usage_tokens("役割", &small, &history, "", 2_410, 8_000_000);
+        let whole_history =
+            crate::llm::context::meter_usage_tokens("役割", &small, &history, "", 2_410, 8_000_000);
         assert!(
             whole_history > small_reading.tokens,
             "the untrimmed history is larger than the send: {whole_history} vs {}",
@@ -7228,14 +7263,15 @@ mod tests {
         let large =
             sources_with_file_body(vec![pending_contract("段落")], "f1", "あ".repeat(100_000))
                 .unwrap();
-        let large_reading = file_grain_reading("役割", &large, &history, "", 2_410, budget, "f1");
+        let large_reading =
+            file_grain_reading("役割", &large, &history, "", 2_410, budget, "f1", "");
         assert!(
             large_reading.body_trimmed,
             "a file that does not fit is cut"
         );
         assert_eq!(
             large_reading.tokens,
-            meter_usage_tokens("役割", &large, &history, "", 2_410, budget)
+            crate::llm::context::meter_usage_tokens("役割", &large, &history, "", 2_410, budget)
         );
     }
 
@@ -7292,17 +7328,20 @@ mod tests {
         );
         assert_eq!(
             tokens,
-            meter_usage_tokens(
+            meter_usage_tokens_with_suffix(
                 &plan.system,
                 &sources,
                 &history,
                 draft,
                 plan.schema_tokens,
                 plan.prompt_budget,
+                &plan.user_suffix,
             )
         );
         let folded = history_with_meter_draft(&history, draft);
-        let (turns, _) = assemble_turns(&plan.system, &sources, &folded, plan.prompt_budget.max(1));
+        let (mut turns, _) =
+            assemble_turns(&plan.system, &sources, &folded, plan.prompt_budget.max(1));
+        append_turn_hints_to_latest_user(&mut turns, &plan.user_suffix);
         assert_eq!(tokens, meter_request_tokens(&turns, plan.schema_tokens));
         assert_eq!(turns.iter().filter(|turn| turn.role == "system").count(), 1);
         let system_tokens: usize = turns
@@ -7310,12 +7349,13 @@ mod tests {
             .filter(|turn| turn.role == "system")
             .map(crate::llm::context::turn_tokens)
             .sum();
-        let gate = sent_usage_tokens(
+        let gate = sent_usage_tokens_with_suffix(
             &plan.system,
             &sources,
             &folded,
             plan.schema_tokens,
             plan.prompt_budget,
+            &plan.user_suffix,
         );
         assert_eq!(tokens, gate + system_tokens);
         assert!(system_tokens > 0);
@@ -7389,7 +7429,7 @@ mod tests {
             .contains("事務所の独自ルールだけを守ってください。"));
         assert!(!baseline.system.contains("言語タグ mermaid"));
         assert!(baseline.system.contains(scope.trim()));
-        assert!(baseline.system.contains(note_line.trim()));
+        assert!(!baseline.system.contains(note_line.trim()));
         assert!(baseline
             .system
             .contains(tools::format_search_date_system_line(45).trim()));
@@ -7417,12 +7457,14 @@ mod tests {
         assert!(!baseline.system.contains("別PCの共有フォルダも検索対象です"));
 
         let diagram = meter_parts(&state, &created.id, "契約を図にして", false);
-        assert!(diagram.system.contains(llm::LLM_DIAGRAM_HINT));
+        assert!(!diagram.system.contains(llm::LLM_DIAGRAM_HINT));
+        assert_eq!(diagram.system, baseline.system);
         assert!(
-            !diagram.system.contains("出典ブロックがあるときは"),
-            "the diagram hint already shows [n], so the citation guide is not added again"
+            diagram.system.contains("出典ブロックがあるときは"),
+            "the citation guide stays on the system prompt when sources are pending"
         );
-        assert!(diagram.system_tokens > baseline.system_tokens);
+        assert_eq!(diagram.system_tokens, baseline.system_tokens);
+        assert!(diagram.tokens > baseline.tokens);
         assert_eq!(diagram.schema_tokens, baseline.schema_tokens);
 
         let fresh = meter_parts(&state, "", draft, false);
@@ -7553,23 +7595,21 @@ mod tests {
         let note = state.db.get_note(&note.id).unwrap().unwrap();
         let sources = state.db.list_llm_sources(&created.id).unwrap();
         let question = "質問です";
+        let note_line = tools::format_note_target_system_line(&note.id, &note.title, &note.memo);
         let mut expected = llm::system_for_request(&settings);
-        llm::append_diagram_hint(&mut expected, question);
         expected.push_str(&tools::format_thread_scope_system_line(&thread.path_prefix).unwrap());
-        expected.push_str(&tools::format_note_target_system_line(
-            &note.id,
-            &note.title,
-            &note.memo,
-        ));
         expected.push_str(&tools::format_search_folder_system_line());
+        expected.push_str(&crate::llm::indexed_office::format_system_line());
+        expected.push_str(&tools::format_web_search_system_line());
         expected.push_str(&tools::format_search_date_system_line(
             settings.mail_days_back,
         ));
-        expected.push_str(&crate::llm::indexed_office::format_system_line());
-        expected.push_str(&tools::format_web_search_system_line());
 
         let both = plan_chat_request(&state, &settings, &thread, question, true, &sources, None);
         assert_eq!(both.system, expected);
+        assert!(both.user_suffix.contains(note_line.trim()));
+        assert!(both.user_suffix.contains("請求原因"));
+        assert!(!both.system.contains("対象ノートは"));
         assert!(both.web_search);
         assert_eq!(
             both.tools_schema,
@@ -7602,7 +7642,8 @@ mod tests {
         assert!(web_only.system.contains("search_web で検索します"));
         assert!(web_only.system.contains(tools::INDEX_SEARCH_OFF_SENTENCE));
         assert!(web_only.system.contains(crate::db::LLM_REREAD_SENTINEL));
-        assert!(web_only.system.contains("準備書面"));
+        assert!(!web_only.system.contains("準備書面"));
+        assert!(web_only.user_suffix.contains("準備書面"));
         assert!(!web_only.system.contains("配下に限定"));
         assert_eq!(schema_names(&web_only.tools_schema), {
             let mut names = schema_names(&tools::tools_schema(true, false, false, false));
@@ -8615,10 +8656,7 @@ mod tests {
 
     #[tokio::test]
     async fn llm_send_keeps_quick_replies_when_stream_options_are_rejected_generically() {
-        let dir = std::env::temp_dir().join(format!(
-            "argos-quick-usage-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("argos-quick-usage-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (port, seen) = serve_quick_with_first_refusal(
             vec![
@@ -8746,13 +8784,8 @@ mod tests {
 
     #[tokio::test]
     async fn llm_send_stores_elapsed_time_and_estimated_tokens_on_the_answer() {
-        let (dir, db, thread, result) = send_script(
-            "answer-metrics",
-            4,
-            vec![content_stop("本文です。")],
-            false,
-        )
-        .await;
+        let (dir, db, thread, result) =
+            send_script("answer-metrics", 4, vec![content_stop("本文です。")], false).await;
         assert!(result.error.is_none(), "{:?}", result.error);
         let messages = db.list_llm_messages(&thread.id).unwrap();
         let answer = final_answer(&messages);
@@ -9430,11 +9463,7 @@ mod tests {
         let (dir, db, thread, result, requests) = send_question(
             "page-400",
             8,
-            vec![
-                create_docx_call(),
-                rejected,
-                content_stop("できました。"),
-            ],
+            vec![create_docx_call(), rejected, content_stop("できました。")],
             false,
             "Wordでメモを作って",
         )
@@ -11970,5 +11999,324 @@ mod tests {
         assert!(!schema.contains("read_output_file"), "{schema}");
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn request_system_and_latest_user(body: &str) -> (String, String) {
+        let value: serde_json::Value = serde_json::from_str(body).expect("chat request json");
+        let messages = value["messages"].as_array().expect("messages");
+        let system = messages
+            .iter()
+            .find(|message| message["role"] == "system")
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let user = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or("")
+            .to_string();
+        (system, user)
+    }
+
+    fn outgoing_turns(
+        state: &std::sync::Arc<crate::state::AppState>,
+        thread_id: &str,
+        question: &str,
+        extra_system: Option<&str>,
+    ) -> (String, String, String) {
+        let settings = state.settings.read().clone();
+        let thread = state.db.get_llm_thread(thread_id).unwrap().unwrap();
+        let mut history = state.db.list_llm_messages(thread_id).unwrap();
+        history.push(chat_message("outgoing-user", "user", question));
+        let sources = state.db.list_llm_sources(thread_id).unwrap();
+        let plan = plan_chat_request(
+            state,
+            &settings,
+            &thread,
+            question,
+            false,
+            &sources,
+            extra_system,
+        );
+        let (mut turns, _) =
+            assemble_turns(&plan.system, &sources, &history, plan.prompt_budget.max(1));
+        append_turn_hints_to_latest_user(&mut turns, &plan.user_suffix);
+        append_turn_hints_to_latest_user(&mut turns, &plan.user_suffix);
+        let system = turns
+            .iter()
+            .find(|turn| turn.role == "system")
+            .map(|turn| turn.content.clone())
+            .unwrap_or_default();
+        let user = turns
+            .iter()
+            .rev()
+            .find(|turn| turn.role == "user")
+            .map(|turn| turn.content.clone())
+            .unwrap_or_default();
+        (plan.system, system, user)
+    }
+
+    #[test]
+    fn system_prompt_stays_identical_when_turn_hints_change() {
+        let dir =
+            std::env::temp_dir().join(format!("argos-stable-system-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 9, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+            settings.mail_days_back = 45;
+        }
+        let thread = state.db.create_llm_thread("安定", true).unwrap();
+        let note = state.db.create_note("準備書面").unwrap();
+        state
+            .db
+            .update_note_memo(&note.id, "## 請求原因\n売買代金")
+            .unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        state
+            .db
+            .insert_llm_message(&thread.id, "user", "争点を整理して")
+            .unwrap();
+
+        let paste = crate::llm::fetch_url::PasteAttachResult {
+            attached: 1,
+            leftover: 0,
+            failures: Vec::new(),
+            thin_notes: Vec::new(),
+        };
+        let paste_line = paste.system_line();
+
+        let (plain_plan, plain_system, plain_user) =
+            outgoing_turns(&state, &thread.id, "争点を整理して", None);
+        let (diagram_plan, diagram_system, diagram_user) =
+            outgoing_turns(&state, &thread.id, "要件事実ダイアグラムを作って", None);
+        let (paste_plan, paste_system, paste_user) = outgoing_turns(
+            &state,
+            &thread.id,
+            "この頁を見て https://example.test/a",
+            paste_line.as_deref(),
+        );
+
+        state
+            .db
+            .update_note_memo(&note.id, "## 抗弁\n弁済")
+            .unwrap();
+        let (headed_plan, headed_system, headed_user) =
+            outgoing_turns(&state, &thread.id, "争点を整理して", None);
+
+        assert_eq!(plain_plan, diagram_plan);
+        assert_eq!(plain_plan, paste_plan);
+        assert_eq!(plain_plan, headed_plan);
+        assert_eq!(plain_system, diagram_system);
+        assert_eq!(plain_system, paste_system);
+        assert_eq!(plain_system, headed_system);
+        assert!(
+            plain_plan
+                .trim_end()
+                .ends_with(tools::format_search_date_system_line(45).trim()),
+            "{plain_plan}"
+        );
+        assert!(!plain_system.contains("言語タグ mermaid"));
+        assert!(!plain_system.contains("対象ノートは"));
+        assert!(!plain_system.contains("ユーザーがメッセージに貼った URL"));
+
+        assert!(plain_user.contains("対象ノートは「準備書面」"));
+        assert!(plain_user.contains("請求原因"));
+        assert!(!plain_user.contains("言語タグ mermaid"));
+        assert!(
+            plain_user.trim_end().ends_with("請求原因。")
+                || plain_user.contains("見出し: 請求原因")
+        );
+
+        assert!(diagram_user.contains("要件事実ダイアグラムを作って"));
+        assert!(diagram_user.contains(llm::LLM_DIAGRAM_HINT));
+        assert!(diagram_user.contains("対象ノートは「準備書面」"));
+        let diagram_hint_at = diagram_user.find(llm::LLM_DIAGRAM_HINT).unwrap();
+        let diagram_note_at = diagram_user.find("対象ノートは").unwrap();
+        assert!(diagram_hint_at < diagram_note_at);
+        assert!(diagram_user.trim_end().ends_with('。') || diagram_user.contains("argos://note/"));
+
+        assert!(paste_user.contains("この頁を見て https://example.test/a"));
+        assert!(paste_user.contains("ユーザーがメッセージに貼った URL の本文は出典に付いています"));
+        assert!(paste_user.contains("対象ノートは「準備書面」"));
+
+        assert!(headed_user.contains("見出し: 抗弁"));
+        assert!(!headed_user.contains("見出し: 請求原因"));
+        assert_eq!(
+            headed_user.matches("対象ノートは").count(),
+            1,
+            "follow-up assembly must not duplicate the note hint: {headed_user}"
+        );
+
+        let stored = state.db.list_llm_messages(&thread.id).unwrap();
+        assert_eq!(stored[0].content, "争点を整理して");
+        assert!(!stored[0].content.contains("対象ノートは"));
+        assert!(!stored[0].content.contains("言語タグ mermaid"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_keeps_saved_user_text_and_reuses_the_system_prefix() {
+        let dir = std::env::temp_dir().join(format!("argos-stable-send-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(vec![
+            content_stop("整理しました。"),
+            content_and_search("図の前に調べます。", "民法"),
+            content_stop("図にしました。"),
+            content_stop("見出しを見ました。"),
+            content_stop("URLを見ました。"),
+        ]);
+        let state = test_state(&dir, port, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("安定送信", true).unwrap();
+        let note = state.db.create_note("準備書面").unwrap();
+        state
+            .db
+            .update_note_memo(&note.id, "## 請求原因\n売買代金")
+            .unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+
+        let first = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "争点を整理して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("first send");
+        assert!(first.error.is_none(), "{:?}", first.error);
+
+        let second = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "要件事実ダイアグラムを作って".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("diagram send");
+        assert!(second.error.is_none(), "{:?}", second.error);
+
+        state
+            .db
+            .update_note_memo(&note.id, "## 抗弁\n弁済")
+            .unwrap();
+        let third = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "続きを書いて".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("heading send");
+        assert!(third.error.is_none(), "{:?}", third.error);
+
+        let fourth = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "見て https://127.0.0.1:1/argos-missing".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("url send");
+        assert!(fourth.error.is_none(), "{:?}", fourth.error);
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.len() >= 5,
+            "plain, tool round, tool follow-up, heading, url: {requests:?}"
+        );
+        let parsed: Vec<(String, String)> = requests
+            .iter()
+            .map(|body| request_system_and_latest_user(body))
+            .collect();
+        for pair in parsed.windows(2) {
+            assert_eq!(pair[0].0, pair[1].0, "system prefix changed between turns");
+        }
+        assert!(!parsed[0].0.contains("言語タグ mermaid"));
+        assert!(!parsed[0].0.contains("対象ノートは"));
+        assert!(parsed[0].1.contains("争点を整理して"));
+        assert!(parsed[0].1.contains("対象ノートは「準備書面」"));
+        assert!(parsed[0].1.contains("請求原因"));
+
+        let diagram_first = parsed
+            .iter()
+            .find(|(_, user)| user.contains("要件事実ダイアグラムを作って"))
+            .expect("diagram request");
+        assert!(diagram_first.1.contains(llm::LLM_DIAGRAM_HINT));
+        assert_eq!(diagram_first.1.matches("言語タグ mermaid").count(), 1);
+        let diagram_follow = parsed
+            .iter()
+            .filter(|(_, user)| user.contains("要件事実ダイアグラムを作って"))
+            .count();
+        assert!(
+            diagram_follow >= 1,
+            "the diagram question stays on the user turn"
+        );
+        for (system, user) in &parsed {
+            if user.contains("要件事実ダイアグラムを作って") {
+                assert_eq!(system, &parsed[0].0);
+                assert_eq!(user.matches("言語タグ mermaid").count(), 1);
+            }
+        }
+
+        let headed = parsed
+            .iter()
+            .find(|(_, user)| user.contains("続きを書いて"))
+            .expect("heading request");
+        assert!(headed.1.contains("見出し: 抗弁"), "{}", headed.1);
+        assert!(!headed.1.contains("見出し: 請求原因"), "{}", headed.1);
+
+        let url_turn = parsed
+            .iter()
+            .find(|(_, user)| user.contains("https://127.0.0.1:1/argos-missing"))
+            .expect("url request");
+        assert!(
+            url_turn.1.contains("本文を取得できませんでした")
+                || url_turn.1.contains("ユーザーがメッセージに貼った URL"),
+            "{}",
+            url_turn.1
+        );
+
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let users: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(users.contains(&"争点を整理して"));
+        assert!(users.contains(&"要件事実ダイアグラムを作って"));
+        assert!(users.contains(&"続きを書いて"));
+        assert!(users
+            .iter()
+            .any(|content| content.contains("https://127.0.0.1:1/argos-missing")));
+        for content in &users {
+            assert!(!content.contains("対象ノートは"), "{content}");
+            assert!(!content.contains("言語タグ mermaid"), "{content}");
+            assert!(
+                !content.contains("ユーザーがメッセージに貼った URL"),
+                "{content}"
+            );
+            assert!(!content.contains("本文を取得できませんでした"), "{content}");
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

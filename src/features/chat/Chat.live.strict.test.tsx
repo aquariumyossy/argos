@@ -106,6 +106,9 @@ async function emitDelta(text: string) {
       });
     }
   });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 90));
+  });
 }
 
 beforeEach(() => {
