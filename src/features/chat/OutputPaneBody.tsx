@@ -42,14 +42,21 @@ function OutputHtmlFrame({ name }: { name: string }) {
 function OutputPdfBody({ name }: { name: string }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    setMessage("");
+  }, [name]);
+
   return (
     <div className="chat-preview-office" ref={scrollRef}>
       {message ? <p className="chat-preview-status">{message}</p> : null}
       <PdfPages
+        key={name}
         path=""
         outputName={name}
         scrollRef={scrollRef}
         onError={setMessage}
+        onReady={() => setMessage("")}
       />
     </div>
   );

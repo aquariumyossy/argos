@@ -196,6 +196,7 @@ fn finish_edit(
 ) -> Result<ScanEditResult, String> {
     let original = fs::read(&loaded.source_path).ok();
     let format = choose_format(&loaded, &spec)?;
+    validate_page_picks(&spec, loaded.pages.len() as u32)?;
     let (pages, report) = apply_edits(&loaded.pages, &spec, format)?;
     let bytes = encode_output(&pages, format, spec.fit_a4)?;
     let saved = save_output(data_dir, &loaded, format, spec.filename.as_deref(), &bytes)?;
@@ -434,6 +435,27 @@ fn parse_pages(value: Option<&Value>, default: PagePick) -> Result<PagePick, Str
     }
 }
 
+fn validate_page_picks(spec: &EditSpec, total: u32) -> Result<(), String> {
+    validate_page_pick(&spec.pages, total, "pages")?;
+    if let Some(stamp) = &spec.stamp {
+        validate_page_pick(&stamp.pages, total, "stamp_pages")?;
+    }
+    Ok(())
+}
+
+fn validate_page_pick(pick: &PagePick, total: u32, label: &str) -> Result<(), String> {
+    let PagePick::List(pages) = pick else {
+        return Ok(());
+    };
+    if pages.iter().any(|page| *page > total) {
+        return Err(format!("{label} は 1〜{total} ページです。"));
+    }
+    if !pages.iter().any(|page| *page >= 1 && *page <= total) {
+        return Err(format!("{label} に対象ページがありません。"));
+    }
+    Ok(())
+}
+
 fn page_selected(pick: &PagePick, page_no: u32) -> bool {
     match pick {
         PagePick::All => true,
@@ -571,32 +593,36 @@ fn a4_px() -> (u32, u32, u32) {
 }
 
 fn fit_a4(image: &RgbImage, content_scale: f32) -> RgbImage {
-    let (page_w, page_h, margin) = a4_px();
-    let inner_w = page_w.saturating_sub(margin.saturating_mul(2)).max(1);
-    let inner_h = page_h.saturating_sub(margin.saturating_mul(2)).max(1);
-    let scale = (inner_w as f32 / image.width().max(1) as f32)
-        .min(inner_h as f32 / image.height().max(1) as f32);
+    let (page_w, page_h, _) = a4_px();
     let content_scale = if content_scale.is_finite() && content_scale > 0.0 {
         content_scale
     } else {
         1.0
     };
+    // Scale 1 places the page on the full A4 canvas. An already-A4 page stays
+    // that size, so a later stamp does not shrink it again inside extra margins.
+    let scale = (page_w as f32 / image.width().max(1) as f32)
+        .min(page_h as f32 / image.height().max(1) as f32);
     let mut dest_w = ((image.width() as f32) * scale * content_scale)
         .round()
         .max(1.0) as u32;
     let mut dest_h = ((image.height() as f32) * scale * content_scale)
         .round()
         .max(1.0) as u32;
-    if dest_w > inner_w || dest_h > inner_h {
+    if dest_w > page_w || dest_h > page_h {
         let clamp =
-            (inner_w as f32 / dest_w.max(1) as f32).min(inner_h as f32 / dest_h.max(1) as f32);
+            (page_w as f32 / dest_w.max(1) as f32).min(page_h as f32 / dest_h.max(1) as f32);
         dest_w = ((dest_w as f32) * clamp).round().max(1.0) as u32;
         dest_h = ((dest_h as f32) * clamp).round().max(1.0) as u32;
     }
-    let fitted = image::imageops::resize(image, dest_w, dest_h, FilterType::Triangle);
+    let fitted = if dest_w == image.width() && dest_h == image.height() {
+        image.clone()
+    } else {
+        image::imageops::resize(image, dest_w, dest_h, FilterType::Triangle)
+    };
     let mut canvas = RgbImage::from_pixel(page_w, page_h, Rgb([255, 255, 255]));
-    let x = margin + inner_w.saturating_sub(dest_w) / 2;
-    let y = margin + inner_h.saturating_sub(dest_h) / 2;
+    let x = page_w.saturating_sub(dest_w) / 2;
+    let y = page_h.saturating_sub(dest_h) / 2;
     image::imageops::overlay(&mut canvas, &fitted, x.into(), y.into());
     canvas
 }
@@ -935,7 +961,11 @@ fn load_from_tool(state: &AppState, thread_id: &str, args: &Value) -> Result<Loa
         .map_err(|err| err.to_string())?;
     if let Some(path) = resolve_tool_path(state, &sources, args)? {
         let stored = stored_pages_for_path(state, &sources, &path);
-        let mut loaded = load_from_path(&path, stored.as_deref())?;
+        let mut loaded = if file_ext(&path) == "pdf" && !path.is_file() {
+            load_stored_pdf(&path, stored.as_deref())?
+        } else {
+            load_from_path(&path, stored.as_deref())?
+        };
         if let Some(name) = display_name_for(&sources, &path, args) {
             loaded.source_name = name;
         }
@@ -1028,10 +1058,12 @@ fn path_from_source(state: &AppState, row: &crate::db::LlmSourceRow) -> Result<P
     if row.origin.eq_ignore_ascii_case("attach") {
         if is_pdf_page_source(row) {
             let path = PathBuf::from(row.path.trim());
-            if path.is_file() {
-                return Ok(path);
+            if path.as_os_str().is_empty() {
+                return Err("ファイルの場所がありません。".into());
             }
-            return Err("ファイルが見つかりません。".into());
+            // The original may already be gone. The loader uses saved page
+            // images only in that case, and still rasterizes when the file exists.
+            return Ok(path);
         }
         if !row.stored_relpath.trim().is_empty() {
             return crate::llm::files::resolve_stored(&state.data_dir, &row.stored_relpath);
@@ -1143,7 +1175,7 @@ fn load_from_path(path: &Path, stored_pages: Option<&[PathBuf]>) -> Result<Loade
         let bytes = fs::read(path).map_err(|_| "ファイルを読めませんでした。".to_string())?;
         vec![PageImage {
             page_no: 1,
-            image: decode_rgb(&bytes)?,
+            image: decode_scan_image(&bytes)?,
         }]
     };
     if pages.is_empty() {
@@ -1159,6 +1191,51 @@ fn load_from_path(path: &Path, stored_pages: Option<&[PathBuf]>) -> Result<Loade
         input_ext: ext,
         pages,
     })
+}
+
+fn load_stored_pdf(path: &Path, stored_pages: Option<&[PathBuf]>) -> Result<LoadedDoc, String> {
+    let Some(stored) = stored_pages.filter(|pages| !pages.is_empty()) else {
+        return Err("原本のPDFが見つからず、保存したページ画像もありません。".into());
+    };
+    if stored.len() as u32 > MAX_PAGES {
+        return Err(format!("編集できるのは {MAX_PAGES} ページまでです。"));
+    }
+    let mut pages = Vec::with_capacity(stored.len());
+    for (index, stored_path) in stored.iter().enumerate() {
+        let bytes = fs::read(stored_path)
+            .map_err(|_| "保存したページ画像を読めませんでした。".to_string())?;
+        pages.push(PageImage {
+            page_no: (index as u32) + 1,
+            image: decode_scan_image(&bytes)?,
+        });
+    }
+    let source_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("スキャン")
+        .to_string();
+    Ok(LoadedDoc {
+        source_name,
+        source_path: path.to_path_buf(),
+        input_pdf: true,
+        input_ext: "pdf".into(),
+        pages,
+    })
+}
+
+fn decode_scan_image(bytes: &[u8]) -> Result<RgbImage, String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("画像を読めません（{err}）。"))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|err| format!("画像を読めません（{err}）。"))?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder)
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder)
+        .map_err(|err| format!("画像を読めません（{err}）。"))?;
+    image.apply_orientation(orientation);
+    Ok(image.into_rgb8())
 }
 
 fn load_pdf_pages(path: &Path, stored_pages: Option<&[PathBuf]>) -> Result<Vec<PageImage>, String> {
@@ -1200,7 +1277,7 @@ fn raster_pdf_pages(path: &Path) -> Result<Vec<PageImage>, String> {
         )?;
         pages.push(PageImage {
             page_no: index + 1,
-            image: decode_rgb(&jpeg)?,
+            image: decode_scan_image(&jpeg)?,
         });
     }
     Ok(pages)
@@ -1244,7 +1321,7 @@ pub(crate) fn extract_image_pdf_bytes(bytes: &[u8]) -> Result<Vec<PageImage>, St
         if jpeg.starts_with(&[0xFF, 0xD8]) {
             pages.push(PageImage {
                 page_no: (pages.len() as u32) + 1,
-                image: decode_rgb(jpeg)?,
+                image: decode_scan_image(jpeg)?,
             });
         }
         search = start + end_rel + 9;
@@ -1768,8 +1845,9 @@ mod tests {
         let full_w = ink_width(&full_page);
         let half_w = ink_width(&half_page);
         assert!(full_w > 100, "{full_w}");
+        assert!(half_w < full_w, "full {full_w} half {half_w}");
         assert!(
-            half_w * 2 <= full_w + 8 && half_w * 2 + 8 >= full_w,
+            half_w * 2 <= full_w + 32 && half_w * 2 + 32 >= full_w,
             "full {full_w} half {half_w}"
         );
     }
@@ -1802,6 +1880,257 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("無効") || err.contains("ファイル名"), "{err}");
+    }
+
+    #[test]
+    fn out_of_range_pages_and_stamp_pages_are_rejected() {
+        let tmp = Tmp::new();
+        let image = tmp.0.join("一頁.png");
+        write_png(&image, &marker_page(40, 30));
+        let pages_err = edit_file_to_output(
+            &tmp.0,
+            &image,
+            &json!({"rotate": 90, "pages": "2", "fit_a4": false}),
+        )
+        .unwrap_err();
+        assert!(pages_err.contains("pages"), "{pages_err}");
+        assert!(
+            !output_dir(&tmp.0).exists()
+                || fs::read_dir(output_dir(&tmp.0)).unwrap().next().is_none()
+        );
+
+        let pdf_src = tmp.0.join("一頁.pdf");
+        let jpeg = encode_jpeg(&marker_page(40, 30)).unwrap();
+        fs::write(&pdf_src, write_pdf_from_jpegs(&[jpeg]).unwrap()).unwrap();
+        let stamp_err = edit_file_to_output(
+            &tmp.0,
+            &pdf_src,
+            &json!({"stamp": "甲第1号証", "stamp_pages": "2"}),
+        )
+        .unwrap_err();
+        assert!(stamp_err.contains("stamp_pages"), "{stamp_err}");
+    }
+
+    #[test]
+    fn stamping_an_a4_pdf_twice_does_not_shrink_the_page() {
+        let tmp = Tmp::new();
+        let (a4_w, a4_h, _) = a4_px();
+        let mut page = RgbImage::from_pixel(a4_w, a4_h, Rgb([230, 230, 230]));
+        page.put_pixel(8, 8, Rgb([0, 0, 0]));
+        let src = tmp.0.join("a4.pdf");
+        let jpeg = encode_jpeg(&page).unwrap();
+        fs::write(&src, write_pdf_from_jpegs(&[jpeg]).unwrap()).unwrap();
+
+        let first = edit_file_to_output(
+            &tmp.0,
+            &src,
+            &json!({"stamp": "甲第1号証", "new_filename": "一回.pdf"}),
+        )
+        .unwrap();
+        let first_path = output_dir(&tmp.0).join(&first.saved.unwrap().name);
+        let first_page = extract_image_pdf_pages(&first_path)
+            .unwrap()
+            .remove(0)
+            .image;
+        assert_eq!(first_page.dimensions(), (a4_w, a4_h));
+        let first_bounds = content_bounds(&first_page);
+
+        let second = edit_file_to_output(
+            &tmp.0,
+            &first_path,
+            &json!({"stamp": "甲第2号証", "new_filename": "二回.pdf"}),
+        )
+        .unwrap();
+        let second_page =
+            extract_image_pdf_pages(&output_dir(&tmp.0).join(&second.saved.unwrap().name))
+                .unwrap()
+                .remove(0)
+                .image;
+        assert_eq!(second_page.dimensions(), (a4_w, a4_h));
+        let second_bounds = content_bounds(&second_page);
+        assert!(
+            first_bounds.2 - first_bounds.0 + 1 >= a4_w - 4,
+            "{first_bounds:?}"
+        );
+        assert!(
+            first_bounds.3 - first_bounds.1 + 1 >= a4_h - 4,
+            "{first_bounds:?}"
+        );
+        assert!(
+            second_bounds.2 - second_bounds.0 + 1 >= a4_w - 4,
+            "{second_bounds:?}"
+        );
+        assert!(
+            second_bounds.3 - second_bounds.1 + 1 >= a4_h - 4,
+            "{second_bounds:?}"
+        );
+    }
+
+    #[test]
+    fn jpeg_exif_orientation_6_is_applied_before_editing() {
+        let tmp = Tmp::new();
+        let src = tmp.0.join("携帯.jpg");
+        let mut image = RgbImage::from_pixel(80, 40, Rgb([255, 255, 255]));
+        image.put_pixel(2, 2, Rgb([10, 20, 30]));
+        let jpeg = encode_jpeg(&image).unwrap();
+        fs::write(&src, jpeg_with_orientation(&jpeg, 6)).unwrap();
+        let decoded = decode_scan_image(&fs::read(&src).unwrap()).unwrap();
+        assert_eq!(decoded.dimensions(), (40, 80));
+
+        let result = edit_file_to_output(
+            &tmp.0,
+            &src,
+            &json!({"rotate": 180, "format": "png", "fit_a4": false}),
+        )
+        .unwrap();
+        let out =
+            decode_rgb(&fs::read(output_dir(&tmp.0).join(&result.saved.unwrap().name)).unwrap())
+                .unwrap();
+        assert_eq!(out.dimensions(), (40, 80));
+    }
+
+    #[test]
+    fn missing_attached_pdf_can_be_edited_from_saved_pages() {
+        let tmp = Tmp::new();
+        let state = test_state(&tmp.0);
+        let thread = state.db.create_llm_thread("添付", false).unwrap();
+        let original = tmp.0.join("スキャン.pdf");
+        let page = marker_page(48, 32);
+        let jpeg = encode_jpeg(&page).unwrap();
+        fs::write(
+            &original,
+            write_pdf_from_jpegs(std::slice::from_ref(&jpeg)).unwrap(),
+        )
+        .unwrap();
+        let source_id = "page-1";
+        let rel = crate::llm::files::stored_relpath(&thread.id, source_id, "jpg");
+        crate::llm::files::write_bytes_into_store(&tmp.0, &rel, &jpeg).unwrap();
+        let (row, _) = state
+            .db
+            .insert_llm_source_full(
+                &thread.id,
+                "attach",
+                original.to_str().unwrap(),
+                "スキャン.pdf",
+                "pdf-page:1",
+                "",
+                "",
+                "file",
+                "image",
+                &rel,
+                "done",
+                Some(source_id),
+            )
+            .unwrap();
+        fs::remove_file(&original).unwrap();
+        assert!(!original.exists());
+
+        let result = edit_from_tool(
+            &state,
+            &thread.id,
+            &json!({"cite_no": row.cite_no, "rotate": 180, "format": "png", "fit_a4": false}),
+        )
+        .unwrap();
+        let saved = result.saved.expect("saved");
+        let out = decode_rgb(&fs::read(output_dir(&tmp.0).join(&saved.name)).unwrap()).unwrap();
+        assert_eq!(out.dimensions(), (48, 32));
+        assert!(result.message.contains("原本は変更していません"));
+    }
+
+    fn content_bounds(image: &RgbImage) -> (u32, u32, u32, u32) {
+        let mut min_x = image.width();
+        let mut min_y = image.height();
+        let mut max_x = 0;
+        let mut max_y = 0;
+        for y in 0..image.height() {
+            for x in 0..image.width() {
+                let pixel = image.get_pixel(x, y);
+                if pixel[0] < 250 || pixel[1] < 250 || pixel[2] < 250 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    fn jpeg_with_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&[
+            b'I',
+            b'I',
+            42,
+            0,
+            8,
+            0,
+            0,
+            0, // TIFF header, IFD at 8
+            1,
+            0, // one entry
+            0x12,
+            0x01, // Orientation
+            3,
+            0, // SHORT
+            1,
+            0,
+            0,
+            0, // count
+            orientation,
+            0,
+            0,
+            0, // value
+            0,
+            0,
+            0,
+            0, // next IFD
+        ]);
+        let len = (payload.len() + 2) as u16;
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1, (len >> 8) as u8, (len & 0xFF) as u8];
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn test_state(dir: &Path) -> crate::state::AppState {
+        let db = std::sync::Arc::new(crate::db::Db::open(&dir.join("argos.db")).unwrap());
+        let settings = crate::db::Settings::default();
+        let backend = std::sync::Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open(&dir.join("index"))
+                .unwrap()
+                .backend,
+        );
+        let mail_backend = std::sync::Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open_mail(&dir.join("index-mail"))
+                .unwrap()
+                .backend,
+        );
+        let indexer =
+            std::sync::Arc::new(crate::indexer::Indexer::new(db.clone(), backend.clone()));
+        let mail = crate::mail::MailStaHandle::start(db.clone(), mail_backend.clone()).unwrap();
+        let statute = std::sync::Arc::new(
+            crate::statute::StatuteService::open_offline(dir).expect("statute"),
+        );
+        crate::state::AppState {
+            db,
+            settings: std::sync::Arc::new(parking_lot::RwLock::new(settings)),
+            data_dir: dir.to_path_buf(),
+            backend,
+            mail_backend,
+            indexer,
+            remote_server: crate::remote_server::RemoteServerHandle::new(),
+            watcher: parking_lot::RwLock::new(None),
+            user_dict: std::sync::Arc::new(parking_lot::RwLock::new(
+                crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
+            )),
+            mail,
+            statute,
+            calendar_sync: parking_lot::Mutex::new(()),
+            llm_job: parking_lot::RwLock::new(None),
+            preview_target: parking_lot::RwLock::new(None),
+        }
     }
 
     fn ink_width(image: &RgbImage) -> u32 {
