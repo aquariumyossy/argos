@@ -3965,27 +3965,62 @@ fn dispatch_create_html(
     state: &AppState,
     args: &Value,
 ) -> Result<crate::llm::create_office::OfficeToolResult, String> {
-    let Some(id) = crate::llm::create_html::template_note_id(args) else {
+    if crate::llm::create_html::create_html_sources_conflict(args) {
         return Ok(crate::llm::create_html::exec_create(&state.data_dir, args));
-    };
-    let note = match state.db.get_note(id) {
-        Ok(Some(note)) => note,
-        Ok(None) => {
-            return Err(format!(
-                "テンプレートのノートが見つかりません（id={id}）。保存しません。"
-            ));
-        }
-        Err(err) => {
-            return Err(format!(
-                "テンプレートのノートを読めませんでした（{err}）。保存しません。"
-            ));
-        }
-    };
-    Ok(crate::llm::create_html::exec_create_with_template(
-        &state.data_dir,
-        args,
-        Some(note.memo.as_str()),
-    ))
+    }
+    if let Some(id) = crate::llm::create_html::template_note_id(args) {
+        let note = match state.db.get_note(id) {
+            Ok(Some(note)) => note,
+            Ok(None) => {
+                return Err(format!(
+                    "テンプレートのノートが見つかりません（id={id}）。保存しません。"
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "テンプレートのノートを読めませんでした（{err}）。保存しません。"
+                ));
+            }
+        };
+        return Ok(crate::llm::create_html::exec_create_with_template(
+            &state.data_dir,
+            args,
+            Some(note.memo.as_str()),
+        ));
+    }
+    if let Some(path) = crate::llm::create_html::template_path_arg(args) {
+        let folders = match state.db.list_folders() {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|folder| folder.enabled)
+                .map(|folder| std::path::PathBuf::from(folder.path))
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                return Err(format!(
+                    "検索フォルダを読めませんでした（{err}）。保存しません。"
+                ));
+            }
+        };
+        let html = match crate::llm::create_html::read_html_template_file(
+            &state.data_dir,
+            &folders,
+            path,
+        ) {
+            Ok(html) => html,
+            Err(message) => {
+                if message.contains("保存しません") {
+                    return Err(message);
+                }
+                return Err(format!("{message}保存しません。"));
+            }
+        };
+        return Ok(crate::llm::create_html::exec_create_with_template(
+            &state.data_dir,
+            args,
+            Some(html.as_str()),
+        ));
+    }
+    Ok(crate::llm::create_html::exec_create(&state.data_dir, args))
 }
 
 fn execute_tool_inner(

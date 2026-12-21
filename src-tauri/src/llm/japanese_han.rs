@@ -146,14 +146,22 @@ pub fn authored_tool_texts(name: &str, args: &Value) -> Vec<String> {
         "create_xlsx" => xlsx_authored(args),
         "create_html" => {
             let mut out = string_field(args, "html").into_iter().collect::<Vec<_>>();
-            if crate::llm::create_html::template_note_id(args).is_some() {
+            if crate::llm::create_html::template_note_id(args).is_some()
+                || crate::llm::create_html::template_path_arg(args).is_some()
+            {
                 if let Some(data) = args.get("data") {
                     push_json_strings(&mut out, data);
                 }
             }
             out
         }
-        "edit_html" => string_field(args, "html").into_iter().collect(),
+        "edit_html" => {
+            let mut out = string_field(args, "html").into_iter().collect::<Vec<_>>();
+            if let Some(data) = args.get("data") {
+                push_json_strings(&mut out, data);
+            }
+            out
+        }
         "create_note" | "write_note" => {
             let mut out = Vec::new();
             push_field(&mut out, args, "title");
@@ -500,6 +508,12 @@ mod tests {
         assert!(foreign_char_tool_error(
             "create_html",
             &json!({"template_note_id": "n1", "data": {"name": "这个"}})
+        )
+        .unwrap()
+        .contains('这'));
+        assert!(foreign_char_tool_error(
+            "create_html",
+            &json!({"template_path": "図.html", "data": {"name": "这个"}})
         )
         .unwrap()
         .contains('这'));

@@ -68,6 +68,124 @@
   font-weight: 650;
 }
 
+.notes-sidebar-head-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.notes-import-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(40, 36, 28, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 40;
+  padding: 16px;
+}
+
+.notes-import-dialog {
+  width: min(640px, 100%);
+  max-height: min(86vh, 760px);
+  overflow: auto;
+  background: var(--bg-elevated);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px 16px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18);
+}
+
+.notes-import-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.notes-import-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.notes-import-tabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.notes-import-actions {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.notes-import-list {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.notes-import-item {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(255, 253, 248, 0.8);
+}
+
+.notes-import-item label {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.notes-import-item-title {
+  font-weight: 650;
+}
+
+.notes-import-badge {
+  display: inline-block;
+  margin: 4px 6px 0 22px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.notes-import-badge.html {
+  color: var(--ink);
+}
+
+.notes-import-badge.dup {
+  color: #8a4b08;
+  border-color: #d7b48a;
+}
+
+.notes-import-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 4px 0 0 8px;
+  font-size: 0.8rem;
+}
+
+.notes-import-desc {
+  margin: 4px 0 0 22px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.notes-import-message {
+  margin: 10px 0 0;
+  font-size: 0.9rem;
+}
+
 .notes-sidebar-search {
   flex-shrink: 0;
   display: flex;

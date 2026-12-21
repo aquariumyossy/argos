@@ -2,9 +2,12 @@
 //!
 //! `create_html` writes a new file. Passing `template_note_id` copies the single
 //! fenced html block in that note and replaces one `/*ARGOS_DATA*/` with the model's
-//! JSON. `edit_html` reads an HTML file that is already in that folder and writes
-//! a new file beside it. The original is left as it is. Paths are bare file names;
-//! containment is `create_office::output_file_path`.
+//! JSON. `template_path` does the same from a `.html` / `.htm` file in the output
+//! folder or a registered search folder. Filled pages wrap that JSON in
+//! `/*ARGOS_DATA_START*/` … `/*ARGOS_DATA_END*/` so `edit_html` can replace only
+//! the data. `edit_html` reads an HTML file that is already in the output folder
+//! and writes a new file beside it. The original is left as it is. Output paths
+//! are bare file names; containment is `create_office::output_file_path`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +15,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::llm::create_office::{
-    file_stem, output_dir, output_file_path, unique_path, OfficeToolResult, SavedOfficeFile,
+    contained_output_dir, file_stem, output_dir, output_file_path, unique_path, OfficeToolResult,
+    SavedOfficeFile,
 };
 use crate::office_edit::{
     output_filename, unique_dest, FILE_LINE, OFFICE_MARKER, PATH_LINE, SOURCE_LINE,
@@ -29,10 +33,21 @@ pub const LLM_HTML_HINT: &str = "\
 const MAX_HTML_BYTES: usize = 512 * 1024;
 /// One slot in a template. The note's JavaScript reads the JSON that replaces it.
 pub const ARGOS_DATA_MARKER: &str = "/*ARGOS_DATA*/";
+/// Reversible wrap around JSON injected into a filled template.
+pub const ARGOS_DATA_START: &str = "/*ARGOS_DATA_START*/";
+pub const ARGOS_DATA_END: &str = "/*ARGOS_DATA_END*/";
 const DATA_REJECTED: &str = "\
 data が無い、途中で切れている、または JSON ではありません。保存しません。create_html を、data を正しい JSON にしてもう一度呼んでください。";
 const ARGS_REJECTED: &str = "\
 引数の JSON が欠けているか途中で切れています。保存しません。create_html を、引数を正しい JSON にしてもう一度呼んでください。";
+const EDIT_DATA_REJECTED: &str = "\
+data が無い、途中で切れている、または JSON ではありません。保存しません。edit_html を、data を正しい JSON にしてもう一度呼んでください。";
+const TEMPLATE_SOURCE_EXCLUSIVE: &str = "\
+html、template_note_id、template_path はどれか1つだけ渡してください。保存しません。create_html をもう一度呼んでください。";
+const DATA_MARKERS_MISSING: &str = "\
+この HTML には /*ARGOS_DATA_START*/ と /*ARGOS_DATA_END*/ が1組ありません。データだけは差し替えられません。ひな形から作り直すか、edit_html の html に完全な文書を渡してください。";
+const DATA_MARKERS_DUPLICATE: &str = "\
+この HTML には /*ARGOS_DATA_START*/ と /*ARGOS_DATA_END*/ が2組以上あります。データだけは差し替えられません。ひな形から作り直すか、edit_html の html に完全な文書を渡してください。";
 
 pub fn tool_schemas() -> Vec<Value> {
     vec![create_schema(), edit_schema()]
@@ -110,8 +125,8 @@ pub fn edit_html_at(data_dir: &Path, args: &Value, stamp: &str) -> Result<HtmlEd
         .to_string();
     let original_bytes = fs::read(&src).map_err(|_| "ファイルを読めませんでした。".to_string())?;
     let original = crate::extractor::decode_html_bytes(&original_bytes);
-    let html = require_html(args)?;
-    if submission_is_truncated(&original, &html) {
+    let html = html_for_edit(args, &original)?;
+    if html_argument_present(args) && submission_is_truncated(&original, &html) {
         return Err("途中で切れた HTML は保存しません。元のファイルはそのままです。".into());
     }
     let dir = output_dir(data_dir);
@@ -249,6 +264,22 @@ pub(crate) fn template_note_id(args: &Value) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+/// File path for a raw HTML template. Blank is the same as omitting it.
+pub(crate) fn template_path_arg(args: &Value) -> Option<&str> {
+    args.get("template_path")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+}
+
+/// True when more than one of html, template_note_id, and template_path is set.
+pub(crate) fn create_html_sources_conflict(args: &Value) -> bool {
+    let count = usize::from(html_argument_present(args))
+        + usize::from(template_note_id(args).is_some())
+        + usize::from(template_path_arg(args).is_some());
+    count > 1
+}
+
 /// `create_html` arguments. Invalid or cut-off JSON is an error, never `{}`.
 pub(crate) fn parse_create_html_arguments(arguments: &str) -> Result<Value, String> {
     let trimmed = arguments.trim();
@@ -262,15 +293,20 @@ pub(crate) fn parse_create_html_arguments(arguments: &str) -> Result<Value, Stri
 }
 
 fn html_to_write(args: &Value, template_memo: Option<&str>) -> Result<String, String> {
+    if create_html_sources_conflict(args) {
+        return Err(TEMPLATE_SOURCE_EXCLUSIVE.into());
+    }
+    if let Some(path) = template_path_arg(args) {
+        let Some(html) = template_memo else {
+            return Err(format!(
+                "テンプレートのファイルが見つかりません（{path}）。保存しません。"
+            ));
+        };
+        return fill_html_template(path, html, args, TemplateKind::File);
+    }
     let Some(id) = template_note_id(args) else {
         return require_html(args);
     };
-    if html_argument_present(args) {
-        return Err(
-            "template_note_id を渡すときは html は渡さないでください。保存しません。create_html を、どちらか一方でもう一度呼んでください。"
-                .into(),
-        );
-    }
     let Some(memo) = template_memo else {
         return Err(format!(
             "テンプレートのノートが見つかりません（id={id}）。保存しません。"
@@ -287,44 +323,73 @@ fn html_argument_present(args: &Value) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TemplateKind {
+    Note,
+    File,
+}
+
 fn fill_note_template(note_id: &str, memo: &str, args: &Value) -> Result<String, String> {
     let template = one_html_template(note_id, memo)?;
+    fill_html_template(note_id, &template, args, TemplateKind::Note)
+}
+
+fn fill_html_template(
+    label: &str,
+    template: &str,
+    args: &Value,
+    kind: TemplateKind,
+) -> Result<String, String> {
     if template.len() > MAX_HTML_BYTES {
-        return Err(template_problem(note_id, "ひな形が大きすぎます。"));
+        return Err(template_problem(label, kind, "ひな形が大きすぎます。"));
     }
     let markers = template.matches(ARGOS_DATA_MARKER).count();
     if markers == 0 {
         return Err(template_problem(
-            note_id,
+            label,
+            kind,
             "ひな形に /*ARGOS_DATA*/ がありません。",
         ));
     }
     if markers > 1 {
         return Err(template_problem(
-            note_id,
+            label,
+            kind,
             "ひな形に /*ARGOS_DATA*/ が2つ以上あります。",
         ));
     }
-    if marker_has_default_value(&template) {
-        return Err(template_problem(note_id, TEMPLATE_MARKER_VALUE_REFUSAL));
+    if marker_has_default_value(template) {
+        return Err(template_problem(label, kind, TEMPLATE_MARKER_VALUE_REFUSAL));
     }
     let data = template_data(args)?;
     let json_text = serde_json::to_string(&data).map_err(|_| DATA_REJECTED.to_string())?;
-    let html = template.replacen(ARGOS_DATA_MARKER, &escape_json_for_script(&json_text), 1);
-    validate_filled(note_id, &template, &html)?;
+    let wrapped = wrap_injected_json(&escape_json_for_script(&json_text));
+    let html = template.replacen(ARGOS_DATA_MARKER, &wrapped, 1);
+    validate_filled(label, kind, template, &html)?;
     Ok(html)
 }
 
-fn validate_filled(note_id: &str, template: &str, html: &str) -> Result<(), String> {
+fn wrap_injected_json(escaped_json: &str) -> String {
+    format!("{ARGOS_DATA_START}{escaped_json}{ARGOS_DATA_END}")
+}
+
+fn validate_filled(
+    label: &str,
+    kind: TemplateKind,
+    template: &str,
+    html: &str,
+) -> Result<(), String> {
     if template.contains('\0') || html.contains('\0') {
         return Err(template_problem(
-            note_id,
+            label,
+            kind,
             "ひな形に使えない文字があります。",
         ));
     }
     if html.trim().is_empty() || !html.contains('<') || !html.contains('>') {
         return Err(template_problem(
-            note_id,
+            label,
+            kind,
             "ひな形から作った HTML にタグがありません。",
         ));
     }
@@ -337,10 +402,183 @@ fn validate_filled(note_id: &str, template: &str, html: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn template_problem(note_id: &str, reason: &str) -> String {
-    format!(
-        "{reason}保存しません。ひな形が原因です（note_id:{note_id}）。read_note でこのノートの ```html を読み、何が悪いかと直し方をチャットで説明してください。直した HTML は create_html の html で別ファイルとして保存し、利用者に確認してもらいます。利用者が OK と言うまで write_note でノートを上書きしないでください。"
-    )
+fn template_problem(label: &str, kind: TemplateKind, reason: &str) -> String {
+    match kind {
+        TemplateKind::Note => format!(
+            "{reason}保存しません。ひな形が原因です（note_id:{label}）。read_note でこのノートの ```html を読み、何が悪いかと直し方をチャットで説明してください。直した HTML は create_html の html で別ファイルとして保存し、利用者に確認してもらいます。利用者が OK と言うまで write_note でノートを上書きしないでください。"
+        ),
+        TemplateKind::File => format!(
+            "{reason}保存しません。ひな形ファイルが原因です（{label}）。ファイルの HTML を読み、何が悪いかと直し方をチャットで説明してください。直した HTML は create_html の html で別ファイルとして保存し、利用者に確認してもらいます。"
+        ),
+    }
+}
+
+fn html_for_edit(args: &Value, original: &str) -> Result<String, String> {
+    let html_present = html_argument_present(args);
+    let data_present = data_argument_present(args);
+    if html_present && data_present {
+        return Err(
+            "html と data は同時に渡せません。保存しません。edit_html を、どちらか一方でもう一度呼んでください。"
+                .into(),
+        );
+    }
+    if data_present {
+        let data = edit_template_data(args)?;
+        return replace_embedded_data(original, &data);
+    }
+    require_html(args)
+}
+
+fn data_argument_present(args: &Value) -> bool {
+    match args.get("data") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn edit_template_data(args: &Value) -> Result<Value, String> {
+    template_data(args).map_err(|_| EDIT_DATA_REJECTED.to_string())
+}
+
+/// Replace only the JSON between one START/END pair. Surrounding bytes stay.
+fn replace_embedded_data(original: &str, data: &Value) -> Result<String, String> {
+    let starts = original.match_indices(ARGOS_DATA_START).count();
+    let ends = original.match_indices(ARGOS_DATA_END).count();
+    if starts == 0 || ends == 0 {
+        return Err(DATA_MARKERS_MISSING.into());
+    }
+    if starts > 1 || ends > 1 {
+        return Err(DATA_MARKERS_DUPLICATE.into());
+    }
+    let start = original
+        .find(ARGOS_DATA_START)
+        .ok_or_else(|| DATA_MARKERS_MISSING.to_string())?;
+    let after_start = start + ARGOS_DATA_START.len();
+    let end_rel = original[after_start..]
+        .find(ARGOS_DATA_END)
+        .ok_or_else(|| DATA_MARKERS_MISSING.to_string())?;
+    let json_text = serde_json::to_string(data).map_err(|_| EDIT_DATA_REJECTED.to_string())?;
+    let escaped = escape_json_for_script(&json_text);
+    let mut html = String::with_capacity(original.len() + escaped.len());
+    html.push_str(&original[..after_start]);
+    html.push_str(&escaped);
+    html.push_str(&original[after_start + end_rel..]);
+    if html.contains('\0') || html.trim().is_empty() || !html.contains('<') || !html.contains('>') {
+        return Err("差し替えた HTML を保存できません。".into());
+    }
+    if html.len() > MAX_HTML_BYTES {
+        return Err("HTML が大きすぎます。".into());
+    }
+    Ok(html)
+}
+
+/// Read a `.html` / `.htm` template that sits in the output folder or a search folder.
+pub fn read_html_template_file(
+    data_dir: &Path,
+    search_folders: &[PathBuf],
+    raw: &str,
+) -> Result<String, String> {
+    let path = resolve_html_template_file(data_dir, search_folders, raw)?;
+    let meta = fs::metadata(&path).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    if !meta.is_file() {
+        return Err("ファイルが見つかりません。".into());
+    }
+    if meta.len() > MAX_HTML_BYTES as u64 {
+        return Err("ひな形が大きすぎます。保存しません。".into());
+    }
+    let bytes = fs::read(&path).map_err(|_| "ファイルを読めませんでした。".to_string())?;
+    if bytes.len() > MAX_HTML_BYTES {
+        return Err("ひな形が大きすぎます。保存しません。".into());
+    }
+    Ok(crate::extractor::decode_html_bytes(&bytes))
+}
+
+/// Canonical `.html` / `.htm` under the output folder or a registered search folder.
+pub fn resolve_html_template_file(
+    data_dir: &Path,
+    search_folders: &[PathBuf],
+    raw: &str,
+) -> Result<PathBuf, String> {
+    let requested = sanitize_template_path(raw)?;
+    if !html_template_ext(&requested) {
+        return Err("ひな形にできるのは .html または .htm だけです。".into());
+    }
+    let candidate = template_candidate_path(data_dir, &requested)?;
+    let canon_file =
+        fs::canonicalize(&candidate).map_err(|_| "ファイルが見つかりません。".to_string())?;
+    if !canon_file.is_file() {
+        return Err("ファイルが見つかりません。".into());
+    }
+    if !html_template_ext(&canon_file.to_string_lossy()) {
+        return Err("ひな形にできるのは .html または .htm だけです。".into());
+    }
+    if path_inside_allowed_root(&canon_file, data_dir, search_folders) {
+        return Ok(canon_file);
+    }
+    Err("出力フォルダと検索フォルダの外は読めません。".into())
+}
+
+fn sanitize_template_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return Err("パスを指定してください。".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || trimmed.contains("://")
+        || crate::mail::is_outlook_path(trimmed)
+        || lower.starts_with("note:")
+        || lower.starts_with("mailfolder:")
+    {
+        return Err("HTML ファイルのパスを指定してください。".into());
+    }
+    if trimmed.split(['/', '\\']).any(|part| part == "..") {
+        return Err("出力フォルダと検索フォルダの外は読めません。".into());
+    }
+    let simplified = crate::pathutil::simplify_windows_path(trimmed);
+    if simplified.is_empty() || simplified.split(['\\', '/']).any(|part| part == "..") {
+        return Err("出力フォルダと検索フォルダの外は読めません。".into());
+    }
+    Ok(simplified)
+}
+
+fn html_template_ext(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+fn template_candidate_path(data_dir: &Path, requested: &str) -> Result<PathBuf, String> {
+    let as_path = Path::new(requested);
+    if as_path.is_absolute()
+        || requested.contains('/')
+        || requested.contains('\\')
+        || requested.contains(':')
+    {
+        return Ok(as_path.to_path_buf());
+    }
+    Ok(output_dir(data_dir).join(requested))
+}
+
+fn path_inside_allowed_root(file: &Path, data_dir: &Path, search_folders: &[PathBuf]) -> bool {
+    if let Ok(output) = contained_output_dir(data_dir) {
+        if file.starts_with(&output) {
+            return true;
+        }
+    }
+    for folder in search_folders {
+        if let Ok(root) = fs::canonicalize(folder) {
+            if root.is_dir() && file.starts_with(&root) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn template_data(args: &Value) -> Result<Value, String> {
@@ -659,18 +897,21 @@ fn one_html_template(note_id: &str, memo: &str) -> Result<String, String> {
     if closed.is_empty() && unclosed {
         return Err(template_problem(
             note_id,
+            TemplateKind::Note,
             "ノートの ```html が閉じられていません。",
         ));
     }
     if closed.is_empty() {
         return Err(template_problem(
             note_id,
+            TemplateKind::Note,
             "ノートに ```html のブロックがありません。",
         ));
     }
     if closed.len() > 1 || unclosed {
         return Err(template_problem(
             note_id,
+            TemplateKind::Note,
             "ノートに ```html のブロックが2つ以上あります。",
         ));
     }
@@ -791,13 +1032,14 @@ fn create_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_HTML,
-            "description": "新しい HTML を作り、Argos の出力フォルダに保存する。手数料・歩合・日数・利息などの小さな計算アプリに使う。CSS と JavaScript を含めてよい。html は完全な文書。プレビューは外部サイト・画像・フォント・スクリプト・通信を読み込まない。既存ファイルは上書きしない。保存したファイル名を回答に書く。ひな形は template_note_id と data だけ。図が崩れたときやひな形が壊れているときは、read_note で読み、直し方を説明し、直した HTML は別ファイルに保存する。ノートへ戻すのは OK のあと write_note。マーカーは const d = /*ARGOS_DATA*/; と書き、直後に初期値を置かない。",
+            "description": "新しい HTML を作り出力フォルダに保存する。小さな計算アプリに使う。CSS と JavaScript 可。html は完全な文書。既存は上書きしない。ファイル名を回答に書く。ひな形は template_note_id か template_path と data。html と同時不可。崩れたら read_note で説明し、直した HTML は別ファイル。ノートへ戻すのは OK のあと write_note。マーカーは const d = /*ARGOS_DATA*/; 直後に初期値を置かない。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 手数料計算" },
                     "html": { "type": "string", "description": "完全な HTML。style と script を含めてよい。" },
                     "template_note_id": { "type": "string", "description": "ひな形ノートの id。```html が1つ、/*ARGOS_DATA*/ が1つ。" },
+                    "template_path": { "type": "string", "description": "ひな形の .html/.htm。出力フォルダ名か検索フォルダ内パス。" },
                     "data": { "description": "/*ARGOS_DATA*/ に入れる JSON。無い・不正なら保存しない。" }
                 },
                 "required": ["filename"]
@@ -811,14 +1053,15 @@ fn edit_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_EDIT_HTML,
-            "description": "出力フォルダにある HTML を編集し、元ファイルは残して新しいファイルを保存する。filename は output_file で見たファイル名（例: 手数料計算.html）。パスは渡さない。html は編集後の完全な文書。途中で切れたソースや、元のファイルにある </html> や </body> を欠いた本文は保存しない。候補が複数あるときは呼ばず、名前・種類・更新日時を挙げて利用者に聞く。結果のファイル名を回答に書く。",
+            "description": "出力フォルダの HTML を編集し、元は残して新しいファイルを保存する。filename は output_file の名前。パスは渡さない。html は完全な文書。data だけなら ARGOS_DATA_START/END の JSON だけ差し替える。html と data は同時不可。切れたソースは保存しない。候補が複数なら名前を挙げて聞く。結果のファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "出力フォルダの HTML ファイル名。例: 手数料計算.html" },
-                    "html": { "type": "string", "description": "編集後の完全な HTML。" }
+                    "html": { "type": "string", "description": "編集後の完全な HTML。" },
+                    "data": { "description": "生成済み HTML の JSON だけを差し替える。" }
                 },
-                "required": ["filename", "html"]
+                "required": ["filename"]
             }
         }
     })
@@ -1128,7 +1371,12 @@ mod tests {
         assert!(!required.iter().any(|item| item == "html"));
         let text = own.to_string();
         assert!(text.contains("template_note_id"));
+        assert!(text.contains("template_path"));
         assert!(text.contains(ARGOS_DATA_MARKER));
+        let edit = edit_schema().to_string();
+        assert!(edit.contains("ARGOS_DATA_START"), "{edit}");
+        assert!(edit.contains("data"), "{edit}");
+        assert!(edit.contains("\"data\""), "{edit}");
         assert!(text.contains("write_note"));
         assert!(text.contains("小さな計算アプリ"));
         assert!(text.contains("read_note"));
@@ -1180,7 +1428,9 @@ mod tests {
         let written = fs::read_to_string(&saved.path).unwrap();
         assert_eq!(
             written,
-            format!("<p id=\"chart\"></p>\n<script>const data = {{\"name\":\"山田\"}};</script>\n")
+            format!(
+                "<p id=\"chart\"></p>\n<script>const data = {ARGOS_DATA_START}{{\"name\":\"山田\"}}{ARGOS_DATA_END};</script>\n"
+            )
         );
         assert!(!written.contains("説明"));
         assert!(!written.contains("終わり"));
@@ -1195,7 +1445,9 @@ mod tests {
         assert_eq!(again.name, "関係図 (2).html");
         assert_eq!(
             fs::read_to_string(&saved.path).unwrap(),
-            format!("<p id=\"chart\"></p>\n<script>const data = {{\"name\":\"山田\"}};</script>\n")
+            format!(
+                "<p id=\"chart\"></p>\n<script>const data = {ARGOS_DATA_START}{{\"name\":\"山田\"}}{ARGOS_DATA_END};</script>\n"
+            )
         );
     }
 
@@ -1208,7 +1460,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             fs::read_to_string(&saved.path).unwrap(),
-            "<script>\r\n  {\"n\":1}\r\n</script>\r\n"
+            format!("<script>\r\n  {ARGOS_DATA_START}{{\"n\":1}}{ARGOS_DATA_END}\r\n</script>\r\n")
         );
     }
 
@@ -1228,7 +1480,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             fs::read_to_string(&saved.path).unwrap(),
-            "<script>[{\"id\":1}]</script>\n"
+            format!("<script>{ARGOS_DATA_START}[{{\"id\":1}}]{ARGOS_DATA_END}</script>\n")
         );
     }
 
@@ -1252,10 +1504,10 @@ mod tests {
         .unwrap();
         let written = fs::read_to_string(&saved.path).unwrap();
         let json_text = written
-            .split("const data = ")
+            .split(ARGOS_DATA_START)
             .nth(1)
             .unwrap()
-            .split(";</script>")
+            .split(ARGOS_DATA_END)
             .next()
             .unwrap();
         assert!(json_text.contains("\\u003c"), "{json_text}");
@@ -1373,16 +1625,16 @@ mod tests {
             write_html_with_template(&tmp.0, &template_args("空", json!({})), Some(&memo)).unwrap();
         assert!(fs::read_to_string(&saved.path)
             .unwrap()
-            .contains("const data = {};"));
+            .contains(&format!("const data = {ARGOS_DATA_START}{{}}{ARGOS_DATA_END};")));
         let listed = write_html_with_template(
             &tmp.0,
             &template_args("列", json!(["甲", "乙"])),
             Some(&memo),
         )
         .unwrap();
-        assert!(fs::read_to_string(&listed.path)
-            .unwrap()
-            .contains("[\"甲\",\"乙\"]"));
+        assert!(fs::read_to_string(&listed.path).unwrap().contains(&format!(
+            "{ARGOS_DATA_START}[\"甲\",\"乙\"]{ARGOS_DATA_END}"
+        )));
     }
 
     #[test]
@@ -1437,7 +1689,7 @@ mod tests {
             Some(&chart_template(&slot_page())),
         )
         .unwrap_err();
-        assert!(both.contains("html は渡さない"), "{both}");
+        assert!(both.contains("どれか1つだけ"), "{both}");
         assert!(!output_dir(&tmp.0).join("両方.html").exists());
     }
 
@@ -1711,5 +1963,414 @@ mod tests {
         let written = fs::read_to_string(&statement.path).unwrap();
         assert!(written.contains("const title"), "{written}");
         assert!(written.contains("関係図"), "{written}");
+    }
+
+    #[test]
+    fn template_path_fills_html_from_output_and_search_folders() {
+        let tmp = Tmp::new();
+        let output = output_dir(&tmp.0);
+        fs::create_dir_all(&output).unwrap();
+        let template = "<script>const data = /*ARGOS_DATA*/;</script>";
+        fs::write(output.join("ひな形.html"), template).unwrap();
+        let html = read_html_template_file(&tmp.0, &[], "ひな形.html").unwrap();
+        assert_eq!(html, template);
+        let saved = write_html_with_template(
+            &tmp.0,
+            &json!({
+                "filename": "図",
+                "template_path": "ひな形.html",
+                "data": {"n": 1}
+            }),
+            Some(&html),
+        )
+        .unwrap();
+        let written = fs::read_to_string(&saved.path).unwrap();
+        assert!(
+            written.contains(&format!("{ARGOS_DATA_START}{{\"n\":1}}{ARGOS_DATA_END}")),
+            "{written}"
+        );
+
+        let docs = tmp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let search = docs.join("chart.htm");
+        fs::write(&search, template).unwrap();
+        let from_search =
+            read_html_template_file(&tmp.0, &[docs.clone()], search.to_str().unwrap()).unwrap();
+        assert_eq!(from_search, template);
+        let saved_search = write_html_with_template(
+            &tmp.0,
+            &json!({
+                "filename": "検索図",
+                "template_path": search.to_str().unwrap(),
+                "data": {"n": 2}
+            }),
+            Some(&from_search),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&saved_search.path)
+            .unwrap()
+            .contains("{\"n\":2}"));
+    }
+
+    #[test]
+    fn template_path_rejects_missing_non_html_traversal_and_outside() {
+        let tmp = Tmp::new();
+        let output = output_dir(&tmp.0);
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("メモ.txt"), "<p>x</p>").unwrap();
+        let missing = read_html_template_file(&tmp.0, &[], "ない.html").unwrap_err();
+        assert!(missing.contains("見つかりません"), "{missing}");
+        let txt = read_html_template_file(&tmp.0, &[], "メモ.txt").unwrap_err();
+        assert!(txt.contains(".html"), "{txt}");
+        let dotted = output.join("..").join("outside.html");
+        fs::write(tmp.0.join("outside.html"), "<script>/*ARGOS_DATA*/</script>").unwrap();
+        let traversal =
+            read_html_template_file(&tmp.0, &[], dotted.to_str().unwrap()).unwrap_err();
+        assert!(traversal.contains("外"), "{traversal}");
+        let outside = tmp.0.join("outside.html");
+        let outside_err =
+            read_html_template_file(&tmp.0, &[], outside.to_str().unwrap()).unwrap_err();
+        assert!(outside_err.contains("外"), "{outside_err}");
+        let both = write_html(
+            &tmp.0,
+            &json!({
+                "filename": "両方",
+                "html": page("<p>a</p>"),
+                "template_path": "ひな形.html",
+                "data": {"a": 1}
+            }),
+        )
+        .unwrap_err();
+        assert!(both.contains("どれか1つだけ"), "{both}");
+        let note_and_path = write_html_with_template(
+            &tmp.0,
+            &json!({
+                "filename": "両方",
+                "template_note_id": "note-1",
+                "template_path": "ひな形.html",
+                "data": {"a": 1}
+            }),
+            Some(&chart_template(&slot_page())),
+        )
+        .unwrap_err();
+        assert!(note_and_path.contains("どれか1つだけ"), "{note_and_path}");
+        assert!(!output.join("両方.html").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn template_path_rejects_a_symlink_outside_allowed_folders() {
+        let tmp = Tmp::new();
+        let output = output_dir(&tmp.0);
+        fs::create_dir_all(&output).unwrap();
+        let outside = tmp.0.join("outside.html");
+        fs::write(&outside, "<script>/*ARGOS_DATA*/</script>").unwrap();
+        std::os::unix::fs::symlink(&outside, output.join("link.html")).unwrap();
+        let err = read_html_template_file(&tmp.0, &[], "link.html").unwrap_err();
+        assert!(err.contains("外"), "{err}");
+    }
+
+    #[test]
+    fn data_only_edit_replaces_json_and_keeps_the_rest() {
+        let tmp = Tmp::new();
+        let memo = chart_template(&slot_page());
+        let created = write_html_with_template(
+            &tmp.0,
+            &template_args("図", json!({"name": "甲"})),
+            Some(&memo),
+        )
+        .unwrap();
+        let original = fs::read_to_string(&created.path).unwrap();
+        assert!(original.contains(ARGOS_DATA_START), "{original}");
+        let edited = edit_html_at(
+            &tmp.0,
+            &json!({"filename": created.name, "data": {"name": "乙", "note": "A&B"}}),
+            "2026-12-21 03-00-00",
+        )
+        .unwrap();
+        let written = fs::read_to_string(&edited.saved.path).unwrap();
+        assert_eq!(fs::read_to_string(&created.path).unwrap(), original);
+        assert!(written.starts_with("<p id=\"chart\"></p>\n<script>const data = "));
+        assert!(written.contains(&format!(
+            "{ARGOS_DATA_START}{{\"name\":\"乙\",\"note\":\"A\\u0026B\"}}{ARGOS_DATA_END}"
+        )));
+        assert!(written.ends_with(";</script>\n") || written.contains(";</script>"));
+        let prefix = original.split(ARGOS_DATA_START).next().unwrap();
+        let suffix = original.split(ARGOS_DATA_END).nth(1).unwrap();
+        assert!(written.starts_with(prefix), "{written}");
+        assert!(written.ends_with(suffix), "{written}");
+        assert_eq!(edited.source_name, created.name);
+    }
+
+    #[test]
+    fn data_only_edit_refuses_missing_duplicate_markers_and_oversize() {
+        let tmp = Tmp::new();
+        let plain = write_html(
+            &tmp.0,
+            &json!({"filename": "素", "html": page("<p>印なし</p>")}),
+        )
+        .unwrap();
+        let missing = edit_html_at(
+            &tmp.0,
+            &json!({"filename": plain.name, "data": {"a": 1}}),
+            "2026-12-21 03-00-00",
+        )
+        .unwrap_err();
+        assert!(missing.contains("1組ありません"), "{missing}");
+        assert!(missing.contains("edit_html"), "{missing}");
+        let twice = format!(
+            "<p>{}{{\"a\":1}}{}</p><p>{}{{\"b\":2}}{}</p>",
+            ARGOS_DATA_START, ARGOS_DATA_END, ARGOS_DATA_START, ARGOS_DATA_END
+        );
+        let dup_file = write_html(&tmp.0, &json!({"filename": "二重", "html": twice})).unwrap();
+        let dup = edit_html_at(
+            &tmp.0,
+            &json!({"filename": dup_file.name, "data": {"a": 1}}),
+            "2026-12-21 03-00-00",
+        )
+        .unwrap_err();
+        assert!(dup.contains("2組以上"), "{dup}");
+        let both = edit_html_at(
+            &tmp.0,
+            &json!({
+                "filename": plain.name,
+                "html": page("<p>新</p>"),
+                "data": {"a": 1}
+            }),
+            "2026-12-21 03-00-00",
+        )
+        .unwrap_err();
+        assert!(both.contains("同時に渡せません"), "{both}");
+
+        let room = MAX_HTML_BYTES - 80;
+        let tight = format!(
+            "<script>{}{}{}{}</script>",
+            "a".repeat(room),
+            ARGOS_DATA_START,
+            "{}",
+            ARGOS_DATA_END
+        );
+        let tight_file = write_html(&tmp.0, &json!({"filename": "際", "html": tight})).unwrap();
+        let over = edit_html_at(
+            &tmp.0,
+            &json!({"filename": tight_file.name, "data": {"text": "b".repeat(200)}}),
+            "2026-12-21 03-00-00",
+        )
+        .unwrap_err();
+        assert!(over.contains("大きすぎ"), "{over}");
+        assert_eq!(
+            fs::read_dir(tmp.0.join(OUTPUT_DIR_NAME))
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .ok()
+                        .and_then(|entry| entry.path().extension().map(|ext| ext == "html"))
+                        .unwrap_or(false)
+                })
+                .count(),
+            3
+        );
+    }
+
+    fn bundled_memo(name: &str) -> String {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/notes/bundled")
+            .join(name);
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+    }
+
+    fn assert_bundled_round_trip(file: &str, sample: Value, updated: Value) {
+        let tmp = Tmp::new();
+        let memo = bundled_memo(file);
+        let saved = write_html_with_template(
+            &tmp.0,
+            &json!({
+                "filename": "ひな形",
+                "template_note_id": "bundled",
+                "data": sample
+            }),
+            Some(&memo),
+        )
+        .unwrap_or_else(|err| panic!("{file}: {err}"));
+        let written = fs::read_to_string(&saved.path).unwrap();
+        assert!(written.contains(ARGOS_DATA_START), "{file}: {written}");
+        assert!(written.contains(ARGOS_DATA_END), "{file}");
+        assert!(!written.contains(ARGOS_DATA_MARKER), "{file}: leftover marker");
+        let edited = edit_html_at(
+            &tmp.0,
+            &json!({"filename": saved.name, "data": updated}),
+            "2026-12-21 03-00-00",
+        )
+        .unwrap_or_else(|err| panic!("{file} re-edit: {err}"));
+        let again = fs::read_to_string(&edited.saved.path).unwrap();
+        let prefix = written.split(ARGOS_DATA_START).next().unwrap();
+        let suffix = written.split(ARGOS_DATA_END).nth(1).unwrap();
+        assert!(again.starts_with(prefix), "{file}");
+        assert!(again.ends_with(suffix), "{file}");
+        assert_ne!(again, written, "{file}");
+    }
+
+    #[test]
+    fn bundled_html_templates_fill_and_round_trip() {
+        assert_bundled_round_trip(
+            "sozoku-kankei.md",
+            json!({
+                "title": "相続関係図",
+                "decedent": "p1",
+                "date": "令和8年1月1日",
+                "author": "利用者",
+                "persons": [
+                    {"id": "p1", "name": "被相続人", "rel": "本人", "kind": "dec"},
+                    {"id": "p2", "name": "配偶者", "rel": "配偶者", "kind": "heir"},
+                    {"id": "p3", "name": "子", "rel": "子", "kind": "ren", "of": "p1"}
+                ],
+                "marriages": [{"id": "m1", "a": "p1", "b": "p2"}]
+            }),
+            json!({
+                "title": "相続関係図",
+                "decedent": "p1",
+                "date": "令和8年1月2日",
+                "author": "利用者",
+                "persons": [
+                    {"id": "p1", "name": "被相続人", "rel": "本人", "kind": "dec"}
+                ],
+                "marriages": []
+            }),
+        );
+        assert_bundled_round_trip(
+            "jikeiretsu.md",
+            json!({
+                "title": "時系列表",
+                "caseName": "貸金返還請求事件",
+                "date": "令和8年1月1日",
+                "author": "利用者",
+                "rows": [{"when": "令和5年4月1日", "event": "契約", "parties": "原告・被告", "evidence": "甲1", "note": ""}]
+            }),
+            json!({
+                "title": "時系列表",
+                "caseName": "貸金返還請求事件",
+                "date": "令和8年1月2日",
+                "author": "利用者",
+                "rows": []
+            }),
+        );
+        assert_bundled_round_trip(
+            "kankei-zu.md",
+            json!({
+                "title": "相関図",
+                "date": "令和8年1月1日",
+                "nodes": [
+                    {"id": "n1", "name": "原告", "role": "売主"},
+                    {"id": "n2", "name": "被告", "role": "買主"}
+                ],
+                "edges": [{"from": "n1", "to": "n2", "label": "売買契約"}]
+            }),
+            json!({
+                "title": "相関図",
+                "date": "令和8年1月2日",
+                "nodes": [{"id": "n1", "name": "原告", "role": "売主"}],
+                "edges": []
+            }),
+        );
+        assert_bundled_round_trip(
+            "zaisan-mokuroku.md",
+            json!({
+                "title": "遺産目録",
+                "asOf": "令和8年1月1日",
+                "date": "令和8年1月2日",
+                "author": "利用者",
+                "realEstateLand": [{"location": "所在", "lot": "1番", "category": "宅地", "area": "100", "value": 1000000}],
+                "realEstateBuilding": [],
+                "cash": [{"bank": "銀行", "branch": "本店", "kind": "普通", "account": "123", "balance": 50000}],
+                "securities": [],
+                "insurance": [],
+                "movables": [],
+                "debts": [{"creditor": "債権者", "kind": "借入", "detail": "契約", "balance": 20000}]
+            }),
+            json!({
+                "title": "財産目録",
+                "asOf": "令和8年1月1日",
+                "date": "令和8年1月3日",
+                "author": "利用者",
+                "cash": [],
+                "debts": []
+            }),
+        );
+        assert_bundled_round_trip(
+            "songai-keisan.md",
+            json!({
+                "caseName": "損害賠償請求事件",
+                "parties": "原告・被告",
+                "asOf": "令和8年1月1日",
+                "date": "令和8年1月2日",
+                "positive": [{"item": "治療費", "amount": 100000}],
+                "negative": [{"item": "休業損害", "amount": 50000}],
+                "consolation": [{"item": "入通院慰謝料", "amount": 30000}],
+                "faultPercent": 20,
+                "paid": [{"item": "既払金", "amount": 10000}],
+                "lawyerFee": 17000,
+                "delayFrom": "令和7年1月1日",
+                "delayRate": "年3パーセント"
+            }),
+            json!({
+                "caseName": "損害賠償請求事件",
+                "parties": "原告・被告",
+                "asOf": "令和8年1月1日",
+                "date": "令和8年1月3日",
+                "positive": [{"item": "治療費", "amount": 80000}],
+                "faultPercent": 0
+            }),
+        );
+        assert_bundled_round_trip(
+            "jukyosho-chosa.md",
+            json!({
+                "caseNumber": "令和8年(ハ)第1号",
+                "caseName": "貸金返還請求事件",
+                "nextDate": "令和8年2月1日",
+                "court": "〇〇簡易裁判所 御中",
+                "date": "令和8年1月10日",
+                "investigator": "利用者",
+                "relation": "訴訟代理人事務員",
+                "recipient": "被告",
+                "addressKind": "complaint",
+                "conclusion": "absent",
+                "investigatedAt": "令和8年1月9日",
+                "ampm": "午後",
+                "hour": "3",
+                "place": "調査場所",
+                "nameplate": "none",
+                "mailbox": "none",
+                "meter": "stopped",
+                "remarks": "特記なし",
+                "interviewee": "隣人",
+                "interview": "転居したと聞いた"
+            }),
+            json!({
+                "caseNumber": "令和8年(ハ)第1号",
+                "caseName": "貸金返還請求事件",
+                "nextDate": "令和8年2月1日",
+                "court": "〇〇地方裁判所 御中",
+                "date": "令和8年1月11日",
+                "investigator": "利用者",
+                "relation": "本人",
+                "recipient": "被告",
+                "addressKind": "application",
+                "applicationDate": "令和8年1月5日",
+                "conclusion": "resident",
+                "investigatedAt": "令和8年1月10日",
+                "ampm": "午前",
+                "hour": "10",
+                "place": "調査場所",
+                "nameplate": "present",
+                "nameplateName": "表札名",
+                "mailbox": "present",
+                "mail": "present",
+                "meter": "running",
+                "remarks": "",
+                "interviewee": "本人",
+                "interview": "居住を確認した"
+            }),
+        );
     }
 }
