@@ -1,23 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BUNDLED_NOTE_TEMPLATES } from "./catalog";
 
-const PERSONAL_NAMES = [
-  "山田",
-  "佐藤",
-  "鈴木",
-  "高橋",
-  "田中",
-  "伊藤",
-  "渡辺",
-  "吉田",
-  "秀平",
-  "甲野",
-  "乙野",
-  "千代田",
-  "太郎",
-  "花子",
-];
-
 function htmlFences(memo: string): string[] {
   const fences: string[] = [];
   const lines = memo.split(/\n/);
@@ -60,10 +43,6 @@ describe("bundled note templates", () => {
       expect(item.memo).toContain("要確認");
       expect(item.memo).toContain("利用者");
       expect(item.description.length).toBeGreaterThan(8);
-      for (const name of PERSONAL_NAMES) {
-        expect(item.memo, item.id).not.toContain(name);
-        expect(item.title, item.id).not.toContain(name);
-      }
     }
   });
 

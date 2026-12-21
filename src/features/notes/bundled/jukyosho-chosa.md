@@ -123,7 +123,7 @@
   document.getElementById('when').textContent = (txt(D.investigatedAt) || '要確認') + '　' + (txt(D.ampm) || '') + '　' + (txt(D.hour) ? txt(D.hour) + '時' : '');
   document.getElementById('place').textContent = txt(D.place) || '要確認';
   var np = D.nameplate === 'present';
-  document.getElementById('nameplate').innerHTML = '<span class="chk">' + box(np) + 'あり（姓名：' + (txt(D.nameplateName) || '　　') + '）　' + box(D.nameplate === 'none') + 'なし</span>';
+  document.getElementById('nameplate').innerHTML = '<span class="chk">' + box(np) + 'あり（姓名：' + (esc(D.nameplateName) || '　　') + '）　' + box(D.nameplate === 'none') + 'なし</span>';
   var mb = D.mailbox === 'present';
   document.getElementById('mailbox').innerHTML = '<span class="chk">' + box(mb) + 'あり（郵便物・新聞等　' + box(D.mail === 'present') + 'あり　' + box(D.mail === 'none') + 'なし）　' + box(D.mailbox === 'none') + 'なし</span>';
   document.getElementById('meter').innerHTML = '<span class="chk">' + box(D.meter === 'running' || D.meter === 'stopped') + 'あり（' + box(D.meter === 'running') + '動いている　' + box(D.meter === 'stopped') + '動いていない）　' + box(D.meter === 'none') + 'なし　' + box(D.meter === 'unknown' || !D.meter) + '不明</span>';
