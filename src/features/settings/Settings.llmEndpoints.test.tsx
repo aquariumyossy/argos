@@ -671,4 +671,136 @@ describe("local LLM endpoints", () => {
     );
     expect(url.value).toBe("http://127.0.0.1:8000/v1");
   });
+
+  it("lets the user switch models via ▼ after connection test without clearing the field", async () => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: { settings?: typeof baseSettings }) => {
+      if (cmd === "get_settings") {
+        return {
+          ...baseSettings,
+          calendarIcalFeeds: [],
+          llmEndpoints: [
+            {
+              url: "http://127.0.0.1:8001/v1",
+              apiKey: "",
+              model: "model-a",
+            },
+          ],
+        };
+      }
+      if (cmd === "update_settings") return { ...args?.settings, calendarIcalFeeds: [] };
+      if (cmd === "llm_test_connection") {
+        return {
+          message: "接続できました。",
+          loopback: true,
+          models: [{ id: "model-a" }, { id: "model-b" }, { id: "model-c" }],
+        };
+      }
+      if (cmd === "llm_list_models") return [];
+      if (
+        cmd === "list_folders" ||
+        cmd === "list_exclude_paths" ||
+        cmd === "list_search_words" ||
+        cmd === "mail_list_folders" ||
+        cmd === "calendar_list_folders"
+      ) {
+        return [];
+      }
+      if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
+      if (cmd === "get_lan_ip_hint") return null;
+      return null;
+    });
+
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    const model = screen.getByRole("combobox", {
+      name: "接続先 1 のモデル",
+    }) as HTMLInputElement;
+    expect(model.value).toBe("model-a");
+    expect(
+      screen.queryByRole("button", { name: "接続先 1 のモデル一覧を表示" }),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 の接続テスト" }));
+    await screen.findByText("接続できました。");
+
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 のモデル一覧を表示" }));
+    const picker = screen.getByRole("listbox", { name: "接続先 1 のモデル" });
+    expect(picker).toBeTruthy();
+    const options = [...picker.querySelectorAll('[role="option"]')].map((node) => node.textContent);
+    expect(options).toEqual(["model-a", "model-b", "model-c"]);
+    fireEvent.click(screen.getByRole("option", { name: "model-b" }));
+    expect(model.value).toBe("model-b");
+  });
+
+  it("keeps model picker state separate across multiple connection cards", async () => {
+    mockInvoke.mockImplementation(
+      async (
+        cmd: string,
+        args?: {
+          settings?: typeof baseSettings;
+          endpoint?: { url: string; model: string };
+        },
+      ) => {
+      if (cmd === "get_settings") {
+        return {
+          ...baseSettings,
+          calendarIcalFeeds: [],
+          llmEndpoints: [
+            { url: "http://127.0.0.1:8001/v1", apiKey: "", model: "alpha" },
+            { url: "http://127.0.0.1:8002/v1", apiKey: "", model: "beta" },
+          ],
+        };
+      }
+      if (cmd === "update_settings") return { ...args?.settings, calendarIcalFeeds: [] };
+      if (cmd === "llm_test_connection") {
+        const url = args?.endpoint?.url ?? "";
+        if (url.includes("8001")) {
+          return {
+            message: "接続先 1 OK",
+            loopback: true,
+            models: [{ id: "alpha" }, { id: "alpha-alt" }],
+          };
+        }
+        return {
+          message: "接続先 2 OK",
+          loopback: true,
+          models: [{ id: "beta" }, { id: "beta-alt" }],
+        };
+      }
+      if (cmd === "llm_list_models") return [];
+      if (
+        cmd === "list_folders" ||
+        cmd === "list_exclude_paths" ||
+        cmd === "list_search_words" ||
+        cmd === "mail_list_folders" ||
+        cmd === "calendar_list_folders"
+      ) {
+        return [];
+      }
+      if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
+      if (cmd === "get_lan_ip_hint") return null;
+      return null;
+    });
+
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 の接続テスト" }));
+    await screen.findByText("接続先 1 OK");
+    fireEvent.click(screen.getByRole("button", { name: "接続先 2 の接続テスト" }));
+    await screen.findByText("接続先 2 OK");
+
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 のモデル一覧を表示" }));
+    const firstPicker = screen.getByRole("listbox", { name: "接続先 1 のモデル" });
+    expect([...firstPicker.querySelectorAll('[role="option"]')].map((node) => node.textContent)).toEqual([
+      "alpha",
+      "alpha-alt",
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "接続先 2 のモデル一覧を表示" }));
+    expect(screen.getAllByRole("listbox")).toHaveLength(2);
+    const secondOptions = screen
+      .getByRole("listbox", { name: "接続先 2 のモデル" })
+      .querySelectorAll('[role="option"]');
+    expect([...secondOptions].map((node) => node.textContent)).toEqual(["beta", "beta-alt"]);
+  });
 });

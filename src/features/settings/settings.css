@@ -1288,6 +1288,74 @@ h3.settings-heading {
   max-width: none;
 }
 
+.llm-model-field {
+  position: relative;
+  display: flex;
+  width: 100%;
+}
+
+.llm-model-field > input[type="text"] {
+  flex: 1;
+  width: 100%;
+  max-width: none;
+  padding-right: 2.25em;
+}
+
+.llm-model-field-picker {
+  position: absolute;
+  right: 1px;
+  top: 1px;
+  bottom: 1px;
+  width: 2em;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-left: 1px solid var(--line);
+  border-radius: 0 3px 3px 0;
+  background: var(--bg-elevated);
+  cursor: pointer;
+  font-size: 0.72em;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.llm-model-field-picker:hover {
+  color: inherit;
+  background: rgba(61, 107, 79, 0.06);
+}
+
+.llm-model-field-list {
+  position: absolute;
+  z-index: 30;
+  left: 0;
+  right: 0;
+  top: calc(100% + 2px);
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  max-height: 12em;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+}
+
+.llm-model-field-list [role="option"] {
+  padding: 6px 10px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.llm-model-field-list [role="option"]:hover {
+  background: rgba(61, 107, 79, 0.08);
+}
+
+.llm-model-field-list [role="option"].is-selected {
+  font-weight: 600;
+  background: rgba(61, 107, 79, 0.12);
+}
+
 .llm-endpoint-test {
   display: flex;
   flex-wrap: wrap;

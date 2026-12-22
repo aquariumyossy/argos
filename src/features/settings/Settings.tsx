@@ -18,6 +18,7 @@ import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
 import { usePendingCount } from "../routines/usePendingCount";
 import "../routines/pendingBadge.css";
 import { SettingsNumberInput } from "./SettingsNumberInput";
+import { LlmEndpointModelField } from "./LlmEndpointModelField";
 import {
   applyNumberDrafts,
   clampSettingsData,
@@ -3384,22 +3385,12 @@ export default function Settings() {
                     </label>
                     <label>
                       <span className="field-label">モデル</span>
-                      <input
-                        aria-label={`接続先 ${index + 1} のモデル`}
-                        list={`llm-model-list-${index}`}
+                      <LlmEndpointModelField
+                        endpointIndex={index}
                         value={ep.model}
-                        onChange={(e) =>
-                          updateLlmEndpoint(index, { model: e.target.value })
-                        }
-                        placeholder="空なら一覧の先頭"
+                        options={models}
+                        onChange={(model) => updateLlmEndpoint(index, { model })}
                       />
-                      {models.length > 0 ? (
-                        <datalist id={`llm-model-list-${index}`}>
-                          {models.map((id) => (
-                            <option key={id} value={id} />
-                          ))}
-                        </datalist>
-                      ) : null}
                     </label>
                     <div className="llm-endpoint-test">
                       <button
