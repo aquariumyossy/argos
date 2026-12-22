@@ -64,6 +64,11 @@
       "id": "chat-settings",
       "title": "チャットから変える設定",
       "body": "チャットでは、変更履歴の作成者、画像セルフチェック、接続先の自動切り替え、SearXNG の URL、検索フォルダの追加、Outlook のメールと予定表、OCR を変えられます。フォルダ追加、メール、予定表、OCR、作成者、SearXNG は確認ボタンのあとで反映します。APIキー、接続先の URL、Google カレンダーの iCal URL は、設定画面でだけ変えます。初期設定やいまの設定を聞かれたときは、read_usage の topic を status にして現状を確認します。使い方を聞くと、この説明を読んで答えます。"
+    },
+    {
+      "id": "tools-chat",
+      "title": "チャットのツール",
+      "body": "search_index の query は単語を空白区切り。法令は『民法 第555条』。条文本文は law_article。時期は after / before（YYYY-MM-DD）。メール送信者は from。path_prefix は優先するだけで、フォルダ内に限定するには restrict: true も付ける。0件なら語や期間を広げる。ウェブ結果は（ウェブ）と付く。スニペットだけでは足りない URL は read_url。利用者が貼った URL は出典にあるので read_url しない。予定表は list_calendar（索引の期間はファイル用）。画像の原本は look_image だけが画素を送る。"
     }
   ]
 }
