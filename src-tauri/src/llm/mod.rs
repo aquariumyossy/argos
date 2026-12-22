@@ -745,15 +745,73 @@ pub(crate) fn is_thinking_off_rejected(error: &str) -> bool {
 }
 
 /// 400/422 bodies that refuse `enable_thinking: false` or the template fields
-/// that carry it. Mistral 5 on sushi says thinking cannot be disabled. A Mistral
-/// tokenizer refuses `chat_template_kwargs` outright.
-fn body_rejects_thinking_off(body: &str) -> bool {
+/// that carry it. Some models only accept named reasoning levels and refuse
+/// turning thinking off. A tokenizer may refuse `chat_template_kwargs` outright.
+pub(crate) fn body_rejects_thinking_off(body: &str) -> bool {
     let lower = body.to_lowercase();
     lower.contains("enable_thinking")
         || lower.contains("chat_template")
         || lower.contains("thinking cannot be disabled")
         || lower.contains("cannot disable thinking")
+        || lower.contains("reasoning effort")
+        || lower.contains("reasoning_effort")
         || (lower.contains("思考") && (lower.contains("無効") || lower.contains("オフにでき")))
+}
+
+/// Drop `<think>...</think>` blocks from a vision reply. An unclosed tag drops
+/// the rest, which is unfinished thinking rather than a transcription.
+fn strip_think_tags(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find("<think>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        let after_lower = after.to_ascii_lowercase();
+        let Some(end) = after_lower.find("</think>") else {
+            break;
+        };
+        rest = &after[end + "</think>".len()..];
+    }
+    out
+}
+
+/// Visible transcription text. `reasoning_content` is ignored: it is not the answer.
+fn vision_reply_text(payload: &Value) -> String {
+    let content = first_text(&[
+        payload.pointer("/choices/0/message/content"),
+        payload.pointer("/choices/0/text"),
+        payload.pointer("/choices/0/delta/content"),
+    ]);
+    strip_think_tags(&content).trim().to_string()
+}
+
+fn vision_request_body(model: &str, prompt: &str, data_url: &str, thinking: Option<bool>) -> Value {
+    // Vision calls do not set `max_tokens`. A model that still thinks would
+    // otherwise spend a small output cap on thinking and cut the transcription.
+    let mut body = serde_json::json!({
+        "model": model,
+        "stream": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": prompt },
+                { "type": "image_url", "image_url": { "url": data_url } }
+            ]
+        }]
+    });
+    if let Some(enabled) = thinking {
+        let mode = Settings {
+            llm_thinking: if enabled { "on" } else { "off" }.into(),
+            ..Settings::default()
+        };
+        apply_thinking_params(&mut body, &mode);
+    }
+    body
 }
 
 /// One attempt's failure. Retries stay inside [`stream_chat`], so the caller's
@@ -1089,7 +1147,11 @@ async fn stream_chat_once(
     let url = join_url(&settings.llm_base_url, "chat/completions");
     let had_images = messages_include_images(messages);
     let thinking_on = requested_thinking(settings, thinking);
-    let mut include_thinking = true;
+    // A cached thinking-off refusal omits the switch. Thinking-on still sends it.
+    let mut include_thinking =
+        thinking_on || !thinking::thinking_off_rejected_for(&settings.llm_base_url, model);
+    // Remember a thinking-off refusal only after the retry without those fields succeeds.
+    let mut dropped_thinking_off = false;
     // Normal chat asks for usage on the stream. Servers that reject `stream_options`
     // get a second request without it, the same way unknown thinking fields are dropped.
     // Instant replies discard usage, so they never send `stream_options`. A server that
@@ -1161,7 +1223,15 @@ async fn stream_chat_once(
             // Instant replies keep the thinking switch and do not send stream usage.
             // A 400/422 here is not followed by a request that omits the thinking fields.
             if !drop_thinking_on_reject {
+                if body_rejects_thinking_off(&text) {
+                    thinking::remember_thinking_off_rejection(&settings.llm_base_url, model);
+                }
                 return Err(StreamStop::terminal(THINKING_OFF_REJECTED));
+            }
+            if include_thinking && !thinking_on && body_rejects_thinking_off(&text) {
+                dropped_thinking_off = true;
+                include_thinking = false;
+                continue;
             }
             if include_thinking
                 && (lower.contains("chat_template_kwargs") || lower.contains("enable_thinking"))
@@ -1198,6 +1268,9 @@ async fn stream_chat_once(
         break resp;
     };
     let status = resp.status();
+    if dropped_thinking_off && status.is_success() {
+        thinking::remember_thinking_off_rejection(&settings.llm_base_url, model);
+    }
     if !status.is_success() {
         let retry_after = http_error::retry_after_header(
             resp.headers()
@@ -1826,64 +1899,65 @@ pub async fn ask_vision(
     let data_url = format!("data:{mime};base64,{b64}");
     let url = join_url(&base, "chat/completions");
     let client = client_for_stream()?;
-    let mut body = serde_json::json!({
-        "model": model,
-        "stream": false,
-        "messages": [{
-            "role": "user",
-            "content": [
-                { "type": "text", "text": prompt },
-                { "type": "image_url", "image_url": { "url": data_url } }
-            ]
-        }]
-    });
-    let mut off = settings.clone();
-    off.llm_thinking = "off".into();
-    apply_thinking_params(&mut body, &off);
-
-    let req = apply_auth(client.post(&url).json(&body), &settings.llm_api_key);
-    let resp = tokio::select! {
-        _ = wait_cancel_flag(cancel.as_ref()) => {
+    let mut thinking = thinking::thinking_off_param(&base, model, false);
+    let mut dropped_thinking_off = false;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
-        sent = req.send() => sent.map_err(|e| map_job_reqwest_error(settings, &e))?,
-    };
-    if cancel.load(Ordering::SeqCst) {
-        return Err("cancelled".into());
-    }
-    let status = resp.status();
-    let text = tokio::select! {
-        _ = wait_cancel_flag(cancel.as_ref()) => {
+        let body = vision_request_body(model, prompt, &data_url, thinking);
+        let req = apply_auth(client.post(&url).json(&body), &settings.llm_api_key);
+        let resp = tokio::select! {
+            _ = wait_cancel_flag(cancel.as_ref()) => {
+                return Err("cancelled".into());
+            }
+            sent = req.send() => sent.map_err(|e| map_job_reqwest_error(settings, &e))?,
+        };
+        if cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
-        body = resp.text() => body.map_err(|e| map_job_reqwest_error(settings, &e))?,
-    };
-    if !status.is_success() {
-        return Err(http_error::ocr_failure(status.as_u16(), &text));
+        let status = resp.status();
+        let text = tokio::select! {
+            _ = wait_cancel_flag(cancel.as_ref()) => {
+                return Err("cancelled".into());
+            }
+            body = resp.text() => body.map_err(|e| map_job_reqwest_error(settings, &e))?,
+        };
+        if !status.is_success() {
+            let refused = matches!(status.as_u16(), 400 | 422)
+                && !known_non_parameter_rejection(&text, true)
+                && body_rejects_thinking_off(&text);
+            if thinking == Some(false) && refused {
+                dropped_thinking_off = true;
+                thinking = None;
+                continue;
+            }
+            return Err(http_error::ocr_failure(status.as_u16(), &text));
+        }
+        let v: Value =
+            serde_json::from_str(&text).map_err(|_| "応答の解釈に失敗しました。".to_string())?;
+        if v.get("error").is_some() {
+            return Err(
+                "モデルが書き起こしを返しませんでした。画像に対応したモデルか確認してください。"
+                    .into(),
+            );
+        }
+        if dropped_thinking_off {
+            thinking::remember_thinking_off_rejection(&base, model);
+        }
+        let content = vision_reply_text(&v);
+        if content.is_empty() {
+            return Err(
+                "モデルが書き起こしを返しませんでした。画像に対応したモデルか確認してください。"
+                    .into(),
+            );
+        }
+        let capped: String = content
+            .chars()
+            .take(crate::llm::context::PER_SOURCE_CAP)
+            .collect();
+        return Ok(capped);
     }
-    let v: Value =
-        serde_json::from_str(&text).map_err(|_| "応答の解釈に失敗しました。".to_string())?;
-    if v.get("error").is_some() {
-        return Err(
-            "モデルが書き起こしを返しませんでした。画像に対応したモデルか確認してください。".into(),
-        );
-    }
-    let content = first_text(&[
-        v.pointer("/choices/0/message/content"),
-        v.pointer("/choices/0/text"),
-        v.pointer("/choices/0/delta/content"),
-    ]);
-    let content = content.trim();
-    if content.is_empty() {
-        return Err(
-            "モデルが書き起こしを返しませんでした。画像に対応したモデルか確認してください。".into(),
-        );
-    }
-    let capped: String = content
-        .chars()
-        .take(crate::llm::context::PER_SOURCE_CAP)
-        .collect();
-    Ok(capped)
 }
 
 #[cfg(test)]
@@ -3346,6 +3420,176 @@ mod tests {
             1,
             "{ocr_body}"
         );
+        assert!(ocr_body.contains("\"enable_thinking\":false"), "{ocr_body}");
+        assert!(!ocr_body.contains("max_tokens"), "{ocr_body}");
+    }
+
+    #[tokio::test]
+    async fn transcribe_image_omits_thinking_off_when_the_endpoint_is_cached() {
+        let reply = json!({
+            "choices": [{
+                "message": {
+                    "content": "<think>読む</think>戸籍の氏名は山田太郎",
+                    "reasoning_content": "配置を確認した"
+                }
+            }]
+        })
+        .to_string();
+        let (port, captured) = serve_capture(200, "OK", &reply);
+        let mut settings = local_llm_settings(port);
+        settings.llm_model = "cached-vision-model".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        thinking::remember_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let text = transcribe_image(
+            &settings,
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("cached thinking-off refusal still transcribes");
+        assert_eq!(text, "戸籍の氏名は山田太郎");
+        let req = captured.lock().expect("capture").clone();
+        assert!(
+            !req.contains("enable_thinking"),
+            "cached refusal must omit thinking-off: {req}"
+        );
+        assert!(!req.contains("chat_template_kwargs"), "{req}");
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+    }
+
+    #[tokio::test]
+    async fn transcribe_image_retries_and_caches_when_thinking_off_is_rejected() {
+        let reject = r#"{"error":{"message":"Mistral 5 supports low, high and max reasoning effort. Thinking cannot be disabled.","type":"invalid_request_error"}}"#;
+        let (port, seen) = serve_refusing_thinking_off(400, "Bad Request", reject);
+        let mut settings = local_llm_settings(port);
+        settings.llm_model = "retry-vision-model".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let text = transcribe_image(
+            &settings,
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("retry without thinking-off");
+        assert_eq!(text, "再試行の答え");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[0].contains("\"enable_thinking\":false"),
+            "{}",
+            requests[0]
+        );
+        assert!(!requests[1].contains("enable_thinking"), "{}", requests[1]);
+        assert!(thinking::thinking_off_rejected_for(
+            &settings.llm_base_url,
+            &settings.llm_model
+        ));
+
+        let again = transcribe_image(
+            &settings,
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("later transcription omits thinking-off");
+        assert_eq!(again, "再試行の答え");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(!requests[2].contains("enable_thinking"), "{}", requests[2]);
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+    }
+
+    #[tokio::test]
+    async fn unrelated_chat_template_400_does_not_poison_thinking_off_cache() {
+        let unrelated =
+            r#"{"error":{"message":"Failed to apply chat_template: Conversation roles must alternate"}}"#;
+        let (fail_port, fail_seen) = serve_counting_status(400, "Bad Request", unrelated);
+        let mut settings = local_llm_settings(fail_port);
+        settings.llm_model = "unrelated-template-model".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let err = transcribe_image(
+            &settings,
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect_err("an unrelated chat_template rejection still fails");
+        assert!(err.contains("HTTP 400"), "{err}");
+        let fail_requests = fail_seen.lock().unwrap().clone();
+        assert_eq!(fail_requests.len(), 2, "{fail_requests:?}");
+        assert!(
+            fail_requests[0].contains("\"enable_thinking\":false"),
+            "{}",
+            fail_requests[0]
+        );
+        assert!(
+            !fail_requests[1].contains("enable_thinking"),
+            "{}",
+            fail_requests[1]
+        );
+        assert!(
+            !thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model),
+            "a failed retry must not cache thinking-off refusal"
+        );
+
+        let (chat_port, chat_seen) = serve_counting_status(400, "Bad Request", unrelated);
+        settings.llm_base_url = format!("http://127.0.0.1:{chat_port}/v1");
+        settings.llm_thinking = "off".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let chat_err = stream_chat(
+            &settings,
+            &[ChatTurn::text("user", "こんにちは")],
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            Some(false),
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("chat also fails when the retry is still rejected");
+        assert!(chat_err.contains("HTTP 400"), "{chat_err}");
+        let chat_requests = chat_seen.lock().unwrap().clone();
+        assert!(
+            chat_requests.len() >= 2,
+            "chat retries without thinking-off: {chat_requests:?}"
+        );
+        assert!(
+            !thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model),
+            "a failed chat retry must not cache thinking-off refusal"
+        );
+
+        let reject = r#"{"error":{"message":"Mistral 5 supports low, high and max reasoning effort. Thinking cannot be disabled.","type":"invalid_request_error"}}"#;
+        let (ok_port, _) = serve_refusing_thinking_off(400, "Bad Request", reject);
+        settings.llm_base_url = format!("http://127.0.0.1:{ok_port}/v1");
+        settings.llm_model = "genuine-thinking-off-model".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let text = transcribe_image(
+            &settings,
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("a genuine thinking-off refusal retries without the switch");
+        assert_eq!(text, "再試行の答え");
+        assert!(thinking::thinking_off_rejected_for(
+            &settings.llm_base_url,
+            &settings.llm_model
+        ));
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        thinking::forget_thinking_off_rejection(
+            &format!("http://127.0.0.1:{fail_port}/v1"),
+            "unrelated-template-model",
+        );
+        thinking::forget_thinking_off_rejection(
+            &format!("http://127.0.0.1:{chat_port}/v1"),
+            "unrelated-template-model",
+        );
     }
 
     #[test]
@@ -3681,6 +3925,40 @@ mod tests {
         assert!(!body_rejects_thinking_off(
             r#"{"error":"unknown field stream_options"}"#
         ));
+        assert!(body_rejects_thinking_off(
+            r#"{"error":{"message":"reasoning effort must be low, high, or max"}}"#
+        ));
+        assert!(body_rejects_thinking_off(
+            r#"{"error":{"message":"reasoning_effort none is not supported"}}"#
+        ));
+    }
+
+    #[test]
+    fn vision_reply_strips_think_tags_and_keeps_content_beside_reasoning() {
+        let tagged = json!({
+            "choices": [{
+                "message": {
+                    "content": "<think>図を読む</think>\n## 画像に書かれている文字\n山田太郎",
+                    "reasoning_content": "まず配置を見る"
+                }
+            }]
+        });
+        let text = vision_reply_text(&tagged);
+        assert_eq!(text, "## 画像に書かれている文字\n山田太郎");
+        assert!(!text.contains("<think>"), "{text}");
+        assert!(!text.contains("まず配置を見る"), "{text}");
+
+        let only_think = json!({
+            "choices": [{ "message": { "content": "<think>まだ考えている" } }]
+        });
+        assert!(vision_reply_text(&only_think).is_empty());
+
+        let body = vision_request_body("m", "書き起こせ", "data:image/png;base64,xx", Some(false));
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(body.get("max_tokens").is_none());
+        let omitted = vision_request_body("m", "書き起こせ", "data:image/png;base64,xx", None);
+        assert!(omitted.get("chat_template_kwargs").is_none());
+        assert!(omitted.get("max_tokens").is_none());
     }
 
     #[tokio::test]
@@ -3748,7 +4026,40 @@ mod tests {
                 "{}",
                 requests[0]
             );
+            thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
         }
+    }
+
+    #[tokio::test]
+    async fn keep_thinking_fields_unrelated_400_does_not_cache_thinking_off() {
+        let (port, seen) = serve_counting_status(
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Unsupported parameter: 'max_tokens'"}}"#,
+        );
+        let mut settings = local_llm_settings(port);
+        settings.llm_model = "keep-fields-max-tokens".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let err = stream_chat_keep_thinking_fields(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            Some(false),
+            Some(80),
+            |_, _| {},
+        )
+        .await
+        .expect_err("instant reply still stops on the 400");
+        assert!(is_thinking_off_rejected(&err), "{err}");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            !thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model),
+            "an unrelated 400 must not enter the thinking-off cache"
+        );
     }
 
     #[test]
