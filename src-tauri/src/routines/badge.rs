@@ -5,6 +5,7 @@ use tauri::{AppHandle, Emitter, Manager};
 #[cfg(any(target_os = "windows", test))]
 use super::pending::badge_label;
 
+#[cfg(target_os = "windows")]
 const WINDOW_LABELS: &[&str] = &["main", "popup", "notes", "chat", "preview", "routines"];
 
 pub fn sync_pending_badge(app: &AppHandle, count: u32) {
@@ -50,11 +51,6 @@ mod windows_overlay {
     }
 
     fn overlay_image(label: &str) -> Result<Image<'static>, String> {
-        let png = badge_png(label)?;
-        Image::from_bytes(&png).map_err(|e| e.to_string())
-    }
-
-    fn badge_png(label: &str) -> Result<Vec<u8>, String> {
         let size = 32u32;
         let mut img = image::RgbaImage::from_pixel(size, size, image::Rgba([0, 0, 0, 0]));
         let cx = 15.5f32;
@@ -70,17 +66,7 @@ mod windows_overlay {
             }
         }
         draw_label(&mut img, label);
-        let mut bytes = Vec::new();
-        let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
-        image::ImageEncoder::write_image(
-            encoder,
-            img.as_raw(),
-            size,
-            size,
-            image::ExtendedColorType::Rgba8,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(bytes)
+        Ok(Image::new_owned(img.into_raw(), size, size))
     }
 
     fn draw_label(img: &mut image::RgbaImage, label: &str) {
@@ -145,6 +131,5 @@ mod tests {
     fn overlay_sync_is_safe_to_describe_off_windows() {
         assert_eq!(badge_label(0), "");
         assert_eq!(badge_label(3), "3");
-        let _ = WINDOW_LABELS;
     }
 }
