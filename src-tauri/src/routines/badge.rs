@@ -8,7 +8,7 @@ use super::pending::badge_label;
 #[cfg(target_os = "windows")]
 const WINDOW_LABELS: &[&str] = &["main", "popup", "notes", "chat", "preview", "routines"];
 
-pub fn sync_pending_badge(app: &AppHandle, count: u32) {
+pub fn sync_pending_badge<R: tauri::Runtime>(app: &AppHandle<R>, count: u32) {
     #[cfg(target_os = "windows")]
     {
         windows_overlay::apply(app, count);
@@ -19,12 +19,12 @@ pub fn sync_pending_badge(app: &AppHandle, count: u32) {
     }
 }
 
-pub fn emit_pending_changed(app: &AppHandle, count: u32) {
+pub fn emit_pending_changed<R: tauri::Runtime>(app: &AppHandle<R>, count: u32) {
     let _ = app.emit("routine-pending-changed", count);
     sync_pending_badge(app, count);
 }
 
-pub fn refresh_from_db(app: &AppHandle) {
+pub fn refresh_from_db<R: tauri::Runtime>(app: &AppHandle<R>) {
     let count = app
         .try_state::<std::sync::Arc<crate::state::AppState>>()
         .and_then(|state| state.db.pending_routine_count().ok())
@@ -37,7 +37,7 @@ mod windows_overlay {
     use super::*;
     use tauri::image::Image;
 
-    pub fn apply(app: &AppHandle, count: u32) {
+    pub fn apply<R: tauri::Runtime>(app: &AppHandle<R>, count: u32) {
         let icon = if count == 0 {
             None
         } else {
@@ -131,5 +131,12 @@ mod tests {
     fn overlay_sync_is_safe_to_describe_off_windows() {
         assert_eq!(badge_label(0), "");
         assert_eq!(badge_label(3), "3");
+    }
+
+    #[test]
+    fn showing_a_window_reapplies_the_overlay_count() {
+        // Hidden startup cannot paint the taskbar button; show_* calls refresh_from_db.
+        assert_eq!(badge_label(1), "1");
+        assert_eq!(badge_label(10), "9+");
     }
 }

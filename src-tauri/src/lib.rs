@@ -837,6 +837,7 @@ pub fn show_notes(app: &AppHandle) {
     if let Err(e) = w.set_focus() {
         eprintln!("argos: focus notes window failed: {e}");
     }
+    crate::routines::badge::refresh_from_db(app);
 }
 
 fn create_chat_window(app: &AppHandle) -> Option<WebviewWindow> {
@@ -880,6 +881,7 @@ pub fn show_chat(app: &AppHandle) {
     if let Err(e) = w.set_focus() {
         eprintln!("argos: focus chat window failed: {e}");
     }
+    crate::routines::badge::refresh_from_db(app);
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -977,6 +979,7 @@ pub fn show_preview(app: &AppHandle) {
     if let Err(e) = w.set_focus() {
         eprintln!("argos: focus preview window failed: {e}");
     }
+    crate::routines::badge::refresh_from_db(app);
 }
 
 pub fn hide_preview_window(app: &AppHandle) {
@@ -1124,6 +1127,7 @@ pub fn show_main(app: &AppHandle) {
     if let Err(e) = w.set_focus() {
         eprintln!("argos: focus main window failed: {e}");
     }
+    crate::routines::badge::refresh_from_db(app);
 }
 
 pub fn show_popup(app: &AppHandle) -> Option<WebviewWindow> {
@@ -1137,6 +1141,7 @@ pub fn show_popup(app: &AppHandle) -> Option<WebviewWindow> {
     let _ = w.unminimize();
     let _ = w.show();
     let _ = w.set_focus();
+    crate::routines::badge::refresh_from_db(app);
     Some(w)
 }
 

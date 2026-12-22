@@ -29,14 +29,11 @@ pub fn is_quiet_result(result: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed == QUIET_SENTINEL {
-        return true;
-    }
     trimmed
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .all(|line| line == QUIET_SENTINEL)
+        .rfind(|line| !line.is_empty())
+        == Some(QUIET_SENTINEL)
 }
 
 /// Strip the sentinel from text shown to the user. Empty after stripping stays empty.
@@ -84,6 +81,18 @@ mod tests {
             false
         ));
         assert!(should_mark_pending(PENDING_ON_FINDINGS, "", true));
+    }
+
+    #[test]
+    fn findings_mode_treats_multiline_text_ending_in_the_sentinel_as_quiet() {
+        let text = "新着はありませんでした。\n確認した範囲に変化はありません。\n【該当なし】";
+        assert!(is_quiet_result(text));
+        assert!(!should_mark_pending(PENDING_ON_FINDINGS, text, false));
+        assert!(should_mark_pending(
+            PENDING_ON_FINDINGS,
+            "【該当なし】\n未読が1件あります。",
+            false
+        ));
     }
 
     #[test]

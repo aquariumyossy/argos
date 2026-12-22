@@ -3698,6 +3698,16 @@ async fn llm_send_inner<R: Runtime>(
                         if tc.name == tools::TOOL_UPDATE_SETTING {
                             let _ = app.emit("settings-updated", ());
                         }
+                        if crate::routines::manage::chat_routine_tool_mutates(&tc.name) {
+                            crate::routines::manage::sync_chat_routine_tool(
+                                state.as_ref(),
+                                &tc.name,
+                                &serde_json::from_str(&tc.arguments).unwrap_or(serde_json::json!({})),
+                                &content,
+                            );
+                            crate::routines::badge::refresh_from_db(app);
+                            let _ = app.emit("routines-updated", ());
+                        }
                         if tc.name == tools::TOOL_READ_NOTE {
                             if let Some(read) = this_send_reads.last_mut() {
                                 if read.tool_call_id == tc.id {

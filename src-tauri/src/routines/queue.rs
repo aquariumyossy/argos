@@ -52,11 +52,9 @@ impl RoutineQueue {
         self.running.is_none() && self.pending.is_empty()
     }
 
+    /// Drop a queued id. A run already in progress stays marked running until `finish`.
     pub fn remove(&mut self, id: &str) {
         self.pending.retain(|queued| queued != id);
-        if self.running.as_deref() == Some(id) {
-            self.running = None;
-        }
     }
 }
 
@@ -80,13 +78,19 @@ mod tests {
     }
 
     #[test]
-    fn remove_drops_queued_and_running() {
+    fn remove_drops_queued_ids_and_leaves_the_running_slot() {
         let mut queue = RoutineQueue::default();
         queue.enqueue("a");
         queue.enqueue("b");
         queue.start_next();
         queue.remove("a");
-        assert!(queue.running_id().is_none());
+        assert_eq!(queue.running_id(), Some("a"));
+        assert!(queue.start_next().is_none());
+        queue.finish("a");
         assert_eq!(queue.start_next().as_deref(), Some("b"));
+        queue.remove("b");
+        assert_eq!(queue.running_id(), Some("b"));
+        queue.finish("b");
+        assert!(queue.is_idle());
     }
 }

@@ -6911,6 +6911,7 @@ impl Db {
         let conn = self.conn.lock();
         let sql = format!(
             "SELECT {LLM_THREAD_COLS} FROM llm_threads
+             WHERE COALESCE(origin, '') != 'routine'
              ORDER BY updated_at DESC, created_at DESC, id ASC
              LIMIT 1"
         );
@@ -6930,7 +6931,10 @@ impl Db {
     pub fn prepare_last_used_chat(&self) -> Result<(LlmThreadRow, bool), rusqlite::Error> {
         if let Some(id) = self.get_active_llm_thread_id() {
             if let Some(thread) = self.get_llm_thread(&id)? {
-                return Ok((thread, false));
+                let origin = self.llm_thread_origin(&id).unwrap_or_default();
+                if origin != "routine" {
+                    return Ok((thread, false));
+                }
             }
         }
         if let Some(thread) = self.most_recent_llm_thread()? {
@@ -9981,6 +9985,26 @@ mod last_used_chat_tests {
         assert!(!created_again);
         assert_eq!(again.id, thread.id);
         assert_eq!(db.list_llm_threads().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_used_chat_skips_hidden_routine_threads() {
+        let (dir, db) = temp_db();
+        let chat = db.create_llm_thread("会話", true).unwrap();
+        set_thread_times(&db, &chat.id, 10, 10);
+        let hidden = db.create_routine_thread("行動予定", "").unwrap();
+        set_thread_times(&db, &hidden.id, 20, 90);
+        db.set_active_llm_thread_id(Some(&hidden.id)).unwrap();
+        let recent = db.most_recent_llm_thread().unwrap().unwrap();
+        assert_eq!(recent.id, chat.id);
+        let (thread, created) = db.prepare_last_used_chat().unwrap();
+        assert!(!created);
+        assert_eq!(thread.id, chat.id);
+        assert_eq!(
+            db.get_active_llm_thread_id().as_deref(),
+            Some(chat.id.as_str())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

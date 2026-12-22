@@ -408,6 +408,27 @@ pub fn routine_tool_schemas() -> Vec<Value> {
     ]
 }
 
+pub fn chat_routine_tool_mutates(name: &str) -> bool {
+    matches!(
+        name,
+        "create_routine" | "update_routine" | "set_routine_enabled" | "delete_routine"
+    )
+}
+
+/// After a chat tool changes routines, drop a deleted id from the in-memory queue.
+pub fn sync_chat_routine_tool(
+    state: &crate::state::AppState,
+    name: &str,
+    args: &Value,
+    result: &str,
+) {
+    if name == "delete_routine" && result.contains("消しました") {
+        if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
+            state.routines.queue.lock().remove(id);
+        }
+    }
+}
+
 pub fn execute_routine_tool(db: &Db, name: &str, args: &Value) -> Option<String> {
     match name {
         "list_routines" => Some(list_routines_text(db)),
@@ -580,6 +601,76 @@ mod tests {
         let deleted = execute_routine_tool(&db, "delete_routine", &json!({ "id": id })).unwrap();
         assert!(deleted.contains("消しました"), "{deleted}");
         assert!(db.list_routines().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_delete_removes_the_id_from_the_runtime_queue() {
+        let dir = std::env::temp_dir().join(format!("argos-routine-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(Db::open(&dir.join("argos.db")).unwrap());
+        let mut settings = crate::db::Settings::default();
+        settings.search_mode = "local".into();
+        settings.mail_enabled = false;
+        let backend = std::sync::Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open(&dir.join("index"))
+                .unwrap()
+                .backend,
+        );
+        let mail_backend = std::sync::Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open_mail(&dir.join("index-mail"))
+                .unwrap()
+                .backend,
+        );
+        let indexer =
+            std::sync::Arc::new(crate::indexer::Indexer::new(db.clone(), backend.clone()));
+        let mail = crate::mail::MailStaHandle::start(db.clone(), mail_backend.clone()).unwrap();
+        let statute = std::sync::Arc::new(
+            crate::statute::StatuteService::open_offline(&dir).expect("statute"),
+        );
+        let state = crate::state::AppState {
+            db,
+            settings: std::sync::Arc::new(parking_lot::RwLock::new(settings)),
+            data_dir: dir.clone(),
+            backend,
+            mail_backend,
+            indexer,
+            remote_server: crate::remote_server::RemoteServerHandle::new(),
+            watcher: parking_lot::RwLock::new(None),
+            user_dict: std::sync::Arc::new(parking_lot::RwLock::new(
+                crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
+            )),
+            mail,
+            statute,
+            calendar_sync: parking_lot::Mutex::new(()),
+            llm_job: parking_lot::RwLock::new(None),
+            preview_target: parking_lot::RwLock::new(None),
+            routines: crate::routines::Runtime::new(),
+        };
+        let created = execute_routine_tool(
+            &state.db,
+            "create_routine",
+            &json!({
+                "name": "確認",
+                "prompt": "まとめて",
+                "kind": "daily",
+                "time": "08:00"
+            }),
+        )
+        .unwrap();
+        assert!(created.contains("作りました"), "{created}");
+        let id = state.db.list_routines().unwrap()[0].id.clone();
+        state.routines.enqueue(&id);
+        assert_eq!(state.routines.queue.lock().queued_len(), 1);
+        let deleted =
+            execute_routine_tool(&state.db, "delete_routine", &json!({ "id": id })).unwrap();
+        sync_chat_routine_tool(&state, "delete_routine", &json!({ "id": id }), &deleted);
+        assert_eq!(state.routines.queue.lock().queued_len(), 0);
+        assert!(chat_routine_tool_mutates("create_routine"));
+        assert!(chat_routine_tool_mutates("update_routine"));
+        assert!(chat_routine_tool_mutates("set_routine_enabled"));
+        assert!(chat_routine_tool_mutates("delete_routine"));
+        assert!(!chat_routine_tool_mutates("list_routines"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

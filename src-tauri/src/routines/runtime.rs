@@ -115,6 +115,11 @@ async fn drain_one(app: &AppHandle) {
             let mut queue = state.routines.queue.lock();
             queue.finish(&id);
         }
+        if result.as_ref().err().map(String::as_str) == Some(crate::routines::runner::LLM_BUSY_ERROR)
+        {
+            state.routines.enqueue_with(&id, &trigger);
+            break;
+        }
         if let Err(err) = result {
             eprintln!("argos: routine {id} failed: {err}");
         }

@@ -1246,6 +1246,8 @@ async fn stream_chat_once(
         if let Err(stop) = ingest_payload(&text, &mut parse, runaway_chars, on_delta) {
             return Err(stop.with_saw_text(partial_on_screen(&parse)));
         }
+        // The body arrived in one piece, so first-chunk timing is not decode time.
+        parse.first_output_at = None;
         return Ok(parse.into_outcome());
     }
 
@@ -1294,6 +1296,7 @@ async fn stream_chat_once(
             if let Err(stop) = ingest_payload(rest, &mut parse, runaway_chars, on_delta) {
                 return Err(stop.with_saw_text(partial_on_screen(&parse)));
             }
+            parse.first_output_at = None;
         } else {
             for line in buf.split('\n') {
                 if let Err(stop) = take_sse_data_line(line, &mut parse, runaway_chars, on_delta) {
@@ -3476,9 +3479,32 @@ mod tests {
         .expect("json answer");
         assert_eq!(out.content, "答え");
         assert_eq!(out.completion_tokens, Some(12));
+        assert_eq!(out.decode_ms, None);
         let req = captured.lock().expect("capture").clone();
         assert!(req.contains("stream_options"), "{req}");
         assert!(req.contains("include_usage"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn json_response_without_predicted_ms_does_not_invent_decode_time() {
+        let body = r#"{"choices":[{"message":{"content":"答え"}}],"usage":{"completion_tokens":12}}"#;
+        let (port, _) = serve_capture(200, "OK", body);
+        let settings = local_llm_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let out = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("json answer");
+        assert_eq!(out.decode_ms, None);
+        assert_eq!(out.predicted_ms, None);
     }
 
     #[tokio::test]

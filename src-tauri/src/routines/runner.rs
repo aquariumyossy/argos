@@ -15,6 +15,8 @@ use crate::llm::context::ChatTurn;
 use crate::llm::tools::{self, NoteReadGrant};
 use crate::state::AppState;
 
+pub const LLM_BUSY_ERROR: &str = "生成中です。";
+
 const ROUTINE_SYSTEM: &str = "\
 あなたは Argos の行動予定を実行しています。利用者の指示に従い、索引・メール・ノートを調べて日本語で短くまとめてください。\
 使える道具は検索、閲覧、法令、予定表、ノートの読み書きだけです。ファイルの削除、外部への送信、原本や出力ファイルの編集はしません。\
@@ -25,11 +27,26 @@ pub async fn run_routine(
     routine_id: &str,
     trigger: &str,
 ) -> Result<RoutineRunRow, String> {
-    let mut routine = state
+    let routine = state
         .db
         .get_routine(routine_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "行動予定が見つかりません。".to_string())?;
+
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
+    if !state.start_llm(
+        request_id.clone(),
+        routine.id.clone(),
+        "routine",
+        cancel.clone(),
+    ) {
+        return Err(LLM_BUSY_ERROR.into());
+    }
+    let _guard = BusyGuard {
+        state: state.clone(),
+        request_id: request_id.clone(),
+    };
 
     let run_id = uuid::Uuid::new_v4().to_string();
     let started = chrono::Utc::now().timestamp();
@@ -50,7 +67,7 @@ pub async fn run_routine(
         .insert_routine_run(&run)
         .map_err(|e| e.to_string())?;
 
-    let outcome = execute_prompt(state.clone(), &routine).await;
+    let outcome = execute_prompt(state.clone(), &routine, cancel.clone(), &request_id).await;
     let (status, result, error, failed) = match outcome {
         Ok(text) => ("ok".to_string(), text, String::new(), false),
         Err(err) => ("error".to_string(), String::new(), err, true),
@@ -66,19 +83,7 @@ pub async fn run_routine(
         .finish_routine_run(&run_id, &status, &stored_result, &error, pending)
         .map_err(|e| e.to_string())?;
 
-    let now = chrono::Local::now();
-    routine.last_run_at = chrono::Utc::now().timestamp();
-    if let Ok(schedule) = schedule_from_row(&routine) {
-        match next_after_run(&schedule, now) {
-            Some(next) => routine.next_run_at = next.timestamp(),
-            None => {
-                routine.enabled = false;
-                routine.next_run_at = 0;
-            }
-        }
-    }
-    routine.updated_at = chrono::Utc::now().timestamp();
-    let _ = state.db.update_routine(&routine);
+    apply_finished_run_schedule(&state.db, routine_id).map_err(|e| e.to_string())?;
 
     state
         .db
@@ -87,28 +92,45 @@ pub async fn run_routine(
         .ok_or_else(|| "実行結果を保存できませんでした。".to_string())
 }
 
-async fn execute_prompt(state: Arc<AppState>, routine: &RoutineRow) -> Result<String, String> {
+/// Re-read the routine after the run so edits and disable are kept.
+pub fn apply_finished_run_schedule(
+    db: &crate::db::Db,
+    routine_id: &str,
+) -> Result<(), rusqlite::Error> {
+    let Some(mut fresh) = db.get_routine(routine_id)? else {
+        return Ok(());
+    };
+    let now_utc = chrono::Utc::now().timestamp();
+    fresh.last_run_at = now_utc;
+    fresh.updated_at = now_utc;
+    if fresh.enabled {
+        if let Ok(schedule) = schedule_from_row(&fresh) {
+            match next_after_run(&schedule, chrono::Local::now()) {
+                Some(next) => fresh.next_run_at = next.timestamp(),
+                None => {
+                    fresh.enabled = false;
+                    fresh.next_run_at = 0;
+                }
+            }
+        }
+    }
+    db.update_routine(&fresh)?;
+    Ok(())
+}
+
+async fn execute_prompt(
+    state: Arc<AppState>,
+    routine: &RoutineRow,
+    cancel: Arc<AtomicBool>,
+    request_id: &str,
+) -> Result<String, String> {
     let mut settings = state.settings.read().clone();
-    let cancel = Arc::new(AtomicBool::new(false));
     crate::llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await?;
 
     let thread = state
         .db
         .create_routine_thread(&format!("行動予定: {}", routine.name), &routine.path_prefix)
         .map_err(|e| e.to_string())?;
-    let request_id = uuid::Uuid::new_v4().to_string();
-    if !state.start_llm(
-        request_id.clone(),
-        thread.id.clone(),
-        "routine",
-        cancel.clone(),
-    ) {
-        return Err("生成中です。".into());
-    }
-    let _guard = BusyGuard {
-        state: state.clone(),
-        request_id: request_id.clone(),
-    };
 
     let calendar = tools::calendar_data_ready(
         settings.calendar_enabled,
@@ -235,7 +257,7 @@ async fn execute_prompt(state: Arc<AppState>, routine: &RoutineRow) -> Result<St
                 let name = call.name.clone();
                 let arguments = call.arguments.clone();
                 let scope = routine.path_prefix.clone();
-                let request_id = request_id.clone();
+                let request_id = request_id.to_string();
                 let stamps = read_grants.clone();
                 let exec = tauri::async_runtime::spawn_blocking(move || {
                     tools::execute_tool(
@@ -295,5 +317,115 @@ struct BusyGuard {
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         self.state.finish_llm(&self.request_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routines::manage::create_routine;
+    use crate::routines::schedule::Schedule;
+
+    fn test_state() -> (std::path::PathBuf, Arc<AppState>) {
+        let dir = std::env::temp_dir().join(format!("argos-routine-run-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open(&dir.join("argos.db")).unwrap());
+        let mut settings = crate::db::Settings::default();
+        settings.search_mode = "local".into();
+        settings.mail_enabled = false;
+        let backend = Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open(&dir.join("index"))
+                .unwrap()
+                .backend,
+        );
+        let mail_backend = Arc::new(
+            crate::search::tantivy_backend::TantivyBackend::open_mail(&dir.join("index-mail"))
+                .unwrap()
+                .backend,
+        );
+        let indexer = Arc::new(crate::indexer::Indexer::new(db.clone(), backend.clone()));
+        let mail = crate::mail::MailStaHandle::start(db.clone(), mail_backend.clone()).unwrap();
+        let statute = Arc::new(crate::statute::StatuteService::open_offline(&dir).expect("statute"));
+        let state = Arc::new(AppState {
+            db,
+            settings: Arc::new(parking_lot::RwLock::new(settings)),
+            data_dir: dir.clone(),
+            backend,
+            mail_backend,
+            indexer,
+            remote_server: crate::remote_server::RemoteServerHandle::new(),
+            watcher: parking_lot::RwLock::new(None),
+            user_dict: Arc::new(parking_lot::RwLock::new(
+                crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
+            )),
+            mail,
+            statute,
+            calendar_sync: parking_lot::Mutex::new(()),
+            llm_job: parking_lot::RwLock::new(None),
+            preview_target: parking_lot::RwLock::new(None),
+            routines: crate::routines::Runtime::new(),
+        });
+        (dir, state)
+    }
+
+    fn sample_routine(state: &AppState) -> crate::db::RoutineRow {
+        create_routine(
+            &state.db,
+            "毎朝の確認",
+            "新着をまとめて",
+            &Schedule::Daily { hour: 8, minute: 0 },
+            "",
+            "always",
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn finished_run_keeps_edits_and_does_not_reenable_a_disabled_routine() {
+        let (dir, state) = test_state();
+        let row = sample_routine(&state);
+        let mut edited = state.db.get_routine(&row.id).unwrap().unwrap();
+        edited.name = "昼の確認".into();
+        edited.prompt = "予定を確認して".into();
+        edited.enabled = false;
+        edited.next_run_at = 0;
+        state.db.update_routine(&edited).unwrap();
+
+        apply_finished_run_schedule(&state.db, &row.id).unwrap();
+        let fresh = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert_eq!(fresh.name, "昼の確認");
+        assert_eq!(fresh.prompt, "予定を確認して");
+        assert!(!fresh.enabled);
+        assert_eq!(fresh.next_run_at, 0);
+        assert!(fresh.last_run_at > 0);
+
+        state.db.delete_routine(&row.id).unwrap();
+        apply_finished_run_schedule(&state.db, &row.id).unwrap();
+        assert!(state.db.get_routine(&row.id).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn busy_llm_does_not_insert_a_failed_run_or_advance_the_slot() {
+        let (dir, state) = test_state();
+        let row = sample_routine(&state);
+        let before = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert!(state.start_llm(
+            "chat-1".into(),
+            "thread".into(),
+            "send",
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let err = run_routine(state.clone(), &row.id, "schedule")
+            .await
+            .expect_err("busy");
+        assert_eq!(err, LLM_BUSY_ERROR);
+        assert!(state.db.list_routine_runs(&row.id).unwrap().is_empty());
+        let after = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert_eq!(after.next_run_at, before.next_run_at);
+        assert_eq!(after.last_run_at, before.last_run_at);
+        assert!(after.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
