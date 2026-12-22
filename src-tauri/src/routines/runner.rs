@@ -10,19 +10,24 @@ use super::manage::schedule_from_row;
 use super::pending::{display_result, should_mark_pending, QUIET_SENTINEL};
 use super::safety::{routine_allows_tool, routine_blocked_tool_message};
 use super::schedule::next_after_run;
-use crate::db::{RoutineRow, RoutineRunRow};
-use crate::llm::context::ChatTurn;
+use crate::db::{RoutineRow, RoutineRunRow, Settings};
+use crate::llm::context::{
+    context_budget, fit_followup_request, reply_headroom_tokens, tool_schema_tokens, turn_tokens,
+    ChatTurn,
+};
 use crate::llm::tools::{self, NoteReadGrant};
 use crate::state::AppState;
 
 pub const LLM_BUSY_ERROR: &str = "生成中です。";
+pub const ROUTINE_CANCELLED: &str = "cancelled";
 
 const ROUTINE_SYSTEM: &str = "\
 あなたは Argos の行動予定を実行しています。利用者の指示に従い、索引・メール・ノートを調べて日本語で短くまとめてください。\
 使える道具は検索、閲覧、法令、予定表、ノートの読み書きだけです。ファイルの削除、外部への送信、原本や出力ファイルの編集はしません。\
 変化や該当が無いときは、最後の行に 【該当なし】 とだけ書いてください。該当があるときはその印を付けないでください。";
 
-pub async fn run_routine(
+pub async fn run_routine<R: tauri::Runtime>(
+    app: Option<&tauri::AppHandle<R>>,
     state: Arc<AppState>,
     routine_id: &str,
     trigger: &str,
@@ -67,7 +72,12 @@ pub async fn run_routine(
         .insert_routine_run(&run)
         .map_err(|e| e.to_string())?;
 
-    let outcome = execute_prompt(state.clone(), &routine, cancel.clone(), &request_id).await;
+    let outcome = execute_prompt(app, state.clone(), &routine, cancel.clone(), &request_id).await;
+    let cancelled = cancel.load(Ordering::SeqCst)
+        || outcome
+            .as_ref()
+            .err()
+            .is_some_and(|err| routine_run_was_cancelled(err));
     let (status, result, error, failed) = match outcome {
         Ok(text) => ("ok".to_string(), text, String::new(), false),
         Err(err) => ("error".to_string(), String::new(), err, true),
@@ -83,13 +93,34 @@ pub async fn run_routine(
         .finish_routine_run(&run_id, &status, &stored_result, &error, pending)
         .map_err(|e| e.to_string())?;
 
-    apply_finished_run_schedule(&state.db, routine_id).map_err(|e| e.to_string())?;
+    finish_routine_schedule_if_completed(&state.db, routine_id, cancelled)
+        .map_err(|e| e.to_string())?;
+
+    if cancelled {
+        return Err(ROUTINE_CANCELLED.into());
+    }
 
     state
         .db
         .get_routine_run(&run_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "実行結果を保存できませんでした。".to_string())
+}
+
+pub fn routine_run_was_cancelled(err: &str) -> bool {
+    crate::llm::is_cancelled_error(err) || err.contains("中断")
+}
+
+/// A cancelled run leaves `next_run_at` and `enabled` as they were.
+pub fn finish_routine_schedule_if_completed(
+    db: &crate::db::Db,
+    routine_id: &str,
+    cancelled: bool,
+) -> Result<(), rusqlite::Error> {
+    if cancelled {
+        return Ok(());
+    }
+    apply_finished_run_schedule(db, routine_id)
 }
 
 /// Re-read the routine after the run so edits and disable are kept.
@@ -118,7 +149,51 @@ pub fn apply_finished_run_schedule(
     Ok(())
 }
 
-async fn execute_prompt(
+/// Chat's unlimited setting is 0. A routine still stops at the default cap.
+pub fn routine_round_cap(rounds: u32) -> usize {
+    let cap = tools::max_tool_rounds(rounds);
+    if cap == 0 {
+        crate::db::DEFAULT_LLM_MAX_TOOL_ROUNDS as usize
+    } else {
+        cap
+    }
+}
+
+pub fn routine_inject_budget(
+    settings: &Settings,
+    schema: &serde_json::Value,
+    turns: &[ChatTurn],
+) -> usize {
+    let limit = crate::db::effective_context_tokens(settings) as usize;
+    let schema_tokens = tool_schema_tokens(schema);
+    let required: usize = turns.iter().map(turn_tokens).sum();
+    match context_budget(
+        limit,
+        schema_tokens,
+        required.min(limit.saturating_sub(schema_tokens)),
+    ) {
+        Some(split) => split.messages.saturating_add(split.tool_allowance).max(1),
+        None => limit
+            .saturating_sub(schema_tokens)
+            .saturating_sub(reply_headroom_tokens(limit))
+            .max(1),
+    }
+}
+
+pub fn notify_routine_note_write<R: tauri::Runtime>(
+    app: Option<&tauri::AppHandle<R>>,
+    state: &AppState,
+    thread_id: &str,
+    wrote_note_id: Option<&str>,
+) {
+    let (Some(app), Some(note_id)) = (app, wrote_note_id) else {
+        return;
+    };
+    crate::llm::commands::after_llm_note_write(app, state, thread_id, note_id);
+}
+
+async fn execute_prompt<R: tauri::Runtime>(
+    app: Option<&tauri::AppHandle<R>>,
     state: Arc<AppState>,
     routine: &RoutineRow,
     cancel: Arc<AtomicBool>,
@@ -132,10 +207,8 @@ async fn execute_prompt(
         .create_routine_thread(&format!("行動予定: {}", routine.name), &routine.path_prefix)
         .map_err(|e| e.to_string())?;
 
-    let calendar = tools::calendar_data_ready(
-        settings.calendar_enabled,
-        &settings.calendar_last_sync_at,
-    );
+    let calendar =
+        tools::calendar_data_ready(settings.calendar_enabled, &settings.calendar_last_sync_at);
     let schema = tools::routine_tools_schema(calendar);
     let mut system = ROUTINE_SYSTEM.to_string();
     if let Some(line) = tools::format_thread_scope_system_line(&routine.path_prefix) {
@@ -164,15 +237,18 @@ async fn execute_prompt(
         ChatTurn::text("system", system),
         ChatTurn::text("user", user),
     ];
-    let max_rounds = tools::max_tool_rounds(settings.llm_max_tool_rounds);
-    let unlimited = max_rounds == 0;
+    let max_rounds = routine_round_cap(settings.llm_max_tool_rounds);
     let mut rounds = 0usize;
     let mut read_grants: HashMap<String, NoteReadGrant> = HashMap::new();
     let runaway = crate::llm::runaway_chars_for(&settings.llm_base_url);
+    let inject_budget = routine_inject_budget(&settings, &schema, &turns);
 
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err("中断しました。".into());
+        }
+        if rounds > 0 {
+            fit_followup_request(&mut turns, inject_budget);
         }
         let out = crate::llm::stream_chat(
             &settings,
@@ -204,7 +280,7 @@ async fn execute_prompt(
             return Ok(text);
         }
 
-        if !unlimited && rounds >= max_rounds {
+        if rounds >= max_rounds {
             let text = out.content.trim();
             if !text.is_empty() {
                 return Ok(text.to_string());
@@ -284,6 +360,7 @@ async fn execute_prompt(
                         }
                     }
                 }
+                notify_routine_note_write(app, &state, &thread.id, exec.wrote_note_id.as_deref());
                 exec.content
             };
             turns.push(ChatTurn {
@@ -296,14 +373,7 @@ async fn execute_prompt(
                 images: Vec::new(),
             });
             let _ = state.db.insert_llm_message_full(
-                &thread.id,
-                "tool",
-                &content,
-                "",
-                "",
-                &call.id,
-                &call.name,
-                "",
+                &thread.id, "tool", &content, "", "", &call.id, &call.name, "",
             );
         }
     }
@@ -325,6 +395,7 @@ mod tests {
     use super::*;
     use crate::routines::manage::create_routine;
     use crate::routines::schedule::Schedule;
+    use chrono::Timelike;
 
     fn test_state() -> (std::path::PathBuf, Arc<AppState>) {
         let dir = std::env::temp_dir().join(format!("argos-routine-run-{}", uuid::Uuid::new_v4()));
@@ -345,7 +416,8 @@ mod tests {
         );
         let indexer = Arc::new(crate::indexer::Indexer::new(db.clone(), backend.clone()));
         let mail = crate::mail::MailStaHandle::start(db.clone(), mail_backend.clone()).unwrap();
-        let statute = Arc::new(crate::statute::StatuteService::open_offline(&dir).expect("statute"));
+        let statute =
+            Arc::new(crate::statute::StatuteService::open_offline(&dir).expect("statute"));
         let state = Arc::new(AppState {
             db,
             settings: Arc::new(parking_lot::RwLock::new(settings)),
@@ -417,7 +489,7 @@ mod tests {
             "send",
             Arc::new(AtomicBool::new(false)),
         ));
-        let err = run_routine(state.clone(), &row.id, "schedule")
+        let err = run_routine::<tauri::Wry>(None, state.clone(), &row.id, "schedule")
             .await
             .expect_err("busy");
         assert_eq!(err, LLM_BUSY_ERROR);
@@ -426,6 +498,144 @@ mod tests {
         assert_eq!(after.next_run_at, before.next_run_at);
         assert_eq!(after.last_run_at, before.last_run_at);
         assert!(after.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_run_does_not_advance_or_disable_the_schedule() {
+        let (dir, state) = test_state();
+        let row = sample_routine(&state);
+        let before = state.db.get_routine(&row.id).unwrap().unwrap();
+        finish_routine_schedule_if_completed(&state.db, &row.id, true).unwrap();
+        let after = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert_eq!(after.next_run_at, before.next_run_at);
+        assert_eq!(after.last_run_at, before.last_run_at);
+        assert!(after.enabled);
+        assert!(routine_run_was_cancelled("cancelled"));
+        assert!(routine_run_was_cancelled("中断しました。"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn early_run_keeps_a_future_once_routine_enabled() {
+        let (dir, state) = test_state();
+        let at = (chrono::Local::now() + chrono::Duration::days(2))
+            .naive_local()
+            .with_second(0)
+            .and_then(|value| value.with_nanosecond(0))
+            .expect("minute-aligned once time");
+        let row = create_routine(
+            &state.db,
+            "来週の一度だけ",
+            "予定を確認して",
+            &Schedule::Once { at },
+            "",
+            "always",
+            true,
+        )
+        .unwrap();
+        let before = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert!(before.next_run_at > chrono::Utc::now().timestamp());
+
+        apply_finished_run_schedule(&state.db, &row.id).unwrap();
+        let after = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert!(after.enabled);
+        assert_eq!(after.next_run_at, before.next_run_at);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editing_a_running_routine_to_a_future_once_keeps_it_enabled() {
+        let (dir, state) = test_state();
+        let row = sample_routine(&state);
+        let at = chrono::Local::now().naive_local() + chrono::Duration::days(3);
+        crate::routines::manage::apply_routine_update(
+            &state.db,
+            &row.id,
+            None,
+            None,
+            Some(&Schedule::Once { at }),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        apply_finished_run_schedule(&state.db, &row.id).unwrap();
+        let after = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert!(after.enabled);
+        assert!(after.next_run_at > chrono::Utc::now().timestamp());
+        assert_eq!(after.schedule_kind, "once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routine_followup_stays_inside_the_context_budget_and_round_cap() {
+        assert_eq!(routine_round_cap(0), 8);
+        assert_eq!(routine_round_cap(16), 16);
+
+        let mut settings = crate::db::Settings::default();
+        settings.llm_max_context_tokens = 8_192;
+        let schema = tools::routine_tools_schema(false);
+        let mut turns = vec![
+            ChatTurn::text("system", "行動予定"),
+            ChatTurn::text("user", "調べて"),
+            ChatTurn {
+                role: "tool".into(),
+                content: "あ".repeat(80_000),
+                name: Some("search_index".into()),
+                tool_call_id: Some("c1".into()),
+                tool_calls: None,
+                reasoning: None,
+                images: Vec::new(),
+            },
+        ];
+        let ceiling = routine_inject_budget(&settings, &schema, &turns[..2]);
+        let before: usize = turns.iter().map(turn_tokens).sum();
+        assert!(before > ceiling, "fixture must overflow the budget");
+        fit_followup_request(&mut turns, ceiling);
+        let after: usize = turns.iter().map(turn_tokens).sum();
+        assert!(after <= ceiling, "after {after} ceiling {ceiling}");
+    }
+
+    #[test]
+    fn routine_note_write_emits_note_updated() {
+        let (dir, state) = test_state();
+        let thread = state
+            .db
+            .create_routine_thread("行動予定: ノート", "")
+            .unwrap();
+        let exec = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_CREATE_NOTE,
+            r#"{"title":"予定メモ","memo":"行動予定が書いた本文"}"#,
+            None,
+            false,
+            "req-note",
+            &HashMap::new(),
+        );
+        let note_id = exec
+            .wrote_note_id
+            .clone()
+            .expect("create_note writes a note");
+
+        let app = tauri::test::mock_app();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_for_listen = seen.clone();
+        use tauri::Listener;
+        let _id = app.listen("note-updated", move |event| {
+            seen_for_listen
+                .lock()
+                .unwrap()
+                .push(event.payload().to_string());
+        });
+        notify_routine_note_write(Some(app.handle()), &state, &thread.id, Some(&note_id));
+        let payloads = seen.lock().unwrap().clone();
+        assert!(
+            payloads.iter().any(|payload| payload.contains(&note_id)),
+            "{payloads:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

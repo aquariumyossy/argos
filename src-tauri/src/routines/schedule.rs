@@ -2,20 +2,29 @@
 //! Missed slots collapse to a single due run. The next slot is always computed
 //! from "now", never by replaying every interval that passed while the PC slept.
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday};
+use chrono::{
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Weekday,
+};
 
 /// How a routine repeats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Schedule {
-    Daily { hour: u32, minute: u32 },
+    Daily {
+        hour: u32,
+        minute: u32,
+    },
     Weekly {
         hour: u32,
         minute: u32,
         /// ISO weekday numbers: 1 = Monday … 7 = Sunday.
         weekdays: Vec<u32>,
     },
-    Interval { minutes: u32 },
-    Once { at: NaiveDateTime },
+    Interval {
+        minutes: u32,
+    },
+    Once {
+        at: NaiveDateTime,
+    },
 }
 
 impl Schedule {
@@ -84,17 +93,19 @@ pub fn next_run_after(schedule: &Schedule, after: DateTime<Local>) -> Option<Dat
 pub fn initial_next_run(schedule: &Schedule, now: DateTime<Local>) -> DateTime<Local> {
     match schedule {
         Schedule::Once { at } => local_from_naive(*at).unwrap_or(now),
-        Schedule::Interval { minutes } => {
-            now + Duration::minutes(i64::from((*minutes).max(1)))
-        }
+        Schedule::Interval { minutes } => now + Duration::minutes(i64::from((*minutes).max(1))),
         other => next_run_after(other, now).unwrap_or(now),
     }
 }
 
 /// After a run (scheduled or 今すぐ実行), the following automatic slot.
+/// A one-shot whose time is still ahead stays scheduled.
 pub fn next_after_run(schedule: &Schedule, now: DateTime<Local>) -> Option<DateTime<Local>> {
     match schedule {
-        Schedule::Once { .. } => None,
+        Schedule::Once { at } => {
+            let slot = local_from_naive(*at)?;
+            (slot > now).then_some(slot)
+        }
         other => next_run_after(other, now),
     }
 }
@@ -170,21 +181,46 @@ fn iso_weekday(date: NaiveDate) -> u32 {
 
 fn slot_on(date: NaiveDate, hour: u32, minute: u32) -> DateTime<Local> {
     let time = NaiveTime::from_hms_opt(hour.min(23), minute.min(59), 0).unwrap_or(NaiveTime::MIN);
-    local_from_naive(NaiveDateTime::new(date, time)).unwrap_or_else(|| {
-        Local::now()
-            .with_hour(hour.min(23))
-            .and_then(|d| d.with_minute(minute.min(59)))
-            .and_then(|d| d.with_second(0))
-            .unwrap_or_else(Local::now)
+    first_valid_local(date, time)
+}
+
+/// Walk forward on `date` until the local clock accepts the time.
+/// A skipped DST hour must not fall back to `Local::now()`, which can be in the past.
+fn first_valid_local(date: NaiveDate, start: NaiveTime) -> DateTime<Local> {
+    let naive = first_valid_naive(date, start, |candidate| {
+        local_from_naive(candidate).is_some()
+    });
+    local_from_naive(naive).unwrap_or_else(|| {
+        local_from_naive(NaiveDateTime::new(date + Duration::days(1), NaiveTime::MIN))
+            .unwrap_or_else(|| Local.from_utc_datetime(&date.and_time(NaiveTime::MIN)))
     })
 }
 
+pub fn first_valid_naive(
+    date: NaiveDate,
+    start: NaiveTime,
+    valid: impl Fn(NaiveDateTime) -> bool,
+) -> NaiveDateTime {
+    let mut time = start;
+    for _ in 0..(24 * 60) {
+        let candidate = NaiveDateTime::new(date, time);
+        if valid(candidate) {
+            return candidate;
+        }
+        let (next, overflow_days) = time.overflowing_add_signed(Duration::minutes(1));
+        if overflow_days != 0 {
+            break;
+        }
+        time = next;
+    }
+    NaiveDateTime::new(date + Duration::days(1), NaiveTime::MIN)
+}
+
 fn local_from_naive(naive: NaiveDateTime) -> Option<DateTime<Local>> {
-    naive.and_local_timezone(Local).single().or_else(|| {
-        naive
-            .and_local_timezone(Local)
-            .earliest()
-    })
+    naive
+        .and_local_timezone(Local)
+        .single()
+        .or_else(|| naive.and_local_timezone(Local).earliest())
 }
 
 pub fn parse_once_at(raw: &str) -> Result<NaiveDateTime, String> {
@@ -268,6 +304,29 @@ mod tests {
     }
 
     #[test]
+    fn once_still_ahead_stays_scheduled_after_an_early_run() {
+        let now = local(2026, 12, 22, 10, 0);
+        let at = NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
+            NaiveTime::from_hms_opt(9, 15, 0).unwrap(),
+        );
+        let next = next_after_run(&Schedule::Once { at }, now).unwrap();
+        assert_eq!(next, local(2026, 12, 23, 9, 15));
+    }
+
+    #[test]
+    fn skipped_local_minute_advances_on_the_same_date() {
+        let date = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        let start = NaiveTime::from_hms_opt(2, 30, 0).unwrap();
+        let found = first_valid_naive(date, start, |candidate| {
+            candidate.time() >= NaiveTime::from_hms_opt(3, 0, 0).unwrap()
+        });
+        assert_eq!(found.date(), date);
+        assert_eq!(found.time(), NaiveTime::from_hms_opt(3, 0, 0).unwrap());
+        assert_ne!(found, Local::now().naive_local());
+    }
+
+    #[test]
     fn once_in_the_past_has_no_later_slot() {
         let now = local(2026, 12, 22, 10, 0);
         let at = NaiveDateTime::new(
@@ -285,12 +344,13 @@ mod tests {
     fn missed_daily_slots_are_due_once_not_once_per_day() {
         let monday_slot = local(2026, 12, 21, 8, 0).timestamp();
         let wednesday_morning = local(2026, 12, 23, 10, 0);
-        assert!(missed_run_fires_once(true, monday_slot, wednesday_morning.timestamp()));
-        let next = next_after_run(
-            &Schedule::Daily { hour: 8, minute: 0 },
-            wednesday_morning,
-        )
-        .unwrap();
+        assert!(missed_run_fires_once(
+            true,
+            monday_slot,
+            wednesday_morning.timestamp()
+        ));
+        let next =
+            next_after_run(&Schedule::Daily { hour: 8, minute: 0 }, wednesday_morning).unwrap();
         assert_eq!(next, local(2026, 12, 24, 8, 0));
         assert!(!missed_run_fires_once(
             true,

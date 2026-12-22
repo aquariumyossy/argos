@@ -1061,7 +1061,7 @@ fn emit_note_review<R: Runtime>(app: &AppHandle<R>, thread_id: &str, note_id: &s
     );
 }
 
-fn after_llm_note_write<R: Runtime>(
+pub(crate) fn after_llm_note_write<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     thread_id: &str,
@@ -2324,7 +2324,7 @@ async fn llm_send_inner<R: Runtime>(
         return Err("メッセージが空です。".into());
     }
     if state.is_llm_busy() {
-        return Err("生成中です。停止してから送信してください。".into());
+        return Err(state.llm_busy_send_error());
     }
 
     let mut thread = match thread_id.filter(|s| !s.trim().is_empty()) {
@@ -2362,7 +2362,7 @@ async fn llm_send_inner<R: Runtime>(
         "send",
         cancel.clone(),
     ) {
-        return Err("生成中です。停止してから送信してください。".into());
+        return Err(state.llm_busy_send_error());
     }
     let state_arc = Arc::clone(state);
     let mut busy: Option<LlmBusyGuard> =
@@ -2597,7 +2597,7 @@ async fn llm_send_inner<R: Runtime>(
                         cancel.clone(),
                     )
                 {
-                    return Err("生成中です。停止してから送信してください。".into());
+                    return Err(state.llm_busy_send_error());
                 }
                 if busy.is_none() {
                     busy = Some(LlmBusyGuard::new(state_arc.clone(), request_id.clone()));
@@ -2738,7 +2738,7 @@ async fn llm_send_inner<R: Runtime>(
             "send",
             cancel.clone(),
         ) {
-            return Err("生成中です。停止してから送信してください。".into());
+            return Err(state.llm_busy_send_error());
         }
         busy = Some(LlmBusyGuard::new(state_arc.clone(), request_id.clone()));
     }
@@ -12355,6 +12355,49 @@ mod tests {
             assert!(!content.contains("本文を取得できませんでした"), "{content}");
         }
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn chat_send_while_a_routine_runs_returns_a_distinct_busy_message() {
+        let dir =
+            std::env::temp_dir().join(format!("argos-send-routine-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 1, 4);
+        assert!(state.start_llm(
+            "routine-1".into(),
+            "routine-thread".into(),
+            "routine",
+            std::sync::Arc::new(AtomicBool::new(false)),
+        ));
+        let app = tauri::test::mock_app();
+        let err = match llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "こんにちは".into(),
+            Some(false),
+            false,
+        )
+        .await
+        {
+            Ok(_) => panic!("routine holds the lock"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "行動予定を実行中です。完了してから送信してください。");
+        assert!(!err.contains("生成中です"));
+        assert_eq!(
+            state.llm_job.read().as_ref().map(|job| job.kind.as_str()),
+            Some("routine")
+        );
+        assert!(!state
+            .llm_job
+            .read()
+            .as_ref()
+            .unwrap()
+            .cancel
+            .load(std::sync::atomic::Ordering::SeqCst));
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

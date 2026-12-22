@@ -59,11 +59,7 @@ impl Default for Runtime {
 
 pub fn spawn_scheduler(app: AppHandle) {
     let state = app.state::<Arc<AppState>>();
-    if state
-        .routines
-        .worker_started
-        .swap(true, Ordering::SeqCst)
-    {
+    if state.routines.worker_started.swap(true, Ordering::SeqCst) {
         return;
     }
     tauri::async_runtime::spawn(async move {
@@ -110,12 +106,14 @@ async fn drain_one(app: &AppHandle) {
     loop {
         let trigger = state.routines.take_trigger(&id);
         let state_arc = (*state).clone();
-        let result = run_routine(state_arc, &id, &trigger).await;
+        let result = run_routine(Some(app), state_arc, &id, &trigger).await;
         {
             let mut queue = state.routines.queue.lock();
             queue.finish(&id);
         }
-        if result.as_ref().err().map(String::as_str) == Some(crate::routines::runner::LLM_BUSY_ERROR)
+        let retry = result.as_ref().err().map(String::as_str);
+        if retry == Some(crate::routines::runner::LLM_BUSY_ERROR)
+            || retry == Some(crate::routines::runner::ROUTINE_CANCELLED)
         {
             state.routines.enqueue_with(&id, &trigger);
             break;
@@ -143,7 +141,12 @@ pub fn enqueue_now(app: &AppHandle, routine_id: &str) -> Result<(), String> {
     let state = app
         .try_state::<Arc<AppState>>()
         .ok_or_else(|| "アプリの準備ができていません。".to_string())?;
-    if state.db.get_routine(routine_id).map_err(|e| e.to_string())?.is_none() {
+    if state
+        .db
+        .get_routine(routine_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
         return Err("行動予定が見つかりません。".into());
     }
     state.routines.enqueue_with(routine_id, "manual");

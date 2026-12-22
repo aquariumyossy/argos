@@ -2,8 +2,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Routines from "./Routines";
 
-const { mockInvoke } = vi.hoisted(() => ({
+const { mockInvoke, listeners } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
+  listeners: new Map<string, () => void>(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -11,7 +12,12 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: async () => () => {},
+  listen: async (name: string, cb: () => void) => {
+    listeners.set(name, cb);
+    return () => {
+      if (listeners.get(name) === cb) listeners.delete(name);
+    };
+  },
 }));
 
 const routine = {
@@ -46,6 +52,7 @@ let runs = [pendingRun];
 beforeEach(() => {
   pendingCount = 1;
   runs = [{ ...pendingRun }];
+  listeners.clear();
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (cmd: string) => {
     switch (cmd) {
@@ -100,5 +107,28 @@ describe("行動予定", () => {
     expect(screen.getByText("行動予定を作成")).toBeTruthy();
     expect(screen.getByText("毎回確認待ちにする")).toBeTruthy();
     expect(screen.getByText("変化・該当があるときだけ確認待ちにする")).toBeTruthy();
+  });
+
+  it("keeps a new-routine draft when another routine updates", async () => {
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    const name = screen.getByPlaceholderText("毎朝のメール確認");
+    const prompt = screen.getByPlaceholderText("新着メールをまとめて");
+    fireEvent.change(name, { target: { value: "作成中の予定" } });
+    fireEvent.change(prompt, { target: { value: "書きかけの指示" } });
+
+    listeners.get("routines-updated")?.();
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.filter((call) => call[0] === "routine_list").length).toBeGreaterThan(1);
+    });
+
+    expect(screen.getByText("行動予定を作成")).toBeTruthy();
+    expect((screen.getByPlaceholderText("毎朝のメール確認") as HTMLInputElement).value).toBe(
+      "作成中の予定",
+    );
+    expect((screen.getByPlaceholderText("新着メールをまとめて") as HTMLTextAreaElement).value).toBe(
+      "書きかけの指示",
+    );
   });
 });

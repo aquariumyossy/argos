@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useWindowFontSize } from "../settings/windowFontSize";
@@ -161,8 +161,13 @@ export default function Routines() {
   const [openRun, setOpenRun] = useState<RoutineRunRow | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [editing, setEditing] = useState(false);
+  const creatingRef = useRef(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const setCreatingMode = (value: boolean) => {
+    creatingRef.current = value;
+  };
 
   const selected = useMemo(
     () => routines.find((row) => row.id === selectedId) ?? null,
@@ -177,6 +182,7 @@ export default function Routines() {
     setRoutines(list);
     setFolders(folderRows.filter((folder) => folder.enabled));
     setSelectedId((current) => {
+      if (creatingRef.current) return null;
       if (current && list.some((row) => row.id === current)) return current;
       return list[0]?.id ?? null;
     });
@@ -226,6 +232,7 @@ export default function Routines() {
         await invoke("routine_update", { id: selectedId, input });
       } else {
         const created = await invoke<RoutineRow>("routine_create", { input });
+        setCreatingMode(false);
         setSelectedId(created.id);
       }
       setEditing(false);
@@ -298,6 +305,7 @@ export default function Routines() {
             onClick={() => {
               setDraft(emptyDraft());
               setEditing(false);
+              setCreatingMode(true);
               setSelectedId(null);
               setOpenRun(null);
             }}
@@ -315,6 +323,7 @@ export default function Routines() {
                   type="button"
                   className={row.id === selectedId ? "routines-item active" : "routines-item"}
                   onClick={() => {
+                    setCreatingMode(false);
                     setSelectedId(row.id);
                     setEditing(false);
                     setOpenRun(null);

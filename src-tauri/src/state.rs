@@ -196,6 +196,20 @@ impl AppState {
         self.llm_job.read().is_some()
     }
 
+    /// Chat send uses this so a running 行動予定 is not treated as a stale chat generation.
+    pub fn llm_busy_send_error(&self) -> String {
+        let routine = self
+            .llm_job
+            .read()
+            .as_ref()
+            .is_some_and(|job| job.kind == "routine");
+        if routine {
+            "行動予定を実行中です。完了してから送信してください。".into()
+        } else {
+            "生成中です。停止してから送信してください。".into()
+        }
+    }
+
     pub fn start_llm(
         &self,
         request_id: String,
@@ -266,7 +280,10 @@ impl AppState {
     pub fn finish_llm(&self, request_id: &str) {
         let job = {
             let mut slot = self.llm_job.write();
-            if !slot.as_ref().is_some_and(|job| job.request_id == request_id) {
+            if !slot
+                .as_ref()
+                .is_some_and(|job| job.request_id == request_id)
+            {
                 return;
             }
             slot.take()

@@ -2367,7 +2367,13 @@ export default function Chat() {
       publishBanner(finishedId, bannerFromResult(text, source, result));
     } catch (e) {
       const msg = formatInvokeError(e);
-      if (msg.includes("生成中です")) {
+      if (msg.includes("行動予定を実行中です")) {
+        publishBanner(originId, {
+          error: msg,
+          notice: "",
+          restoreDraft: source === "draft" ? text : null,
+        });
+      } else if (msg.includes("生成中です")) {
         try {
           await invoke("llm_cancel");
         } catch {
