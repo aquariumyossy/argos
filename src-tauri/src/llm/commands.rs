@@ -1703,6 +1703,9 @@ fn plan_chat_request(
         tools::apply_index_search_off(&mut system);
     }
     let mut user_suffix = String::new();
+    // Clock time changes every minute. Keep it on this turn's user suffix so
+    // the system prefix (including the once-a-day search date line) stays put.
+    user_suffix.push_str(&tools::format_now_turn_hint());
     llm::append_diagram_hint(&mut user_suffix, content);
     // Without this the model reads an empty result as "nothing exists" and keeps
     // rephrasing, instead of reporting that the folder does not contain the answer.
@@ -7641,6 +7644,11 @@ mod tests {
         assert_eq!(both.system, expected);
         assert!(both.user_suffix.contains(note_line.trim()));
         assert!(both.user_suffix.contains("請求原因"));
+        assert!(both.user_suffix.contains("現在のローカル日時は"));
+        assert!(both
+            .user_suffix
+            .contains(&chrono::Local::now().format("%Y-%m-%d %H:%M").to_string()));
+        assert!(!both.system.contains("現在のローカル日時は"));
         assert!(!both.system.contains("対象ノートは"));
         assert!(both.web_search);
         assert_eq!(
@@ -7698,6 +7706,8 @@ mod tests {
         assert!(!neither.web_search);
         assert!(!neither.system.contains("search_index"));
         assert!(!neither.system.contains("search_web"));
+        assert!(neither.user_suffix.contains("現在のローカル日時は"));
+        assert!(!neither.system.contains("現在のローカル日時は"));
         assert!(neither.system.contains(tools::INDEX_SEARCH_OFF_SENTENCE));
         assert!(neither.system.contains(crate::db::LLM_REREAD_SENTINEL));
         let neither_names = schema_names(&neither.tools_schema);
@@ -12273,7 +12283,9 @@ mod tests {
         assert!(!plain_system.contains("言語タグ mermaid"));
         assert!(!plain_system.contains("対象ノートは"));
         assert!(!plain_system.contains("ユーザーがメッセージに貼った URL"));
+        assert!(!plain_system.contains("現在のローカル日時は"));
 
+        assert!(plain_user.contains("現在のローカル日時は"));
         assert!(plain_user.contains("対象ノートは「準備書面」"));
         assert!(plain_user.contains("請求原因"));
         assert!(!plain_user.contains("言語タグ mermaid"));
@@ -12306,6 +12318,7 @@ mod tests {
         assert_eq!(stored[0].content, "争点を整理して");
         assert!(!stored[0].content.contains("対象ノートは"));
         assert!(!stored[0].content.contains("言語タグ mermaid"));
+        assert!(!stored[0].content.contains("現在のローカル日時は"));
 
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
@@ -12403,8 +12416,10 @@ mod tests {
         assert!(!parsed[0].0.contains("言語タグ mermaid"));
         assert!(!parsed[0].0.contains("対象ノートは"));
         assert!(parsed[0].1.contains("争点を整理して"));
+        assert!(parsed[0].1.contains("現在のローカル日時は"));
         assert!(parsed[0].1.contains("対象ノートは「準備書面」"));
         assert!(parsed[0].1.contains("請求原因"));
+        assert!(!parsed[0].0.contains("現在のローカル日時は"));
 
         let diagram_first = parsed
             .iter()
@@ -12460,6 +12475,7 @@ mod tests {
         for content in &users {
             assert!(!content.contains("対象ノートは"), "{content}");
             assert!(!content.contains("言語タグ mermaid"), "{content}");
+            assert!(!content.contains("現在のローカル日時は"), "{content}");
             assert!(
                 !content.contains("ユーザーがメッセージに貼った URL"),
                 "{content}"

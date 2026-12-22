@@ -115,6 +115,23 @@ describe("行動予定", () => {
     expect(screen.getByText("行動予定を作成")).toBeTruthy();
     expect(screen.getByText("毎回確認待ちにする")).toBeTruthy();
     expect(screen.getByText("変化・該当があるときだけ確認待ちにする")).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "この行動予定をオンにする" })).toBeTruthy();
+  });
+
+  it("opens the other windows from icon navigation", async () => {
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    expect(screen.queryByRole("button", { name: "チャット" })?.textContent).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "検索" }));
+    fireEvent.click(screen.getByRole("button", { name: "チャット" }));
+    fireEvent.click(screen.getByRole("button", { name: "ノート" }));
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("show_popup_window");
+      expect(mockInvoke).toHaveBeenCalledWith("show_chat_window");
+      expect(mockInvoke).toHaveBeenCalledWith("show_notes_window");
+      expect(mockInvoke).toHaveBeenCalledWith("show_settings_window");
+    });
   });
 
   it("keeps a new-routine draft when another routine updates", async () => {

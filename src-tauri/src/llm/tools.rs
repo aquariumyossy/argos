@@ -1103,6 +1103,17 @@ pub fn format_search_date_system_line(mail_days_back: u32) -> String {
     )
 }
 
+/// Current local date and time for this chat turn.
+/// Lives on the latest user message so the system prefix stays stable for KV
+/// cache reuse. The clock changes every minute; putting it on the system
+/// prompt would invalidate the conversation cache on almost every send.
+pub fn format_now_turn_hint() -> String {
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M");
+    format!(
+        "\n現在のローカル日時は {now} です。「いまから」「何分後」などの相対時刻は、この日時から計算してください。"
+    )
+}
+
 const WEB_EXCERPT_NOTE: &str =
     "ウェブの抜粋は判決全文ではない。ウェブだけを根拠にするときは公開情報だと明示する。";
 
@@ -6914,6 +6925,12 @@ mod tests {
         assert!(line.contains(&search::today_ymd()));
         assert!(line.contains("730"));
         assert!(line.contains("after"));
+        let now_hint = format_now_turn_hint();
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        assert!(now_hint.contains(&stamp), "{now_hint}");
+        assert!(now_hint.contains("現在のローカル日時は"));
+        assert!(now_hint.contains("相対時刻"));
+        assert!(!line.contains(&stamp), "search date line stays date-only");
     }
 
     #[test]

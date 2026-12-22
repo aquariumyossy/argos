@@ -75,13 +75,33 @@
 
 .routines-sidebar-foot {
   display: flex;
+  align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 10px;
+  gap: 2px;
+  padding: 8px 10px;
   border-top: 1px solid var(--line);
 }
 
-.routines-sidebar-foot button,
+.routines-nav-link {
+  position: relative;
+  padding: 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.75;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.routines-nav-link:hover {
+  opacity: 1;
+  color: var(--ink);
+  background: rgba(0, 0, 0, 0.06);
+}
+
 .routines-btn {
   border: 1px solid var(--line);
   background: #fffdf8;
@@ -126,6 +146,20 @@
   flex-direction: row;
   align-items: center;
   gap: 6px;
+}
+
+.routines-form label.routines-enable {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.routines-form input[type="checkbox"],
+.routines-form input[type="radio"] {
+  padding: 0;
+  border: none;
+  width: auto;
 }
 
 .routines-weekdays {
@@ -201,6 +235,7 @@
 
 .chat-nav-link,
 .notes-nav-link,
-.settings-nav-link {
+.settings-nav-link,
+.routines-nav-link {
   position: relative;
 }
