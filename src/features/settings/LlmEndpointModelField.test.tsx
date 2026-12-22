@@ -65,6 +65,30 @@ describe("LlmEndpointModelField", () => {
     expect(onChange).toHaveBeenCalledWith("hand-typed");
   });
 
+  it("closes the listbox on Escape after opening via ▼ with focus on the button or an option", () => {
+    render(
+      <LlmEndpointModelField
+        endpointIndex={0}
+        value="model-a"
+        options={["model-a", "model-b"]}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const picker = screen.getByRole("button", { name: "接続先 1 のモデル一覧を表示" });
+    fireEvent.click(picker);
+    expect(screen.getByRole("listbox", { name: "接続先 1 のモデル" })).toBeTruthy();
+
+    fireEvent.keyDown(picker, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    fireEvent.click(picker);
+    const option = screen.getByRole("option", { name: "model-b" });
+    option.focus();
+    fireEvent.keyDown(option, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
   it("closes on outside click and Escape without coupling two fields", () => {
     const onFirst = vi.fn();
     const onSecond = vi.fn();

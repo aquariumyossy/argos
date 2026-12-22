@@ -17,14 +17,22 @@ export function LlmEndpointModelField({ endpointIndex, value, options, onChange 
 
   useEffect(() => {
     if (!open) return;
-    const onDoc = (event: MouseEvent) => {
+    const onDocMouse = (event: MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
       if (rootRef.current?.contains(target)) return;
       setOpen(false);
     };
-    document.addEventListener("mousedown", onDoc);
-    return () => document.removeEventListener("mousedown", onDoc);
+    const onDocKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setOpen(false);
+    };
+    document.addEventListener("mousedown", onDocMouse);
+    document.addEventListener("keydown", onDocKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocMouse);
+      document.removeEventListener("keydown", onDocKey);
+    };
   }, [open]);
 
   return (
@@ -39,9 +47,6 @@ export function LlmEndpointModelField({ endpointIndex, value, options, onChange 
         value={value}
         placeholder="空なら一覧の先頭"
         onChange={(event) => onChange(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") setOpen(false);
-        }}
       />
       {showPicker ? (
         <button
