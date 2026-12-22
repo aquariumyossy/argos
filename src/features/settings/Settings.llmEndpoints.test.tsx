@@ -680,9 +680,9 @@ describe("local LLM endpoints", () => {
           calendarIcalFeeds: [],
           llmEndpoints: [
             {
-              url: "http://100.65.231.111:8001/v1",
-              apiKey: "secret",
-              model: "muse-glimmer-1.5-30b",
+              url: "http://127.0.0.1:8001/v1",
+              apiKey: "",
+              model: "model-a",
             },
           ],
         };
@@ -691,12 +691,8 @@ describe("local LLM endpoints", () => {
       if (cmd === "llm_test_connection") {
         return {
           message: "接続できました。",
-          loopback: false,
-          models: [
-            { id: "muse-glimmer-1.5-30b" },
-            { id: "other-model" },
-            { id: "third-model" },
-          ],
+          loopback: true,
+          models: [{ id: "model-a" }, { id: "model-b" }, { id: "model-c" }],
         };
       }
       if (cmd === "llm_list_models") return [];
@@ -719,7 +715,7 @@ describe("local LLM endpoints", () => {
     const model = screen.getByRole("combobox", {
       name: "接続先 1 のモデル",
     }) as HTMLInputElement;
-    expect(model.value).toBe("muse-glimmer-1.5-30b");
+    expect(model.value).toBe("model-a");
     expect(
       screen.queryByRole("button", { name: "接続先 1 のモデル一覧を表示" }),
     ).toBeNull();
@@ -731,9 +727,9 @@ describe("local LLM endpoints", () => {
     const picker = screen.getByRole("listbox", { name: "接続先 1 のモデル" });
     expect(picker).toBeTruthy();
     const options = [...picker.querySelectorAll('[role="option"]')].map((node) => node.textContent);
-    expect(options).toEqual(["muse-glimmer-1.5-30b", "other-model", "third-model"]);
-    fireEvent.click(screen.getByRole("option", { name: "other-model" }));
-    expect(model.value).toBe("other-model");
+    expect(options).toEqual(["model-a", "model-b", "model-c"]);
+    fireEvent.click(screen.getByRole("option", { name: "model-b" }));
+    expect(model.value).toBe("model-b");
   });
 
   it("keeps model picker state separate across multiple connection cards", async () => {
