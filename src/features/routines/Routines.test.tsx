@@ -157,6 +157,19 @@ describe("行動予定", () => {
     );
   });
 
+  it("keeps header actions on one line", async () => {
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    const header = document.querySelector(".routines-main-head");
+    const actions = header?.querySelector(".routines-actions");
+    expect(header?.querySelector(".routines-main-head-text")).toBeTruthy();
+    expect(actions).toBeTruthy();
+    for (const name of ["オフにする", "今すぐ実行", "編集", "削除"]) {
+      const button = screen.getByRole("button", { name });
+      expect(actions?.contains(button)).toBe(true);
+    }
+  });
+
   it("shows 停止 while a routine is running and sends the stop command", async () => {
     runningId = "r1";
     render(<Routines />);

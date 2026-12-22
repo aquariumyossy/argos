@@ -4116,7 +4116,9 @@ fn execute_tool_inner(
             crate::routines::safety::routine_blocked_tool_message(name),
         ));
     }
-    if let Some(text) = crate::routines::manage::execute_routine_tool(&state.db, name, &args) {
+    if let Some(text) =
+        crate::routines::manage::execute_routine_tool(&state.db, thread_id, name, &args)
+    {
         return Ok(ToolExec::text(text));
     }
     match name {

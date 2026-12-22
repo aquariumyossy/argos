@@ -1178,6 +1178,7 @@ export default function Chat() {
     let unlistenError: (() => void) | undefined;
     let unlistenSources: (() => void) | undefined;
     let unlistenOcr: (() => void) | undefined;
+    let unlistenRoutineChat: (() => void) | undefined;
     void listen<LlmChatDelta>("llm-chat-delta", (event) => {
       const current = liveRef.current;
       if (!current || event.payload.threadId !== current.threadId) return;
@@ -1247,6 +1248,27 @@ export default function Chat() {
       if (cancelled) fn();
       else unlistenOcr = fn;
     });
+    void listen<{ threadId?: string }>("llm-chat-thread-updated", (event) => {
+      const tid = (event.payload?.threadId ?? "").trim();
+      void invoke<LlmThreadRow[]>("llm_list_threads")
+        .then((list) => {
+          if (cancelled) return;
+          setThreads(list);
+          const viewing = activeIdRef.current;
+          if (!tid || viewing !== tid) return;
+          if (busyRef.current || liveRef.current) return;
+          const thread = list.find((row) => row.id === tid);
+          if (!thread) return;
+          setActive((current) => (current?.id === tid ? { ...current, ...thread } : current));
+          return loadThreadContent(thread);
+        })
+        .catch(() => {
+          /* keep the current conversation */
+        });
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenRoutineChat = fn;
+    });
     return () => {
       cancelled = true;
       liveBatcherRef.current?.flush();
@@ -1254,8 +1276,9 @@ export default function Chat() {
       unlistenError?.();
       unlistenSources?.();
       unlistenOcr?.();
+      unlistenRoutineChat?.();
     };
-  }, [loadThreads]);
+  }, [loadThreadContent, loadThreads]);
 
   useEffect(() => {
     const batcher = createLiveStreamBatcher({

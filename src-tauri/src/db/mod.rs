@@ -1505,7 +1505,8 @@ impl Db {
               next_run_at INTEGER NOT NULL DEFAULT 0,
               last_run_at INTEGER NOT NULL DEFAULT 0,
               created_at INTEGER NOT NULL,
-              updated_at INTEGER NOT NULL
+              updated_at INTEGER NOT NULL,
+              chat_thread_id TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS routine_runs (
               id TEXT PRIMARY KEY,
@@ -1717,6 +1718,10 @@ impl Db {
         let _ = conn.execute("ALTER TABLE llm_messages ADD COLUMN decode_ms INTEGER", []);
         let _ = conn.execute(
             "ALTER TABLE llm_threads ADD COLUMN origin TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE routines ADD COLUMN chat_thread_id TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -5619,6 +5624,18 @@ impl Db {
         conn.execute(
             "UPDATE llm_threads SET updated_at=?1 WHERE id=?2",
             rusqlite::params![now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Move a conversation to the top of the chat list and refresh `updated_at`.
+    pub fn bring_llm_thread_to_front(&self, id: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let sort_order = Self::next_llm_thread_sort_order(&conn)?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "UPDATE llm_threads SET sort_order=?1, updated_at=?2 WHERE id=?3",
+            rusqlite::params![sort_order, now, id],
         )?;
         Ok(())
     }

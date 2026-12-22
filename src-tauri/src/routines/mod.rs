@@ -2,6 +2,7 @@
 
 pub mod badge;
 pub mod commands;
+pub mod deliver;
 pub mod manage;
 pub mod pending;
 pub mod queue;
