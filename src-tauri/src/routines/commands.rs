@@ -133,10 +133,9 @@ pub fn routine_cancel_running(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
-    let Some(request_id) = state.cancel_routine_llm() else {
+    if state.cancel_routine_llm().is_none() {
         return Ok(false);
-    };
-    state.routines.mark_user_stopped(&request_id);
+    }
     refresh_from_db(&app);
     let _ = tauri::Emitter::emit(&app, "routines-updated", ());
     Ok(true)

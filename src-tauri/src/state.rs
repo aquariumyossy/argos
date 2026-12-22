@@ -302,16 +302,20 @@ impl AppState {
 
     /// Stop a running 行動予定 and free the LLM lock so chat can send again.
     /// Returns the cancelled job's `request_id`, or `None` when no routine job is active.
+    /// The stop mark is recorded before the cancel flag, so the worker cannot
+    /// observe the cancel and miss the mark.
     pub fn cancel_routine_llm(&self) -> Option<String> {
-        let mut slot = self.llm_job.write();
-        let job = slot.as_ref()?;
-        if job.kind != "routine" {
-            return None;
-        }
+        let job = {
+            let mut slot = self.llm_job.write();
+            let job = slot.as_ref()?;
+            if job.kind != "routine" {
+                return None;
+            }
+            slot.take()?
+        };
+        self.routines.mark_user_stopped(&job.request_id);
         job.cancel.store(true, Ordering::SeqCst);
-        let request_id = job.request_id.clone();
-        slot.take();
-        Some(request_id)
+        Some(job.request_id)
     }
 }
 

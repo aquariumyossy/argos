@@ -926,10 +926,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(state.is_llm_busy());
-        let request_id = state
-            .cancel_routine_llm()
-            .expect("routine job is running");
-        state.routines.mark_user_stopped(&request_id);
+        assert!(state.cancel_routine_llm().is_some());
         assert!(!state.is_llm_busy());
         let err = tokio::time::timeout(std::time::Duration::from_secs(5), task)
             .await
@@ -979,7 +976,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let request_a = state.cancel_routine_llm().expect("A is running");
-        state.routines.mark_user_stopped(&request_a);
         let err = tokio::time::timeout(std::time::Duration::from_secs(5), task)
             .await
             .expect("A stops")
