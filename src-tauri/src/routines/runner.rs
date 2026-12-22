@@ -118,23 +118,19 @@ pub async fn run_routine<R: tauri::Runtime>(
     }
 
     if should_post_routine_result(&routine.pending_mode, &result, failed) {
-        let latest = state
-            .db
-            .get_routine(routine_id)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| routine.clone());
-        match deliver_routine_result_to_chat(&state.db, &latest, &stored_result) {
-            Ok(thread_id) => {
-                if let Some(app) = app {
-                    let _ = tauri::Emitter::emit(
-                        app,
-                        "llm-chat-thread-updated",
-                        json!({ "threadId": thread_id }),
-                    );
+        if let Ok(Some(latest)) = state.db.get_routine(routine_id) {
+            match deliver_routine_result_to_chat(&state.db, &latest, &stored_result) {
+                Ok(thread_id) => {
+                    if let Some(app) = app {
+                        let _ = tauri::Emitter::emit(
+                            app,
+                            "llm-chat-thread-updated",
+                            json!({ "threadId": thread_id }),
+                        );
+                    }
                 }
+                Err(err) => eprintln!("argos: routine chat delivery failed: {err}"),
             }
-            Err(err) => eprintln!("argos: routine chat delivery failed: {err}"),
         }
     }
 
@@ -1139,6 +1135,60 @@ mod tests {
         let messages = state.db.list_llm_messages(&saved.chat_thread_id).unwrap();
         assert_eq!(messages.len(), 1);
         assert!(messages[0].content.contains("確認しました。"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleted_routine_does_not_post_or_create_a_chat_thread() {
+        let (dir, state) = test_state();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let held_flag = held.clone();
+        let release_flag = release.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            held_flag.store(true, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            while !release_flag.load(Ordering::SeqCst) {
+                if started.elapsed() > std::time::Duration::from_secs(8) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = std::io::Write::write_all(&mut sock, &content_stop("消したあとの結果です。"));
+            let _ = std::io::Write::flush(&mut sock);
+        });
+        point_at(&state, port);
+        let row = sample_routine(&state);
+        assert!(row.chat_thread_id.is_empty());
+        let state_run = state.clone();
+        let id = row.id.clone();
+        let task =
+            tokio::spawn(
+                async move { run_routine::<tauri::Wry>(None, state_run, &id, "manual").await },
+            );
+        let started = std::time::Instant::now();
+        while !held.load(Ordering::SeqCst) {
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("routine did not reach the model");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.db.delete_routine(&row.id).unwrap());
+        release.store(true, Ordering::SeqCst);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("run finishes after delete");
+        assert!(state.db.get_routine(&row.id).unwrap().is_none());
+        assert!(
+            state.db.list_llm_threads().unwrap().is_empty(),
+            "deleted routine must not create a visible chat thread"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

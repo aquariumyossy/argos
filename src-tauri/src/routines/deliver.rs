@@ -52,8 +52,17 @@ pub fn deliver_routine_result_to_chat(
 ) -> Result<String, String> {
     let thread_id = ensure_routine_chat_thread(db, routine)?;
     let content = format_routine_chat_message(&routine.name, body, Local::now());
-    db.insert_llm_message(&thread_id, "assistant", &content)
-        .map_err(|e| e.to_string())?;
+    db.insert_llm_message_full(
+        &thread_id,
+        "assistant",
+        &content,
+        "",
+        "",
+        "",
+        "",
+        crate::db::LLM_MESSAGE_ROUTINE,
+    )
+    .map_err(|e| e.to_string())?;
     db.bring_llm_thread_to_front(&thread_id)
         .map_err(|e| e.to_string())?;
     Ok(thread_id)
@@ -129,6 +138,10 @@ mod tests {
         assert_eq!(after[1].content, before[1].content);
         let posted = after.last().unwrap();
         assert_eq!(posted.role, "assistant");
+        assert_eq!(posted.kind, crate::db::LLM_MESSAGE_ROUTINE);
+        let before_cites = db.llm_cite_counter(&chat.id).unwrap();
+        deliver_routine_result_to_chat(&db, &routine, "根拠は [1] です。").unwrap();
+        assert_eq!(db.llm_cite_counter(&chat.id).unwrap(), before_cites);
         assert!(
             posted.content.starts_with("【行動予定: 毎朝の確認】（"),
             "{}",

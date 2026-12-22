@@ -591,6 +591,7 @@ pub const LLM_MESSAGE_NOTICE: &str = "notice";
 
 /// One short reply shown before search and tools. Saved and shown, not sent back to the model.
 pub const LLM_MESSAGE_QUICK: &str = "quick";
+pub const LLM_MESSAGE_ROUTINE: &str = "routine";
 
 /// A steer the running generation never took in. Shown with 「未反映」.
 /// Still a user turn, so a later send sees the same words as before this mark existed.

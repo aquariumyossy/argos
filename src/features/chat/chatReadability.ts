@@ -252,13 +252,18 @@ function isQuickMessage(message: { kind?: string }): boolean {
   return message.kind === "quick";
 }
 
+function isRoutineMessage(message: { kind?: string }): boolean {
+  return message.kind === "routine";
+}
+
 function lastAnswerIndex<T extends TranscriptMessage>(body: readonly T[]): number {
   for (let index = body.length - 1; index >= 0; index -= 1) {
     const message = body[index];
     if (
       message.role === "assistant" &&
       !isNoticeMessage(message) &&
-      !isQuickMessage(message)
+      !isQuickMessage(message) &&
+      !isRoutineMessage(message)
     ) {
       return index;
     }

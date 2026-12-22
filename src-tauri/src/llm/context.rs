@@ -21,6 +21,8 @@ pub const REPLY_HEADROOM_RATIO: f64 = 0.10;
 pub const RECENT_USER_TURNS: usize = 2;
 /// Synthetic user turn that stands in for messages a stored summary already covers.
 pub const SUMMARY_TURN_ID: &str = "argos:summary";
+/// Stable user text so a leading assistant turn still alternates after `system`.
+pub const LEADING_ASSISTANT_USER: &str = "（直前の結果を踏まえて続けます）";
 /// The summary runs once a send reaches this share of the meter denominator.
 pub const SUMMARY_TRIGGER_RATIO: f64 = 0.8;
 /// Oldest exchanges removed together so the next sends keep the same prefix.
@@ -1559,6 +1561,11 @@ pub fn assemble_turns_with_suffix(
     if normalize_summary_placement(&mut built, carried_summary.as_ref(), max_tokens) {
         truncated = true;
     }
+    // Routine results are stored as assistant rows with no preceding user row.
+    // Strict chat templates reject consecutive assistant turns and an assistant
+    // right after system, so the outgoing request is normalized here. The stored
+    // messages stay unchanged.
+    normalize_role_alternation(&mut built);
     // Only the system prompt and the typed question (plus the 【質問】 wrapper) can
     // refuse the send. Attachments are truncated. Earlier turns are dropped only
     // after recent source bodies have been shortened.
@@ -2796,6 +2803,52 @@ fn normalize_summary_placement(
         merge_adjacent_user_turns(built);
     }
     shrunk || dropped
+}
+
+fn is_plain_assistant(row: &BuiltTurn) -> bool {
+    row.turn.role == "assistant" && row.turn.tool_calls.is_none()
+}
+
+fn placeholder_user_turn() -> BuiltTurn {
+    BuiltTurn {
+        turn: ChatTurn::text("user", LEADING_ASSISTANT_USER),
+        sources: Vec::new(),
+        original_sources: Vec::new(),
+        question: LEADING_ASSISTANT_USER.into(),
+        message_id: String::new(),
+        tool_backup: None,
+        summary: false,
+        carries_summary: false,
+    }
+}
+
+fn separate_adjacent_plain_assistant_turns(built: &mut Vec<BuiltTurn>) {
+    let mut index = 0;
+    while index + 1 < built.len() {
+        if is_plain_assistant(&built[index]) && is_plain_assistant(&built[index + 1]) {
+            built.insert(index + 1, placeholder_user_turn());
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+}
+
+fn ensure_user_before_leading_assistant(built: &mut Vec<BuiltTurn>) {
+    let start = built
+        .iter()
+        .position(|row| row.turn.role != "system")
+        .unwrap_or(built.len());
+    if start >= built.len() || !is_plain_assistant(&built[start]) {
+        return;
+    }
+    built.insert(start, placeholder_user_turn());
+}
+
+/// Keep outgoing roles alternating without rewriting stored chat rows.
+fn normalize_role_alternation(built: &mut Vec<BuiltTurn>) {
+    separate_adjacent_plain_assistant_turns(built);
+    ensure_user_before_leading_assistant(built);
 }
 
 fn merge_adjacent_user_turns(built: &mut Vec<BuiltTurn>) {
@@ -5961,5 +6014,94 @@ mod tests {
             only.content
         );
         assert!(only.content.contains(suffix), "{}", only.content);
+    }
+
+    fn roles_alternate(turns: &[ChatTurn]) -> bool {
+        let mut prev = "";
+        for turn in turns {
+            if turn.role == "system" {
+                if !prev.is_empty() {
+                    return false;
+                }
+                prev = "system";
+                continue;
+            }
+            if turn.role == "tool" {
+                prev = "tool";
+                continue;
+            }
+            if prev == "assistant" && turn.role == "assistant" {
+                return false;
+            }
+            if prev == "user" && turn.role == "user" {
+                return false;
+            }
+            if (prev.is_empty() || prev == "system") && turn.role == "assistant" {
+                return false;
+            }
+            prev = turn.role.as_str();
+        }
+        true
+    }
+
+    #[test]
+    fn consecutive_assistant_turns_are_separated_only_in_the_outgoing_request() {
+        let history = vec![
+            msg("u1", "user", "毎朝まとめて"),
+            msg("a1", "assistant", "予定を作りました。"),
+            msg(
+                "a2",
+                "assistant",
+                "【行動予定: 毎朝の確認】（2026-12-22 16:38）\n新着が1件あります。",
+            ),
+            msg("u2", "user", "詳しく教えて"),
+        ];
+        let (turns, _) = assemble_turns("役割", &[], &history, 80_000);
+        let roles: Vec<&str> = turns.iter().map(|turn| turn.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "user", "assistant", "user"]
+        );
+        assert!(roles_alternate(&turns), "{roles:?}");
+        assert_eq!(turns[2].content, "予定を作りました。");
+        assert_eq!(turns[3].content, LEADING_ASSISTANT_USER);
+        assert!(
+            turns[4].content.contains("新着が1件あります。"),
+            "{}",
+            turns[4].content
+        );
+        assert_eq!(history[1].content, "予定を作りました。");
+        assert!(history[2].content.contains("新着が1件あります。"));
+    }
+
+    #[test]
+    fn leading_assistant_after_system_gets_a_stable_user_turn() {
+        let history = vec![
+            msg(
+                "a1",
+                "assistant",
+                "【行動予定: 毎朝の確認】（2026-12-22 16:38）\n確認しました。",
+            ),
+            msg("u1", "user", "続きを教えて"),
+        ];
+        let (turns, _) = assemble_turns("役割", &[], &history, 80_000);
+        let roles: Vec<&str> = turns.iter().map(|turn| turn.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        assert!(roles_alternate(&turns), "{roles:?}");
+        assert_eq!(turns[1].content, LEADING_ASSISTANT_USER);
+        assert!(
+            turns[2].content.contains("確認しました。"),
+            "{}",
+            turns[2].content
+        );
+        assert!(
+            turns[3].content.contains("続きを教えて"),
+            "{}",
+            turns[3].content
+        );
+
+        let (again, _) = assemble_turns("役割", &[], &history, 80_000);
+        assert_eq!(again[1].content, turns[1].content);
+        assert_eq!(again[2].content, turns[2].content);
     }
 }

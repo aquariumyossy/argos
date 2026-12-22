@@ -1386,7 +1386,8 @@ export default function Chat() {
       if (
         message.role === "assistant" &&
         message.kind !== "notice" &&
-        message.kind !== "quick"
+        message.kind !== "quick" &&
+        message.kind !== "routine"
       ) {
         return message.id;
       }
@@ -3077,10 +3078,14 @@ export default function Chat() {
               }
               const index = messages.findIndex((row) => row.id === m.id);
               const isNotice = m.kind === "notice";
+              const isRoutine = m.kind === "routine";
+              const skipAnswerSources = isNotice || isRoutine;
               const cited =
-                m.role === "assistant" && !isNotice ? citedForMessage(sources, m.id) : [];
+                m.role === "assistant" && !skipAnswerSources
+                  ? citedForMessage(sources, m.id)
+                  : [];
               const pool =
-                m.role === "assistant" && !isNotice
+                m.role === "assistant" && !skipAnswerSources
                   ? sourcesForFinishedAnswer({
                       cited,
                       held: item.isAnswer ? (searchMemory[item.userId] ?? []) : [],
@@ -3090,7 +3095,7 @@ export default function Chat() {
                     })
                   : [];
               const searchPlan =
-                m.role === "assistant" && !isNotice
+                m.role === "assistant" && !skipAnswerSources
                   ? planSearchBadges(pool, { streaming: false, answerText: m.content })
                   : { visible: [] as LlmSourceRow[], collapsed: [] as LlmSourceRow[] };
               const visibleGroups = groupSources(searchPlan.visible);
