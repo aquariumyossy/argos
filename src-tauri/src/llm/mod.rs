@@ -1210,7 +1210,9 @@ async fn stream_chat_once(
             // Instant replies keep the thinking switch and do not send stream usage.
             // A 400/422 here is not followed by a request that omits the thinking fields.
             if !drop_thinking_on_reject {
-                thinking::remember_thinking_off_rejection(&settings.llm_base_url, model);
+                if body_rejects_thinking_off(&text) {
+                    thinking::remember_thinking_off_rejection(&settings.llm_base_url, model);
+                }
                 return Err(StreamStop::terminal(THINKING_OFF_REJECTED));
             }
             if include_thinking && !thinking_on && body_rejects_thinking_off(&text) {
@@ -3952,7 +3954,40 @@ mod tests {
                 "{}",
                 requests[0]
             );
+            thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
         }
+    }
+
+    #[tokio::test]
+    async fn keep_thinking_fields_unrelated_400_does_not_cache_thinking_off() {
+        let (port, seen) = serve_counting_status(
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Unsupported parameter: 'max_tokens'"}}"#,
+        );
+        let mut settings = local_llm_settings(port);
+        settings.llm_model = "keep-fields-max-tokens".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let err = stream_chat_keep_thinking_fields(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            Some(false),
+            Some(80),
+            |_, _| {},
+        )
+        .await
+        .expect_err("instant reply still stops on the 400");
+        assert!(is_thinking_off_rejected(&err), "{err}");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            !thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model),
+            "an unrelated 400 must not enter the thinking-off cache"
+        );
     }
 
     #[test]

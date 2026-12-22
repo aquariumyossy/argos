@@ -1855,16 +1855,46 @@ fn quick_reply_turns(question: &str) -> Vec<ChatTurn> {
     ]
 }
 
+fn quick_reply_rejections() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static REJECTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    REJECTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn quick_reply_cache_key(settings: &crate::db::Settings) -> String {
+    format!(
+        "{}\n{}",
+        llm::normalize_base_url(&settings.llm_base_url),
+        settings.llm_model.trim()
+    )
+}
+
 fn quick_reply_was_rejected(settings: &crate::db::Settings) -> bool {
-    llm::thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model)
+    let dedicated = quick_reply_rejections()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .contains(&quick_reply_cache_key(settings));
+    dedicated
+        || llm::thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model)
 }
 
 fn remember_quick_reply_rejection(settings: &crate::db::Settings) {
-    llm::thinking::remember_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+    let key = quick_reply_cache_key(settings);
+    if key.trim().is_empty() {
+        return;
+    }
+    quick_reply_rejections()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(key);
 }
 
 #[cfg(test)]
 fn forget_quick_reply_rejection(settings: &crate::db::Settings) {
+    quick_reply_rejections()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(&quick_reply_cache_key(settings));
     llm::thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
 }
 
@@ -8636,6 +8666,115 @@ mod tests {
         );
         assert_eq!(final_answer(&messages).content, "二度目の本文です。");
         let settings = state.settings.read().clone();
+        forget_quick_reply_rejection(&settings);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn unrelated_quick_reply_400_skips_later_quick_replies_without_dropping_thinking_off() {
+        let dir = std::env::temp_dir().join(format!("argos-quick-max-tokens-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            let mut answers = vec![
+                content_stop("一度目の本文です。"),
+                content_stop("二度目の本文です。"),
+            ]
+            .into_iter();
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let buf = read_http_request(&mut sock);
+                let body = http_body(&buf);
+                record.lock().unwrap().push(body.clone());
+                if is_quick_reply_request(&body) {
+                    let bytes = http_status(
+                        400,
+                        "Bad Request",
+                        r#"{"error":{"message":"Unsupported parameter: 'max_tokens'"}}"#,
+                    );
+                    let _ = std::io::Write::write_all(&mut sock, &bytes);
+                    let _ = std::io::Write::flush(&mut sock);
+                    continue;
+                }
+                if body.contains("image_url") {
+                    let payload = r#"{"choices":[{"message":{"content":"書き起こし本文"}}]}"#;
+                    let bytes = http_status(200, "OK", payload);
+                    let _ = std::io::Write::write_all(&mut sock, &bytes);
+                    let _ = std::io::Write::flush(&mut sock);
+                    continue;
+                }
+                let Some(answer) = answers.next() else {
+                    return;
+                };
+                let _ = std::io::Write::write_all(&mut sock, &answer);
+                let _ = std::io::Write::flush(&mut sock);
+            }
+        });
+        let state = test_state(&dir, port, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_model = "quick-max-tokens-model".into();
+            settings.llm_thinking = "on".into();
+        }
+        let app = tauri::test::mock_app();
+        let first = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "明日の予定は？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("first send");
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let second = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(first.thread.id.clone()),
+            "さっきの続きは？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("second send");
+        assert!(second.error.is_none(), "{:?}", second.error);
+        let requests = seen.lock().unwrap().clone();
+        let quick: Vec<_> = requests
+            .iter()
+            .filter(|body| body.contains("argos-quick-reply"))
+            .collect();
+        assert_eq!(quick.len(), 1, "{requests:?}");
+        let settings = state.settings.read().clone();
+        assert!(skip_quick_reply(&settings));
+        assert!(
+            !llm::thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model),
+            "an unrelated quick-reply 400 must not mark thinking-off as refused"
+        );
+        let text = llm::transcribe_image(
+            &settings,
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .expect("image transcription still sends thinking-off");
+        assert_eq!(text, "書き起こし本文");
+        let requests = seen.lock().unwrap().clone();
+        let vision = requests
+            .iter()
+            .find(|body| body.contains("image_url"))
+            .expect("vision request");
+        assert!(
+            vision.contains("\"enable_thinking\":false"),
+            "unrelated quick-reply refusal must not omit thinking-off: {vision}"
+        );
         forget_quick_reply_rejection(&settings);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
