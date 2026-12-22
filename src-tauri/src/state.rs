@@ -14,13 +14,20 @@ use crate::search::UserDictMatcher;
 use crate::statute::StatuteService;
 use crate::watcher::WatcherHandle;
 
+/// One instruction typed while a send is running. `created_at` is the submit time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedSteer {
+    pub text: String,
+    pub created_at: i64,
+}
+
 pub struct LlmJob {
     pub request_id: String,
     pub thread_id: String,
     pub kind: String,
     pub cancel: Arc<AtomicBool>,
     /// Instructions typed while this send is running. Drained at the next step boundary.
-    pub steers: Arc<parking_lot::Mutex<Vec<String>>>,
+    pub steers: Arc<parking_lot::Mutex<Vec<QueuedSteer>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,12 +252,41 @@ impl AppState {
         if job.kind != "send" || job.thread_id != thread_id {
             return Err("この会話は生成中ではありません。".into());
         }
-        job.steers.lock().push(content.to_string());
+        job.steers.lock().push(QueuedSteer {
+            text: content.to_string(),
+            created_at: chrono::Utc::now().timestamp(),
+        });
+        Ok(())
+    }
+
+    /// Queue a steer with a known submit time. Tests use this so the saved clock is exact.
+    #[cfg(test)]
+    pub fn push_llm_steer_at(
+        &self,
+        thread_id: &str,
+        content: &str,
+        created_at: i64,
+    ) -> Result<(), String> {
+        let content = content.trim();
+        if content.is_empty() {
+            return Err("メッセージが空です。".into());
+        }
+        let job = self.llm_job.read();
+        let Some(job) = job.as_ref() else {
+            return Err("生成中ではありません。".into());
+        };
+        if job.kind != "send" || job.thread_id != thread_id {
+            return Err("この会話は生成中ではありません。".into());
+        }
+        job.steers.lock().push(QueuedSteer {
+            text: content.to_string(),
+            created_at,
+        });
         Ok(())
     }
 
     /// Instructions queued on the running send, in arrival order. Empty when nothing is waiting.
-    pub fn peek_llm_steers(&self) -> Vec<String> {
+    pub fn peek_llm_steers(&self) -> Vec<QueuedSteer> {
         let job = self.llm_job.read();
         let Some(job) = job.as_ref().filter(|job| job.kind == "send") else {
             return Vec::new();
@@ -261,7 +297,7 @@ impl AppState {
 
     /// Remove `expected` only when it is still the front of the queue.
     /// Lines that arrived later stay queued.
-    pub fn take_matching_llm_steers(&self, expected: &[String]) -> bool {
+    pub fn take_matching_llm_steers(&self, expected: &[QueuedSteer]) -> bool {
         if expected.is_empty() {
             return false;
         }
@@ -332,14 +368,25 @@ fn keep_unapplied_send_steers(db: &crate::db::Db, job: &LlmJob) {
     if lines.is_empty() {
         return;
     }
-    let _ = db.insert_llm_message_full(
+    let text = lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let created_at = lines
+        .last()
+        .map(|line| line.created_at)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    if let Ok(row) = db.insert_llm_message_full(
         &job.thread_id,
         "user",
-        &lines.join("\n"),
+        &text,
         "",
         "",
         "",
         "",
         crate::db::LLM_MESSAGE_UNAPPLIED,
-    );
+    ) {
+        let _ = db.set_llm_message_created_at(&row.id, created_at);
+    }
 }

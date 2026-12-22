@@ -2008,7 +2008,7 @@ async fn stream_quick_reply<R: Runtime>(
         .map_err(|err| err.to_string())
 }
 
-fn take_steers(state: &AppState) -> Vec<String> {
+fn take_steers(state: &AppState) -> Vec<crate::state::QueuedSteer> {
     let steers = {
         let job = state.llm_job.read();
         let Some(job) = job.as_ref() else {
@@ -2020,16 +2020,37 @@ fn take_steers(state: &AppState) -> Vec<String> {
     lines
 }
 
-fn steer_model_text(lines: &[String]) -> String {
-    format!("【追加の指示】\n{}\n{STEER_MODEL_TAIL}", lines.join("\n"))
+fn steer_texts(lines: &[crate::state::QueuedSteer]) -> Vec<String> {
+    lines.iter().map(|line| line.text.clone()).collect()
 }
 
-fn store_steer_line(state: &AppState, thread_id: &str, lines: &[String]) -> Result<(), String> {
+/// A joined batch keeps the latest submit time, which is when the user finished typing it.
+fn steer_created_at(lines: &[crate::state::QueuedSteer]) -> i64 {
+    lines.last().map(|line| line.created_at).unwrap_or(0)
+}
+
+fn steer_model_text(lines: &[crate::state::QueuedSteer]) -> String {
+    let body = format!(
+        "【追加の指示】\n{}\n{STEER_MODEL_TAIL}",
+        steer_texts(lines).join("\n")
+    );
+    crate::llm::tools::with_user_send_stamp(&body, steer_created_at(lines))
+}
+
+fn store_steer_line(
+    state: &AppState,
+    thread_id: &str,
+    lines: &[crate::state::QueuedSteer],
+) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
-    let stored = ChatTurn::text("user", lines.join("\n"));
-    store_turn(&state.db, thread_id, &stored)?;
+    let stored = ChatTurn::text("user", steer_texts(lines).join("\n"));
+    let id = store_turn(&state.db, thread_id, &stored)?;
+    state
+        .db
+        .set_llm_message_created_at(&id, steer_created_at(lines))
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2084,7 +2105,7 @@ fn emit_steers_applied<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     thread_id: &str,
-    lines: &[String],
+    lines: &[crate::state::QueuedSteer],
 ) {
     if lines.is_empty() {
         return;
@@ -2101,7 +2122,7 @@ fn emit_steers_applied<R: Runtime>(
             LlmChatDelta {
                 request_id: request_id.clone(),
                 thread_id: thread_id.to_string(),
-                text: line.clone(),
+                text: line.text.clone(),
                 kind: "steer-applied".into(),
             },
         );
@@ -2125,7 +2146,7 @@ fn commit_steer_if_model_saw_it<R: Runtime>(
     state: &AppState,
     thread_id: &str,
     turns: &[ChatTurn],
-    steered: &[String],
+    steered: &[crate::state::QueuedSteer],
 ) {
     if steered.is_empty() {
         return;
@@ -2147,20 +2168,24 @@ fn persist_steers(state: &AppState, thread_id: &str) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
-    state
+    let row = state
         .db
         .insert_llm_message_full(
             thread_id,
             "user",
-            &lines.join("\n"),
+            &steer_texts(&lines).join("\n"),
             "",
             "",
             "",
             "",
             crate::db::LLM_MESSAGE_UNAPPLIED,
         )
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    state
+        .db
+        .set_llm_message_created_at(&row.id, steer_created_at(&lines))
+        .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 /// Store the user's words and append a model turn that keeps the work so far.
@@ -9105,6 +9130,81 @@ mod tests {
             steer.kind.is_empty(),
             "an instruction the model received is a normal user turn"
         );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn queued_steer_keeps_its_submit_time_in_the_request_and_the_saved_row() {
+        let dir = std::env::temp_dir().join(format!("argos-steer-stamp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let submitted_at = chrono::Utc::now().timestamp() - 7_200;
+        let (slot, _) = steer_slot();
+        let slot_for_hook = std::sync::Arc::clone(&slot);
+        let (port, seen) = serve_script_after_first(
+            vec![
+                content_and_search("調べています。", "解除"),
+                content_stop("結論は解除できます。"),
+            ],
+            move || {
+                let state: std::sync::Arc<crate::state::AppState> = slot_for_hook
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("state is installed before the model call");
+                let thread_id = state
+                    .llm_job
+                    .read()
+                    .as_ref()
+                    .expect("send is running")
+                    .thread_id
+                    .clone();
+                state
+                    .push_llm_steer_at(
+                        &thread_id,
+                        "やっぱり、いまから1分後に知らせる行動予定にして",
+                        submitted_at,
+                    )
+                    .expect("steer");
+            },
+        );
+        let state = test_state(&dir, port, 8);
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "解除はできますか？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let stamp = tools::local_send_stamp(submitted_at).expect("stamp");
+        assert!(
+            requests[1].contains(&format!("{} {stamp}（ローカル）", tools::USER_SEND_STAMP_MARK)),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("やっぱり、いまから1分後に知らせる行動予定にして"),
+            "{}",
+            requests[1]
+        );
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        let steer = messages
+            .iter()
+            .find(|message| {
+                message.role == "user"
+                    && message.content == "やっぱり、いまから1分後に知らせる行動予定にして"
+            })
+            .expect("saved steer");
+        assert_eq!(steer.created_at, submitted_at);
+        assert!(!steer.content.contains(tools::USER_SEND_STAMP_MARK));
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
