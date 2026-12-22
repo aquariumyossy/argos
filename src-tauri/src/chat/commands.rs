@@ -14,11 +14,14 @@ pub fn chat_unread_snapshot(state: State<'_, Arc<AppState>>) -> Result<ChatUnrea
 
 #[tauri::command]
 pub fn chat_report_viewport(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     focused: bool,
     thread_id: Option<String>,
 ) -> Result<(), String> {
-    state.chat_unread.set_viewport(focused, thread_id);
+    if state.chat_unread.set_viewport(focused, thread_id) {
+        super::unread::emit_chat_unread_changed(&app, state.inner());
+    }
     Ok(())
 }
 

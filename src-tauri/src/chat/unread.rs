@@ -17,9 +17,14 @@ pub struct ChatViewport {
 }
 
 #[derive(Default)]
+struct ChatUnreadInner {
+    threads: HashSet<String>,
+    viewport: ChatViewport,
+}
+
+#[derive(Default)]
 pub struct ChatUnread {
-    threads: RwLock<HashSet<String>>,
-    viewport: RwLock<ChatViewport>,
+    inner: RwLock<ChatUnreadInner>,
 }
 
 #[derive(Clone, Serialize)]
@@ -35,11 +40,11 @@ impl ChatUnread {
     }
 
     pub fn count(&self) -> u32 {
-        self.threads.read().len() as u32
+        self.inner.read().threads.len() as u32
     }
 
     pub fn thread_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.threads.read().iter().cloned().collect();
+        let mut ids: Vec<String> = self.inner.read().threads.iter().cloned().collect();
         ids.sort();
         ids
     }
@@ -51,37 +56,43 @@ impl ChatUnread {
         }
     }
 
-    pub fn set_viewport(&self, focused: bool, thread_id: Option<String>) {
-        let mut view = self.viewport.write();
-        view.focused = focused;
-        view.thread_id = thread_id.filter(|id| !id.trim().is_empty());
+    /// Updates viewport. When focused on a thread, clears that thread's unread atomically.
+    /// Returns `true` when the unread set changed.
+    pub fn set_viewport(&self, focused: bool, thread_id: Option<String>) -> bool {
+        let mut inner = self.inner.write();
+        inner.viewport.focused = focused;
+        inner.viewport.thread_id = thread_id.filter(|id| !id.trim().is_empty());
+        if !focused {
+            return false;
+        }
+        let Some(id) = inner.viewport.thread_id.as_deref() else {
+            return false;
+        };
+        inner.threads.remove(id)
     }
 
     pub fn clear_thread(&self, thread_id: &str) -> bool {
         if thread_id.trim().is_empty() {
             return false;
         }
-        self.threads.write().remove(thread_id)
+        self.inner.write().threads.remove(thread_id)
     }
 
     pub fn remove_thread(&self, thread_id: &str) -> bool {
         self.clear_thread(thread_id)
     }
 
-    fn is_thread_actively_viewed(&self, thread_id: &str) -> bool {
-        let view = self.viewport.read();
-        if !view.focused {
-            return false;
-        }
-        view.thread_id.as_deref() == Some(thread_id)
-    }
-
-  /// Mark unread after a finished assistant reply unless the user is actively viewing that thread.
+    /// Mark unread after a finished assistant reply unless the user is actively viewing that thread.
     pub fn maybe_mark_after_assistant_reply(&self, thread_id: &str) -> bool {
-        if thread_id.trim().is_empty() || self.is_thread_actively_viewed(thread_id) {
+        if thread_id.trim().is_empty() {
             return false;
         }
-        self.threads.write().insert(thread_id.to_string())
+        let mut inner = self.inner.write();
+        let view = &inner.viewport;
+        if view.focused && view.thread_id.as_deref() == Some(thread_id) {
+            return false;
+        }
+        inner.threads.insert(thread_id.to_string())
     }
 }
 
@@ -200,6 +211,16 @@ mod tests {
             .chat_unread
             .maybe_mark_after_assistant_reply("thread-a"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn focused_viewport_clears_already_unread_thread() {
+        let unread = ChatUnread::new();
+        assert!(unread.maybe_mark_after_assistant_reply("thread-a"));
+        assert_eq!(unread.count(), 1);
+        assert!(unread.set_viewport(true, Some("thread-a".into())));
+        assert_eq!(unread.count(), 0);
+        assert!(!unread.set_viewport(true, Some("thread-a".into())));
     }
 
     #[test]

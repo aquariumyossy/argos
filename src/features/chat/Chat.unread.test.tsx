@@ -125,4 +125,55 @@ describe("Chat unread indicators", () => {
       });
     });
   });
+
+  it("clears unread when clicking the already-active thread", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "is_app_ready":
+          return true;
+        case "get_settings":
+          return {
+            fontSize: 14,
+            llmMaxContextTokens: 131_072,
+            searxngUrl: "",
+            searchMode: "local",
+          };
+        case "llm_thinking_budget":
+          return { state: "unset" };
+        case "llm_list_threads":
+          return threads;
+        case "llm_get_active_thread":
+          return threads[0];
+        case "llm_list_messages":
+        case "llm_list_sources":
+        case "list_notes":
+          return [];
+        case "llm_context_meter":
+          return 10;
+        case "consume_chat_shortcut_focus":
+          return false;
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return 0;
+        case "chat_unread_snapshot":
+          return { count: 1, threadIds: ["thread-a"] };
+        case "chat_report_viewport":
+        case "chat_clear_unread_thread":
+          return null;
+        default:
+          return null;
+      }
+    });
+    render(<Chat />);
+    await waitFor(() => {
+      expect(screen.getByText("会話A")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText("会話A"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("chat_clear_unread_thread", {
+        threadId: "thread-a",
+      });
+    });
+  });
 });

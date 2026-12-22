@@ -4296,10 +4296,8 @@ async fn llm_send_inner<R: Runtime>(
     // stays in history and a resend still sees it.
     busy.finish();
     kick_pending_ocr(&app, state_arc.clone());
-    if let Some(_) = assistant_message.as_ref() {
-        if !send_cancelled && result_kind != crate::db::LLM_MESSAGE_NOTICE {
-            crate::chat::unread::mark_assistant_reply_finished(&app, state.as_ref(), &thread.id);
-        }
+    if assistant_message.is_some() && !send_cancelled && result_kind != crate::db::LLM_MESSAGE_NOTICE {
+        crate::chat::unread::mark_assistant_reply_finished(&app, state.as_ref(), &thread.id);
     }
     Ok(LlmSendResult {
         thread,

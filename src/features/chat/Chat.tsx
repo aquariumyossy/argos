@@ -1715,7 +1715,14 @@ export default function Chat() {
 
   async function selectThread(id: string) {
     // Generation keeps running. OCR and attach still belong to the open thread.
-    if (ocrBusy || attaching || !id || id === activeIdRef.current) return;
+    if (ocrBusy || attaching || !id) return;
+    if (id === activeIdRef.current) {
+      if (unreadThreadSet.has(id)) {
+        void clearChatUnreadThread(id);
+        void reportChatViewport(id);
+      }
+      return;
+    }
     liveBatcherRef.current?.flush();
     const prev = activeIdRef.current;
     pendingThreadId.current = id;
