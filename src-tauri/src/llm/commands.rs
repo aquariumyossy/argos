@@ -556,22 +556,22 @@ async fn execute_tool_off_runtime(
 
 /// A `read_note` this send actually executed. History replay is not recorded here.
 #[derive(Clone)]
-struct ThisSendRead {
-    tool_call_id: String,
-    note_id: String,
+pub(crate) struct ThisSendRead {
+    pub(crate) tool_call_id: String,
+    pub(crate) note_id: String,
     /// Memo and title when the result was produced. Refreshed after this send's own write.
-    stamp: u64,
+    pub(crate) stamp: u64,
     /// Keep ids in the order `read_note` showed. Numbers in remove_keeps use this list.
-    badge_ids: Vec<String>,
+    pub(crate) badge_ids: Vec<String>,
     /// Keep ids last confirmed. Refreshed after this send's own write.
-    badge_now: Vec<String>,
+    pub(crate) badge_now: Vec<String>,
     /// Characters stored for the model. A shorter turn was truncated or omitted.
-    content_chars: usize,
+    pub(crate) content_chars: usize,
 }
 
 /// Stamps the model may write from. The read must already be in `turns` (an earlier
 /// model call of this send) and still be the full result.
-fn stamps_granted_for_write(
+pub(crate) fn stamps_granted_for_write(
     turns: &[ChatTurn],
     reads: &[ThisSendRead],
 ) -> std::collections::HashMap<String, tools::NoteReadGrant> {

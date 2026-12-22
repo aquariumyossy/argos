@@ -299,6 +299,20 @@ impl AppState {
         keep_unapplied_send_steers(&self.db, &job);
         Some(job)
     }
+
+    /// Stop a running 行動予定 and free the LLM lock so chat can send again.
+    pub fn cancel_routine_llm(&self) -> bool {
+        let mut slot = self.llm_job.write();
+        let Some(job) = slot.as_ref() else {
+            return false;
+        };
+        if job.kind != "routine" {
+            return false;
+        }
+        job.cancel.store(true, Ordering::SeqCst);
+        slot.take();
+        true
+    }
 }
 
 /// An instruction accepted during this send must survive the job ending.

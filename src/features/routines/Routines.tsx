@@ -164,6 +164,7 @@ export default function Routines() {
   const creatingRef = useRef(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [runningId, setRunningId] = useState<string | null>(null);
 
   const setCreatingMode = (value: boolean) => {
     creatingRef.current = value;
@@ -175,12 +176,14 @@ export default function Routines() {
   );
 
   const load = useCallback(async () => {
-    const [list, folderRows] = await Promise.all([
+    const [list, folderRows, running] = await Promise.all([
       invoke<RoutineRow[]>("routine_list"),
       invoke<FolderRow[]>("list_folders"),
+      invoke<string | null>("routine_running_id"),
     ]);
     setRoutines(list);
     setFolders(folderRows.filter((folder) => folder.enabled));
+    setRunningId(running);
     setSelectedId((current) => {
       if (creatingRef.current) return null;
       if (current && list.some((row) => row.id === current)) return current;
@@ -269,6 +272,18 @@ export default function Routines() {
     setError("");
     try {
       await invoke("routine_run_now", { id: row.id });
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function stopRunning() {
+    setError("");
+    try {
+      await invoke("routine_cancel_running");
+      await load();
+      await loadRuns(selectedId);
     } catch (err) {
       setError(String(err));
     }
@@ -373,6 +388,11 @@ export default function Routines() {
                 <button type="button" className="routines-btn" onClick={() => void runNow(selected)}>
                   今すぐ実行
                 </button>
+                {runningId ? (
+                  <button type="button" className="routines-btn" onClick={() => void stopRunning()}>
+                    停止
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="routines-btn"

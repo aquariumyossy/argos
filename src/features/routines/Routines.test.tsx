@@ -48,10 +48,12 @@ const pendingRun = {
 
 let pendingCount = 1;
 let runs = [pendingRun];
+let runningId: string | null = null;
 
 beforeEach(() => {
   pendingCount = 1;
   runs = [{ ...pendingRun }];
+  runningId = null;
   listeners.clear();
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (cmd: string) => {
@@ -73,7 +75,13 @@ beforeEach(() => {
       case "routine_set_enabled":
         return { ...routine, enabled: false };
       case "routine_run_now":
+        runningId = "r1";
         return null;
+      case "routine_running_id":
+        return runningId;
+      case "routine_cancel_running":
+        runningId = null;
+        return true;
       default:
         return null;
     }
@@ -130,5 +138,18 @@ describe("行動予定", () => {
     expect((screen.getByPlaceholderText("新着メールをまとめて") as HTMLTextAreaElement).value).toBe(
       "書きかけの指示",
     );
+  });
+
+  it("shows 停止 while a routine is running and sends the stop command", async () => {
+    runningId = "r1";
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(await screen.findByRole("button", { name: "停止" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("routine_cancel_running");
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
+    });
   });
 });

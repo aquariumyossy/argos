@@ -11,15 +11,17 @@ use super::pending::{display_result, should_mark_pending, QUIET_SENTINEL};
 use super::safety::{routine_allows_tool, routine_blocked_tool_message};
 use super::schedule::next_after_run;
 use crate::db::{RoutineRow, RoutineRunRow, Settings};
+use crate::llm::commands::{stamps_granted_for_write, ThisSendRead};
 use crate::llm::context::{
     context_budget, fit_followup_request, reply_headroom_tokens, tool_schema_tokens, turn_tokens,
-    ChatTurn,
+    ChatTurn, STOP_TOOLS_HINT,
 };
-use crate::llm::tools::{self, NoteReadGrant};
+use crate::llm::tools;
 use crate::state::AppState;
 
 pub const LLM_BUSY_ERROR: &str = "生成中です。";
 pub const ROUTINE_CANCELLED: &str = "cancelled";
+pub const ROUTINE_USER_STOPPED: &str = "stopped";
 
 const ROUTINE_SYSTEM: &str = "\
 あなたは Argos の行動予定を実行しています。利用者の指示に従い、索引・メール・ノートを調べて日本語で短くまとめてください。\
@@ -73,14 +75,25 @@ pub async fn run_routine<R: tauri::Runtime>(
         .map_err(|e| e.to_string())?;
 
     let outcome = execute_prompt(app, state.clone(), &routine, cancel.clone(), &request_id).await;
-    let cancelled = cancel.load(Ordering::SeqCst)
-        || outcome
-            .as_ref()
-            .err()
-            .is_some_and(|err| routine_run_was_cancelled(err));
-    let (status, result, error, failed) = match outcome {
-        Ok(text) => ("ok".to_string(), text, String::new(), false),
-        Err(err) => ("error".to_string(), String::new(), err, true),
+    let user_stopped = state.routines.user_stop_requested();
+    let cancelled = !user_stopped
+        && (cancel.load(Ordering::SeqCst)
+            || outcome
+                .as_ref()
+                .err()
+                .is_some_and(|err| routine_run_was_cancelled(err)));
+    let (status, result, error, failed) = if user_stopped {
+        (
+            "error".to_string(),
+            String::new(),
+            "停止しました。".to_string(),
+            true,
+        )
+    } else {
+        match outcome {
+            Ok(text) => ("ok".to_string(), text, String::new(), false),
+            Err(err) => ("error".to_string(), String::new(), err, true),
+        }
     };
     let pending = should_mark_pending(&routine.pending_mode, &result, failed);
     let stored_result = if failed {
@@ -96,6 +109,10 @@ pub async fn run_routine<R: tauri::Runtime>(
     finish_routine_schedule_if_completed(&state.db, routine_id, cancelled)
         .map_err(|e| e.to_string())?;
 
+    if user_stopped {
+        state.routines.clear_user_stop();
+        return Err(ROUTINE_USER_STOPPED.into());
+    }
     if cancelled {
         return Err(ROUTINE_CANCELLED.into());
     }
@@ -111,7 +128,8 @@ pub fn routine_run_was_cancelled(err: &str) -> bool {
     crate::llm::is_cancelled_error(err) || err.contains("中断")
 }
 
-/// A cancelled run leaves `next_run_at` and `enabled` as they were.
+/// An unexpected cancel leaves `next_run_at` and `enabled` as they were.
+/// A user stop advances the schedule the same way a finished run does.
 pub fn finish_routine_schedule_if_completed(
     db: &crate::db::Db,
     routine_id: &str,
@@ -121,6 +139,10 @@ pub fn finish_routine_schedule_if_completed(
         return Ok(());
     }
     apply_finished_run_schedule(db, routine_id)
+}
+
+pub fn should_requeue_routine(err: &str) -> bool {
+    err == LLM_BUSY_ERROR || err == ROUTINE_CANCELLED
 }
 
 /// Re-read the routine after the run so edits and disable are kept.
@@ -239,7 +261,9 @@ async fn execute_prompt<R: tauri::Runtime>(
     ];
     let max_rounds = routine_round_cap(settings.llm_max_tool_rounds);
     let mut rounds = 0usize;
-    let mut read_grants: HashMap<String, NoteReadGrant> = HashMap::new();
+    let mut use_tools = true;
+    let mut stop_hint_sent = false;
+    let mut this_send_reads: Vec<ThisSendRead> = Vec::new();
     let runaway = crate::llm::runaway_chars_for(&settings.llm_base_url);
     let inject_budget = routine_inject_budget(&settings, &schema, &turns);
 
@@ -247,14 +271,22 @@ async fn execute_prompt<R: tauri::Runtime>(
         if cancel.load(Ordering::SeqCst) {
             return Err("中断しました。".into());
         }
+        if use_tools && rounds >= max_rounds {
+            use_tools = false;
+            if !stop_hint_sent {
+                turns.push(ChatTurn::text("user", STOP_TOOLS_HINT));
+                stop_hint_sent = true;
+            }
+        }
         if rounds > 0 {
             fit_followup_request(&mut turns, inject_budget);
         }
+        let turns_sent = turns.clone();
         let out = crate::llm::stream_chat(
             &settings,
-            &turns,
+            &turns_sent,
             cancel.clone(),
-            Some(&schema),
+            if use_tools { Some(&schema) } else { None },
             runaway,
             None,
             None,
@@ -262,7 +294,7 @@ async fn execute_prompt<R: tauri::Runtime>(
         )
         .await?;
 
-        if out.tool_calls.is_empty() {
+        if out.tool_calls.is_empty() || !use_tools {
             let text = out.content.trim().to_string();
             if text.is_empty() {
                 return Err("回答が空でした。".into());
@@ -278,14 +310,6 @@ async fn execute_prompt<R: tauri::Runtime>(
                 "",
             );
             return Ok(text);
-        }
-
-        if rounds >= max_rounds {
-            let text = out.content.trim();
-            if !text.is_empty() {
-                return Ok(text.to_string());
-            }
-            return Err("ツール往復の上限に達しました。".into());
         }
         rounds += 1;
 
@@ -334,7 +358,7 @@ async fn execute_prompt<R: tauri::Runtime>(
                 let arguments = call.arguments.clone();
                 let scope = routine.path_prefix.clone();
                 let request_id = request_id.to_string();
-                let stamps = read_grants.clone();
+                let stamps = stamps_granted_for_write(&turns_sent, &this_send_reads);
                 let exec = tauri::async_runtime::spawn_blocking(move || {
                     tools::execute_tool(
                         &state_for_tool,
@@ -353,10 +377,26 @@ async fn execute_prompt<R: tauri::Runtime>(
                     if let Some(note_id) = tools::note_id_in_read_result(&exec.content) {
                         if let Ok(Some(note)) = state.db.get_note(&note_id) {
                             let badges = tools::ordered_note_badge_ids(&state, &note_id);
-                            read_grants.insert(
+                            this_send_reads.push(ThisSendRead {
+                                tool_call_id: call.id.clone(),
                                 note_id,
-                                NoteReadGrant::from_note(&note.memo, &note.title, badges),
-                            );
+                                stamp: tools::note_content_stamp(&note.memo, &note.title),
+                                badge_ids: badges.clone(),
+                                badge_now: badges,
+                                content_chars: exec.content.chars().count(),
+                            });
+                        }
+                    }
+                }
+                if let Some(nid) = exec.wrote_note_id.clone() {
+                    if let Ok(Some(note)) = state.db.get_note(&nid) {
+                        let stamp = tools::note_content_stamp(&note.memo, &note.title);
+                        let badges = tools::ordered_note_badge_ids(&state, &nid);
+                        for read in &mut this_send_reads {
+                            if read.note_id == nid {
+                                read.stamp = stamp;
+                                read.badge_now = badges.clone();
+                            }
                         }
                     }
                 }
@@ -636,6 +676,275 @@ mod tests {
             payloads.iter().any(|payload| payload.contains(&note_id)),
             "{payloads:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omitted_read_note_body_denies_a_later_write() {
+        let (dir, state) = test_state();
+        let thread = state
+            .db
+            .create_routine_thread("行動予定: ノート", "")
+            .unwrap();
+        let original = "あ".repeat(2_000);
+        let note = state.db.create_note("長いメモ").unwrap();
+        state.db.update_note_memo(&note.id, &original).unwrap();
+        let read = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_READ_NOTE,
+            &format!(r#"{{"note_id":"{}"}}"#, note.id),
+            None,
+            false,
+            "req-read",
+            &HashMap::new(),
+        );
+        assert!(read.content.contains(&note.id), "{}", read.content);
+        let recorded = ThisSendRead {
+            tool_call_id: "call-read".into(),
+            note_id: note.id.clone(),
+            stamp: tools::note_content_stamp(&original, &note.title),
+            badge_ids: Vec::new(),
+            badge_now: Vec::new(),
+            content_chars: read.content.chars().count(),
+        };
+        let mut turns = vec![
+            ChatTurn::text("system", "行動予定"),
+            ChatTurn::text("user", "ノートを直して"),
+            ChatTurn {
+                role: "tool".into(),
+                content: read.content.clone(),
+                name: Some(tools::TOOL_READ_NOTE.into()),
+                tool_call_id: Some("call-read".into()),
+                tool_calls: None,
+                reasoning: None,
+                images: Vec::new(),
+            },
+        ];
+        let before = stamps_granted_for_write(&turns, std::slice::from_ref(&recorded));
+        assert!(before.contains_key(&note.id));
+
+        fit_followup_request(&mut turns, 80);
+        assert_ne!(
+            turns[2].content, read.content,
+            "fit must omit the note body"
+        );
+        let stamps = stamps_granted_for_write(&turns, std::slice::from_ref(&recorded));
+        assert!(stamps.is_empty(), "omitted body must not grant a write");
+
+        let write = tools::execute_tool(
+            &state,
+            &thread.id,
+            tools::TOOL_WRITE_NOTE,
+            &format!(
+                r#"{{"note_id":"{}","memo":"上書きしてはいけない"}}"#,
+                note.id
+            ),
+            None,
+            false,
+            "req-write",
+            &stamps,
+        );
+        assert!(write.wrote_note_id.is_none(), "{}", write.content);
+        assert!(
+            write.content.contains("省略された本文では書けません"),
+            "{}",
+            write.content
+        );
+        assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sse_message(payload: serde_json::Value) -> Vec<u8> {
+        let data = format!("data: {payload}\n\ndata: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{data}"
+        )
+        .into_bytes()
+    }
+
+    fn tool_list_notes_call() -> Vec<u8> {
+        sse_message(serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "content": "",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "c1",
+                        "function": { "name": "list_notes", "arguments": "{}" }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+    }
+
+    fn content_stop(text: &str) -> Vec<u8> {
+        sse_message(serde_json::json!({
+            "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }]
+        }))
+    }
+
+    fn read_http_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
+        let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match std::io::Read::read(sock, &mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..header_end]);
+                        let len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= header_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    }
+
+    fn serve_script(script: Vec<Vec<u8>>) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for response in script {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let buf = read_http_request(&mut sock);
+                let body = String::from_utf8_lossy(&buf);
+                let body = body.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                record.lock().unwrap().push(body);
+                let _ = std::io::Write::write_all(&mut sock, &response);
+                let _ = std::io::Write::flush(&mut sock);
+            }
+        });
+        (port, seen)
+    }
+
+    fn point_at(state: &AppState, port: u16) {
+        let mut settings = state.settings.write();
+        settings.llm_base_url = format!("http://127.0.0.1:{port}/v1");
+        settings.llm_model = "test-model".into();
+        settings.llm_thinking = "off".into();
+        settings.llm_timeout_ms = 20_000;
+        settings.llm_max_tool_rounds = 8;
+        settings.llm_auto_switch = false;
+    }
+
+    #[tokio::test]
+    async fn max_tool_rounds_ends_with_a_no_tools_summary() {
+        let (dir, state) = test_state();
+        let mut script = vec![tool_list_notes_call(); 8];
+        script.push(content_stop("確認した結果です。"));
+        let (port, seen) = serve_script(script);
+        point_at(&state, port);
+        let row = sample_routine(&state);
+        let run = run_routine::<tauri::Wry>(None, state.clone(), &row.id, "schedule")
+            .await
+            .expect("final summary");
+        assert_eq!(run.status, "ok");
+        assert!(run.result.contains("確認した結果です。"), "{}", run.result);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 9, "{requests:?}");
+        let last = requests.last().unwrap();
+        assert!(last.contains(STOP_TOOLS_HINT), "{last}");
+        assert!(
+            !last.contains("\"tools\""),
+            "final synthesis must not offer tools: {last}"
+        );
+        let after = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert!(after.enabled);
+        assert!(after.next_run_at > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_stop_is_not_requeued_and_advances_the_schedule() {
+        assert!(!should_requeue_routine(ROUTINE_USER_STOPPED));
+        assert!(should_requeue_routine(ROUTINE_CANCELLED));
+        let (dir, state) = test_state();
+        let row = sample_routine(&state);
+        let mut due = state.db.get_routine(&row.id).unwrap().unwrap();
+        due.next_run_at = chrono::Utc::now().timestamp() - 60;
+        state.db.update_routine(&due).unwrap();
+        finish_routine_schedule_if_completed(&state.db, &row.id, false).unwrap();
+        let after = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert!(after.enabled);
+        assert!(after.next_run_at > chrono::Utc::now().timestamp());
+        assert!(after.last_run_at > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn user_stop_aborts_a_hung_routine_and_unblocks_chat() {
+        let (dir, state) = test_state();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = Arc::new(AtomicBool::new(false));
+        let held_flag = held.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            held_flag.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        });
+        point_at(&state, port);
+        let row = sample_routine(&state);
+        let mut due = state.db.get_routine(&row.id).unwrap().unwrap();
+        due.next_run_at = chrono::Utc::now().timestamp() - 60;
+        state.db.update_routine(&due).unwrap();
+        let state_run = state.clone();
+        let id = row.id.clone();
+        let task =
+            tokio::spawn(
+                async move { run_routine::<tauri::Wry>(None, state_run, &id, "manual").await },
+            );
+        let started = std::time::Instant::now();
+        while !held.load(Ordering::SeqCst) {
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("routine did not reach the hung model");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.is_llm_busy());
+        state.routines.request_user_stop();
+        assert!(state.cancel_routine_llm());
+        assert!(!state.is_llm_busy());
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("stop returns")
+            .unwrap()
+            .expect_err("stopped");
+        assert_eq!(err, ROUTINE_USER_STOPPED);
+        assert!(!should_requeue_routine(&err));
+        let runs = state.db.list_routine_runs(&row.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "error");
+        assert_eq!(runs[0].error, "停止しました。");
+        let after = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert!(after.enabled);
+        assert!(after.next_run_at > chrono::Utc::now().timestamp());
+        assert!(after.last_run_at > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

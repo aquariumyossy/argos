@@ -18,6 +18,7 @@ pub struct Runtime {
     pub queue: Mutex<RoutineQueue>,
     triggers: Mutex<HashMap<String, String>>,
     worker_started: AtomicBool,
+    user_stop: AtomicBool,
 }
 
 impl Runtime {
@@ -26,7 +27,24 @@ impl Runtime {
             queue: Mutex::new(RoutineQueue::default()),
             triggers: Mutex::new(HashMap::new()),
             worker_started: AtomicBool::new(false),
+            user_stop: AtomicBool::new(false),
         }
+    }
+
+    pub fn request_user_stop(&self) {
+        self.user_stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn user_stop_requested(&self) -> bool {
+        self.user_stop.load(Ordering::SeqCst)
+    }
+
+    pub fn clear_user_stop(&self) {
+        self.user_stop.store(false, Ordering::SeqCst);
+    }
+
+    pub fn running_id(&self) -> Option<String> {
+        self.queue.lock().running_id().map(str::to_string)
     }
 
     pub fn enqueue(&self, id: &str) -> bool {
@@ -103,6 +121,7 @@ async fn drain_one(app: &AppHandle) {
     let Some(mut id) = next else {
         return;
     };
+    let _ = app.emit("routines-updated", ());
     loop {
         let trigger = state.routines.take_trigger(&id);
         let state_arc = (*state).clone();
@@ -118,7 +137,10 @@ async fn drain_one(app: &AppHandle) {
             state.routines.enqueue_with(&id, &trigger);
             break;
         }
-        if let Err(err) = result {
+        if retry == Some(crate::routines::runner::ROUTINE_USER_STOPPED) {
+            refresh_from_db(app);
+            let _ = app.emit("routines-updated", ());
+        } else if let Err(err) = result {
             eprintln!("argos: routine {id} failed: {err}");
         }
         refresh_from_db(app);

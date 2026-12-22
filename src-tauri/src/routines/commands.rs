@@ -117,6 +117,39 @@ pub fn routine_run_now(app: AppHandle, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn routine_running_id(state: State<'_, Arc<AppState>>) -> Option<String> {
+    state.routines.running_id().or_else(|| {
+        state
+            .llm_job
+            .read()
+            .as_ref()
+            .filter(|job| job.kind == "routine")
+            .map(|job| job.thread_id.clone())
+    })
+}
+
+#[tauri::command]
+pub fn routine_cancel_running(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let running = state.routines.running_id().is_some()
+        || state
+            .llm_job
+            .read()
+            .as_ref()
+            .is_some_and(|job| job.kind == "routine");
+    if !running {
+        return Ok(false);
+    }
+    state.routines.request_user_stop();
+    let stopped = state.cancel_routine_llm();
+    refresh_from_db(&app);
+    let _ = tauri::Emitter::emit(&app, "routines-updated", ());
+    Ok(stopped || running)
+}
+
+#[tauri::command]
 pub fn routine_list_runs(
     state: State<'_, Arc<AppState>>,
     routine_id: String,
