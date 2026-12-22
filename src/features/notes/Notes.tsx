@@ -41,6 +41,8 @@ import {
 import { noteHeadings, scrollTextareaToOffset, type NoteHeading } from "./noteToc";
 import { useWindowFontSize } from "../settings/windowFontSize";
 import NotesImportDialog from "./NotesImportDialog";
+import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
+import { useChatUnread } from "../chat/useChatUnread";
 import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
 import { usePendingCount } from "../routines/usePendingCount";
 import "./notes.css";
@@ -350,6 +352,8 @@ export default function Notes() {
   const fontSize = useWindowFontSize();
   const pendingCount = usePendingCount();
   const pendingBadge = pendingBadgeLabel(pendingCount);
+  const chatUnreadCount = useChatUnread().count;
+  const chatUnreadBadge = chatUnreadBadgeLabel(chatUnreadCount);
   const [notes, setNotes] = useState<NoteRow[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [active, setActive] = useState<NoteRow | null>(null);
@@ -1608,12 +1612,13 @@ export default function Notes() {
           </button>
           <button
             type="button"
-            className="notes-nav-link"
+            className="notes-nav-link chat-nav-link"
             title="チャット"
-            aria-label="チャット"
+            aria-label={chatUnreadAriaLabel(chatUnreadCount)}
             onClick={() => void openWindow("show_chat_window")}
           >
             <IconChat />
+            {chatUnreadBadge ? <span className="nav-pending-badge">{chatUnreadBadge}</span> : null}
           </button>
           <button
             type="button"

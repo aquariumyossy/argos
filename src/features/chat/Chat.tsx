@@ -105,6 +105,8 @@ import { answerMetricsLabel } from "./answerMetrics";
 import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
 import { usePendingCount } from "../routines/usePendingCount";
 import "../routines/pendingBadge.css";
+import { useChatUnread } from "./useChatUnread";
+import { clearChatUnreadThread, reportChatViewport } from "./chatUnreadViewport";
 import { chatSentAtIso, formatChatSentAt } from "./chatSentAt";
 import { answerCompletenessLabel } from "./answerCompleteness";
 import { noticeFromSend, SummaryAfterMessage } from "./conversationSummary";
@@ -810,6 +812,8 @@ export default function Chat() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const pendingCount = usePendingCount();
   const pendingBadge = pendingBadgeLabel(pendingCount);
+  const { threadIds: unreadThreadIds } = useChatUnread();
+  const unreadThreadSet = useMemo(() => new Set(unreadThreadIds), [unreadThreadIds]);
   const [chatPreview, setChatPreview] = useState<ChatPreviewItem | null>(null);
   const chatPreviewRef = useRef<ChatPreviewItem | null>(null);
   chatPreviewRef.current = chatPreview;
@@ -823,6 +827,9 @@ export default function Chat() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const bootstrappingRef = useRef(false);
   const activeIdRef = useRef<string | null>(null);
+  const syncChatViewport = useCallback(() => {
+    void reportChatViewport(activeIdRef.current);
+  }, []);
   const busyRef = useRef(false);
   const ocrBusyRef = useRef(false);
   const attachingRef = useRef(false);
@@ -1108,6 +1115,11 @@ export default function Chat() {
     });
     void win
       .onFocusChanged((event) => {
+        if (event.payload) {
+          const tid = activeIdRef.current;
+          if (tid) void clearChatUnreadThread(tid);
+        }
+        void syncChatViewport();
         if (!event.payload) return;
         const idle =
           !busyRef.current && !ocrBusyRef.current && !attachingRef.current;
@@ -1155,7 +1167,11 @@ export default function Chat() {
       unlistenSettings?.();
       unlistenFolders?.();
     };
-  }, [applySettings, bootstrap, focusComposer, refreshIndexedFolders, refreshThinkingBudget]);
+  }, [applySettings, bootstrap, focusComposer, refreshIndexedFolders, refreshThinkingBudget, syncChatViewport]);
+
+  useEffect(() => {
+    void syncChatViewport();
+  }, [active?.id, syncChatViewport]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1704,6 +1720,8 @@ export default function Chat() {
     const prev = activeIdRef.current;
     pendingThreadId.current = id;
     activeIdRef.current = id;
+    void clearChatUnreadThread(id);
+    void reportChatViewport(id);
     pinFollow();
     try {
       const t = await invoke<LlmThreadRow>("llm_set_active_thread", { id });
@@ -2816,6 +2834,9 @@ export default function Chat() {
                   ) : null}
                   {q && !titleHit ? (
                     <span className="chat-thread-hit">内容</span>
+                  ) : null}
+                  {unreadThreadSet.has(t.id) ? (
+                    <span className="chat-thread-unread" aria-hidden="true" />
                   ) : null}
                   <button
                     type="button"

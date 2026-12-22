@@ -76,6 +76,8 @@ pub struct AppState {
     pub preview_target: RwLock<Option<PreviewTarget>>,
     /// Sequential 行動予定 queue. Shared by the scheduler and 今すぐ実行.
     pub routines: crate::routines::Runtime,
+    /// Unread assistant replies, synced across windows (not persisted).
+    pub chat_unread: crate::chat::ChatUnread,
 }
 
 impl AppState {
@@ -136,6 +138,7 @@ impl AppState {
                 llm_job: RwLock::new(None),
                 preview_target: RwLock::new(None),
                 routines: crate::routines::Runtime::new(),
+                chat_unread: crate::chat::ChatUnread::new(),
             },
             opened.needs_full_reindex,
         ))

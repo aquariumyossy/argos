@@ -1166,11 +1166,16 @@ pub fn llm_reorder_threads(
 }
 
 #[tauri::command]
-pub fn llm_delete_thread(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+pub fn llm_delete_thread(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
     if !state.db.delete_llm_thread(&id).map_err(|e| e.to_string())? {
         return Err("会話が見つかりません".into());
     }
     files::remove_thread_store(&state.data_dir, &id);
+    crate::chat::unread::remove_thread_and_sync(&app, state.inner(), &id);
     if state.db.get_active_llm_thread_id().as_deref() == Some(id.as_str()) {
         let next = state
             .db
@@ -4291,6 +4296,11 @@ async fn llm_send_inner<R: Runtime>(
     // stays in history and a resend still sees it.
     busy.finish();
     kick_pending_ocr(&app, state_arc.clone());
+    if let Some(_) = assistant_message.as_ref() {
+        if !send_cancelled && result_kind != crate::db::LLM_MESSAGE_NOTICE {
+            crate::chat::unread::mark_assistant_reply_finished(&app, state.as_ref(), &thread.id);
+        }
+    }
     Ok(LlmSendResult {
         thread,
         user_message,
@@ -8420,6 +8430,7 @@ mod tests {
             llm_job: parking_lot::RwLock::new(None),
             preview_target: parking_lot::RwLock::new(None),
             routines: crate::routines::Runtime::new(),
+            chat_unread: crate::chat::ChatUnread::new(),
         })
     }
 

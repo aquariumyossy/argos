@@ -14,6 +14,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { HelpTip, OnOffField, SettingNumberRow, SettingsFold, SettingsSection } from "./settingsChrome";
 import { usageSections } from "../../usage/usageGuide";
+import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
+import { useChatUnread } from "../chat/useChatUnread";
 import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
 import { usePendingCount } from "../routines/usePendingCount";
 import "../routines/pendingBadge.css";
@@ -820,6 +822,8 @@ export default function Settings() {
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const pendingCount = usePendingCount();
   const pendingBadge = pendingBadgeLabel(pendingCount);
+  const chatUnreadCount = useChatUnread().count;
+  const chatUnreadBadge = chatUnreadBadgeLabel(chatUnreadCount);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [lanIp, setLanIp] = useState<string | null>(null);
@@ -2189,12 +2193,13 @@ export default function Settings() {
           </button>
           <button
             type="button"
-            className="settings-nav-link"
+            className="settings-nav-link chat-nav-link"
             title="チャット"
-            aria-label="チャット"
+            aria-label={chatUnreadAriaLabel(chatUnreadCount)}
             onClick={() => void openWindow("show_chat_window")}
           >
             <IconChat />
+            {chatUnreadBadge ? <span className="nav-pending-badge">{chatUnreadBadge}</span> : null}
           </button>
           <button
             type="button"
