@@ -3049,6 +3049,19 @@ export default function Chat() {
               }
               const m = item.message;
               if (m.kind === "quick") {
+                const throughId = active?.summaryThroughId ?? "";
+                const summaryText = (active?.summary ?? "").trim();
+                if (summaryText && throughId === m.id) {
+                  return (
+                    <SummaryAfterMessage
+                      key={`summary:${m.id}`}
+                      messageId={m.id}
+                      throughId={throughId}
+                      summary={active?.summary ?? ""}
+                      onOpenNote={(noteId) => void openNote(noteId)}
+                    />
+                  );
+                }
                 return null;
               }
               const index = messages.findIndex((row) => row.id === m.id);

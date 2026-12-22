@@ -186,6 +186,21 @@ pub struct SummaryChunk {
     pub transcript: String,
 }
 
+/// Summary UI anchors on replayed messages. Legacy `kind=quick` rows are skipped in
+/// history but must not become `through_id` for new summaries.
+fn summary_through_message(group: &[LlmMessageRow]) -> String {
+    let last = group.last().expect("non-empty group");
+    if message_is_replayed(last) {
+        return last.id.clone();
+    }
+    group
+        .iter()
+        .rev()
+        .find(|message| message_is_replayed(message))
+        .map(|message| message.id.clone())
+        .unwrap_or_else(|| last.id.clone())
+}
+
 /// The next fitting slice of the covered range. A message longer than the budget is
 /// clipped to a head plus a stub note, and `through_id` still advances past it.
 pub fn next_summary_chunk(
@@ -207,7 +222,7 @@ pub fn next_summary_chunk(
         let end = tool_group_end(fresh, index);
         let group = &fresh[index..=end];
         let rendered = render_summary_input(group, sources);
-        let group_through = fresh[end].id.clone();
+        let _group_through = fresh[end].id.clone();
         if rendered.trim().is_empty() {
             // Empty tool results and notice rows still move the cursor. A notice is
             // not replayed, so leaving `through_id` in front of it stalls the next chunk.
@@ -215,7 +230,7 @@ pub fn next_summary_chunk(
                 || (fresh[index].role == "assistant" && !fresh[index].tool_calls.trim().is_empty());
             let skipped = group.iter().any(|message| !message_is_replayed(message));
             if tool_tail || skipped {
-                through_id = Some(group_through);
+                through_id = Some(summary_through_message(group));
             }
             index = end + 1;
             continue;
@@ -224,7 +239,7 @@ pub fn next_summary_chunk(
         trial.push(rendered.clone());
         if summary_request_tokens(&join_transcript(previous_summary, &trial)) <= budget_tokens {
             parts.push(rendered);
-            through_id = Some(group_through);
+            through_id = Some(summary_through_message(group));
             index = end + 1;
             continue;
         }
@@ -236,7 +251,7 @@ pub fn next_summary_chunk(
             &rendered,
             budget_tokens,
         ));
-        through_id = Some(group_through);
+        through_id = Some(summary_through_message(group));
         break;
     }
     let through_id = through_id?;
@@ -1080,6 +1095,15 @@ mod tests {
             .expect("the cursor moves past the tool result");
         assert_eq!(again.through_id, "a-long");
         assert!(!again.transcript.contains("ノート本文SECRET"));
+    }
+
+    #[test]
+    fn summary_through_message_skips_legacy_quick_rows() {
+        use crate::db::LLM_MESSAGE_QUICK;
+        let mut quick = msg("q1", "assistant", "確認します");
+        quick.kind = LLM_MESSAGE_QUICK.into();
+        let group = vec![msg("a0", "assistant", "答え"), quick];
+        assert_eq!(summary_through_message(&group), "a0");
     }
 
     #[test]

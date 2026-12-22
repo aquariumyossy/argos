@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Chat from "./Chat";
 import { PASTE_WHILE_GENERATING, PASTE_WHILE_READING } from "./pasteImage";
 import { contextMeterLabel, contextMeterLimit } from "./contextEstimate";
+import { SUMMARY_TITLE } from "./conversationSummary";
 
 type Handler = (event: { payload: unknown }) => void;
 
@@ -520,6 +521,47 @@ describe("instructions", () => {
     await renderChat();
     expect(screen.queryByText("確認します。")).toBeNull();
     expect(screen.getByText("完成した回答")).toBeTruthy();
+  });
+
+  it("keeps the summary anchor when throughId points at a legacy quick row", async () => {
+    const threadWithSummary = {
+      ...threadA,
+      summary: "2024年3月の要点です。",
+      summaryThroughId: "m-quick",
+    };
+    const invokeImpl = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "llm_list_threads":
+          return [threadWithSummary, threadB];
+        case "llm_get_active_thread":
+          return threadWithSummary;
+        default:
+          return invokeImpl?.(cmd, args);
+      }
+    });
+    messagesA = [
+      originalUser,
+      {
+        id: "m-quick",
+        threadId: "thread-a",
+        role: "assistant",
+        content: "確認します。",
+        kind: "quick",
+        createdAt: 2,
+      },
+      {
+        id: "m-answer",
+        threadId: "thread-a",
+        role: "assistant",
+        content: "完成した回答",
+        createdAt: 3,
+      },
+    ];
+    await renderChat();
+    expect(screen.queryByText("確認します。")).toBeNull();
+    expect(screen.getByText(SUMMARY_TITLE)).toBeTruthy();
+    expect(screen.getByText("2024年3月の要点です。")).toBeTruthy();
   });
 
   it("queues an instruction from the composer without a second send", async () => {

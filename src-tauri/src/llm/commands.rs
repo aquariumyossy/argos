@@ -3189,8 +3189,7 @@ async fn llm_send_inner<R: Runtime>(
                         } else {
                             None
                         };
-                    let mut parallel_slot = 0usize;
-                    for tc in tool_call_list {
+                    for (parallel_index, tc) in tool_call_list.clone().into_iter().enumerate() {
                         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                             cancel_tools = true;
                         }
@@ -3292,8 +3291,7 @@ async fn llm_send_inner<R: Runtime>(
                         }
                         let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
                         let run = if let Some(ref execs) = parallel_prefetch {
-                            parallel_slot += 1;
-                            ToolRun::Done(execs[parallel_slot - 1].clone())
+                            ToolRun::Done(execs[parallel_index].clone())
                         } else if tc.name == tools::TOOL_LOOK_IMAGE {
                             let args: serde_json::Value = serde_json::from_str(&tc.arguments)
                                 .unwrap_or_else(|_| serde_json::json!({}));
@@ -6069,6 +6067,55 @@ async fn rewrite_incomplete_answer<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::ToolCall;
+
+    /// Mirrors the parallel-prefetch apply loop: cap skips must not shift prefetched results.
+    fn parallel_round_tool_contents(
+        calls: &[ToolCall],
+        prefetched: &[tools::ToolExec],
+    ) -> Vec<(String, String)> {
+        let mut law_calls = 0usize;
+        let mut out = Vec::with_capacity(calls.len());
+        for (i, tc) in calls.iter().enumerate() {
+            if tc.name == tools::TOOL_LAW && law_calls >= tools::MAX_LAW_CALLS {
+                out.push((tc.id.clone(), tools::law_call_limit_message().to_string()));
+                continue;
+            }
+            if tc.name == tools::TOOL_LAW {
+                law_calls += 1;
+            }
+            out.push((tc.id.clone(), prefetched[i].content.clone()));
+        }
+        out
+    }
+
+    #[test]
+    fn parallel_prefetch_keeps_index_aligned_results_past_law_cap() {
+        let calls: Vec<ToolCall> = (0..11)
+            .map(|n| ToolCall {
+                id: format!("law-{n}"),
+                name: tools::TOOL_LAW.into(),
+                arguments: "{}".into(),
+            })
+            .chain(std::iter::once(ToolCall {
+                id: "usage-1".into(),
+                name: tools::TOOL_READ_USAGE.into(),
+                arguments: r#"{"topic":"status"}"#.into(),
+            }))
+            .collect();
+        let mut prefetched: Vec<tools::ToolExec> = (0..10)
+            .map(|n| tools::ToolExec::text(format!("民法 第{n}条")))
+            .collect();
+        prefetched.push(tools::ToolExec::text("民法 第10条"));
+        prefetched.push(tools::ToolExec::text("いまの設定です"));
+        let results = parallel_round_tool_contents(&calls, &prefetched);
+        assert_eq!(results.len(), 12);
+        assert_eq!(results[10].0, "law-10");
+        assert_eq!(results[10].1, tools::law_call_limit_message());
+        assert_eq!(results[11].0, "usage-1");
+        assert_eq!(results[11].1, "いまの設定です");
+        assert_ne!(results[11].1, results[9].1);
+    }
 
     /// Tool output is appended after `assemble_turns` already sized the context, so it has
     /// to be trimmed here or the request overflows the window.
