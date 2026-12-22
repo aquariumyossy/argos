@@ -56,7 +56,11 @@ function assignTurn(
   let replyId = "";
   for (let index = turn.length - 1; index > lastNote; index -= 1) {
     const message = turn[index];
-    if (message.role === "assistant" && message.kind !== "notice") {
+    if (
+      message.role === "assistant" &&
+      message.kind !== "notice" &&
+      message.kind !== "routine"
+    ) {
       replyId = message.id;
       break;
     }

@@ -94,6 +94,19 @@ describe("officeCardsByMessage", () => {
     expect(cards.has("cut")).toBe(false);
   });
 
+  it("does not move a file card onto a later routine post", () => {
+    const cards = officeCardsByMessage([
+      msg("u", "user", "作って"),
+      msg("n1", "assistant", docxNotice, { kind: "notice" }),
+      msg("reply", "assistant", "できました。"),
+      msg("routine", "assistant", "【行動予定: 毎朝の確認】（2026-12-22 16:38）\n確認しました。", {
+        kind: "routine",
+      }),
+    ]);
+    expect(cards.get("reply")).toEqual([{ kind: "docx", name: "契約メモ.docx" }]);
+    expect(cards.has("routine")).toBe(false);
+  });
+
   it("does not move a file onto the next turn's reply", () => {
     const cards = officeCardsByMessage([
       msg("u1", "user", "作って"),
