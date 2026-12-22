@@ -333,7 +333,7 @@ pub fn routine_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "create_routine",
-                "description": "行動予定を作る。kind は daily / weekly / interval / once。毎日は time=HH:MM。毎週は time と weekdays（1=月…7=日）。間隔は minutes。一度だけは at=YYYY-MM-DD HH:MM。「いまから」「何分後」は、このターンの現在のローカル日時から計算する。pending_mode は always（毎回確認待ち）か on_findings（変化があるときだけ）。",
+                "description": "行動予定を作る。kind は daily / weekly / interval / once。毎日は time=HH:MM。毎週は time と weekdays（1=月…7=日）。間隔は minutes。一度だけは at=YYYY-MM-DD HH:MM。「いまから」「何分後」は、最新のユーザーメッセージに付いた送信日時（ローカル）から計算する。pending_mode は always（毎回確認待ち）か on_findings（変化があるときだけ）。",
                 "parameters": {
                     "type": "object",
                     "properties": {

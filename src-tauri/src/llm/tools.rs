@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::TimeZone;
 use serde_json::{json, Value};
 
 use crate::db::LlmSourceRow;
@@ -1103,15 +1104,33 @@ pub fn format_search_date_system_line(mail_days_back: u32) -> String {
     )
 }
 
-/// Current local date and time for this chat turn.
-/// Lives on the latest user message so the system prefix stays stable for KV
-/// cache reuse. The clock changes every minute; putting it on the system
-/// prompt would invalidate the conversation cache on almost every send.
-pub fn format_now_turn_hint() -> String {
-    let now = chrono::Local::now().format("%Y-%m-%d %H:%M");
-    format!(
-        "\n現在のローカル日時は {now} です。「いまから」「何分後」などの相対時刻は、この日時から計算してください。"
-    )
+/// Marker wrapped around a user message's fixed local send time.
+pub const USER_SEND_STAMP_MARK: &str = "送信日時:";
+
+/// Local `YYYY-MM-DD HH:MM` for a stored unix timestamp. `None` when the row has no time.
+pub fn local_send_stamp(created_at: i64) -> Option<String> {
+    if created_at <= 0 {
+        return None;
+    }
+    chrono::Local
+        .timestamp_opt(created_at, 0)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+}
+
+/// Append this message's fixed send time. The same `created_at` always yields the same bytes.
+pub fn with_user_send_stamp(question: &str, created_at: i64) -> String {
+    let Some(stamp) = local_send_stamp(created_at) else {
+        return question.to_string();
+    };
+    let line = format!("{USER_SEND_STAMP_MARK} {stamp}（ローカル）");
+    if question.is_empty() {
+        line
+    } else if question.ends_with('\n') {
+        format!("{question}{line}")
+    } else {
+        format!("{question}\n{line}")
+    }
 }
 
 const WEB_EXCERPT_NOTE: &str =
@@ -6925,11 +6944,18 @@ mod tests {
         assert!(line.contains(&search::today_ymd()));
         assert!(line.contains("730"));
         assert!(line.contains("after"));
-        let now_hint = format_now_turn_hint();
-        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-        assert!(now_hint.contains(&stamp), "{now_hint}");
-        assert!(now_hint.contains("現在のローカル日時は"));
-        assert!(now_hint.contains("相対時刻"));
+        let created_at = chrono::Local::now().timestamp();
+        let stamped = with_user_send_stamp("いまから5分後", created_at);
+        let stamp = local_send_stamp(created_at).expect("stamp");
+        assert!(stamped.contains("いまから5分後"), "{stamped}");
+        assert!(stamped.contains(&stamp), "{stamped}");
+        assert!(stamped.contains(USER_SEND_STAMP_MARK), "{stamped}");
+        assert_eq!(
+            with_user_send_stamp("いまから5分後", created_at),
+            stamped,
+            "the same created_at must format identically"
+        );
+        assert_eq!(with_user_send_stamp("いまから5分後", 0), "いまから5分後");
         assert!(!line.contains(&stamp), "search date line stays date-only");
     }
 
@@ -7224,6 +7250,7 @@ mod tests {
         let chat_schema = tools_schema(false, false, false, false).to_string();
         assert!(chat_schema.contains("list_routines"));
         assert!(chat_schema.contains("create_routine"));
+        assert!(chat_schema.contains("最新のユーザーメッセージに付いた送信日時"));
         let routine_schema = routine_tools_schema(true).to_string();
         assert!(routine_schema.contains(TOOL_SEARCH));
         assert!(routine_schema.contains(TOOL_READ_NOTE));

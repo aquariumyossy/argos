@@ -4398,6 +4398,33 @@ mod tests {
     }
 
     #[test]
+    fn stamped_image_user_turn_keeps_text_and_image_parts() {
+        let created_at = chrono::Utc::now().timestamp();
+        let mut turn = ChatTurn::text(
+            "user",
+            crate::llm::tools::with_user_send_stamp("この画像を見て", created_at),
+        );
+        turn.images.push(crate::llm::context::ChatImage {
+            mime: "image/png".into(),
+            bytes: vec![1, 2, 3, 4],
+        });
+        let message = turn_to_message(&turn).expect("user");
+        let parts = message["content"].as_array().expect("multimodal parts");
+        assert_eq!(parts[0]["type"], "text");
+        let text = parts[0]["text"].as_str().unwrap_or("");
+        assert!(text.starts_with("この画像を見て"), "{text}");
+        assert!(
+            text.contains(crate::llm::tools::USER_SEND_STAMP_MARK),
+            "{text}"
+        );
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
     fn turn_to_message_sends_reasoning_with_tool_calls() {
         let t = ChatTurn {
             role: "assistant".into(),

@@ -840,7 +840,9 @@ mod tests {
         let draft = "新しい質問";
         let used = meter_usage_tokens("役割", &sources, &prepared, draft, schema, budget);
         let mut with_draft = prepared.clone();
-        with_draft.push(msg("draft", "user", draft));
+        let mut draft_row = msg("draft", "user", draft);
+        draft_row.created_at = chrono::Utc::now().timestamp();
+        with_draft.push(draft_row);
         let (turns, stats) = assemble_turns("役割", &sources, &with_draft, budget);
         let assembled = turns.iter().map(turn_tokens).sum::<usize>() + schema;
         let system = turns.iter().find(|turn| turn.role == "system").unwrap();
