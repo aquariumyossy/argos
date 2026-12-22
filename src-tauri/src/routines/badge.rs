@@ -8,7 +8,7 @@ use super::pending::badge_label;
 #[cfg(target_os = "windows")]
 const WINDOW_LABELS: &[&str] = &["main", "popup", "notes", "chat", "preview", "routines"];
 
-pub fn sync_pending_badge<R: tauri::Runtime>(app: &AppHandle<R>, count: u32) {
+pub fn sync_taskbar_overlay<R: tauri::Runtime>(app: &AppHandle<R>, count: u32) {
     #[cfg(target_os = "windows")]
     {
         windows_overlay::apply(app, count);
@@ -19,17 +19,32 @@ pub fn sync_pending_badge<R: tauri::Runtime>(app: &AppHandle<R>, count: u32) {
     }
 }
 
+pub fn sync_taskbar_from_state<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &crate::state::AppState,
+) {
+    sync_taskbar_overlay(app, crate::chat::unread::taskbar_badge_total(state));
+}
+
 pub fn emit_pending_changed<R: tauri::Runtime>(app: &AppHandle<R>, count: u32) {
     let _ = app.emit("routine-pending-changed", count);
-    sync_pending_badge(app, count);
+    if let Some(state) = app.try_state::<std::sync::Arc<crate::state::AppState>>() {
+        sync_taskbar_from_state(app, &state);
+    } else {
+        sync_taskbar_overlay(app, count);
+    }
 }
 
 pub fn refresh_from_db<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let count = app
-        .try_state::<std::sync::Arc<crate::state::AppState>>()
-        .and_then(|state| state.db.pending_routine_count().ok())
-        .unwrap_or(0);
-    emit_pending_changed(app, count);
+    if let Some(state) = app.try_state::<std::sync::Arc<crate::state::AppState>>() {
+        let routine = state.db.pending_routine_count().unwrap_or(0);
+        let _ = app.emit("routine-pending-changed", routine);
+        sync_taskbar_from_state(app, &state);
+        return;
+    }
+    let count = 0u32;
+    let _ = app.emit("routine-pending-changed", count);
+    sync_taskbar_overlay(app, count);
 }
 
 #[cfg(target_os = "windows")]
@@ -138,5 +153,13 @@ mod tests {
         // Hidden startup cannot paint the taskbar button; show_* calls refresh_from_db.
         assert_eq!(badge_label(1), "1");
         assert_eq!(badge_label(10), "9+");
+    }
+
+    #[test]
+    fn combined_counts_share_one_overlay_label() {
+        let routine = 4u32;
+        let chat = 6u32;
+        assert_eq!(badge_label(routine.saturating_add(chat)), "9+");
+        assert_eq!(badge_label(routine.saturating_add(0)), "4");
     }
 }

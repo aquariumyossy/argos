@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod chat;
 pub mod commands;
 pub mod db;
 pub mod docx_fmt;
@@ -606,6 +607,9 @@ pub fn run() {
             routines::commands::routine_cancel_running,
             routines::commands::routine_list_runs,
             routines::commands::routine_open_run,
+            chat::commands::chat_unread_snapshot,
+            chat::commands::chat_report_viewport,
+            chat::commands::chat_clear_unread_thread,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {

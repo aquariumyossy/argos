@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useWindowFontSize } from "../settings/windowFontSize";
+import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
+import { useChatUnread } from "../chat/useChatUnread";
 import { pendingAriaLabel, pendingBadgeLabel } from "./pendingBadge";
 import { usePendingCount } from "./usePendingCount";
 import "./routines.css";
@@ -218,6 +220,8 @@ function IconSettings() {
 export default function Routines() {
   const fontSize = useWindowFontSize();
   const pendingCount = usePendingCount();
+  const chatUnreadCount = useChatUnread().count;
+  const chatUnreadBadge = chatUnreadBadgeLabel(chatUnreadCount);
   const [routines, setRoutines] = useState<RoutineRow[]>([]);
   const [folders, setFolders] = useState<FolderRow[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -430,12 +434,13 @@ export default function Routines() {
           </button>
           <button
             type="button"
-            className="routines-nav-link"
+            className="routines-nav-link chat-nav-link"
             title="チャット"
-            aria-label="チャット"
+            aria-label={chatUnreadAriaLabel(chatUnreadCount)}
             onClick={() => void invoke("show_chat_window")}
           >
             <IconChat />
+            {chatUnreadBadge ? <span className="nav-pending-badge">{chatUnreadBadge}</span> : null}
           </button>
           <button
             type="button"

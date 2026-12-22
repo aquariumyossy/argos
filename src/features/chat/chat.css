@@ -182,6 +182,16 @@
   background: rgba(0, 0, 0, 0.06);
 }
 
+.chat-thread-unread {
+  width: 8px;
+  height: 8px;
+  margin-left: auto;
+  margin-right: 4px;
+  border-radius: 50%;
+  background: #c4302b;
+  flex-shrink: 0;
+}
+
 .chat-thread-item {
   display: flex;
   align-items: center;

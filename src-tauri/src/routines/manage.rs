@@ -681,6 +681,7 @@ mod tests {
             llm_job: parking_lot::RwLock::new(None),
             preview_target: parking_lot::RwLock::new(None),
             routines: crate::routines::Runtime::new(),
+            chat_unread: crate::chat::ChatUnread::new(),
         };
         let created = execute_routine_tool(
             &state.db,
