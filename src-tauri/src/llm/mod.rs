@@ -1137,6 +1137,8 @@ async fn stream_chat_once(
     // A cached thinking-off refusal omits the switch. Thinking-on still sends it.
     let mut include_thinking =
         thinking_on || !thinking::thinking_off_rejected_for(&settings.llm_base_url, model);
+    // Remember a thinking-off refusal only after the retry without those fields succeeds.
+    let mut dropped_thinking_off = false;
     // Normal chat asks for usage on the stream. Servers that reject `stream_options`
     // get a second request without it, the same way unknown thinking fields are dropped.
     // Instant replies discard usage, so they never send `stream_options`. A server that
@@ -1212,16 +1214,13 @@ async fn stream_chat_once(
                 return Err(StreamStop::terminal(THINKING_OFF_REJECTED));
             }
             if include_thinking && !thinking_on && body_rejects_thinking_off(&text) {
-                thinking::remember_thinking_off_rejection(&settings.llm_base_url, model);
+                dropped_thinking_off = true;
                 include_thinking = false;
                 continue;
             }
             if include_thinking
                 && (lower.contains("chat_template_kwargs") || lower.contains("enable_thinking"))
             {
-                if !thinking_on {
-                    thinking::remember_thinking_off_rejection(&settings.llm_base_url, model);
-                }
                 include_thinking = false;
                 continue;
             }
@@ -1254,6 +1253,9 @@ async fn stream_chat_once(
         break resp;
     };
     let status = resp.status();
+    if dropped_thinking_off && status.is_success() {
+        thinking::remember_thinking_off_rejection(&settings.llm_base_url, model);
+    }
     if !status.is_success() {
         let retry_after = http_error::retry_after_header(
             resp.headers()
@@ -1861,6 +1863,7 @@ pub async fn ask_vision(
     let url = join_url(&base, "chat/completions");
     let client = client_for_stream()?;
     let mut thinking = thinking::thinking_off_param(&base, model, false);
+    let mut dropped_thinking_off = false;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
@@ -1884,9 +1887,11 @@ pub async fn ask_vision(
             body = resp.text() => body.map_err(|e| map_job_reqwest_error(settings, &e))?,
         };
         if !status.is_success() {
-            let refused = matches!(status.as_u16(), 400 | 422) && body_rejects_thinking_off(&text);
+            let refused = matches!(status.as_u16(), 400 | 422)
+                && !known_non_parameter_rejection(&text, true)
+                && body_rejects_thinking_off(&text);
             if thinking == Some(false) && refused {
-                thinking::remember_thinking_off_rejection(&base, model);
+                dropped_thinking_off = true;
                 thinking = None;
                 continue;
             }
@@ -1899,6 +1904,9 @@ pub async fn ask_vision(
                 "モデルが書き起こしを返しませんでした。画像に対応したモデルか確認してください。"
                     .into(),
             );
+        }
+        if dropped_thinking_off {
+            thinking::remember_thinking_off_rejection(&base, model);
         }
         let content = vision_reply_text(&v);
         if content.is_empty() {
@@ -3441,6 +3449,96 @@ mod tests {
         assert_eq!(requests.len(), 3, "{requests:?}");
         assert!(!requests[2].contains("enable_thinking"), "{}", requests[2]);
         thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+    }
+
+    #[tokio::test]
+    async fn unrelated_chat_template_400_does_not_poison_thinking_off_cache() {
+        let unrelated =
+            r#"{"error":{"message":"Failed to apply chat_template: Conversation roles must alternate"}}"#;
+        let (fail_port, fail_seen) = serve_counting_status(400, "Bad Request", unrelated);
+        let mut settings = local_llm_settings(fail_port);
+        settings.llm_model = "unrelated-template-model".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let err = transcribe_image(
+            &settings,
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect_err("an unrelated chat_template rejection still fails");
+        assert!(err.contains("HTTP 400"), "{err}");
+        let fail_requests = fail_seen.lock().unwrap().clone();
+        assert_eq!(fail_requests.len(), 2, "{fail_requests:?}");
+        assert!(
+            fail_requests[0].contains("\"enable_thinking\":false"),
+            "{}",
+            fail_requests[0]
+        );
+        assert!(
+            !fail_requests[1].contains("enable_thinking"),
+            "{}",
+            fail_requests[1]
+        );
+        assert!(
+            !thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model),
+            "a failed retry must not cache thinking-off refusal"
+        );
+
+        let (chat_port, chat_seen) = serve_counting_status(400, "Bad Request", unrelated);
+        settings.llm_base_url = format!("http://127.0.0.1:{chat_port}/v1");
+        settings.llm_thinking = "off".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let chat_err = stream_chat(
+            &settings,
+            &[ChatTurn::text("user", "こんにちは")],
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            Some(false),
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("chat also fails when the retry is still rejected");
+        assert!(chat_err.contains("HTTP 400"), "{chat_err}");
+        let chat_requests = chat_seen.lock().unwrap().clone();
+        assert!(
+            chat_requests.len() >= 2,
+            "chat retries without thinking-off: {chat_requests:?}"
+        );
+        assert!(
+            !thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model),
+            "a failed chat retry must not cache thinking-off refusal"
+        );
+
+        let reject = r#"{"error":{"message":"Mistral 5 supports low, high and max reasoning effort. Thinking cannot be disabled.","type":"invalid_request_error"}}"#;
+        let (ok_port, _) = serve_refusing_thinking_off(400, "Bad Request", reject);
+        settings.llm_base_url = format!("http://127.0.0.1:{ok_port}/v1");
+        settings.llm_model = "genuine-thinking-off-model".into();
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        let text = transcribe_image(
+            &settings,
+            "image/png",
+            &[0x89, 0x50, 0x4e, 0x47],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("a genuine thinking-off refusal retries without the switch");
+        assert_eq!(text, "再試行の答え");
+        assert!(thinking::thinking_off_rejected_for(
+            &settings.llm_base_url,
+            &settings.llm_model
+        ));
+        thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
+        thinking::forget_thinking_off_rejection(
+            &format!("http://127.0.0.1:{fail_port}/v1"),
+            "unrelated-template-model",
+        );
+        thinking::forget_thinking_off_rejection(
+            &format!("http://127.0.0.1:{chat_port}/v1"),
+            "unrelated-template-model",
+        );
     }
 
     #[test]
