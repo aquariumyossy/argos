@@ -67,6 +67,8 @@ pub struct AppState {
     pub calendar_sync: parking_lot::Mutex<()>,
     pub llm_job: RwLock<Option<LlmJob>>,
     pub preview_target: RwLock<Option<PreviewTarget>>,
+    /// Sequential 行動予定 queue. Shared by the scheduler and 今すぐ実行.
+    pub routines: crate::routines::Runtime,
 }
 
 impl AppState {
@@ -126,6 +128,7 @@ impl AppState {
                 calendar_sync: parking_lot::Mutex::new(()),
                 llm_job: RwLock::new(None),
                 preview_target: RwLock::new(None),
+                routines: crate::routines::Runtime::new(),
             },
             opened.needs_full_reindex,
         ))
@@ -191,6 +194,20 @@ impl AppState {
 
     pub fn is_llm_busy(&self) -> bool {
         self.llm_job.read().is_some()
+    }
+
+    /// Chat send uses this so a running 行動予定 is not treated as a stale chat generation.
+    pub fn llm_busy_send_error(&self) -> String {
+        let routine = self
+            .llm_job
+            .read()
+            .as_ref()
+            .is_some_and(|job| job.kind == "routine");
+        if routine {
+            "行動予定を実行中です。完了してから送信してください。".into()
+        } else {
+            "生成中です。停止してから送信してください。".into()
+        }
     }
 
     pub fn start_llm(
@@ -263,7 +280,10 @@ impl AppState {
     pub fn finish_llm(&self, request_id: &str) {
         let job = {
             let mut slot = self.llm_job.write();
-            if !slot.as_ref().is_some_and(|job| job.request_id == request_id) {
+            if !slot
+                .as_ref()
+                .is_some_and(|job| job.request_id == request_id)
+            {
                 return;
             }
             slot.take()
@@ -278,6 +298,24 @@ impl AppState {
         job.cancel.store(true, Ordering::SeqCst);
         keep_unapplied_send_steers(&self.db, &job);
         Some(job)
+    }
+
+    /// Stop a running 行動予定 and free the LLM lock so chat can send again.
+    /// Returns the cancelled job's `request_id`, or `None` when no routine job is active.
+    /// The stop mark is recorded before the cancel flag, so the worker cannot
+    /// observe the cancel and miss the mark.
+    pub fn cancel_routine_llm(&self) -> Option<String> {
+        let job = {
+            let mut slot = self.llm_job.write();
+            let job = slot.as_ref()?;
+            if job.kind != "routine" {
+                return None;
+            }
+            slot.take()?
+        };
+        self.routines.mark_user_stopped(&job.request_id);
+        job.cancel.store(true, Ordering::SeqCst);
+        Some(job.request_id)
     }
 }
 

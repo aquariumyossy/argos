@@ -6,6 +6,7 @@ export type AnswerMetricsMessage = {
   elapsedMs?: number;
   generatedTokens?: number;
   tokensEstimated?: boolean;
+  decodeMs?: number | null;
 };
 
 export function formatElapsedJa(elapsedMs: number): string {
@@ -21,12 +22,21 @@ export function averageTokPerSec(tokens: number, elapsedMs: number): number | nu
   return Number.isFinite(tps) ? tps : null;
 }
 
+/** Decode time when present; otherwise wall-clock elapsed (legacy rows). */
+export function tokPerSecDurationMs(elapsedMs: number, decodeMs?: number | null): number {
+  if (typeof decodeMs === "number" && Number.isFinite(decodeMs) && decodeMs > 0) {
+    return decodeMs;
+  }
+  return elapsedMs;
+}
+
 export function formatAnswerMetrics(
   elapsedMs: number,
   tokens: number,
   estimated: boolean,
+  decodeMs?: number | null,
 ): string {
-  const tps = averageTokPerSec(tokens, elapsedMs);
+  const tps = averageTokPerSec(tokens, tokPerSecDurationMs(elapsedMs, decodeMs));
   if (tps == null) return "";
   const prefix = estimated ? "約" : "";
   return `${formatElapsedJa(elapsedMs)} ・ ${prefix}${tps.toFixed(1)} tok/s`;
@@ -44,5 +54,6 @@ export function answerMetricsLabel(
     message.elapsedMs ?? 0,
     message.generatedTokens ?? 0,
     !!message.tokensEstimated,
+    message.decodeMs,
   );
 }

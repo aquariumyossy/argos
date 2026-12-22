@@ -70,6 +70,7 @@ type Row = {
   elapsedMs?: number;
   generatedTokens?: number;
   tokensEstimated?: boolean;
+  decodeMs?: number | null;
 };
 
 let messages: Row[] = [];
@@ -168,6 +169,25 @@ describe("answer metrics footer", () => {
     await renderChat("短い答えです。");
     expect(screen.getByText("12秒 ・ 55.0 tok/s")).toBeTruthy();
     expect(screen.getByText("1分23秒 ・ 約42.5 tok/s")).toBeTruthy();
+  });
+
+  it("uses decode time for tok/s and keeps wall-clock seconds on the left", async () => {
+    messages = [
+      { id: "u1", threadId: thread.id, role: "user", content: "質問", createdAt: 1 },
+      {
+        id: "a1",
+        threadId: thread.id,
+        role: "assistant",
+        content: "デコード速度の答えです。",
+        createdAt: 2,
+        elapsedMs: 14_000,
+        generatedTokens: 128,
+        tokensEstimated: false,
+        decodeMs: 4_000,
+      },
+    ];
+    await renderChat("デコード速度の答えです。");
+    expect(screen.getByText("14秒 ・ 32.0 tok/s")).toBeTruthy();
   });
 
   it("hides the footer on legacy answers, notices, and quick replies", async () => {

@@ -556,22 +556,22 @@ async fn execute_tool_off_runtime(
 
 /// A `read_note` this send actually executed. History replay is not recorded here.
 #[derive(Clone)]
-struct ThisSendRead {
-    tool_call_id: String,
-    note_id: String,
+pub(crate) struct ThisSendRead {
+    pub(crate) tool_call_id: String,
+    pub(crate) note_id: String,
     /// Memo and title when the result was produced. Refreshed after this send's own write.
-    stamp: u64,
+    pub(crate) stamp: u64,
     /// Keep ids in the order `read_note` showed. Numbers in remove_keeps use this list.
-    badge_ids: Vec<String>,
+    pub(crate) badge_ids: Vec<String>,
     /// Keep ids last confirmed. Refreshed after this send's own write.
-    badge_now: Vec<String>,
+    pub(crate) badge_now: Vec<String>,
     /// Characters stored for the model. A shorter turn was truncated or omitted.
-    content_chars: usize,
+    pub(crate) content_chars: usize,
 }
 
 /// Stamps the model may write from. The read must already be in `turns` (an earlier
 /// model call of this send) and still be the full result.
-fn stamps_granted_for_write(
+pub(crate) fn stamps_granted_for_write(
     turns: &[ChatTurn],
     reads: &[ThisSendRead],
 ) -> std::collections::HashMap<String, tools::NoteReadGrant> {
@@ -1061,7 +1061,7 @@ fn emit_note_review<R: Runtime>(app: &AppHandle<R>, thread_id: &str, note_id: &s
     );
 }
 
-fn after_llm_note_write<R: Runtime>(
+pub(crate) fn after_llm_note_write<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     thread_id: &str,
@@ -2324,7 +2324,7 @@ async fn llm_send_inner<R: Runtime>(
         return Err("メッセージが空です。".into());
     }
     if state.is_llm_busy() {
-        return Err("生成中です。停止してから送信してください。".into());
+        return Err(state.llm_busy_send_error());
     }
 
     let mut thread = match thread_id.filter(|s| !s.trim().is_empty()) {
@@ -2362,7 +2362,7 @@ async fn llm_send_inner<R: Runtime>(
         "send",
         cancel.clone(),
     ) {
-        return Err("生成中です。停止してから送信してください。".into());
+        return Err(state.llm_busy_send_error());
     }
     let state_arc = Arc::clone(state);
     let mut busy: Option<LlmBusyGuard> =
@@ -2597,7 +2597,7 @@ async fn llm_send_inner<R: Runtime>(
                         cancel.clone(),
                     )
                 {
-                    return Err("生成中です。停止してから送信してください。".into());
+                    return Err(state.llm_busy_send_error());
                 }
                 if busy.is_none() {
                     busy = Some(LlmBusyGuard::new(state_arc.clone(), request_id.clone()));
@@ -2738,7 +2738,7 @@ async fn llm_send_inner<R: Runtime>(
             "send",
             cancel.clone(),
         ) {
-            return Err("生成中です。停止してから送信してください。".into());
+            return Err(state.llm_busy_send_error());
         }
         busy = Some(LlmBusyGuard::new(state_arc.clone(), request_id.clone()));
     }
@@ -3698,6 +3698,16 @@ async fn llm_send_inner<R: Runtime>(
                         if tc.name == tools::TOOL_UPDATE_SETTING {
                             let _ = app.emit("settings-updated", ());
                         }
+                        if crate::routines::manage::chat_routine_tool_mutates(&tc.name) {
+                            crate::routines::manage::sync_chat_routine_tool(
+                                state.as_ref(),
+                                &tc.name,
+                                &serde_json::from_str(&tc.arguments).unwrap_or(serde_json::json!({})),
+                                &content,
+                            );
+                            crate::routines::badge::refresh_from_db(app);
+                            let _ = app.emit("routines-updated", ());
+                        }
                         if tc.name == tools::TOOL_READ_NOTE {
                             if let Some(read) = this_send_reads.last_mut() {
                                 if read.tool_call_id == tc.id {
@@ -4149,6 +4159,7 @@ async fn llm_send_inner<R: Runtime>(
                 generated_tokens,
             );
             if generated_tokens > 0 && elapsed_ms > 0 {
+                let decode_ms = answer_tokens.finish_decode_ms();
                 state
                     .db
                     .set_llm_answer_metrics(
@@ -4156,11 +4167,13 @@ async fn llm_send_inner<R: Runtime>(
                         elapsed_ms,
                         i64::from(generated_tokens),
                         tokens_estimated,
+                        decode_ms,
                     )
                     .map_err(|e| e.to_string())?;
                 saved.elapsed_ms = elapsed_ms;
                 saved.generated_tokens = i64::from(generated_tokens);
                 saved.tokens_estimated = tokens_estimated;
+                saved.decode_ms = decode_ms;
             }
         }
         Some(saved)
@@ -4511,6 +4524,7 @@ fn history_with_meter_draft(history: &[LlmMessageRow], draft: &str) -> Vec<LlmMe
         elapsed_ms: 0,
         generated_tokens: 0,
         tokens_estimated: false,
+        decode_ms: None,
         carries_summary: false,
     });
     history
@@ -7192,6 +7206,7 @@ mod tests {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
         }
     }
@@ -8361,6 +8376,7 @@ mod tests {
             calendar_sync: parking_lot::Mutex::new(()),
             llm_job: parking_lot::RwLock::new(None),
             preview_target: parking_lot::RwLock::new(None),
+            routines: crate::routines::Runtime::new(),
         })
     }
 
@@ -8819,6 +8835,12 @@ mod tests {
         let saved = result.assistant_message.expect("assistant row");
         assert_eq!(saved.elapsed_ms, answer.elapsed_ms);
         assert_eq!(saved.generated_tokens, answer.generated_tokens);
+        assert!(
+            answer.decode_ms.unwrap_or(0) > 0,
+            "scripted stream should record first-chunk decode time: {:?}",
+            answer.decode_ms
+        );
+        assert_eq!(saved.decode_ms, answer.decode_ms);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -12333,6 +12355,49 @@ mod tests {
             assert!(!content.contains("本文を取得できませんでした"), "{content}");
         }
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn chat_send_while_a_routine_runs_returns_a_distinct_busy_message() {
+        let dir =
+            std::env::temp_dir().join(format!("argos-send-routine-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, 1, 4);
+        assert!(state.start_llm(
+            "routine-1".into(),
+            "routine-thread".into(),
+            "routine",
+            std::sync::Arc::new(AtomicBool::new(false)),
+        ));
+        let app = tauri::test::mock_app();
+        let err = match llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "こんにちは".into(),
+            Some(false),
+            false,
+        )
+        .await
+        {
+            Ok(_) => panic!("routine holds the lock"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "行動予定を実行中です。完了してから送信してください。");
+        assert!(!err.contains("生成中です"));
+        assert_eq!(
+            state.llm_job.read().as_ref().map(|job| job.kind.as_str()),
+            Some("routine")
+        );
+        assert!(!state
+            .llm_job
+            .read()
+            .as_ref()
+            .unwrap()
+            .cancel
+            .load(std::sync::atomic::Ordering::SeqCst));
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

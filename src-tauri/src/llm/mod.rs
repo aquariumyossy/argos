@@ -596,6 +596,8 @@ struct StreamParse {
     finish_reason: String,
     request_id: String,
     completion_tokens: Option<u32>,
+    predicted_ms: Option<f64>,
+    first_output_at: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -617,6 +619,10 @@ pub struct StreamOutcome {
     pub tool_calls_from_content_or_structured: bool,
     /// Server `usage.completion_tokens` when the response included it.
     pub completion_tokens: Option<u32>,
+    /// llama.cpp `timings.predicted_ms` when the server reported decode time.
+    pub predicted_ms: Option<f64>,
+    /// First output chunk to stream end. Used when predicted_ms is missing.
+    pub decode_ms: Option<u64>,
 }
 
 impl StreamParse {
@@ -636,12 +642,19 @@ impl StreamParse {
             }
         }
         calls.sort_by_key(|c| c.index);
+        let decode_ms = self.first_output_at.map(|started| {
+            u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        });
         StreamOutcome {
             content,
             reasoning: self.reasoning,
             finish_reason: self.finish_reason,
             request_id: self.request_id,
             completion_tokens: self.completion_tokens,
+            predicted_ms: self.predicted_ms,
+            decode_ms,
             tool_calls_from_content_or_structured,
             tool_calls: calls
                 .into_iter()
@@ -1233,6 +1246,8 @@ async fn stream_chat_once(
         if let Err(stop) = ingest_payload(&text, &mut parse, runaway_chars, on_delta) {
             return Err(stop.with_saw_text(partial_on_screen(&parse)));
         }
+        // The body arrived in one piece, so first-chunk timing is not decode time.
+        parse.first_output_at = None;
         return Ok(parse.into_outcome());
     }
 
@@ -1281,6 +1296,7 @@ async fn stream_chat_once(
             if let Err(stop) = ingest_payload(rest, &mut parse, runaway_chars, on_delta) {
                 return Err(stop.with_saw_text(partial_on_screen(&parse)));
             }
+            parse.first_output_at = None;
         } else {
             for line in buf.split('\n') {
                 if let Err(stop) = take_sse_data_line(line, &mut parse, runaway_chars, on_delta) {
@@ -1401,12 +1417,16 @@ fn ingest_payload(
     if let Some(tokens) = answer_metrics::completion_tokens_from_payload(&v) {
         parse.completion_tokens = Some(tokens);
     }
+    if let Some(predicted) = answer_metrics::predicted_ms_from_payload(&v) {
+        parse.predicted_ms = Some(predicted);
+    }
     if let Some(arr) = v
         .pointer("/choices/0/delta/tool_calls")
         .or_else(|| v.pointer("/choices/0/message/tool_calls"))
         .and_then(|x| x.as_array())
     {
         merge_tool_calls(parse, arr);
+        mark_first_output(parse);
     }
     if let Some(fc) = v
         .pointer("/choices/0/delta/function_call")
@@ -1421,17 +1441,32 @@ fn ingest_payload(
                     "function": fc
                 })],
             );
+            mark_first_output(parse);
         }
     }
     for (kind, text) in pieces_from_payload(&v) {
         if kind == "content" {
             parse.content.push_str(&text);
+            mark_first_output(parse);
             on_delta(kind, &text);
         } else if kind == "reasoning" {
             push_reasoning(parse, &text, runaway_chars, on_delta).map_err(StreamStop::terminal)?;
+            mark_first_output(parse);
         }
     }
     guard_stream(parse, runaway_chars).map_err(StreamStop::terminal)
+}
+
+fn mark_first_output(parse: &mut StreamParse) {
+    if parse.first_output_at.is_none()
+        && (!parse.content.is_empty()
+            || !parse.reasoning.is_empty()
+            || parse.tool_calls.iter().any(|call| {
+                !call.name.is_empty() || !call.arguments.is_empty() || !call.id.is_empty()
+            }))
+    {
+        parse.first_output_at = Some(std::time::Instant::now());
+    }
 }
 
 /// Keep reasoning up to the cap. The character that would pass it stops the stream.
@@ -2311,6 +2346,20 @@ mod tests {
         assert_eq!(parse.content, "答え");
         assert_eq!(parse.completion_tokens, Some(21));
         assert_eq!(parse.into_outcome().completion_tokens, Some(21));
+    }
+
+    #[test]
+    fn stream_records_predicted_ms_and_first_chunk_decode() {
+        let mut buf = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"答え\"}}]}\n",
+            "data: {\"choices\":[],\"timings\":{\"prompt_ms\":900.0,\"predicted_ms\":250.5}}\n"
+        )
+        .to_string();
+        let mut parse = StreamParse::default();
+        drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
+        let out = parse.into_outcome();
+        assert_eq!(out.predicted_ms, Some(250.5));
+        assert!(out.decode_ms.unwrap_or(0) > 0);
     }
 
     #[test]
@@ -3430,9 +3479,32 @@ mod tests {
         .expect("json answer");
         assert_eq!(out.content, "答え");
         assert_eq!(out.completion_tokens, Some(12));
+        assert_eq!(out.decode_ms, None);
         let req = captured.lock().expect("capture").clone();
         assert!(req.contains("stream_options"), "{req}");
         assert!(req.contains("include_usage"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn json_response_without_predicted_ms_does_not_invent_decode_time() {
+        let body = r#"{"choices":[{"message":{"content":"答え"}}],"usage":{"completion_tokens":12}}"#;
+        let (port, _) = serve_capture(200, "OK", body);
+        let settings = local_llm_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let out = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("json answer");
+        assert_eq!(out.decode_ms, None);
+        assert_eq!(out.predicted_ms, None);
     }
 
     #[tokio::test]
@@ -4090,6 +4162,8 @@ mod tests {
             finish_reason: String::new(),
             request_id: String::new(),
             completion_tokens: None,
+            predicted_ms: None,
+            first_output_at: None,
         };
         let out = parse.into_outcome();
         assert_eq!(out.reasoning, "検討");
@@ -4109,6 +4183,8 @@ mod tests {
             finish_reason: String::new(),
             request_id: String::new(),
             completion_tokens: None,
+            predicted_ms: None,
+            first_output_at: None,
         };
         let out = parse.into_outcome();
         assert_eq!(out.tool_calls.len(), 1);
@@ -4129,6 +4205,8 @@ mod tests {
             finish_reason: "stop".into(),
             request_id: String::new(),
             completion_tokens: None,
+            predicted_ms: None,
+            first_output_at: None,
         };
         let out = parse.into_outcome();
         assert!(!out.tool_calls_from_content_or_structured);
@@ -4148,6 +4226,8 @@ mod tests {
             finish_reason: "tool_calls".into(),
             request_id: String::new(),
             completion_tokens: None,
+            predicted_ms: None,
+            first_output_at: None,
         };
         let out = structured.into_outcome();
         assert!(out.tool_calls_from_content_or_structured);

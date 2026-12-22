@@ -646,7 +646,27 @@ pub fn tools_schema_with(
     tools.extend(crate::llm::create_html::tool_schemas());
     tools.extend(crate::llm::scan_edit::tool_schemas());
     tools.extend(usage_and_setting_tools());
+    tools.extend(crate::routines::manage::routine_tool_schemas());
     Value::Array(tools)
+}
+
+/// Tools offered to a background 行動予定. Management tools stay on the chat schema.
+pub fn routine_tools_schema(calendar: bool) -> Value {
+    let full = tools_schema_with(false, false, false, false, true, calendar);
+    let Some(tools) = full.as_array() else {
+        return Value::Array(Vec::new());
+    };
+    Value::Array(
+        tools
+            .iter()
+            .filter(|tool| {
+                tool.pointer("/function/name")
+                    .and_then(|item| item.as_str())
+                    .is_some_and(crate::routines::safety::routine_allows_tool)
+            })
+            .cloned()
+            .collect(),
+    )
 }
 
 pub const TOOL_READ_USAGE: &str = "read_usage";
@@ -4054,6 +4074,21 @@ fn execute_tool_inner(
     if let Some(message) = crate::llm::japanese_han::foreign_char_tool_error(name, &args) {
         return Ok(ToolExec::text(format!("エラー: {message}")));
     }
+    if state
+        .db
+        .llm_thread_origin(thread_id)
+        .ok()
+        .as_deref()
+        == Some("routine")
+        && !crate::routines::safety::routine_allows_tool(name)
+    {
+        return Ok(ToolExec::text(
+            crate::routines::safety::routine_blocked_tool_message(name),
+        ));
+    }
+    if let Some(text) = crate::routines::manage::execute_routine_tool(&state.db, name, &args) {
+        return Ok(ToolExec::text(text));
+    }
     match name {
         TOOL_LAW => Ok(tool_law_article(state, &args)),
         TOOL_LIST_CALENDAR => Ok(tool_list_calendar(state, &args)),
@@ -5550,6 +5585,7 @@ mod tests {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
         }];
         let (turns, stats) = crate::llm::context::assemble_turns(
@@ -5894,6 +5930,7 @@ mod tests {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
         }];
         let mut saw = false;
@@ -6082,6 +6119,7 @@ mod tests {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
         }];
         let mut saw = false;
@@ -6261,6 +6299,7 @@ mod tests {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
         }
     }
@@ -7000,7 +7039,7 @@ mod tests {
         // path_prefix / path_prefixes が restrict: true を要すると書いた分。
         // edit_scan の引数分。1字の余裕にはしない。
         assert!(
-            fullest < 21_900,
+            fullest < 24_500,
             "tool definitions grew to {fullest} characters"
         );
     }
@@ -7165,6 +7204,16 @@ mod tests {
         assert!(!calendar_data_ready(false, "2026-12-01T00:00:00Z"));
         assert!(!calendar_data_ready(true, "   "));
         assert!(calendar_data_ready(true, "2026-12-01T00:00:00Z"));
+        let chat_schema = tools_schema(false, false, false, false).to_string();
+        assert!(chat_schema.contains("list_routines"));
+        assert!(chat_schema.contains("create_routine"));
+        let routine_schema = routine_tools_schema(true).to_string();
+        assert!(routine_schema.contains(TOOL_SEARCH));
+        assert!(routine_schema.contains(TOOL_READ_NOTE));
+        assert!(!routine_schema.contains("create_docx"));
+        assert!(!routine_schema.contains("delete_routine"));
+        assert!(!routine_schema.contains(TOOL_SEARCH_WEB));
+        assert!(!routine_schema.contains("update_setting"));
         let id = "01234567-89ab-4def-8123-456789abcdef";
         assert_eq!(
             argos_note_link(id).as_deref(),
@@ -7241,6 +7290,7 @@ mod tests {
             calendar_sync: parking_lot::Mutex::new(()),
             llm_job: parking_lot::RwLock::new(None),
             preview_target: parking_lot::RwLock::new(None),
+            routines: crate::routines::Runtime::new(),
         })
     }
 
@@ -7721,6 +7771,53 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn routine_thread_cannot_run_destructive_or_manage_tools() {
+        let dir = std::env::temp_dir().join(format!("argos-routine-safe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = search_test_state(&dir);
+        let thread = state.db.create_routine_thread("行動予定", "").unwrap();
+        let blocked = execute_tool(
+            &state,
+            &thread.id,
+            "delete_output_file",
+            r#"{"name":"a.docx"}"#,
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(
+            blocked.content.contains("行動予定では"),
+            "{}",
+            blocked.content
+        );
+        let manage = execute_tool(
+            &state,
+            &thread.id,
+            "delete_routine",
+            r#"{"id":"x"}"#,
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(manage.content.contains("行動予定では"), "{}", manage.content);
+        let chat = state.db.create_llm_thread("会話", true).unwrap();
+        let listed = execute_tool(
+            &state,
+            &chat.id,
+            "list_routines",
+            "{}",
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(listed.content.contains("行動予定はまだありません"), "{}", listed.content);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

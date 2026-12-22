@@ -1,0 +1,618 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { useWindowFontSize } from "../settings/windowFontSize";
+import { pendingAriaLabel, pendingBadgeLabel } from "./pendingBadge";
+import { usePendingCount } from "./usePendingCount";
+import "./routines.css";
+
+type ScheduleKind = "daily" | "weekly" | "interval" | "once";
+
+type RoutineRow = {
+  id: string;
+  name: string;
+  prompt: string;
+  enabled: boolean;
+  scheduleKind: string;
+  scheduleJson: string;
+  pathPrefix: string;
+  pendingMode: string;
+  nextRunAt: number;
+  lastRunAt: number;
+};
+
+type RoutineRunRow = {
+  id: string;
+  routineId: string;
+  startedAt: number;
+  finishedAt: number;
+  status: string;
+  result: string;
+  error: string;
+  pending: boolean;
+  readAt: number;
+  trigger: string;
+};
+
+type FolderRow = { id: number; path: string; enabled: boolean };
+
+type Draft = {
+  name: string;
+  prompt: string;
+  kind: ScheduleKind;
+  time: string;
+  weekdays: number[];
+  minutes: number;
+  onceDate: string;
+  onceTime: string;
+  pathPrefix: string;
+  pendingMode: "always" | "on_findings";
+  enabled: boolean;
+};
+
+const WEEKDAYS = [
+  { id: 1, label: "月" },
+  { id: 2, label: "火" },
+  { id: 3, label: "水" },
+  { id: 4, label: "木" },
+  { id: 5, label: "金" },
+  { id: 6, label: "土" },
+  { id: 7, label: "日" },
+];
+
+function emptyDraft(): Draft {
+  return {
+    name: "",
+    prompt: "",
+    kind: "daily",
+    time: "08:00",
+    weekdays: [1, 2, 3, 4, 5],
+    minutes: 30,
+    onceDate: "",
+    onceTime: "08:00",
+    pathPrefix: "",
+    pendingMode: "always",
+    enabled: true,
+  };
+}
+
+function parseSchedule(row: RoutineRow): Draft {
+  const draft = emptyDraft();
+  draft.name = row.name;
+  draft.prompt = row.prompt;
+  draft.pathPrefix = row.pathPrefix;
+  draft.pendingMode = row.pendingMode === "on_findings" ? "on_findings" : "always";
+  draft.enabled = row.enabled;
+  try {
+    const parsed = JSON.parse(row.scheduleJson) as {
+      kind?: string;
+      time?: string;
+      weekdays?: number[];
+      minutes?: number;
+      at?: string;
+    };
+    const kind = (parsed.kind || row.scheduleKind) as ScheduleKind;
+    draft.kind = kind;
+    if (parsed.time) draft.time = parsed.time;
+    if (parsed.weekdays) draft.weekdays = parsed.weekdays;
+    if (parsed.minutes) draft.minutes = parsed.minutes;
+    if (parsed.at) {
+      const [date, time] = parsed.at.replace(" ", "T").split("T");
+      draft.onceDate = date ?? "";
+      draft.onceTime = (time ?? "08:00").slice(0, 5);
+    }
+  } catch {
+    draft.kind = (row.scheduleKind as ScheduleKind) || "daily";
+  }
+  return draft;
+}
+
+function schedulePayload(draft: Draft) {
+  if (draft.kind === "weekly") {
+    return { kind: "weekly", time: draft.time, weekdays: draft.weekdays };
+  }
+  if (draft.kind === "interval") {
+    return { kind: "interval", minutes: draft.minutes };
+  }
+  if (draft.kind === "once") {
+    return { kind: "once", at: `${draft.onceDate}T${draft.onceTime}` };
+  }
+  return { kind: "daily", time: draft.time };
+}
+
+function describeSchedule(row: RoutineRow): string {
+  try {
+    const parsed = JSON.parse(row.scheduleJson) as {
+      kind?: string;
+      time?: string;
+      weekdays?: number[];
+      minutes?: number;
+      at?: string;
+    };
+    if (parsed.kind === "weekly") {
+      const names = (parsed.weekdays ?? [])
+        .map((d) => WEEKDAYS.find((w) => w.id === d)?.label ?? "")
+        .filter(Boolean)
+        .join("・");
+      return `毎週${names} ${parsed.time ?? ""}`;
+    }
+    if (parsed.kind === "interval") return `${parsed.minutes ?? "?"}分ごと`;
+    if (parsed.kind === "once") return `一度だけ ${(parsed.at ?? "").replace("T", " ")}`;
+    return `毎日 ${parsed.time ?? ""}`;
+  } catch {
+    return row.scheduleKind;
+  }
+}
+
+function formatUnix(ts: number): string {
+  if (!ts) return "—";
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export default function Routines() {
+  const fontSize = useWindowFontSize();
+  const pendingCount = usePendingCount();
+  const [routines, setRoutines] = useState<RoutineRow[]>([]);
+  const [folders, setFolders] = useState<FolderRow[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [runs, setRuns] = useState<RoutineRunRow[]>([]);
+  const [openRun, setOpenRun] = useState<RoutineRunRow | null>(null);
+  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [editing, setEditing] = useState(false);
+  const creatingRef = useRef(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [runningId, setRunningId] = useState<string | null>(null);
+
+  const setCreatingMode = (value: boolean) => {
+    creatingRef.current = value;
+  };
+
+  const selected = useMemo(
+    () => routines.find((row) => row.id === selectedId) ?? null,
+    [routines, selectedId],
+  );
+
+  const load = useCallback(async () => {
+    const [list, folderRows, running] = await Promise.all([
+      invoke<RoutineRow[]>("routine_list"),
+      invoke<FolderRow[]>("list_folders"),
+      invoke<string | null>("routine_running_id"),
+    ]);
+    setRoutines(list);
+    setFolders(folderRows.filter((folder) => folder.enabled));
+    setRunningId(running);
+    setSelectedId((current) => {
+      if (creatingRef.current) return null;
+      if (current && list.some((row) => row.id === current)) return current;
+      return list[0]?.id ?? null;
+    });
+  }, []);
+
+  const loadRuns = useCallback(async (routineId: string | null) => {
+    if (!routineId) {
+      setRuns([]);
+      return;
+    }
+    const rows = await invoke<RoutineRunRow[]>("routine_list_runs", { routineId });
+    setRuns(rows);
+  }, []);
+
+  useEffect(() => {
+    void load().catch((err) => setError(String(err)));
+  }, [load]);
+
+  useEffect(() => {
+    void loadRuns(selectedId).catch((err) => setError(String(err)));
+  }, [loadRuns, selectedId]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen("routines-updated", () => {
+      void load();
+      void loadRuns(selectedId);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => unlisten?.();
+  }, [load, loadRuns, selectedId]);
+
+  async function saveDraft() {
+    setBusy(true);
+    setError("");
+    try {
+      const input = {
+        name: draft.name,
+        prompt: draft.prompt,
+        schedule: schedulePayload(draft),
+        pathPrefix: draft.pathPrefix,
+        pendingMode: draft.pendingMode,
+        enabled: draft.enabled,
+      };
+      if (editing && selectedId) {
+        await invoke("routine_update", { id: selectedId, input });
+      } else {
+        const created = await invoke<RoutineRow>("routine_create", { input });
+        setCreatingMode(false);
+        setSelectedId(created.id);
+      }
+      setEditing(false);
+      await load();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleEnabled(row: RoutineRow) {
+    setError("");
+    try {
+      await invoke("routine_set_enabled", { id: row.id, enabled: !row.enabled });
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function removeRoutine(row: RoutineRow) {
+    setError("");
+    try {
+      await invoke("routine_delete", { id: row.id });
+      setOpenRun(null);
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function runNow(row: RoutineRow) {
+    setError("");
+    try {
+      await invoke("routine_run_now", { id: row.id });
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function stopRunning() {
+    setError("");
+    try {
+      await invoke("routine_cancel_running");
+      await load();
+      await loadRuns(selectedId);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function openResult(run: RoutineRunRow) {
+    setError("");
+    try {
+      const opened = await invoke<RoutineRunRow>("routine_open_run", { id: run.id });
+      setOpenRun(opened);
+      await loadRuns(selectedId);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  const badge = pendingBadgeLabel(pendingCount);
+
+  return (
+    <div className="routines" style={{ fontSize: `${fontSize}px` }}>
+      <aside className="routines-sidebar">
+        <header className="routines-sidebar-head">
+          <h1>
+            行動予定
+            {badge ? (
+              <span className="routines-badge" aria-label={pendingAriaLabel(pendingCount)}>
+                {badge}
+              </span>
+            ) : null}
+          </h1>
+          <button
+            type="button"
+            className="routines-btn primary"
+            onClick={() => {
+              setDraft(emptyDraft());
+              setEditing(false);
+              setCreatingMode(true);
+              setSelectedId(null);
+              setOpenRun(null);
+            }}
+          >
+            新規
+          </button>
+        </header>
+        <ul className="routines-list">
+          {routines.length === 0 ? (
+            <li className="routines-empty">行動予定はまだありません。</li>
+          ) : (
+            routines.map((row) => (
+              <li key={row.id}>
+                <button
+                  type="button"
+                  className={row.id === selectedId ? "routines-item active" : "routines-item"}
+                  onClick={() => {
+                    setCreatingMode(false);
+                    setSelectedId(row.id);
+                    setEditing(false);
+                    setOpenRun(null);
+                    setDraft(parseSchedule(row));
+                  }}
+                >
+                  <span className="routines-item-name">{row.name}</span>
+                  <span className="routines-item-meta">
+                    {describeSchedule(row)} ・ {row.enabled ? "オン" : "オフ"}
+                  </span>
+                </button>
+              </li>
+            ))
+          )}
+        </ul>
+        <footer className="routines-sidebar-foot">
+          <button type="button" onClick={() => void invoke("show_chat_window")}>
+            チャット
+          </button>
+          <button type="button" onClick={() => void invoke("show_notes_window")}>
+            ノート
+          </button>
+          <button type="button" onClick={() => void invoke("show_settings_window")}>
+            設定
+          </button>
+        </footer>
+      </aside>
+
+      <main className="routines-main">
+        {error ? <p className="routines-error">{error}</p> : null}
+        {selected && !editing && selectedId ? (
+          <>
+            <header className="routines-main-head">
+              <div>
+                <h2>{selected.name}</h2>
+                <p className="routines-muted">
+                  {describeSchedule(selected)} ・ {selected.enabled ? "オン" : "オフ"} ・{" "}
+                  {selected.pendingMode === "on_findings"
+                    ? "変化・該当があるときだけ確認待ちにする"
+                    : "毎回確認待ちにする"}
+                </p>
+              </div>
+              <div className="routines-actions">
+                <button type="button" className="routines-btn" onClick={() => void toggleEnabled(selected)}>
+                  {selected.enabled ? "オフにする" : "オンにする"}
+                </button>
+                <button type="button" className="routines-btn" onClick={() => void runNow(selected)}>
+                  今すぐ実行
+                </button>
+                {runningId ? (
+                  <button type="button" className="routines-btn" onClick={() => void stopRunning()}>
+                    停止
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="routines-btn"
+                  onClick={() => {
+                    setDraft(parseSchedule(selected));
+                    setEditing(true);
+                  }}
+                >
+                  編集
+                </button>
+                <button
+                  type="button"
+                  className="routines-btn danger"
+                  onClick={() => void removeRoutine(selected)}
+                >
+                  削除
+                </button>
+              </div>
+            </header>
+            <section className="routines-prompt">
+              <h3>指示</h3>
+              <p>{selected.prompt}</p>
+              {selected.pathPrefix ? (
+                <p className="routines-muted">検索範囲: {selected.pathPrefix.replace(/\n/g, "、")}</p>
+              ) : (
+                <p className="routines-muted">検索範囲: 指定なし（横断）</p>
+              )}
+            </section>
+            <section>
+              <h3>実行履歴</h3>
+              {runs.length === 0 ? (
+                <p className="routines-muted">まだ実行していません。</p>
+              ) : (
+                <ul className="routines-runs">
+                  {runs.map((run) => (
+                    <li key={run.id}>
+                      <button type="button" onClick={() => void openResult(run)}>
+                        <span>
+                          {formatUnix(run.startedAt)} ・ {run.trigger === "manual" ? "手動" : "予定"} ・{" "}
+                          {run.status === "ok" ? "完了" : run.status === "running" ? "実行中" : "失敗"}
+                        </span>
+                        {run.pending ? <span className="routines-badge">未読</span> : null}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+            {openRun ? (
+              <section className="routines-result">
+                <h3>結果</h3>
+                <pre>{openRun.result || openRun.error || "（本文なし）"}</pre>
+              </section>
+            ) : null}
+          </>
+        ) : (
+          <form
+            className="routines-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveDraft();
+            }}
+          >
+            <h2>{editing ? "行動予定を編集" : "行動予定を作成"}</h2>
+            <label>
+              名前
+              <input
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                placeholder="毎朝のメール確認"
+              />
+            </label>
+            <label>
+              指示
+              <textarea
+                value={draft.prompt}
+                onChange={(e) => setDraft({ ...draft, prompt: e.target.value })}
+                rows={5}
+                placeholder="新着メールをまとめて"
+              />
+            </label>
+            <fieldset>
+              <legend>予定</legend>
+              <label>
+                種類
+                <select
+                  value={draft.kind}
+                  onChange={(e) => setDraft({ ...draft, kind: e.target.value as ScheduleKind })}
+                >
+                  <option value="daily">毎日</option>
+                  <option value="weekly">毎週</option>
+                  <option value="interval">一定間隔</option>
+                  <option value="once">一度だけ</option>
+                </select>
+              </label>
+              {draft.kind === "daily" || draft.kind === "weekly" ? (
+                <label>
+                  時刻
+                  <input
+                    type="time"
+                    value={draft.time}
+                    onChange={(e) => setDraft({ ...draft, time: e.target.value })}
+                  />
+                </label>
+              ) : null}
+              {draft.kind === "weekly" ? (
+                <div className="routines-weekdays">
+                  {WEEKDAYS.map((day) => (
+                    <label key={day.id}>
+                      <input
+                        type="checkbox"
+                        checked={draft.weekdays.includes(day.id)}
+                        onChange={(e) => {
+                          const weekdays = e.target.checked
+                            ? [...draft.weekdays, day.id]
+                            : draft.weekdays.filter((id) => id !== day.id);
+                          setDraft({ ...draft, weekdays });
+                        }}
+                      />
+                      {day.label}
+                    </label>
+                  ))}
+                </div>
+              ) : null}
+              {draft.kind === "interval" ? (
+                <label>
+                  間隔（分）
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    value={draft.minutes}
+                    onChange={(e) => setDraft({ ...draft, minutes: Number(e.target.value) })}
+                  />
+                </label>
+              ) : null}
+              {draft.kind === "once" ? (
+                <>
+                  <label>
+                    日付
+                    <input
+                      type="date"
+                      value={draft.onceDate}
+                      onChange={(e) => setDraft({ ...draft, onceDate: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    時刻
+                    <input
+                      type="time"
+                      value={draft.onceTime}
+                      onChange={(e) => setDraft({ ...draft, onceTime: e.target.value })}
+                    />
+                  </label>
+                </>
+              ) : null}
+            </fieldset>
+            <label>
+              検索範囲
+              <select
+                value={draft.pathPrefix}
+                onChange={(e) => setDraft({ ...draft, pathPrefix: e.target.value })}
+              >
+                <option value="">指定なし（横断）</option>
+                {folders.map((folder) => (
+                  <option key={folder.id} value={folder.path}>
+                    {folder.path}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <fieldset>
+              <legend>確認待ち</legend>
+              <label>
+                <input
+                  type="radio"
+                  name="pendingMode"
+                  checked={draft.pendingMode === "always"}
+                  onChange={() => setDraft({ ...draft, pendingMode: "always" })}
+                />
+                毎回確認待ちにする
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="pendingMode"
+                  checked={draft.pendingMode === "on_findings"}
+                  onChange={() => setDraft({ ...draft, pendingMode: "on_findings" })}
+                />
+                変化・該当があるときだけ確認待ちにする
+              </label>
+            </fieldset>
+            <label className="routines-inline">
+              <input
+                type="checkbox"
+                checked={draft.enabled}
+                onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+              />
+              オンにする
+            </label>
+            <div className="routines-actions">
+              <button type="submit" className="routines-btn primary" disabled={busy}>
+                保存
+              </button>
+              {selected ? (
+                <button
+                  type="button"
+                  className="routines-btn"
+                  onClick={() => {
+                    setEditing(false);
+                    setDraft(parseSchedule(selected));
+                  }}
+                >
+                  キャンセル
+                </button>
+              ) : null}
+            </div>
+          </form>
+        )}
+      </main>
+    </div>
+  );
+}

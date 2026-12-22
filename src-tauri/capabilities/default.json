@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for Argos windows",
-  "windows": ["main", "popup", "notes", "chat", "preview"],
+  "windows": ["main", "popup", "notes", "chat", "preview", "routines"],
   "permissions": [
     "core:default",
     "core:window:allow-show",
