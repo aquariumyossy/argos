@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::notes_md;
 
+mod routines;
+pub use routines::{RoutineRow, RoutineRunRow};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -575,6 +578,9 @@ pub struct LlmMessageRow {
     /// True when `generated_tokens` was estimated from character counts.
     #[serde(default)]
     pub tokens_estimated: bool,
+    /// Pure decode time for tok/s. `None` on older rows that only stored `elapsed_ms`.
+    #[serde(default)]
+    pub decode_ms: Option<i64>,
     /// Set by `prepare_model_history` on the injected summary. Not stored.
     #[serde(skip, default)]
     pub carries_summary: bool,
@@ -1483,9 +1489,41 @@ impl Db {
               cite_counter INTEGER NOT NULL DEFAULT 0,
               summary TEXT NOT NULL DEFAULT '',
               summary_through_id TEXT NOT NULL DEFAULT '',
+              origin TEXT NOT NULL DEFAULT '',
               created_at INTEGER NOT NULL,
               updated_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS routines (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL DEFAULT '',
+              prompt TEXT NOT NULL DEFAULT '',
+              enabled INTEGER NOT NULL DEFAULT 1,
+              schedule_kind TEXT NOT NULL DEFAULT 'daily',
+              schedule_json TEXT NOT NULL DEFAULT '{}',
+              path_prefix TEXT NOT NULL DEFAULT '',
+              pending_mode TEXT NOT NULL DEFAULT 'always',
+              next_run_at INTEGER NOT NULL DEFAULT 0,
+              last_run_at INTEGER NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS routine_runs (
+              id TEXT PRIMARY KEY,
+              routine_id TEXT NOT NULL,
+              started_at INTEGER NOT NULL,
+              finished_at INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT '',
+              result TEXT NOT NULL DEFAULT '',
+              error TEXT NOT NULL DEFAULT '',
+              pending INTEGER NOT NULL DEFAULT 0,
+              read_at INTEGER NOT NULL DEFAULT 0,
+              trigger TEXT NOT NULL DEFAULT '',
+              FOREIGN KEY(routine_id) REFERENCES routines(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_routine
+              ON routine_runs(routine_id, started_at);
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_pending
+              ON routine_runs(pending);
             CREATE TABLE IF NOT EXISTS llm_messages (
               id TEXT PRIMARY KEY,
               thread_id TEXT NOT NULL,
@@ -1501,6 +1539,7 @@ impl Db {
               elapsed_ms INTEGER NOT NULL DEFAULT 0,
               generated_tokens INTEGER NOT NULL DEFAULT 0,
               tokens_estimated INTEGER NOT NULL DEFAULT 0,
+              decode_ms INTEGER,
               created_at INTEGER NOT NULL,
               FOREIGN KEY(thread_id) REFERENCES llm_threads(id) ON DELETE CASCADE
             );
@@ -1673,6 +1712,11 @@ impl Db {
         );
         let _ = conn.execute(
             "ALTER TABLE llm_messages ADD COLUMN tokens_estimated INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE llm_messages ADD COLUMN decode_ms INTEGER", []);
+        let _ = conn.execute(
+            "ALTER TABLE llm_threads ADD COLUMN origin TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -5375,7 +5419,7 @@ impl Db {
     pub fn list_llm_threads(&self) -> Result<Vec<LlmThreadRow>, rusqlite::Error> {
         let conn = self.conn.lock();
         let sql = format!(
-            "SELECT {LLM_THREAD_COLS} FROM llm_threads ORDER BY sort_order ASC, updated_at DESC"
+            "SELECT {LLM_THREAD_COLS} FROM llm_threads WHERE COALESCE(origin, '') != 'routine' ORDER BY sort_order ASC, updated_at DESC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_llm_thread)?;
@@ -5390,11 +5434,12 @@ impl Db {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT t.id FROM llm_threads t
-             WHERE instr(lower(t.title), ?1) > 0
+             WHERE COALESCE(t.origin, '') != 'routine'
+               AND (instr(lower(t.title), ?1) > 0
                 OR EXISTS (
                      SELECT 1 FROM llm_messages m
                      WHERE m.thread_id = t.id AND instr(lower(m.content), ?1) > 0
-                   )
+                   ))
              ORDER BY t.sort_order ASC, t.updated_at DESC",
         )?;
         let rows = stmt.query_map(rusqlite::params![needle], |row| row.get::<_, String>(0))?;
@@ -5585,7 +5630,7 @@ impl Db {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, thread_id, role, content, created_at, reasoning, tool_calls, tool_call_id, tool_name, kind,
-                    original_content, script_fix, elapsed_ms, generated_tokens, tokens_estimated
+                    original_content, script_fix, elapsed_ms, generated_tokens, tokens_estimated, decode_ms
              FROM llm_messages WHERE thread_id=?1 ORDER BY created_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map([thread_id], |row| {
@@ -5605,6 +5650,7 @@ impl Db {
                 elapsed_ms: row.get(12)?,
                 generated_tokens: row.get(13)?,
                 tokens_estimated: row.get::<_, i64>(14)? != 0,
+                decode_ms: row.get::<_, Option<i64>>(15)?,
                 carries_summary: false,
             })
         })?;
@@ -6045,6 +6091,7 @@ impl Db {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
         })
     }
@@ -6056,17 +6103,19 @@ impl Db {
         elapsed_ms: i64,
         generated_tokens: i64,
         tokens_estimated: bool,
+        decode_ms: Option<i64>,
     ) -> Result<usize, rusqlite::Error> {
         if id.is_empty() {
             return Ok(0);
         }
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE llm_messages SET elapsed_ms=?1, generated_tokens=?2, tokens_estimated=?3 WHERE id=?4",
+            "UPDATE llm_messages SET elapsed_ms=?1, generated_tokens=?2, tokens_estimated=?3, decode_ms=?4 WHERE id=?5",
             rusqlite::params![
                 elapsed_ms.max(0),
                 generated_tokens.max(0),
                 if tokens_estimated { 1 } else { 0 },
+                decode_ms.filter(|ms| *ms > 0),
                 id
             ],
         )
@@ -8807,6 +8856,7 @@ mod folder_index_status_tests {
         assert_eq!(messages[0].elapsed_ms, 0);
         assert_eq!(messages[0].generated_tokens, 0);
         assert!(!messages[0].tokens_estimated);
+        assert_eq!(messages[0].decode_ms, None);
         db.insert_llm_message_full(
             "t1",
             "assistant",
@@ -8938,7 +8988,8 @@ mod folder_index_status_tests {
                 .unwrap();
             answer_id = saved.id.clone();
             assert_eq!(saved.elapsed_ms, 0);
-            db.set_llm_answer_metrics(&saved.id, 83_000, 120, true)
+            assert_eq!(saved.decode_ms, None);
+            db.set_llm_answer_metrics(&saved.id, 83_000, 120, true, Some(2_400))
                 .unwrap();
         }
         let db = Db::open(&path).unwrap();
@@ -8947,9 +8998,36 @@ mod folder_index_status_tests {
         assert_eq!(answer.elapsed_ms, 83_000);
         assert_eq!(answer.generated_tokens, 120);
         assert!(answer.tokens_estimated);
+        assert_eq!(answer.decode_ms, Some(2_400));
         let user = messages.iter().find(|row| row.role == "user").unwrap();
         assert_eq!(user.elapsed_ms, 0);
         assert_eq!(user.generated_tokens, 0);
+        assert_eq!(user.decode_ms, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_ms_stays_null_on_legacy_metric_rows() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let thread_id;
+        let answer_id;
+        {
+            let db = Db::open(&path).unwrap();
+            let thread = db.create_llm_thread("会話", true).unwrap();
+            thread_id = thread.id.clone();
+            let saved = db
+                .insert_llm_message(&thread.id, "assistant", "昔の答え")
+                .unwrap();
+            answer_id = saved.id.clone();
+            db.set_llm_answer_metrics(&saved.id, 12_000, 660, false, None)
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let messages = db.list_llm_messages(&thread_id).unwrap();
+        let answer = messages.iter().find(|row| row.id == answer_id).unwrap();
+        assert_eq!(answer.elapsed_ms, 12_000);
+        assert_eq!(answer.decode_ms, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

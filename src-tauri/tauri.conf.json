@@ -61,6 +61,19 @@
         "dragDropEnabled": true
       },
       {
+        "label": "routines",
+        "title": "Argos　行動予定",
+        "width": 920,
+        "height": 680,
+        "minWidth": 560,
+        "minHeight": 400,
+        "visible": false,
+        "resizable": true,
+        "center": true,
+        "focus": true,
+        "dragDropEnabled": false
+      },
+      {
         "label": "preview",
         "title": "Argos　プレビュー",
         "width": 860,

@@ -67,6 +67,8 @@ pub struct AppState {
     pub calendar_sync: parking_lot::Mutex<()>,
     pub llm_job: RwLock<Option<LlmJob>>,
     pub preview_target: RwLock<Option<PreviewTarget>>,
+    /// Sequential 行動予定 queue. Shared by the scheduler and 今すぐ実行.
+    pub routines: crate::routines::Runtime,
 }
 
 impl AppState {
@@ -126,6 +128,7 @@ impl AppState {
                 calendar_sync: parking_lot::Mutex::new(()),
                 llm_job: RwLock::new(None),
                 preview_target: RwLock::new(None),
+                routines: crate::routines::Runtime::new(),
             },
             opened.needs_full_reindex,
         ))

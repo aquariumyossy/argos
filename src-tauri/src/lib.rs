@@ -20,6 +20,7 @@ pub mod office_edit;
 pub mod office_preview;
 pub mod pathutil;
 pub mod remote_server;
+pub mod routines;
 pub mod search;
 pub mod selection;
 pub mod state;
@@ -295,6 +296,10 @@ pub fn run() {
                 let _ = preview.hide();
                 attach_preview_window_handlers(&preview);
             }
+            if let Some(routines) = app.get_webview_window("routines") {
+                let _ = routines.hide();
+                attach_routines_window_handlers(&routines);
+            }
 
             match watcher::start_watcher(folders, indexer.clone(), app.handle().clone()) {
                 Ok(handle) => {
@@ -361,6 +366,8 @@ pub fn run() {
 
             spawn_periodic_folder_sync(indexer.clone(), app.handle().clone());
             crate::ocr::spawn(app.handle().clone());
+            crate::routines::spawn_scheduler(app.handle().clone());
+            crate::routines::badge::refresh_from_db(app.handle());
 
             // Periodic Outlook mail sync (dedicated interval; 0 = manual only).
             {
@@ -587,6 +594,16 @@ pub fn run() {
             llm::commands::llm_thinking_budget,
             llm::commands::llm_list_models,
             notices::read_bundled_notice,
+            routines::commands::show_routines_window,
+            routines::commands::routine_list,
+            routines::commands::routine_pending_count,
+            routines::commands::routine_create,
+            routines::commands::routine_update,
+            routines::commands::routine_set_enabled,
+            routines::commands::routine_delete,
+            routines::commands::routine_run_now,
+            routines::commands::routine_list_runs,
+            routines::commands::routine_open_run,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {
@@ -599,10 +616,18 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let search_item = MenuItem::with_id(app, "search", "検索を開く", true, None::<&str>)?;
     let notes_item = MenuItem::with_id(app, "notes", "ノートを開く", true, None::<&str>)?;
     let chat_item = MenuItem::with_id(app, "chat", "チャットを開く", true, None::<&str>)?;
+    let routines_item = MenuItem::with_id(app, "routines", "行動予定を開く", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&show_settings, &search_item, &notes_item, &chat_item, &quit],
+        &[
+            &show_settings,
+            &search_item,
+            &notes_item,
+            &chat_item,
+            &routines_item,
+            &quit,
+        ],
     )?;
 
     let icon = app
@@ -625,6 +650,9 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             }
             "chat" => {
                 show_chat(app);
+            }
+            "routines" => {
+                show_routines(app);
             }
             "quit" => {
                 app.exit(0);
@@ -704,6 +732,62 @@ fn attach_preview_window_handlers(window: &WebviewWindow) {
             }
         }
     });
+}
+
+fn attach_routines_window_handlers(window: &WebviewWindow) {
+    let handle = window.clone();
+    window.clone().on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            if let Err(e) = handle.hide() {
+                eprintln!("argos: hide routines window failed: {e}");
+            }
+        }
+    });
+}
+
+fn create_routines_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "routines")?;
+    let window = WebviewWindowBuilder::from_config(app, config)
+        .ok()?
+        .build()
+        .map_err(|e| {
+            eprintln!("argos: failed to recreate routines window: {e}");
+            e
+        })
+        .ok()?;
+    attach_routines_window_handlers(&window);
+    Some(window)
+}
+
+fn ensure_routines_window(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(w) = app.get_webview_window("routines") {
+        return Some(w);
+    }
+    eprintln!("argos: routines window missing; recreating");
+    create_routines_window(app)
+}
+
+pub fn show_routines(app: &AppHandle) {
+    let Some(w) = ensure_routines_window(app) else {
+        eprintln!("argos: routines window unavailable");
+        return;
+    };
+    if let Err(e) = w.unminimize() {
+        eprintln!("argos: unminimize routines window failed: {e}");
+    }
+    if let Err(e) = w.show() {
+        eprintln!("argos: show routines window failed: {e}");
+    }
+    if let Err(e) = w.set_focus() {
+        eprintln!("argos: focus routines window failed: {e}");
+    }
+    crate::routines::badge::refresh_from_db(app);
 }
 
 fn create_notes_window(app: &AppHandle) -> Option<WebviewWindow> {

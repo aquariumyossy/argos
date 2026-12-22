@@ -4,6 +4,7 @@ import Notes from "./features/notes/Notes";
 import Chat from "./features/chat/Chat";
 import PreviewWindow from "./features/preview/PreviewWindow";
 import Settings from "./features/settings/Settings";
+import Routines from "./features/routines/Routines";
 
 function App() {
   if (import.meta.env.DEV && typeof window !== "undefined") {
@@ -21,6 +22,9 @@ function App() {
   }
   if (label === "chat") {
     return <Chat />;
+  }
+  if (label === "routines") {
+    return <Routines />;
   }
   if (label === "preview") {
     return <PreviewWindow />;

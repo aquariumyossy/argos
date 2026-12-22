@@ -41,7 +41,10 @@ import {
 import { noteHeadings, scrollTextareaToOffset, type NoteHeading } from "./noteToc";
 import { useWindowFontSize } from "../settings/windowFontSize";
 import NotesImportDialog from "./NotesImportDialog";
+import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
+import { usePendingCount } from "../routines/usePendingCount";
 import "./notes.css";
+import "../routines/pendingBadge.css";
 
 const SIDEBAR_MIN = 160;
 const SIDEBAR_MAX = 420;
@@ -315,6 +318,15 @@ function IconChat() {
   );
 }
 
+function IconRoutines() {
+  return (
+    <NavIcon>
+      <circle cx="8" cy="8" r="5.25" />
+      <path d="M8 5.25V8l2 1.25" />
+    </NavIcon>
+  );
+}
+
 function IconSettings() {
   return (
     <svg
@@ -336,6 +348,8 @@ function IconSettings() {
 
 export default function Notes() {
   const fontSize = useWindowFontSize();
+  const pendingCount = usePendingCount();
+  const pendingBadge = pendingBadgeLabel(pendingCount);
   const [notes, setNotes] = useState<NoteRow[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [active, setActive] = useState<NoteRow | null>(null);
@@ -1600,6 +1614,16 @@ export default function Notes() {
             onClick={() => void openWindow("show_chat_window")}
           >
             <IconChat />
+          </button>
+          <button
+            type="button"
+            className="notes-nav-link"
+            title="行動予定"
+            aria-label={pendingAriaLabel(pendingCount)}
+            onClick={() => void openWindow("show_routines_window")}
+          >
+            <IconRoutines />
+            {pendingBadge ? <span className="nav-pending-badge">{pendingBadge}</span> : null}
           </button>
           <button
             type="button"

@@ -250,6 +250,7 @@ mod tests {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
             created_at: 1,
         }

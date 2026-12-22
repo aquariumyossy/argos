@@ -102,6 +102,9 @@ import {
 } from "./chatReadability";
 import { ProcessDisclosure, SearchResultDisclosure } from "./chatTranscript";
 import { answerMetricsLabel } from "./answerMetrics";
+import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
+import { usePendingCount } from "../routines/usePendingCount";
+import "../routines/pendingBadge.css";
 import { chatSentAtIso, formatChatSentAt } from "./chatSentAt";
 import { answerCompletenessLabel } from "./answerCompleteness";
 import { noticeFromSend, SummaryAfterMessage } from "./conversationSummary";
@@ -188,6 +191,7 @@ type LlmMessageRow = {
   elapsedMs?: number;
   generatedTokens?: number;
   tokensEstimated?: boolean;
+  decodeMs?: number | null;
 };
 
 type LlmSourceRow = {
@@ -533,6 +537,15 @@ function IconNotes() {
   );
 }
 
+function IconRoutines() {
+  return (
+    <NavIcon>
+      <circle cx="8" cy="8" r="5.25" />
+      <path d="M8 5.25V8l2 1.25" />
+    </NavIcon>
+  );
+}
+
 function IconSettings() {
   return (
     <svg
@@ -795,6 +808,8 @@ export default function Chat() {
   const [paneContainerWidth, setPaneContainerWidth] = useState(0);
   const [resizingPane, setResizingPane] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const pendingCount = usePendingCount();
+  const pendingBadge = pendingBadgeLabel(pendingCount);
   const [chatPreview, setChatPreview] = useState<ChatPreviewItem | null>(null);
   const chatPreviewRef = useRef<ChatPreviewItem | null>(null);
   chatPreviewRef.current = chatPreview;
@@ -2806,6 +2821,16 @@ export default function Chat() {
             onClick={() => void openWindow("show_notes_window")}
           >
             <IconNotes />
+          </button>
+          <button
+            type="button"
+            className="chat-nav-link"
+            title="行動予定"
+            aria-label={pendingAriaLabel(pendingCount)}
+            onClick={() => void openWindow("show_routines_window")}
+          >
+            <IconRoutines />
+            {pendingBadge ? <span className="nav-pending-badge">{pendingBadge}</span> : null}
           </button>
           <button
             type="button"

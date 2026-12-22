@@ -1301,6 +1301,7 @@ fn history_including_draft(history: &[LlmMessageRow], draft: &str) -> Vec<LlmMes
         elapsed_ms: 0,
         generated_tokens: 0,
         tokens_estimated: false,
+        decode_ms: None,
         carries_summary: false,
     });
     history
@@ -3166,6 +3167,7 @@ mod tests {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
         }
     }

@@ -476,6 +476,7 @@ pub fn prepare_model_history(
         elapsed_ms: 0,
         generated_tokens: 0,
         tokens_estimated: false,
+        decode_ms: None,
         carries_summary: true,
     };
     // Notices are not replayed. The next row that is actually sent decides merge vs standalone.
@@ -575,6 +576,7 @@ mod tests {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
         }
     }

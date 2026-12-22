@@ -2750,6 +2750,7 @@ mod tests {
             calendar_sync: parking_lot::Mutex::new(()),
             llm_job: parking_lot::RwLock::new(None),
             preview_target: parking_lot::RwLock::new(None),
+            routines: crate::routines::Runtime::new(),
         }
     }
 

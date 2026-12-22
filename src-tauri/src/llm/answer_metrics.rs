@@ -10,6 +10,8 @@ use crate::llm::{StreamOutcome, ToolCall};
 pub struct AnswerTokenTally {
     rounds: Vec<Option<u32>>,
     generated: String,
+    predicted_ms: Vec<Option<f64>>,
+    measured_decode_ms: Vec<Option<u64>>,
 }
 
 impl AnswerTokenTally {
@@ -20,6 +22,12 @@ impl AnswerTokenTally {
             &outcome.content,
             &outcome.tool_calls,
         );
+        if let Some(last) = self.predicted_ms.last_mut() {
+            *last = outcome.predicted_ms.filter(|ms| ms.is_finite() && *ms > 0.0);
+        }
+        if let Some(last) = self.measured_decode_ms.last_mut() {
+            *last = outcome.decode_ms.filter(|ms| *ms > 0);
+        }
     }
 
     pub fn record_round(
@@ -30,12 +38,39 @@ impl AnswerTokenTally {
         tool_calls: &[ToolCall],
     ) {
         self.rounds.push(completion_tokens);
+        self.predicted_ms.push(None);
+        self.measured_decode_ms.push(None);
         self.generated.push_str(reasoning);
         self.generated.push_str(content);
         for call in tool_calls {
             self.generated.push_str(&call.name);
             self.generated.push_str(&call.arguments);
         }
+    }
+
+    /// Server `timings.predicted_ms` when every kept round reported it.
+    /// Otherwise the sum of first-chunk-to-end measurements. `None` when neither
+    /// source produced a positive duration, so the footer falls back to elapsed.
+    pub fn finish_decode_ms(&self) -> Option<i64> {
+        if self.rounds.is_empty() {
+            return None;
+        }
+        if self.predicted_ms.iter().all(Option::is_some) {
+            let total: f64 = self.predicted_ms.iter().map(|ms| ms.unwrap_or(0.0)).sum();
+            return positive_ms(total.round() as i64);
+        }
+        let mut total = 0u64;
+        let mut any = false;
+        for ms in &self.measured_decode_ms {
+            if let Some(value) = ms {
+                total = total.saturating_add(*value);
+                any = true;
+            }
+        }
+        if !any {
+            return None;
+        }
+        positive_ms(i64::try_from(total).unwrap_or(i64::MAX))
     }
 
     /// Actual server counts only when every kept round reported `completion_tokens`.
@@ -52,6 +87,32 @@ impl AnswerTokenTally {
             (estimate_generated_tokens(&self.generated), true)
         }
     }
+}
+
+fn positive_ms(ms: i64) -> Option<i64> {
+    (ms > 0).then_some(ms)
+}
+
+/// llama.cpp / OpenAI-compatible `timings.predicted_ms` (decode only).
+pub fn predicted_ms_from_payload(value: &Value) -> Option<f64> {
+    let raw = value
+        .pointer("/timings/predicted_ms")
+        .or_else(|| value.pointer("/usage/timings/predicted_ms"))
+        .or_else(|| value.get("predicted_ms"))?;
+    json_f64(raw).filter(|ms| ms.is_finite() && *ms > 0.0)
+}
+
+fn json_f64(value: &Value) -> Option<f64> {
+    if let Some(n) = value.as_f64() {
+        return Some(n);
+    }
+    if let Some(n) = value.as_u64() {
+        return Some(n as f64);
+    }
+    if let Some(n) = value.as_i64() {
+        return Some(n as f64);
+    }
+    None
 }
 
 /// `usage.completion_tokens` from an OpenAI-compatible payload. `null` usage is missing.
@@ -87,9 +148,27 @@ pub fn average_tps(tokens: u32, elapsed_ms: u64) -> Option<f64> {
     tps.is_finite().then_some(tps)
 }
 
+/// Duration used for tok/s. Prefer decode time; fall back to wall-clock elapsed.
+pub fn tps_duration_ms(elapsed_ms: u64, decode_ms: Option<u64>) -> u64 {
+    match decode_ms {
+        Some(ms) if ms > 0 => ms,
+        _ => elapsed_ms,
+    }
+}
+
 /// Footer line such as `1分23秒 ・ 42.5 tok/s`. Empty when metrics cannot be shown.
+/// The left time is always wall-clock elapsed. tok/s uses decode time when present.
 pub fn format_answer_metrics(elapsed_ms: u64, tokens: u32, estimated: bool) -> String {
-    let Some(tps) = average_tps(tokens, elapsed_ms) else {
+    format_answer_metrics_with_decode(elapsed_ms, None, tokens, estimated)
+}
+
+pub fn format_answer_metrics_with_decode(
+    elapsed_ms: u64,
+    decode_ms: Option<u64>,
+    tokens: u32,
+    estimated: bool,
+) -> String {
+    let Some(tps) = average_tps(tokens, tps_duration_ms(elapsed_ms, decode_ms)) else {
         return String::new();
     };
     let seconds_total = elapsed_ms.saturating_add(500) / 1000;
@@ -237,6 +316,60 @@ mod tests {
         );
         assert_eq!(format_answer_metrics(0, 10, false), "");
         assert_eq!(format_answer_metrics(1_000, 0, true), "");
+    }
+
+    #[test]
+    fn tok_s_uses_decode_time_and_keeps_wall_clock_on_the_left() {
+        assert_eq!(
+            format_answer_metrics_with_decode(14_000, Some(4_000), 128, false),
+            "14秒 ・ 32.0 tok/s"
+        );
+        assert_eq!(
+            format_answer_metrics_with_decode(14_000, None, 128, false),
+            format_answer_metrics(14_000, 128, false)
+        );
+        assert_eq!(tps_duration_ms(14_000, Some(0)), 14_000);
+        assert_eq!(tps_duration_ms(14_000, None), 14_000);
+    }
+
+    #[test]
+    fn predicted_ms_is_preferred_when_every_round_reports_it() {
+        let payload = json!({
+            "timings": { "prompt_ms": 800.0, "predicted_ms": 1500.5, "predicted_n": 40 }
+        });
+        assert_eq!(predicted_ms_from_payload(&payload), Some(1500.5));
+        assert_eq!(
+            predicted_ms_from_payload(&json!({ "usage": { "timings": { "predicted_ms": 20 } } })),
+            Some(20.0)
+        );
+        assert_eq!(predicted_ms_from_payload(&json!({ "choices": [] })), None);
+
+        let mut tally = AnswerTokenTally::default();
+        tally.record_round(Some(10), "考え", "", &[]);
+        tally.predicted_ms[0] = Some(1_000.0);
+        tally.measured_decode_ms[0] = Some(1_200);
+        tally.record_round(Some(7), "", "答え", &[]);
+        tally.predicted_ms[1] = Some(500.4);
+        tally.measured_decode_ms[1] = Some(800);
+        assert_eq!(tally.finish_decode_ms(), Some(1_500));
+    }
+
+    #[test]
+    fn missing_predicted_ms_falls_back_to_first_chunk_measurements() {
+        let mut tally = AnswerTokenTally::default();
+        tally.record_round(Some(10), "", "途中", &[]);
+        tally.measured_decode_ms[0] = Some(400);
+        tally.record_round(Some(8), "", "答え", &[]);
+        tally.predicted_ms[1] = Some(900.0);
+        tally.measured_decode_ms[1] = Some(600);
+        assert_eq!(tally.finish_decode_ms(), Some(1_000));
+    }
+
+    #[test]
+    fn decode_ms_is_absent_when_no_round_measured_it() {
+        let mut tally = AnswerTokenTally::default();
+        tally.record_round(None, "", "答え", &[]);
+        assert_eq!(tally.finish_decode_ms(), None);
     }
 
     #[test]

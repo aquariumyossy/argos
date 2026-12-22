@@ -14,6 +14,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { HelpTip, OnOffField, SettingNumberRow, SettingsFold, SettingsSection } from "./settingsChrome";
 import { usageSections } from "../../usage/usageGuide";
+import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
+import { usePendingCount } from "../routines/usePendingCount";
+import "../routines/pendingBadge.css";
 import { SettingsNumberInput } from "./SettingsNumberInput";
 import {
   applyNumberDrafts,
@@ -645,6 +648,15 @@ function IconNotes() {
   );
 }
 
+function IconRoutines() {
+  return (
+    <NavIcon>
+      <circle cx="8" cy="8" r="5.25" />
+      <path d="M8 5.25V8l2 1.25" />
+    </NavIcon>
+  );
+}
+
 function normalizeSettings(s: SettingsData): SettingsData {
   if (!SHORTCUT_OPTIONS.some((o) => o.value === s.shortcut)) {
     s.shortcut = SHORTCUT_OPTIONS[0].value;
@@ -806,6 +818,8 @@ export default function Settings() {
   );
   const [tab, setTab] = useState<TabId>("howto");
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
+  const pendingCount = usePendingCount();
+  const pendingBadge = pendingBadgeLabel(pendingCount);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [lanIp, setLanIp] = useState<string | null>(null);
@@ -2190,6 +2204,16 @@ export default function Settings() {
             onClick={() => void openWindow("show_notes_window")}
           >
             <IconNotes />
+          </button>
+          <button
+            type="button"
+            className="settings-nav-link"
+            title="行動予定"
+            aria-label={pendingAriaLabel(pendingCount)}
+            onClick={() => void openWindow("show_routines_window")}
+          >
+            <IconRoutines />
+            {pendingBadge ? <span className="nav-pending-badge">{pendingBadge}</span> : null}
           </button>
         </footer>
       </aside>

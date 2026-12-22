@@ -13,6 +13,7 @@ describe("shared usage source", () => {
       "予定表",
       "ノート",
       "チャット",
+      "行動予定",
       "Word と Excel",
       "スキャン",
       "ウェブ検索",

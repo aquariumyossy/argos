@@ -4149,6 +4149,7 @@ async fn llm_send_inner<R: Runtime>(
                 generated_tokens,
             );
             if generated_tokens > 0 && elapsed_ms > 0 {
+                let decode_ms = answer_tokens.finish_decode_ms();
                 state
                     .db
                     .set_llm_answer_metrics(
@@ -4156,11 +4157,13 @@ async fn llm_send_inner<R: Runtime>(
                         elapsed_ms,
                         i64::from(generated_tokens),
                         tokens_estimated,
+                        decode_ms,
                     )
                     .map_err(|e| e.to_string())?;
                 saved.elapsed_ms = elapsed_ms;
                 saved.generated_tokens = i64::from(generated_tokens);
                 saved.tokens_estimated = tokens_estimated;
+                saved.decode_ms = decode_ms;
             }
         }
         Some(saved)
@@ -4511,6 +4514,7 @@ fn history_with_meter_draft(history: &[LlmMessageRow], draft: &str) -> Vec<LlmMe
         elapsed_ms: 0,
         generated_tokens: 0,
         tokens_estimated: false,
+        decode_ms: None,
         carries_summary: false,
     });
     history
@@ -7192,6 +7196,7 @@ mod tests {
             elapsed_ms: 0,
             generated_tokens: 0,
             tokens_estimated: false,
+            decode_ms: None,
             carries_summary: false,
         }
     }
@@ -8361,6 +8366,7 @@ mod tests {
             calendar_sync: parking_lot::Mutex::new(()),
             llm_job: parking_lot::RwLock::new(None),
             preview_target: parking_lot::RwLock::new(None),
+            routines: crate::routines::Runtime::new(),
         })
     }
 
@@ -8819,6 +8825,12 @@ mod tests {
         let saved = result.assistant_message.expect("assistant row");
         assert_eq!(saved.elapsed_ms, answer.elapsed_ms);
         assert_eq!(saved.generated_tokens, answer.generated_tokens);
+        assert!(
+            answer.decode_ms.unwrap_or(0) > 0,
+            "scripted stream should record first-chunk decode time: {:?}",
+            answer.decode_ms
+        );
+        assert_eq!(saved.decode_ms, answer.decode_ms);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
