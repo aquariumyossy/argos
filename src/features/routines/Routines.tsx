@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useWindowFontSize } from "../settings/windowFontSize";
@@ -149,6 +149,70 @@ function formatUnix(ts: number): string {
   const d = new Date(ts * 1000);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function NavIcon({ children }: { children: ReactNode }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {children}
+    </svg>
+  );
+}
+
+function IconSearch() {
+  return (
+    <NavIcon>
+      <circle cx="7" cy="7" r="4" />
+      <path d="m13 13-2.5-2.5" />
+    </NavIcon>
+  );
+}
+
+function IconChat() {
+  return (
+    <NavIcon>
+      <path d="M3.25 3.5h9.5A1.25 1.25 0 0 1 14 4.75v5.25A1.25 1.25 0 0 1 12.75 11.25H8.1L4.75 13.5v-2.25H3.25A1.25 1.25 0 0 1 2 10V4.75A1.25 1.25 0 0 1 3.25 3.5Z" />
+    </NavIcon>
+  );
+}
+
+function IconNotes() {
+  return (
+    <NavIcon>
+      <path d="M3.5 3.25h9A1.25 1.25 0 0 1 13.75 4.5v7A1.25 1.25 0 0 1 12.5 12.75h-9A1.25 1.25 0 0 1 2.25 11.5v-7A1.25 1.25 0 0 1 3.5 3.25Z" />
+      <path d="M5.25 6.25h5.5" />
+      <path d="M5.25 8.75h4" />
+    </NavIcon>
+  );
+}
+
+function IconSettings() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+    </svg>
+  );
 }
 
 export default function Routines() {
@@ -355,14 +419,41 @@ export default function Routines() {
           )}
         </ul>
         <footer className="routines-sidebar-foot">
-          <button type="button" onClick={() => void invoke("show_chat_window")}>
-            チャット
+          <button
+            type="button"
+            className="routines-nav-link"
+            title="検索"
+            aria-label="検索"
+            onClick={() => void invoke("show_popup_window")}
+          >
+            <IconSearch />
           </button>
-          <button type="button" onClick={() => void invoke("show_notes_window")}>
-            ノート
+          <button
+            type="button"
+            className="routines-nav-link"
+            title="チャット"
+            aria-label="チャット"
+            onClick={() => void invoke("show_chat_window")}
+          >
+            <IconChat />
           </button>
-          <button type="button" onClick={() => void invoke("show_settings_window")}>
-            設定
+          <button
+            type="button"
+            className="routines-nav-link"
+            title="ノート"
+            aria-label="ノート"
+            onClick={() => void invoke("show_notes_window")}
+          >
+            <IconNotes />
+          </button>
+          <button
+            type="button"
+            className="routines-nav-link"
+            title="設定"
+            aria-label="設定"
+            onClick={() => void invoke("show_settings_window")}
+          >
+            <IconSettings />
           </button>
         </footer>
       </aside>
@@ -585,13 +676,13 @@ export default function Routines() {
                 変化・該当があるときだけ確認待ちにする
               </label>
             </fieldset>
-            <label className="routines-inline">
+            <label className="routines-enable">
               <input
                 type="checkbox"
                 checked={draft.enabled}
                 onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
               />
-              オンにする
+              この行動予定をオンにする
             </label>
             <div className="routines-actions">
               <button type="submit" className="routines-btn primary" disabled={busy}>

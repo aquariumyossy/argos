@@ -5631,7 +5631,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, thread_id, role, content, created_at, reasoning, tool_calls, tool_call_id, tool_name, kind,
                     original_content, script_fix, elapsed_ms, generated_tokens, tokens_estimated, decode_ms
-             FROM llm_messages WHERE thread_id=?1 ORDER BY created_at ASC, rowid ASC",
+             FROM llm_messages WHERE thread_id=?1 ORDER BY rowid ASC",
         )?;
         let rows = stmt.query_map([thread_id], |row| {
             Ok(LlmMessageRow {
@@ -5976,6 +5976,23 @@ impl Db {
         conn.execute(
             "UPDATE llm_messages SET content=?1 WHERE id=?2",
             rusqlite::params![content, id],
+        )
+    }
+
+    /// Move one row's send time. Used when 再送 asks the model again from the current clock.
+    /// Conversation order stays the insert order (`rowid`), so this does not reshuffle history.
+    pub fn set_llm_message_created_at(
+        &self,
+        id: &str,
+        created_at: i64,
+    ) -> Result<usize, rusqlite::Error> {
+        if id.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE llm_messages SET created_at=?1 WHERE id=?2",
+            rusqlite::params![created_at, id],
         )
     }
 

@@ -782,7 +782,10 @@ fn required_prompt_tokens(
     } else {
         estimate_tokens(&sys) + 4
     };
-    let question = with_turn_hints(question, user_suffix);
+    let question = with_turn_hints(
+        &crate::llm::tools::with_user_send_stamp(question, chrono::Utc::now().timestamp()),
+        user_suffix,
+    );
     let question_text = if has_sources {
         format!("【質問】\n{question}")
     } else {
@@ -2005,7 +2008,7 @@ async fn stream_quick_reply<R: Runtime>(
         .map_err(|err| err.to_string())
 }
 
-fn take_steers(state: &AppState) -> Vec<String> {
+fn take_steers(state: &AppState) -> Vec<crate::state::QueuedSteer> {
     let steers = {
         let job = state.llm_job.read();
         let Some(job) = job.as_ref() else {
@@ -2017,16 +2020,37 @@ fn take_steers(state: &AppState) -> Vec<String> {
     lines
 }
 
-fn steer_model_text(lines: &[String]) -> String {
-    format!("【追加の指示】\n{}\n{STEER_MODEL_TAIL}", lines.join("\n"))
+fn steer_texts(lines: &[crate::state::QueuedSteer]) -> Vec<String> {
+    lines.iter().map(|line| line.text.clone()).collect()
 }
 
-fn store_steer_line(state: &AppState, thread_id: &str, lines: &[String]) -> Result<(), String> {
+/// A joined batch keeps the latest submit time, which is when the user finished typing it.
+fn steer_created_at(lines: &[crate::state::QueuedSteer]) -> i64 {
+    lines.last().map(|line| line.created_at).unwrap_or(0)
+}
+
+fn steer_model_text(lines: &[crate::state::QueuedSteer]) -> String {
+    let body = format!(
+        "【追加の指示】\n{}\n{STEER_MODEL_TAIL}",
+        steer_texts(lines).join("\n")
+    );
+    crate::llm::tools::with_user_send_stamp(&body, steer_created_at(lines))
+}
+
+fn store_steer_line(
+    state: &AppState,
+    thread_id: &str,
+    lines: &[crate::state::QueuedSteer],
+) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
-    let stored = ChatTurn::text("user", lines.join("\n"));
-    store_turn(&state.db, thread_id, &stored)?;
+    let stored = ChatTurn::text("user", steer_texts(lines).join("\n"));
+    let id = store_turn(&state.db, thread_id, &stored)?;
+    state
+        .db
+        .set_llm_message_created_at(&id, steer_created_at(lines))
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2081,7 +2105,7 @@ fn emit_steers_applied<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     thread_id: &str,
-    lines: &[String],
+    lines: &[crate::state::QueuedSteer],
 ) {
     if lines.is_empty() {
         return;
@@ -2098,7 +2122,7 @@ fn emit_steers_applied<R: Runtime>(
             LlmChatDelta {
                 request_id: request_id.clone(),
                 thread_id: thread_id.to_string(),
-                text: line.clone(),
+                text: line.text.clone(),
                 kind: "steer-applied".into(),
             },
         );
@@ -2122,7 +2146,7 @@ fn commit_steer_if_model_saw_it<R: Runtime>(
     state: &AppState,
     thread_id: &str,
     turns: &[ChatTurn],
-    steered: &[String],
+    steered: &[crate::state::QueuedSteer],
 ) {
     if steered.is_empty() {
         return;
@@ -2144,20 +2168,24 @@ fn persist_steers(state: &AppState, thread_id: &str) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
-    state
+    let row = state
         .db
         .insert_llm_message_full(
             thread_id,
             "user",
-            &lines.join("\n"),
+            &steer_texts(&lines).join("\n"),
             "",
             "",
             "",
             "",
             crate::db::LLM_MESSAGE_UNAPPLIED,
         )
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    state
+        .db
+        .set_llm_message_created_at(&row.id, steer_created_at(&lines))
+        .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 /// Store the user's words and append a model turn that keeps the work so far.
@@ -2388,6 +2416,14 @@ async fn llm_send_inner<R: Runtime>(
                     cleared.kind.clear();
                 }
                 reused_id = Some(cleared.id.clone());
+                // 再送 is a new send of the same words. Refresh the stored clock so
+                // 「いまから5分後」 uses this resend, and later replays keep that time.
+                let now = chrono::Utc::now().timestamp();
+                state
+                    .db
+                    .set_llm_message_created_at(&cleared.id, now)
+                    .map_err(|e| e.to_string())?;
+                cleared.created_at = now;
                 cleared
             } else {
                 state
@@ -4516,7 +4552,7 @@ fn history_with_meter_draft(history: &[LlmMessageRow], draft: &str) -> Vec<LlmMe
             .unwrap_or_default(),
         role: "user".into(),
         content: meter_question(draft).to_string(),
-        created_at: 0,
+        created_at: chrono::Utc::now().timestamp(),
         reasoning: String::new(),
         tool_calls: String::new(),
         tool_call_id: String::new(),
@@ -7224,7 +7260,7 @@ mod tests {
         let reading = file_grain_reading("役割", &expanded, &[], "", 2_410, budget, "f1", "");
         assert!(!reading.body_trimmed);
         assert_eq!(
-            reading.tokens, 64_983,
+            reading.tokens, 65_001,
             "same count as the chat meter for a pending attachment"
         );
         assert_eq!(
@@ -7641,6 +7677,8 @@ mod tests {
         assert_eq!(both.system, expected);
         assert!(both.user_suffix.contains(note_line.trim()));
         assert!(both.user_suffix.contains("請求原因"));
+        assert!(!both.user_suffix.contains(tools::USER_SEND_STAMP_MARK));
+        assert!(!both.system.contains(tools::USER_SEND_STAMP_MARK));
         assert!(!both.system.contains("対象ノートは"));
         assert!(both.web_search);
         assert_eq!(
@@ -7698,6 +7736,8 @@ mod tests {
         assert!(!neither.web_search);
         assert!(!neither.system.contains("search_index"));
         assert!(!neither.system.contains("search_web"));
+        assert!(!neither.user_suffix.contains(tools::USER_SEND_STAMP_MARK));
+        assert!(!neither.system.contains(tools::USER_SEND_STAMP_MARK));
         assert!(neither.system.contains(tools::INDEX_SEARCH_OFF_SENTENCE));
         assert!(neither.system.contains(crate::db::LLM_REREAD_SENTINEL));
         let neither_names = schema_names(&neither.tools_schema);
@@ -9090,6 +9130,81 @@ mod tests {
             steer.kind.is_empty(),
             "an instruction the model received is a normal user turn"
         );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn queued_steer_keeps_its_submit_time_in_the_request_and_the_saved_row() {
+        let dir = std::env::temp_dir().join(format!("argos-steer-stamp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let submitted_at = chrono::Utc::now().timestamp() - 7_200;
+        let (slot, _) = steer_slot();
+        let slot_for_hook = std::sync::Arc::clone(&slot);
+        let (port, seen) = serve_script_after_first(
+            vec![
+                content_and_search("調べています。", "解除"),
+                content_stop("結論は解除できます。"),
+            ],
+            move || {
+                let state: std::sync::Arc<crate::state::AppState> = slot_for_hook
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("state is installed before the model call");
+                let thread_id = state
+                    .llm_job
+                    .read()
+                    .as_ref()
+                    .expect("send is running")
+                    .thread_id
+                    .clone();
+                state
+                    .push_llm_steer_at(
+                        &thread_id,
+                        "やっぱり、いまから1分後に知らせる行動予定にして",
+                        submitted_at,
+                    )
+                    .expect("steer");
+            },
+        );
+        let state = test_state(&dir, port, 8);
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "解除はできますか？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let stamp = tools::local_send_stamp(submitted_at).expect("stamp");
+        assert!(
+            requests[1].contains(&format!("{} {stamp}（ローカル）", tools::USER_SEND_STAMP_MARK)),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("やっぱり、いまから1分後に知らせる行動予定にして"),
+            "{}",
+            requests[1]
+        );
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        let steer = messages
+            .iter()
+            .find(|message| {
+                message.role == "user"
+                    && message.content == "やっぱり、いまから1分後に知らせる行動予定にして"
+            })
+            .expect("saved steer");
+        assert_eq!(steer.created_at, submitted_at);
+        assert!(!steer.content.contains(tools::USER_SEND_STAMP_MARK));
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -12177,7 +12292,9 @@ mod tests {
         let settings = state.settings.read().clone();
         let thread = state.db.get_llm_thread(thread_id).unwrap().unwrap();
         let mut history = state.db.list_llm_messages(thread_id).unwrap();
-        history.push(chat_message("outgoing-user", "user", question));
+        let mut outgoing = chat_message("outgoing-user", "user", question);
+        outgoing.created_at = chrono::Utc::now().timestamp();
+        history.push(outgoing);
         let sources = state.db.list_llm_sources(thread_id).unwrap();
         let plan = plan_chat_request(
             state,
@@ -12273,7 +12390,9 @@ mod tests {
         assert!(!plain_system.contains("言語タグ mermaid"));
         assert!(!plain_system.contains("対象ノートは"));
         assert!(!plain_system.contains("ユーザーがメッセージに貼った URL"));
+        assert!(!plain_system.contains(tools::USER_SEND_STAMP_MARK));
 
+        assert!(plain_user.contains(tools::USER_SEND_STAMP_MARK));
         assert!(plain_user.contains("対象ノートは「準備書面」"));
         assert!(plain_user.contains("請求原因"));
         assert!(!plain_user.contains("言語タグ mermaid"));
@@ -12306,6 +12425,7 @@ mod tests {
         assert_eq!(stored[0].content, "争点を整理して");
         assert!(!stored[0].content.contains("対象ノートは"));
         assert!(!stored[0].content.contains("言語タグ mermaid"));
+        assert!(!stored[0].content.contains(tools::USER_SEND_STAMP_MARK));
 
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
@@ -12403,8 +12523,10 @@ mod tests {
         assert!(!parsed[0].0.contains("言語タグ mermaid"));
         assert!(!parsed[0].0.contains("対象ノートは"));
         assert!(parsed[0].1.contains("争点を整理して"));
+        assert!(parsed[0].1.contains(tools::USER_SEND_STAMP_MARK));
         assert!(parsed[0].1.contains("対象ノートは「準備書面」"));
         assert!(parsed[0].1.contains("請求原因"));
+        assert!(!parsed[0].0.contains(tools::USER_SEND_STAMP_MARK));
 
         let diagram_first = parsed
             .iter()
@@ -12460,12 +12582,254 @@ mod tests {
         for content in &users {
             assert!(!content.contains("対象ノートは"), "{content}");
             assert!(!content.contains("言語タグ mermaid"), "{content}");
+            assert!(!content.contains(tools::USER_SEND_STAMP_MARK), "{content}");
             assert!(
                 !content.contains("ユーザーがメッセージに貼った URL"),
                 "{content}"
             );
             assert!(!content.contains("本文を取得できませんでした"), "{content}");
         }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn request_messages(body: &str) -> Vec<serde_json::Value> {
+        let value: serde_json::Value = serde_json::from_str(body).expect("chat request json");
+        value["messages"]
+            .as_array()
+            .expect("messages")
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn later_turn_replays_the_previous_prefix_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("argos-kv-prefix-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(vec![
+            content_stop("最初の答えです。"),
+            content_stop("次の答えです。"),
+        ]);
+        let state = test_state(&dir, port, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("接頭辞", true).unwrap();
+        let app = tauri::test::mock_app();
+
+        let first = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "最初の質問".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("first send");
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(first.user_message.content, "最初の質問");
+        assert!(!first
+            .user_message
+            .content
+            .contains(tools::USER_SEND_STAMP_MARK));
+
+        let second = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "次の質問".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("second send");
+        assert!(second.error.is_none(), "{:?}", second.error);
+        assert_eq!(second.user_message.content, "次の質問");
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let first_messages = request_messages(&requests[0]);
+        let second_messages = request_messages(&requests[1]);
+        assert!(first_messages.len() >= 2, "{first_messages:?}");
+        assert!(second_messages.len() >= 4, "{second_messages:?}");
+        assert_eq!(first_messages[0]["role"], "system");
+        assert_eq!(first_messages[1]["role"], "user");
+        let first_user = first_messages[1]["content"].as_str().unwrap_or("");
+        assert!(first_user.starts_with("最初の質問"), "{first_user}");
+        assert!(
+            first_user.contains(tools::USER_SEND_STAMP_MARK),
+            "{first_user}"
+        );
+        assert_eq!(
+            serde_json::to_vec(&first_messages[..2]).unwrap(),
+            serde_json::to_vec(&second_messages[..2]).unwrap(),
+            "turn 2 must replay [system, user1] byte-for-byte"
+        );
+        assert_eq!(second_messages[2]["role"], "assistant");
+        assert_eq!(
+            serde_json::to_vec(&first_messages[..2]).unwrap(),
+            serde_json::to_vec(&second_messages[..2]).unwrap()
+        );
+        let prefix_with_answer = serde_json::to_vec(&second_messages[..3]).unwrap();
+        assert!(!prefix_with_answer.is_empty());
+        assert_eq!(second_messages[3]["role"], "user");
+        let second_user = second_messages[3]["content"].as_str().unwrap_or("");
+        assert!(second_user.starts_with("次の質問"), "{second_user}");
+        assert!(
+            second_user.contains(tools::USER_SEND_STAMP_MARK),
+            "{second_user}"
+        );
+        assert!(!first_messages[0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains(tools::USER_SEND_STAMP_MARK));
+
+        let stored = state.db.list_llm_messages(&thread.id).unwrap();
+        for message in stored.iter().filter(|row| row.role == "user") {
+            assert!(
+                !message.content.contains(tools::USER_SEND_STAMP_MARK),
+                "{}",
+                message.content
+            );
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn resend_refreshes_only_the_reused_user_send_time() {
+        let dir = std::env::temp_dir().join(format!("argos-resend-stamp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(vec![
+            content_stop("一度目です。"),
+            content_stop("二度目です。"),
+            content_stop("送り直しました。"),
+        ]);
+        let state = test_state(&dir, port, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("再送時刻", false).unwrap();
+        let app = tauri::test::mock_app();
+
+        let first = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "最初の質問".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("first");
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let second = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "いまから5分後".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("second");
+        assert!(second.error.is_none(), "{:?}", second.error);
+
+        let before = state.db.list_llm_messages(&thread.id).unwrap();
+        let first_user = before
+            .iter()
+            .find(|row| row.role == "user" && row.content == "最初の質問")
+            .unwrap()
+            .clone();
+        let latest = before
+            .iter()
+            .rev()
+            .find(|row| row.role == "user")
+            .unwrap()
+            .clone();
+        let stale = latest.created_at.saturating_sub(3_600);
+        state
+            .db
+            .set_llm_message_created_at(&latest.id, stale)
+            .unwrap();
+
+        let resent = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "いまから5分後".into(),
+            Some(false),
+            true,
+        )
+        .await
+        .expect("resend");
+        assert!(resent.error.is_none(), "{:?}", resent.error);
+        assert_eq!(resent.user_message.content, "いまから5分後");
+        assert!(!resent
+            .user_message
+            .content
+            .contains(tools::USER_SEND_STAMP_MARK));
+
+        let after = state.db.list_llm_messages(&thread.id).unwrap();
+        let kept_first = after
+            .iter()
+            .find(|row| row.id == first_user.id)
+            .unwrap();
+        assert_eq!(kept_first.created_at, first_user.created_at);
+        let kept_latest = after.iter().find(|row| row.id == latest.id).unwrap();
+        assert!(
+            kept_latest.created_at > stale,
+            "resend must refresh the reused row clock"
+        );
+        assert_eq!(kept_latest.content, "いまから5分後");
+        let order: Vec<_> = after.iter().map(|row| row.id.as_str()).collect();
+        let before_ids: Vec<_> = before.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            &order[..before_ids.len()],
+            before_ids.as_slice(),
+            "refreshing created_at must not reshuffle history: {order:?}"
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        let resent_messages = request_messages(&requests[2]);
+        let resent_user = resent_messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or("");
+        let expected = tools::local_send_stamp(kept_latest.created_at).expect("stamp");
+        assert!(resent_user.contains(&expected), "{resent_user}");
+        assert!(
+            !resent_messages[0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains(tools::USER_SEND_STAMP_MARK)
+        );
+        let first_replay = resent_messages
+            .iter()
+            .find(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("最初の質問")
+            })
+            .expect("earlier user");
+        let first_stamp = tools::local_send_stamp(first_user.created_at).expect("first stamp");
+        assert!(
+            first_replay["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&first_stamp),
+            "{}",
+            first_replay
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(dir);

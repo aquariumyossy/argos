@@ -1290,7 +1290,7 @@ fn history_including_draft(history: &[LlmMessageRow], draft: &str) -> Vec<LlmMes
             .unwrap_or_default(),
         role: "user".into(),
         content: meter_question(draft).to_string(),
-        created_at: 0,
+        created_at: chrono::Utc::now().timestamp(),
         reasoning: String::new(),
         tool_calls: String::new(),
         tool_call_id: String::new(),
@@ -1409,6 +1409,11 @@ pub fn assemble_turns_with_suffix(
         } else {
             m.content.clone()
         };
+        // Stamp every real user turn from its stored send time so a later replay
+        // of this message is byte-identical and the KV cache prefix still matches.
+        if !summary && m.role == "user" {
+            question = crate::llm::tools::with_user_send_stamp(&question, m.created_at);
+        }
         let hint_latest_user = !summary
             && m.role == "user"
             && latest_user_id == Some(m.id.as_str())
@@ -1457,7 +1462,8 @@ pub fn assemble_turns_with_suffix(
             attached.extend(orphans);
         } else if !attached.is_empty() {
             turn.content = render_user_content(&question, &attached, pool, false);
-        } else if hint_latest_user {
+        } else if m.role == "user" && !summary {
+            // Keep the stamped question even when this turn has no sources or hints.
             turn.content = question.clone();
         }
         let tool_backup = if m.role == "tool" {
@@ -5613,7 +5619,7 @@ mod tests {
         let assistant_turn = turns.iter().find(|turn| turn.role == "assistant").unwrap();
         assert!(turn_tokens(assistant_turn) < estimate_tokens(calls) + 4);
         assert_eq!(before, 47_567);
-        assert_eq!(used, 2_550);
+        assert_eq!(used, 2_568);
         assert_eq!(naive, 92_560);
         assert_eq!(used, assembled);
         assert!(used < 62_400, "warning stays off: {used} / 78,000");
@@ -5628,19 +5634,21 @@ mod tests {
         let (turns, _) = assemble_turns(system, &[], &history_with_question(&[], ""), budget);
         assert_eq!(empty, meter_tokens(&turns, schema));
         assert_eq!(system_turn_tokens(&turns), 6);
-        assert_eq!(empty, 2_421);
+        assert_eq!(empty, 2_439);
 
         let draft = " 質問です ";
         let used = meter_usage_tokens(system, &[], &[], draft, schema, budget);
         let history = history_with_question(&[], draft);
         let (turns, _) = assemble_turns(system, &[], &history, budget);
         assert_eq!(used, meter_tokens(&turns, schema));
-        assert_eq!(used, 2_423);
+        assert_eq!(used, 2_441);
     }
 
     fn history_with_question(history: &[LlmMessageRow], draft: &str) -> Vec<LlmMessageRow> {
         let mut history = history.to_vec();
-        history.push(msg("meter-draft", "user", meter_question(draft)));
+        let mut draft_row = msg("meter-draft", "user", meter_question(draft));
+        draft_row.created_at = chrono::Utc::now().timestamp();
+        history.push(draft_row);
         history
     }
 
@@ -5687,7 +5695,7 @@ mod tests {
             .filter(|turn| turn.role != "system")
             .all(|turn| !turn.content.contains(&body)));
         assert_eq!(before, 64_947);
-        assert_eq!(used, 2_536);
+        assert_eq!(used, 2_554);
         assert!(
             before > 62_400,
             "empty meter without the extra turn warned: {before}"
@@ -5726,7 +5734,7 @@ mod tests {
         let (turns, _) = assemble_turns("役割", std::slice::from_ref(&hit), &next, 200_000);
         assert!(turns.iter().all(|turn| !turn.content.contains(&body)));
         assert_eq!(before, 27_513);
-        assert_eq!(used, 2_527);
+        assert_eq!(used, 2_545);
     }
 
     #[test]
@@ -5753,7 +5761,7 @@ mod tests {
             .iter()
             .any(|turn| turn.content.contains(OLD_TOOL_STUB)));
         assert_eq!(before, 9_938);
-        assert_eq!(used, 2_459);
+        assert_eq!(used, 2_477);
     }
 
     #[test]
@@ -5775,7 +5783,7 @@ mod tests {
             );
             assert_eq!(before, 2_410);
             let chars = body.chars().count();
-            let expected = if chars == 20_000 { 14_983 } else { 64_983 };
+            let expected = if chars == 20_000 { 15_001 } else { 65_001 };
             assert_eq!(used, expected, "{chars} chars");
         }
     }
