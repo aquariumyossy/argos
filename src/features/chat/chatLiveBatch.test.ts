@@ -105,7 +105,7 @@ describe("live stream batching", () => {
     expect(liveStreamPhase("reasoning")).toBe("thinking");
     expect(liveStreamPhase("content")).toBe("content");
     expect(liveStreamPhase(undefined)).toBe("content");
-    expect(liveStreamPhase("quick")).toBe("quick");
+    expect(liveStreamPhase("quick")).toBeNull();
     expect(liveStreamPhase("tool")).toBeNull();
     expect(liveStreamPhase("reset")).toBeNull();
   });

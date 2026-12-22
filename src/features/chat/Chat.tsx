@@ -1293,7 +1293,6 @@ export default function Chat() {
 
   const viewingLive = live && active?.id === live.threadId ? live : null;
   const stream = viewingLive?.stream ?? "";
-  const quick = viewingLive?.quick ?? "";
   const instructions = viewingLive?.instructions ?? [];
   const liveTail = viewingLive
     ? planLiveTail(
@@ -1317,7 +1316,6 @@ export default function Chat() {
     !!viewingLive &&
     (busy ||
       stream.length > 0 ||
-      quick.length > 0 ||
       instructions.length > 0 ||
       thinking.length > 0 ||
       toolHint.length > 0 ||
@@ -2335,7 +2333,6 @@ export default function Chat() {
       toolHint: "",
       status: "",
       steps: [],
-      quick: "",
       instructions: [],
       answerAfterSteer: "",
       joining: false,
@@ -3052,29 +3049,7 @@ export default function Chat() {
               }
               const m = item.message;
               if (m.kind === "quick") {
-                return (
-                  <Fragment key={m.id}>
-                    <article className="chat-msg assistant quick">
-                      <p className="chat-quick">{m.content}</p>
-                      <div className="chat-msg-actions">
-                        <button
-                          type="button"
-                          className="chat-tpl"
-                          aria-label="短い返事をコピー"
-                          onClick={() => void copyMessage(m.content)}
-                        >
-                          コピー
-                        </button>
-                      </div>
-                    </article>
-                    <SummaryAfterMessage
-                      messageId={m.id}
-                      throughId={active?.summaryThroughId ?? ""}
-                      summary={active?.summary ?? ""}
-                      onOpenNote={(noteId) => void openNote(noteId)}
-                    />
-                  </Fragment>
-                );
+                return null;
               }
               const index = messages.findIndex((row) => row.id === m.id);
               const isNotice = m.kind === "notice";
@@ -3292,13 +3267,6 @@ export default function Chat() {
           )}
           {showLive
             ? liveTail.map((piece, index) => {
-                if (piece.kind === "quick") {
-                  return (
-                    <p key={`quick-${index}`} className="chat-quick">
-                      {piece.text}
-                    </p>
-                  );
-                }
                 if (piece.kind === "process") {
                   const counts = countLiveSteps(piece.steps);
                   return (
@@ -3374,7 +3342,6 @@ export default function Chat() {
                         entries={liveProcessEntries(liveSteps)}
                       />
                     ) : null}
-                    {quick ? <p className="chat-quick">{quick}</p> : null}
                     {status ? <p className="chat-tool-hint">{status}</p> : null}
                     {thinking.trim() ? (
                       <details className="chat-thinking">
@@ -3389,7 +3356,7 @@ export default function Chat() {
                     <AssistantBody
                       text={
                         stream ||
-                        (!thinking && !toolHint && !status && !quick ? "生成中…" : "")
+                        (!thinking && !toolHint && !status ? "生成中…" : "")
                       }
                       citeNos={liveCiteInfo.nos}
                       onCite={(n) => {

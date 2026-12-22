@@ -129,7 +129,7 @@ async function emitDelta(threadId: string, text: string, kind = "content") {
       payload: { requestId: "req-1", threadId, text, kind },
     });
   });
-  if (kind === "content" || kind === "reasoning" || kind === "quick") {
+  if (kind === "content" || kind === "reasoning") {
     await act(async () => {
       if (vi.isFakeTimers()) vi.advanceTimersByTime(90);
       else await new Promise((resolve) => setTimeout(resolve, 90));
@@ -497,16 +497,29 @@ describe("background generation", () => {
   }, 15000);
 });
 
-describe("quick reply and instructions", () => {
-  it("shows the short reply before the streamed answer", async () => {
+describe("instructions", () => {
+  it("hides legacy quick messages already stored in the thread", async () => {
+    messagesA = [
+      originalUser,
+      {
+        id: "m-quick",
+        threadId: "thread-a",
+        role: "assistant",
+        content: "確認します。",
+        kind: "quick",
+        createdAt: 2,
+      },
+      {
+        id: "m-answer",
+        threadId: "thread-a",
+        role: "assistant",
+        content: "完成した回答",
+        createdAt: 3,
+      },
+    ];
     await renderChat();
-    fireEvent.click(screen.getByRole("button", { name: "再送" }));
-    await screen.findByText("生成中…");
-    await emitDelta("thread-a", "確認します。", "quick");
-    expect(await screen.findByText("確認します。")).toBeTruthy();
-    await emitDelta("thread-a", "解除できます。");
-    expect(await screen.findByText("解除できます。")).toBeTruthy();
-    expect(screen.getByText("確認します。")).toBeTruthy();
+    expect(screen.queryByText("確認します。")).toBeNull();
+    expect(screen.getByText("完成した回答")).toBeTruthy();
   });
 
   it("queues an instruction from the composer without a second send", async () => {
@@ -661,11 +674,10 @@ describe("quick reply and instructions", () => {
     return (document.querySelector(".chat-log-content")?.textContent ?? "").indexOf(snippet);
   }
 
-  it("keeps the short reply and thinking above a taken-in instruction", async () => {
+  it("keeps thinking above a taken-in instruction", async () => {
     await renderChat();
     fireEvent.click(screen.getByRole("button", { name: "再送" }));
     await screen.findByText("生成中…");
-    await emitDelta("thread-a", "確認します。", "quick");
     await emitDelta("thread-a", "考え", "reasoning");
     await emitDelta("thread-a", "途中の答え");
     await screen.findByText("途中の答え");
@@ -677,26 +689,16 @@ describe("quick reply and instructions", () => {
     await emitDelta("thread-a", "結論を先に書いて", "steer-applied");
     await emitDelta("thread-a", "反映した答え");
     await screen.findByText("反映した答え");
-    const quick = atInLog("確認します。");
     const thought = atInLog("考え");
     const before = atInLog("途中の答え");
     const steer = atInLog("結論を先に書いて");
     const after = atInLog("反映した答え");
-    expect(quick).toBeGreaterThan(-1);
-    expect(quick).toBeLessThan(thought);
+    expect(thought).toBeGreaterThan(-1);
     expect(thought).toBeLessThan(before);
     expect(before).toBeLessThan(steer);
     expect(steer).toBeLessThan(after);
     finishMessages = [
       originalUser,
-      {
-        id: "m-quick",
-        threadId: "thread-a",
-        role: "assistant",
-        content: "確認します。",
-        kind: "quick",
-        createdAt: 2,
-      },
       {
         id: "m-before",
         threadId: "thread-a",
@@ -915,7 +917,6 @@ describe("quick reply and instructions", () => {
     await renderChat();
     fireEvent.click(screen.getByRole("button", { name: "再送" }));
     await screen.findByText("生成中…");
-    await emitDelta("thread-a", "確認します。", "quick");
     await emitDelta("thread-a", "最初の答え");
     await screen.findByText("最初の答え");
     await emitDelta("thread-a", "", "reset");
@@ -928,11 +929,9 @@ describe("quick reply and instructions", () => {
     fireEvent.click(screen.getByRole("button", { name: "送信" }));
     await emitDelta("thread-a", "最初の答え", "steer-after");
     await emitDelta("thread-a", "短くして", "steer-applied");
-    const quick = atInLog("確認します。");
     const steer = atInLog("短くして");
     const earlier = atInLog("最初の答え");
     const revised = atInLog("書き直した答え");
-    expect(quick).toBeLessThan(steer);
     expect(steer).toBeLessThan(earlier);
     expect(earlier).toBeLessThan(revised);
   });

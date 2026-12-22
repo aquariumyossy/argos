@@ -190,7 +190,7 @@ describe("answer metrics footer", () => {
     expect(screen.getByText("14秒 ・ 32.0 tok/s")).toBeTruthy();
   });
 
-  it("hides the footer on legacy answers, notices, and quick replies", async () => {
+  it("hides the footer on legacy answers, notices, and hidden quick rows", async () => {
     messages = [
       { id: "u1", threadId: thread.id, role: "user", content: "質問", createdAt: 1 },
       {

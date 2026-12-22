@@ -3,9 +3,8 @@ export type LiveStep = {
   text: string;
 };
 
-/** Short reply, process, and answer that stay above an instruction once it is taken in. */
+/** Process and answer that stay above an instruction once it is taken in. */
 export type LivePrelude = {
-  quick: string;
   steps: LiveStep[];
   /** Answer saved before this instruction. Empty when the boundary kept none. */
   answer: string;
@@ -44,8 +43,6 @@ export type LiveGeneration = {
   status: string;
   /** Completed rounds. The active thinking or tool stays in the fields above. */
   steps: LiveStep[];
-  /** Short reply shown before search and tools. Reset of the real answer keeps it. */
-  quick: string;
   /** Instructions typed while this reply is still being generated. */
   instructions: LiveInstruction[];
   /**
@@ -88,7 +85,7 @@ export function dropLastLiveInstruction(live: LiveGeneration, text: string): Liv
  * is left alone, so a repeat of the same words does not light an older row.
  */
 function emptyPrelude(): LivePrelude {
-  return { quick: "", steps: [], answer: "" };
+  return { steps: [], answer: "" };
 }
 
 /**
@@ -148,7 +145,7 @@ export function markSteersApplied(
         applied: true,
         held: false,
         batch,
-        before: { quick: live.quick, steps: split.steps, answer: split.answer },
+        before: { steps: split.steps, answer: split.answer },
         answerBelow: keptAfter ? live.answerAfterSteer : "",
       };
     }
@@ -163,7 +160,6 @@ export function markSteersApplied(
     instructions,
     joining: true,
     batch,
-    quick: fresh ? "" : live.quick,
     steps: fresh ? [] : live.steps,
     thinking: fresh ? "" : live.thinking,
     toolHint: fresh ? "" : live.toolHint,
@@ -187,7 +183,7 @@ export function holdPendingSteers(live: LiveGeneration, answer: string): LiveGen
       ...item,
       held: true,
       batch,
-      before: first ? { quick: live.quick, steps: parked, answer: "" } : emptyPrelude(),
+      before: first ? { steps: parked, answer: "" } : emptyPrelude(),
       answerBelow: first ? answer : "",
     };
     first = false;
@@ -196,7 +192,6 @@ export function holdPendingSteers(live: LiveGeneration, answer: string): LiveGen
   return {
     ...live,
     instructions,
-    quick: "",
     steps: [],
     thinking: "",
     toolHint: "",
@@ -209,7 +204,6 @@ export function holdPendingSteers(live: LiveGeneration, answer: string): LiveGen
 }
 
 export type LiveTailPiece =
-  | { kind: "quick"; text: string }
   | { kind: "process"; steps: LiveStep[] }
   | { kind: "answer"; text: string }
   | { kind: "instruction"; text: string; applied: boolean; createdAt?: number }
@@ -340,14 +334,6 @@ export function planLiveTail(
     if (!allSaved) {
       const before = group[0]?.before;
       if (before) {
-        const quick = before.quick.trim();
-        const quickShown = messages.some(
-          (message) =>
-            isFreshRow(message, knownIds) &&
-            message.kind === "quick" &&
-            message.content.trim() === quick,
-        );
-        if (quick && !quickShown) pieces.push({ kind: "quick", text: before.quick });
         if (before.steps.length > 0) pieces.push({ kind: "process", steps: before.steps });
         pushAnswer(pieces, before.answer, answers, usedAnswers);
       }
@@ -406,12 +392,7 @@ export function applyChatDelta(live: LiveGeneration, delta: ChatDelta): LiveGene
   }
   const base = closeOpenBatch(live);
   const steps = base.steps ?? [];
-  if (kind === "quick-reset") {
-    return { ...base, quick: "" };
-  }
-  if (kind === "quick") {
-    return { ...base, quick: base.quick + delta.text };
-  }
+  if (kind === "quick" || kind === "quick-reset") return base;
   if (kind === "reset") {
     return { ...base, stream: "", thinking: "", toolHint: "", status: "", steps };
   }

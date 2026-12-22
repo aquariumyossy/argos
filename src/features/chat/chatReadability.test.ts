@@ -32,7 +32,6 @@ const live = (threadId = "thread-a"): LiveGeneration => ({
   toolHint: "",
   status: "",
   steps: [],
-  quick: "",
   instructions: [],
   answerAfterSteer: "",
   joining: false,
@@ -256,7 +255,7 @@ describe("process disclosure", () => {
     expect(answer.message.content).toBe("回答です");
   });
 
-  it("keeps the short reply and an earlier answer visible beside the tools", () => {
+  it("hides legacy quick messages from the transcript layout", () => {
     const items = layoutTranscript([
       msg({ id: "u", role: "user", content: "質問" }),
       msg({ id: "q", role: "assistant", kind: "quick", content: "確認します。" }),
@@ -270,24 +269,17 @@ describe("process disclosure", () => {
       msg({ id: "a2", role: "assistant", content: "一度目の答えです。" }),
       msg({ id: "a3", role: "assistant", content: "二度目の答えです。" }),
     ]);
-    expect(items.map((item) => item.kind)).toEqual([
-      "message",
-      "message",
-      "process",
-      "message",
-      "message",
-    ]);
-    expect(items[1]).toMatchObject({
-      kind: "message",
-      message: { content: "確認します。" },
-    });
-    const process = items[2];
+    expect(items.map((item) => item.kind)).toEqual(["message", "process", "message", "message"]);
+    expect(items.some((item) => item.kind === "message" && item.message.content === "確認します。")).toBe(
+      false,
+    );
+    const process = items[1];
     if (process.kind !== "process") throw new Error("process missing");
     expect(process.entries.some((entry) => entry.type === "aside" && entry.text.includes("一度目"))).toBe(
       false,
     );
-    expect(items[3]).toMatchObject({ kind: "message", message: { content: "一度目の答えです。" } });
-    expect(items[4]).toMatchObject({
+    expect(items[2]).toMatchObject({ kind: "message", message: { content: "一度目の答えです。" } });
+    expect(items[3]).toMatchObject({
       kind: "message",
       isAnswer: true,
       message: { content: "二度目の答えです。" },
