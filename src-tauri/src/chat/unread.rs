@@ -65,10 +65,10 @@ impl ChatUnread {
         if !focused {
             return false;
         }
-        let Some(id) = inner.viewport.thread_id.as_deref() else {
+        let Some(id) = inner.viewport.thread_id.clone() else {
             return false;
         };
-        inner.threads.remove(id)
+        inner.threads.remove(&id)
     }
 
     pub fn clear_thread(&self, thread_id: &str) -> bool {
