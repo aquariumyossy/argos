@@ -75,7 +75,7 @@ pub async fn run_routine<R: tauri::Runtime>(
         .map_err(|e| e.to_string())?;
 
     let outcome = execute_prompt(app, state.clone(), &routine, cancel.clone(), &request_id).await;
-    let user_stopped = state.routines.user_stop_requested();
+    let user_stopped = state.routines.take_user_stopped(&request_id);
     let cancelled = !user_stopped
         && (cancel.load(Ordering::SeqCst)
             || outcome
@@ -110,7 +110,6 @@ pub async fn run_routine<R: tauri::Runtime>(
         .map_err(|e| e.to_string())?;
 
     if user_stopped {
-        state.routines.clear_user_stop();
         return Err(ROUTINE_USER_STOPPED.into());
     }
     if cancelled {
@@ -927,8 +926,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(state.is_llm_busy());
-        state.routines.request_user_stop();
-        assert!(state.cancel_routine_llm());
+        let request_id = state
+            .cancel_routine_llm()
+            .expect("routine job is running");
+        state.routines.mark_user_stopped(&request_id);
         assert!(!state.is_llm_busy());
         let err = tokio::time::timeout(std::time::Duration::from_secs(5), task)
             .await
@@ -945,6 +946,70 @@ mod tests {
         assert!(after.enabled);
         assert!(after.next_run_at > chrono::Utc::now().timestamp());
         assert!(after.last_run_at > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_stop_of_routine_a_does_not_discard_routine_b() {
+        let (dir, state) = test_state();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = Arc::new(AtomicBool::new(false));
+        let held_flag = held.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            held_flag.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        });
+        point_at(&state, port);
+        let routine_a = sample_routine(&state);
+        let state_run = state.clone();
+        let id_a = routine_a.id.clone();
+        let task = tokio::spawn(async move {
+            run_routine::<tauri::Wry>(None, state_run, &id_a, "manual").await
+        });
+        let started = std::time::Instant::now();
+        while !held.load(Ordering::SeqCst) {
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("routine A did not reach the hung model");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let request_a = state.cancel_routine_llm().expect("A is running");
+        state.routines.mark_user_stopped(&request_a);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("A stops")
+            .unwrap()
+            .expect_err("stopped");
+        assert_eq!(err, ROUTINE_USER_STOPPED);
+
+        // A late stop after A finished must not mark a request for the next run.
+        assert!(state.cancel_routine_llm().is_none());
+        // Even a leftover mark for A's request cannot match B's request id.
+        state.routines.mark_user_stopped(&request_a);
+
+        let (port_b, _) = serve_script(vec![content_stop("Bの結果です。")]);
+        point_at(&state, port_b);
+        let routine_b = create_routine(
+            &state.db,
+            "次の確認",
+            "結果を書いて",
+            &Schedule::Daily { hour: 9, minute: 0 },
+            "",
+            "always",
+            true,
+        )
+        .unwrap();
+        let run_b = run_routine::<tauri::Wry>(None, state.clone(), &routine_b.id, "manual")
+            .await
+            .expect("B finishes");
+        assert_eq!(run_b.status, "ok");
+        assert!(run_b.result.contains("Bの結果です。"), "{}", run_b.result);
+        assert_ne!(run_b.error, "停止しました。");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

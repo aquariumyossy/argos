@@ -133,20 +133,13 @@ pub fn routine_cancel_running(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
-    let running = state.routines.running_id().is_some()
-        || state
-            .llm_job
-            .read()
-            .as_ref()
-            .is_some_and(|job| job.kind == "routine");
-    if !running {
+    let Some(request_id) = state.cancel_routine_llm() else {
         return Ok(false);
-    }
-    state.routines.request_user_stop();
-    let stopped = state.cancel_routine_llm();
+    };
+    state.routines.mark_user_stopped(&request_id);
     refresh_from_db(&app);
     let _ = tauri::Emitter::emit(&app, "routines-updated", ());
-    Ok(stopped || running)
+    Ok(true)
 }
 
 #[tauri::command]

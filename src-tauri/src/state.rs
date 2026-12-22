@@ -301,17 +301,17 @@ impl AppState {
     }
 
     /// Stop a running 行動予定 and free the LLM lock so chat can send again.
-    pub fn cancel_routine_llm(&self) -> bool {
+    /// Returns the cancelled job's `request_id`, or `None` when no routine job is active.
+    pub fn cancel_routine_llm(&self) -> Option<String> {
         let mut slot = self.llm_job.write();
-        let Some(job) = slot.as_ref() else {
-            return false;
-        };
+        let job = slot.as_ref()?;
         if job.kind != "routine" {
-            return false;
+            return None;
         }
         job.cancel.store(true, Ordering::SeqCst);
+        let request_id = job.request_id.clone();
         slot.take();
-        true
+        Some(request_id)
     }
 }
 

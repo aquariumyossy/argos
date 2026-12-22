@@ -18,7 +18,7 @@ pub struct Runtime {
     pub queue: Mutex<RoutineQueue>,
     triggers: Mutex<HashMap<String, String>>,
     worker_started: AtomicBool,
-    user_stop: AtomicBool,
+    stopped_request: Mutex<Option<String>>,
 }
 
 impl Runtime {
@@ -27,20 +27,23 @@ impl Runtime {
             queue: Mutex::new(RoutineQueue::default()),
             triggers: Mutex::new(HashMap::new()),
             worker_started: AtomicBool::new(false),
-            user_stop: AtomicBool::new(false),
+            stopped_request: Mutex::new(None),
         }
     }
 
-    pub fn request_user_stop(&self) {
-        self.user_stop.store(true, Ordering::SeqCst);
+    pub fn mark_user_stopped(&self, request_id: &str) {
+        *self.stopped_request.lock() = Some(request_id.to_string());
     }
 
-    pub fn user_stop_requested(&self) -> bool {
-        self.user_stop.load(Ordering::SeqCst)
-    }
-
-    pub fn clear_user_stop(&self) {
-        self.user_stop.store(false, Ordering::SeqCst);
+    /// True only when this run is the one the user stopped.
+    pub fn take_user_stopped(&self, request_id: &str) -> bool {
+        let mut slot = self.stopped_request.lock();
+        if slot.as_deref() == Some(request_id) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn running_id(&self) -> Option<String> {
