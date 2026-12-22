@@ -3,6 +3,8 @@
 //! (budget tokens × 8 characters) and asks once more with thinking off.
 //! Twin of LexCrew-Doc `src/shared/thinking.ts` and `src-tauri/src/thinking.rs`.
 
+use std::collections::HashSet;
+
 use parking_lot::Mutex;
 use serde_json::Value;
 
@@ -112,6 +114,67 @@ pub fn runaway_thinking_chars(budget: Option<u32>) -> usize {
 
 pub fn thinking_enabled(settings: &Settings) -> bool {
     settings.llm_thinking.trim() != "off"
+}
+
+/// Endpoints and models that refused a thinking-off request.
+/// Keyed by normalized base URL and model name, the same pair the instant reply uses.
+static THINKING_OFF_REJECTIONS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Tests that remember or forget a thinking-off rejection take this first.
+#[cfg(test)]
+pub fn lock_thinking_off_cache_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn thinking_off_cache_key(base: &str, model: &str) -> String {
+    format!("{}\n{}", crate::llm::normalize_base_url(base), model.trim())
+}
+
+fn thinking_off_rejections() -> parking_lot::MutexGuard<'static, Option<HashSet<String>>> {
+    THINKING_OFF_REJECTIONS.lock()
+}
+
+/// True when this endpoint and model already refused thinking-off.
+pub fn thinking_off_rejected_for(base: &str, model: &str) -> bool {
+    let key = thinking_off_cache_key(base, model);
+    if key.trim().is_empty() {
+        return false;
+    }
+    thinking_off_rejections()
+        .get_or_insert_with(HashSet::new)
+        .contains(&key)
+}
+
+/// Remember that this endpoint and model refused thinking-off.
+pub fn remember_thinking_off_rejection(base: &str, model: &str) {
+    let key = thinking_off_cache_key(base, model);
+    if key.trim().is_empty() {
+        return;
+    }
+    thinking_off_rejections()
+        .get_or_insert_with(HashSet::new)
+        .insert(key);
+}
+
+/// Drop a remembered thinking-off refusal. Tests use this to isolate cases.
+#[cfg(test)]
+pub fn forget_thinking_off_rejection(base: &str, model: &str) {
+    let key = thinking_off_cache_key(base, model);
+    if let Some(set) = thinking_off_rejections().as_mut() {
+        set.remove(&key);
+    }
+}
+
+/// Whether a thinking-off field should be sent. Cached refusals omit it.
+pub fn thinking_off_param(base: &str, model: &str, thinking_on: bool) -> Option<bool> {
+    if thinking_on {
+        Some(true)
+    } else if thinking_off_rejected_for(base, model) {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 pub fn thinking_budget_unset_notice() -> String {
@@ -380,6 +443,26 @@ mod tests {
             known_budget_for("http://127.0.0.1:8000/v1"),
             KnownBudget::Unknown
         );
+    }
+
+    #[test]
+    fn thinking_off_cache_is_per_endpoint_and_model() {
+        let _guard = lock_thinking_off_cache_for_test();
+        let base = "http://127.0.0.1:9/v1";
+        let model = "cache-model-a";
+        forget_thinking_off_rejection(base, model);
+        forget_thinking_off_rejection(base, "cache-model-b");
+        forget_thinking_off_rejection("http://127.0.0.1:10/v1", model);
+        assert!(!thinking_off_rejected_for(base, model));
+        assert_eq!(thinking_off_param(base, model, false), Some(false));
+        remember_thinking_off_rejection(base, model);
+        assert!(thinking_off_rejected_for(base, model));
+        assert_eq!(thinking_off_param(base, model, false), None);
+        assert_eq!(thinking_off_param(base, model, true), Some(true));
+        assert!(!thinking_off_rejected_for(base, "cache-model-b"));
+        assert!(!thinking_off_rejected_for("http://127.0.0.1:10/v1", model));
+        forget_thinking_off_rejection(base, model);
+        assert!(!thinking_off_rejected_for(base, model));
     }
 
     #[test]

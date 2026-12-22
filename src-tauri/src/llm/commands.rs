@@ -1855,44 +1855,17 @@ fn quick_reply_turns(question: &str) -> Vec<ChatTurn> {
     ]
 }
 
-fn quick_reply_rejections() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static REJECTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    REJECTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-fn quick_reply_cache_key(settings: &crate::db::Settings) -> String {
-    format!(
-        "{}\n{}",
-        llm::normalize_base_url(&settings.llm_base_url),
-        settings.llm_model.trim()
-    )
-}
-
 fn quick_reply_was_rejected(settings: &crate::db::Settings) -> bool {
-    quick_reply_rejections()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .contains(&quick_reply_cache_key(settings))
+    llm::thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model)
 }
 
 fn remember_quick_reply_rejection(settings: &crate::db::Settings) {
-    let key = quick_reply_cache_key(settings);
-    if key.trim().is_empty() {
-        return;
-    }
-    quick_reply_rejections()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(key);
+    llm::thinking::remember_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
 }
 
 #[cfg(test)]
 fn forget_quick_reply_rejection(settings: &crate::db::Settings) {
-    quick_reply_rejections()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(&quick_reply_cache_key(settings));
+    llm::thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
 }
 
 /// Thinking off already makes the main answer fast. A model that refused
