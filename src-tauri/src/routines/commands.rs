@@ -60,6 +60,7 @@ pub fn routine_create(
         &input.path_prefix,
         &input.pending_mode,
         input.enabled,
+        "",
     )?;
     refresh_from_db(&app);
     Ok(row)

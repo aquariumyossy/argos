@@ -303,6 +303,22 @@ describe("process disclosure", () => {
     expect(items.every((item) => item.kind === "message")).toBe(true);
   });
 
+  it("does not treat a routine post as the latest answer", () => {
+    const items = layoutTranscript([
+      msg({ id: "u", role: "user", content: "調べて" }),
+      msg({ id: "a", role: "assistant", content: "契約は成立しています [1]" }),
+      msg({
+        id: "r",
+        role: "assistant",
+        kind: "routine",
+        content: "【行動予定: 毎朝の確認】（2026-12-22 16:38）\n根拠は [1] です。",
+      }),
+    ]);
+    const answers = items.filter((item) => item.kind === "message" && item.isAnswer);
+    expect(answers).toHaveLength(1);
+    expect(answers[0]?.kind === "message" ? answers[0].message.id : "").toBe("a");
+  });
+
   it("shows the page-check line in the tool result", () => {
     const line = "ページ画像1枚を確認しました（この送信で1回目）";
     const items = layoutTranscript([

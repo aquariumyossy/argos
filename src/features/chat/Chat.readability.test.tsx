@@ -442,6 +442,44 @@ describe("search result badges", () => {
     expect(within(details).getByRole("button", { name: "[2] 債権届出書" })).toBeTruthy();
     expect(within(details).getByRole("button", { name: "[3] 解説ページ" })).toBeTruthy();
   });
+
+  it("keeps search results on the previous answer when a routine post arrives", async () => {
+    messages = [
+      row({ id: "u", role: "user", content: "調べて" }),
+      row({ id: "a", role: "assistant", content: "契約は成立しています [1]" }),
+      row({
+        id: "r",
+        role: "assistant",
+        kind: "routine",
+        content: "【行動予定: 毎朝の確認】（2026-12-22 16:38）\n根拠は [1] です。",
+      }),
+    ];
+    sources = [
+      src({
+        id: "s1",
+        title: "官報",
+        path: "C:/docs/官報.pdf",
+        citeNo: 1,
+        sortOrder: 1,
+        citedAssistantMessageId: "a",
+        injectedUserMessageId: "u",
+      }),
+    ];
+    await renderChat();
+    expect(await screen.findByText("契約は成立しています")).toBeTruthy();
+    expect(screen.getByText(/根拠は \[1\] です。/)).toBeTruthy();
+    const answer = screen.getByText("契約は成立しています").closest("article");
+    const routine = screen.getByText(/根拠は \[1\] です。/).closest("article");
+    if (!(answer instanceof HTMLElement) || !(routine instanceof HTMLElement)) {
+      throw new Error("answer articles missing");
+    }
+    expect(within(answer).getByRole("button", { name: "[1] 官報" })).toBeTruthy();
+    expect(within(routine).queryByRole("button", { name: "[1] 官報" })).toBeNull();
+    const routineCite = [...routine.querySelectorAll("a, button")].filter((el) =>
+      (el.textContent ?? "").includes("[1]"),
+    );
+    expect(routineCite).toHaveLength(0);
+  });
 });
 
 describe("thinking and tool history", () => {

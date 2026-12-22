@@ -32,6 +32,19 @@ describe("noteLinksByMessage", () => {
     expect(links.has("tool")).toBe(false);
   });
 
+  it("does not move the open button onto a later routine post", () => {
+    const links = noteLinksByMessage([
+      msg("u", "user", "書いて"),
+      msg("tool", "tool", written("事件メモ"), { toolName: "write_note" }),
+      msg("reply", "assistant", "書きました。"),
+      msg("routine", "assistant", "【行動予定: 毎朝の確認】（2026-12-22 16:38）\n確認しました。", {
+        kind: "routine",
+      }),
+    ]);
+    expect(links.get("reply")).toEqual([{ id, title: "事件メモ" }]);
+    expect(links.has("routine")).toBe(false);
+  });
+
   it("keeps the latest title when the same note is written twice", () => {
     const links = noteLinksByMessage([
       msg("u", "user", "書いて"),

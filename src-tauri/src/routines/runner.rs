@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use super::deliver::{deliver_routine_result_to_chat, should_post_routine_result};
 use super::manage::schedule_from_row;
 use super::pending::{display_result, should_mark_pending, QUIET_SENTINEL};
 use super::safety::{routine_allows_tool, routine_blocked_tool_message};
@@ -114,6 +115,23 @@ pub async fn run_routine<R: tauri::Runtime>(
     }
     if cancelled {
         return Err(ROUTINE_CANCELLED.into());
+    }
+
+    if should_post_routine_result(&routine.pending_mode, &result, failed) {
+        if let Ok(Some(latest)) = state.db.get_routine(routine_id) {
+            match deliver_routine_result_to_chat(&state.db, &latest, &stored_result) {
+                Ok(thread_id) => {
+                    if let Some(app) = app {
+                        let _ = tauri::Emitter::emit(
+                            app,
+                            "llm-chat-thread-updated",
+                            json!({ "threadId": thread_id }),
+                        );
+                    }
+                }
+                Err(err) => eprintln!("argos: routine chat delivery failed: {err}"),
+            }
+        }
     }
 
     state
@@ -488,6 +506,7 @@ mod tests {
             "",
             "always",
             true,
+            "",
         )
         .unwrap()
     }
@@ -571,6 +590,7 @@ mod tests {
             "",
             "always",
             true,
+            "",
         )
         .unwrap();
         let before = state.db.get_routine(&row.id).unwrap().unwrap();
@@ -998,6 +1018,7 @@ mod tests {
             "",
             "always",
             true,
+            "",
         )
         .unwrap();
         let run_b = run_routine::<tauri::Wry>(None, state.clone(), &routine_b.id, "manual")
@@ -1006,6 +1027,168 @@ mod tests {
         assert_eq!(run_b.status, "ok");
         assert!(run_b.result.contains("Bの結果です。"), "{}", run_b.result);
         assert_ne!(run_b.error, "停止しました。");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finished_run_posts_to_the_originating_chat_thread() {
+        let (dir, state) = test_state();
+        let chat = state.db.create_llm_thread("相談", true).unwrap();
+        state
+            .db
+            .insert_llm_message(&chat.id, "user", "あとで知らせて")
+            .unwrap();
+        state
+            .db
+            .insert_llm_message(&chat.id, "assistant", "予定を作りました。")
+            .unwrap();
+        let (port, _) = serve_script(vec![content_stop("新着が1件あります。")]);
+        point_at(&state, port);
+        let row = create_routine(
+            &state.db,
+            "メール確認",
+            "新着をまとめて",
+            &Schedule::Daily { hour: 8, minute: 0 },
+            "",
+            "always",
+            true,
+            &chat.id,
+        )
+        .unwrap();
+        let run = run_routine::<tauri::Wry>(None, state.clone(), &row.id, "manual")
+            .await
+            .expect("run");
+        assert_eq!(run.status, "ok");
+        let messages = state.db.list_llm_messages(&chat.id).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].content, "あとで知らせて");
+        assert_eq!(messages[1].content, "予定を作りました。");
+        assert_eq!(messages[2].role, "assistant");
+        assert!(
+            messages[2]
+                .content
+                .starts_with("【行動予定: メール確認】（"),
+            "{}",
+            messages[2].content
+        );
+        assert!(
+            messages[2].content.contains("新着が1件あります。"),
+            "{}",
+            messages[2].content
+        );
+        assert_eq!(state.db.list_llm_threads().unwrap()[0].id, chat.id);
+        assert_eq!(state.db.list_llm_threads().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quiet_findings_run_does_not_post_to_chat() {
+        let (dir, state) = test_state();
+        let chat = state.db.create_llm_thread("相談", true).unwrap();
+        state
+            .db
+            .insert_llm_message(&chat.id, "user", "変化だけ教えて")
+            .unwrap();
+        let (port, _) = serve_script(vec![content_stop("変化はありません。\n【該当なし】")]);
+        point_at(&state, port);
+        let row = create_routine(
+            &state.db,
+            "静かな確認",
+            "変化を見て",
+            &Schedule::Daily { hour: 8, minute: 0 },
+            "",
+            "on_findings",
+            true,
+            &chat.id,
+        )
+        .unwrap();
+        let run = run_routine::<tauri::Wry>(None, state.clone(), &row.id, "schedule")
+            .await
+            .expect("quiet run");
+        assert_eq!(run.status, "ok");
+        assert!(!run.pending);
+        let messages = state.db.list_llm_messages(&chat.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "変化だけ教えて");
+        let runs = state.db.list_routine_runs(&row.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].pending);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn window_created_routine_opens_a_visible_chat_thread() {
+        let (dir, state) = test_state();
+        let (port, _) = serve_script(vec![content_stop("確認しました。")]);
+        point_at(&state, port);
+        let row = sample_routine(&state);
+        assert!(row.chat_thread_id.is_empty());
+        run_routine::<tauri::Wry>(None, state.clone(), &row.id, "manual")
+            .await
+            .expect("run");
+        let saved = state.db.get_routine(&row.id).unwrap().unwrap();
+        assert!(!saved.chat_thread_id.is_empty());
+        let listed = state.db.list_llm_threads().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.chat_thread_id);
+        assert_eq!(listed[0].title, "行動予定: 毎朝の確認");
+        let messages = state.db.list_llm_messages(&saved.chat_thread_id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].content.contains("確認しました。"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleted_routine_does_not_post_or_create_a_chat_thread() {
+        let (dir, state) = test_state();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let held_flag = held.clone();
+        let release_flag = release.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            held_flag.store(true, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            while !release_flag.load(Ordering::SeqCst) {
+                if started.elapsed() > std::time::Duration::from_secs(8) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = std::io::Write::write_all(&mut sock, &content_stop("消したあとの結果です。"));
+            let _ = std::io::Write::flush(&mut sock);
+        });
+        point_at(&state, port);
+        let row = sample_routine(&state);
+        assert!(row.chat_thread_id.is_empty());
+        let state_run = state.clone();
+        let id = row.id.clone();
+        let task =
+            tokio::spawn(
+                async move { run_routine::<tauri::Wry>(None, state_run, &id, "manual").await },
+            );
+        let started = std::time::Instant::now();
+        while !held.load(Ordering::SeqCst) {
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("routine did not reach the model");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.db.delete_routine(&row.id).unwrap());
+        release.store(true, Ordering::SeqCst);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("run finishes after delete");
+        assert!(state.db.get_routine(&row.id).unwrap().is_none());
+        assert!(
+            state.db.list_llm_threads().unwrap().is_empty(),
+            "deleted routine must not create a visible chat thread"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

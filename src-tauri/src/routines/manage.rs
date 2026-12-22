@@ -214,6 +214,7 @@ pub fn create_routine(
     path_prefix: &str,
     pending_mode: &str,
     enabled: bool,
+    chat_thread_id: &str,
 ) -> Result<RoutineRow, String> {
     let (name, prompt) = validate_name_prompt(name, prompt)?;
     let now = Local::now();
@@ -235,6 +236,7 @@ pub fn create_routine(
         last_run_at: 0,
         created_at: ts,
         updated_at: ts,
+        chat_thread_id: chat_thread_id.trim().to_string(),
     };
     db.insert_routine(&row).map_err(|e| e.to_string())?;
     Ok(row)
@@ -255,11 +257,19 @@ pub fn apply_routine_update(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "行動予定が見つかりません。".to_string())?;
     if let Some(name) = name {
-        let (name, _) = validate_name_prompt(name, if row.prompt.is_empty() { "x" } else { &row.prompt })?;
+        let (name, _) = validate_name_prompt(
+            name,
+            if row.prompt.is_empty() {
+                "x"
+            } else {
+                &row.prompt
+            },
+        )?;
         row.name = name;
     }
     if let Some(prompt) = prompt {
-        let (_, prompt) = validate_name_prompt(if row.name.is_empty() { "x" } else { &row.name }, prompt)?;
+        let (_, prompt) =
+            validate_name_prompt(if row.name.is_empty() { "x" } else { &row.name }, prompt)?;
         row.prompt = prompt;
     }
     if let Some(schedule) = schedule {
@@ -429,10 +439,10 @@ pub fn sync_chat_routine_tool(
     }
 }
 
-pub fn execute_routine_tool(db: &Db, name: &str, args: &Value) -> Option<String> {
+pub fn execute_routine_tool(db: &Db, thread_id: &str, name: &str, args: &Value) -> Option<String> {
     match name {
         "list_routines" => Some(list_routines_text(db)),
-        "create_routine" => Some(tool_create(db, args)),
+        "create_routine" => Some(tool_create(db, thread_id, args)),
         "update_routine" => Some(tool_update(db, args)),
         "set_routine_enabled" => Some(tool_set_enabled(db, args)),
         "delete_routine" => Some(tool_delete(db, args)),
@@ -440,7 +450,20 @@ pub fn execute_routine_tool(db: &Db, name: &str, args: &Value) -> Option<String>
     }
 }
 
-fn tool_create(db: &Db, args: &Value) -> String {
+fn originating_chat_thread_id(db: &Db, thread_id: &str) -> String {
+    let thread_id = thread_id.trim();
+    if thread_id.is_empty() {
+        return String::new();
+    }
+    match db.get_llm_thread(thread_id) {
+        Ok(Some(_)) if db.llm_thread_origin(thread_id).unwrap_or_default() != "routine" => {
+            thread_id.to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+fn tool_create(db: &Db, thread_id: &str, args: &Value) -> String {
     let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
     let schedule = match parse_schedule_value(args) {
@@ -455,7 +478,10 @@ fn tool_create(db: &Db, args: &Value) -> String {
         .get("pending_mode")
         .and_then(|v| v.as_str())
         .unwrap_or(PENDING_ALWAYS);
-    let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let enabled = args
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     match create_routine(
         db,
         name,
@@ -464,6 +490,7 @@ fn tool_create(db: &Db, args: &Value) -> String {
         path_prefix,
         pending_mode,
         enabled,
+        &originating_chat_thread_id(db, thread_id),
     ) {
         Ok(row) => format!(
             "行動予定『{}』を作りました。id={}。{}",
@@ -556,7 +583,8 @@ mod tests {
     use super::*;
 
     fn temp_db() -> (std::path::PathBuf, Db) {
-        let dir = std::env::temp_dir().join(format!("argos-routine-tools-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("argos-routine-tools-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("argos.db")).unwrap();
         (dir, db)
@@ -565,8 +593,10 @@ mod tests {
     #[test]
     fn chat_tools_create_list_update_disable_and_delete() {
         let (dir, db) = temp_db();
+        let chat = db.create_llm_thread("相談", true).unwrap();
         let created = execute_routine_tool(
             &db,
+            &chat.id,
             "create_routine",
             &json!({
                 "name": "毎朝のメール確認",
@@ -578,11 +608,13 @@ mod tests {
         )
         .unwrap();
         assert!(created.contains("毎朝のメール確認"), "{created}");
-        let listed = execute_routine_tool(&db, "list_routines", &json!({})).unwrap();
+        assert_eq!(db.list_routines().unwrap()[0].chat_thread_id, chat.id);
+        let listed = execute_routine_tool(&db, &chat.id, "list_routines", &json!({})).unwrap();
         assert!(listed.contains("毎朝のメール確認"), "{listed}");
         let id = db.list_routines().unwrap()[0].id.clone();
         let updated = execute_routine_tool(
             &db,
+            &chat.id,
             "update_routine",
             &json!({ "id": id, "time": "09:15", "kind": "daily" }),
         )
@@ -590,15 +622,18 @@ mod tests {
         assert!(updated.contains("更新"), "{updated}");
         let row = db.get_routine(&id).unwrap().unwrap();
         assert!(row.schedule_json.contains("09:15"), "{}", row.schedule_json);
+        assert_eq!(row.chat_thread_id, chat.id);
         let off = execute_routine_tool(
             &db,
+            &chat.id,
             "set_routine_enabled",
             &json!({ "id": id, "enabled": false }),
         )
         .unwrap();
         assert!(off.contains("オフ"), "{off}");
         assert!(!db.get_routine(&id).unwrap().unwrap().enabled);
-        let deleted = execute_routine_tool(&db, "delete_routine", &json!({ "id": id })).unwrap();
+        let deleted =
+            execute_routine_tool(&db, &chat.id, "delete_routine", &json!({ "id": id })).unwrap();
         assert!(deleted.contains("消しました"), "{deleted}");
         assert!(db.list_routines().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -649,6 +684,7 @@ mod tests {
         };
         let created = execute_routine_tool(
             &state.db,
+            "",
             "create_routine",
             &json!({
                 "name": "確認",
@@ -660,10 +696,14 @@ mod tests {
         .unwrap();
         assert!(created.contains("作りました"), "{created}");
         let id = state.db.list_routines().unwrap()[0].id.clone();
+        assert_eq!(
+            state.db.get_routine(&id).unwrap().unwrap().chat_thread_id,
+            ""
+        );
         state.routines.enqueue(&id);
         assert_eq!(state.routines.queue.lock().queued_len(), 1);
         let deleted =
-            execute_routine_tool(&state.db, "delete_routine", &json!({ "id": id })).unwrap();
+            execute_routine_tool(&state.db, "", "delete_routine", &json!({ "id": id })).unwrap();
         sync_chat_routine_tool(&state, "delete_routine", &json!({ "id": id }), &deleted);
         assert_eq!(state.routines.queue.lock().queued_len(), 0);
         assert!(chat_routine_tool_mutates("create_routine"));

@@ -463,7 +463,7 @@ export default function Routines() {
         {selected && !editing && selectedId ? (
           <>
             <header className="routines-main-head">
-              <div>
+              <div className="routines-main-head-text">
                 <h2>{selected.name}</h2>
                 <p className="routines-muted">
                   {describeSchedule(selected)} ・ {selected.enabled ? "オン" : "オフ"} ・{" "}

@@ -19,6 +19,7 @@ pub struct RoutineRow {
     pub last_run_at: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    pub chat_thread_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,7 +37,7 @@ pub struct RoutineRunRow {
     pub trigger: String,
 }
 
-const ROUTINE_COLS: &str = "id, name, prompt, enabled, schedule_kind, schedule_json, path_prefix, pending_mode, next_run_at, last_run_at, created_at, updated_at";
+const ROUTINE_COLS: &str = "id, name, prompt, enabled, schedule_kind, schedule_json, path_prefix, pending_mode, next_run_at, last_run_at, created_at, updated_at, COALESCE(chat_thread_id, '')";
 const RUN_COLS: &str =
     "id, routine_id, started_at, finished_at, status, result, error, pending, read_at, trigger";
 
@@ -54,6 +55,7 @@ fn map_routine(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRow> {
         last_run_at: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        chat_thread_id: row.get(12)?,
     })
 }
 
@@ -92,8 +94,8 @@ impl Db {
     pub fn insert_routine(&self, row: &RoutineRow) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO routines(id, name, prompt, enabled, schedule_kind, schedule_json, path_prefix, pending_mode, next_run_at, last_run_at, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO routines(id, name, prompt, enabled, schedule_kind, schedule_json, path_prefix, pending_mode, next_run_at, last_run_at, created_at, updated_at, chat_thread_id)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             rusqlite::params![
                 row.id,
                 row.name,
@@ -106,7 +108,8 @@ impl Db {
                 row.next_run_at,
                 row.last_run_at,
                 row.created_at,
-                row.updated_at
+                row.updated_at,
+                row.chat_thread_id
             ],
         )?;
         Ok(())
@@ -139,7 +142,10 @@ impl Db {
         Ok(n > 0)
     }
 
-    pub fn list_routine_runs(&self, routine_id: &str) -> Result<Vec<RoutineRunRow>, rusqlite::Error> {
+    pub fn list_routine_runs(
+        &self,
+        routine_id: &str,
+    ) -> Result<Vec<RoutineRunRow>, rusqlite::Error> {
         let conn = self.conn.lock();
         let sql = format!(
             "SELECT {RUN_COLS} FROM routine_runs WHERE routine_id=?1 ORDER BY started_at DESC, rowid DESC"
@@ -202,7 +208,10 @@ impl Db {
     }
 
     /// Opening a result marks it read. Returns the updated row.
-    pub fn mark_routine_run_read(&self, id: &str) -> Result<Option<RoutineRunRow>, rusqlite::Error> {
+    pub fn mark_routine_run_read(
+        &self,
+        id: &str,
+    ) -> Result<Option<RoutineRunRow>, rusqlite::Error> {
         {
             let conn = self.conn.lock();
             let now = chrono::Utc::now().timestamp();
@@ -262,6 +271,18 @@ impl Db {
         })
     }
 
+    pub fn set_routine_chat_thread_id(
+        &self,
+        routine_id: &str,
+        thread_id: &str,
+    ) -> Result<usize, rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE routines SET chat_thread_id=?1 WHERE id=?2",
+            rusqlite::params![thread_id, routine_id],
+        )
+    }
+
     pub fn llm_thread_origin(&self, id: &str) -> Result<String, rusqlite::Error> {
         let conn = self.conn.lock();
         let origin: String = conn
@@ -300,6 +321,7 @@ mod tests {
             last_run_at: 0,
             created_at: 1,
             updated_at: 1,
+            chat_thread_id: String::new(),
         }
     }
 
@@ -362,6 +384,60 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, chat.id);
         assert_eq!(db.llm_thread_origin(&hidden.id).unwrap(), "routine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_thread_id_migrates_on_existing_routines_table() {
+        let dir =
+            std::env::temp_dir().join(format!("argos-routines-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("argos.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE routines (
+                  id TEXT PRIMARY KEY,
+                  name TEXT NOT NULL DEFAULT '',
+                  prompt TEXT NOT NULL DEFAULT '',
+                  enabled INTEGER NOT NULL DEFAULT 1,
+                  schedule_kind TEXT NOT NULL DEFAULT 'daily',
+                  schedule_json TEXT NOT NULL DEFAULT '{}',
+                  path_prefix TEXT NOT NULL DEFAULT '',
+                  pending_mode TEXT NOT NULL DEFAULT 'always',
+                  next_run_at INTEGER NOT NULL DEFAULT 0,
+                  last_run_at INTEGER NOT NULL DEFAULT 0,
+                  created_at INTEGER NOT NULL,
+                  updated_at INTEGER NOT NULL
+                );
+                INSERT INTO routines(
+                  id, name, prompt, enabled, schedule_kind, schedule_json, path_prefix,
+                  pending_mode, next_run_at, last_run_at, created_at, updated_at
+                ) VALUES (
+                  'old', '既存', '確認して', 1, 'daily', '{"kind":"daily","time":"08:00"}', '',
+                  'always', 100, 0, 1, 1
+                );
+                "#,
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let row = db.get_routine("old").unwrap().unwrap();
+        assert_eq!(row.name, "既存");
+        assert_eq!(row.chat_thread_id, "");
+        db.set_routine_chat_thread_id("old", "thread-1").unwrap();
+        assert_eq!(
+            db.get_routine("old").unwrap().unwrap().chat_thread_id,
+            "thread-1"
+        );
+        let mut updated = db.get_routine("old").unwrap().unwrap();
+        updated.name = "更新後".into();
+        db.update_routine(&updated).unwrap();
+        assert_eq!(
+            db.get_routine("old").unwrap().unwrap().chat_thread_id,
+            "thread-1"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
