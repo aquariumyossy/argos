@@ -2,7 +2,7 @@
 
 use crate::llm::tools::{
     TOOL_CREATE_NOTE, TOOL_LAW, TOOL_LIST_CALENDAR, TOOL_LIST_NOTES, TOOL_READ, TOOL_READ_NOTE,
-    TOOL_SEARCH, TOOL_WRITE_NOTE,
+    TOOL_READ_USAGE, TOOL_SEARCH, TOOL_WRITE_NOTE,
 };
 use crate::llm::folder_list::TOOL_LIST_FOLDERS;
 
@@ -19,6 +19,7 @@ pub fn routine_allows_tool(name: &str) -> bool {
             | TOOL_READ_NOTE
             | TOOL_CREATE_NOTE
             | TOOL_WRITE_NOTE
+            | TOOL_READ_USAGE
     )
 }
 
@@ -46,9 +47,16 @@ mod tests {
             TOOL_READ_NOTE,
             TOOL_CREATE_NOTE,
             TOOL_WRITE_NOTE,
+            TOOL_READ_USAGE,
         ] {
             assert!(routine_allows_tool(name), "{name}");
         }
+    }
+
+    #[test]
+    fn routine_schema_includes_read_usage() {
+        let schema = crate::llm::tools::routine_tools_schema(true).to_string();
+        assert!(schema.contains(TOOL_READ_USAGE), "{schema}");
     }
 
     #[test]

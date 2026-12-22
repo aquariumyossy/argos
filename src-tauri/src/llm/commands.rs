@@ -1762,6 +1762,7 @@ fn plan_chat_request(
     if look_image {
         system.push_str(&tools::format_look_image_system_line());
     }
+    let schema_look_image = true;
     // The date line changes once a day. Keep it last so the prefix before it stays put.
     if index_search {
         system.push_str(&tools::format_search_date_system_line(
@@ -1772,7 +1773,7 @@ fn plan_chat_request(
         web_search,
         remote_index,
         remote_only,
-        look_image,
+        schema_look_image,
         index_search,
         calendar,
     );
@@ -1831,187 +1832,8 @@ fn blank_llm_thread() -> LlmThreadRow {
     }
 }
 
-const QUICK_REPLY_MARKER: &str = "argos-quick-reply";
-const QUICK_REPLY_CHARS: usize = 120;
-const QUICK_REPLY_QUESTION_CHARS: usize = 400;
 const STEER_MODEL_TAIL: &str =
     "ここまでの回答とツールの結果は残し、この指示を反映して続けてください。";
-
-fn one_short_line(text: &str) -> String {
-    let line = text
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    line.chars().take(QUICK_REPLY_CHARS).collect()
-}
-
-fn quick_reply_turns(question: &str) -> Vec<ChatTurn> {
-    let question: String = question.chars().take(QUICK_REPLY_QUESTION_CHARS).collect();
-    let system = format!(
-        "{QUICK_REPLY_MARKER}\n\
-         即時の受け答えだけを一文で返してください。ツールも、この直前までの会話履歴もありません。\n\
-         質問の中身には答えず、これから本体が調べて答えることを短く伝えてください。\n\
-         例は「確認します。」「調べてみます。」です。\n\
-         知らない、分からない、履歴が見えない、とは書かないでください。\n\
-         別の場所で確認するよう求めたり、質問を繰り返すよう求めたりしないでください。\n\
-         80字以内。結論、手順、出典、前置きのラベルは書かないでください。"
-    );
-    vec![
-        ChatTurn::text("system", system),
-        ChatTurn::text("user", question),
-    ]
-}
-
-fn quick_reply_rejections() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static REJECTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    REJECTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-fn quick_reply_cache_key(settings: &crate::db::Settings) -> String {
-    format!(
-        "{}\n{}",
-        llm::normalize_base_url(&settings.llm_base_url),
-        settings.llm_model.trim()
-    )
-}
-
-fn quick_reply_was_rejected(settings: &crate::db::Settings) -> bool {
-    let dedicated = quick_reply_rejections()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .contains(&quick_reply_cache_key(settings));
-    dedicated
-        || llm::thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model)
-}
-
-fn remember_quick_reply_rejection(settings: &crate::db::Settings) {
-    let key = quick_reply_cache_key(settings);
-    if key.trim().is_empty() {
-        return;
-    }
-    quick_reply_rejections()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(key);
-}
-
-#[cfg(test)]
-fn forget_quick_reply_rejection(settings: &crate::db::Settings) {
-    quick_reply_rejections()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(&quick_reply_cache_key(settings));
-    llm::thinking::forget_thinking_off_rejection(&settings.llm_base_url, &settings.llm_model);
-}
-
-/// Thinking off already makes the main answer fast. A model that refused
-/// thinking-off on this endpoint is not asked for another instant reply.
-fn skip_quick_reply(settings: &crate::db::Settings) -> bool {
-    !llm::thinking::thinking_enabled(settings) || quick_reply_was_rejected(settings)
-}
-
-/// Stream one short reply and store it. Connection failures and cancel are returned.
-/// Any other model error is ignored so the real answer can still run.
-async fn stream_quick_reply<R: Runtime>(
-    app: &AppHandle<R>,
-    state: &AppState,
-    settings: &crate::db::Settings,
-    thread_id: &str,
-    request_id: &str,
-    question: &str,
-    cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
-    if skip_quick_reply(settings) {
-        return Ok(());
-    }
-    let turns = quick_reply_turns(question);
-    let shown = Arc::new(parking_lot::Mutex::new(String::new()));
-    let app_emit = app.clone();
-    let req = request_id.to_string();
-    let tid = thread_id.to_string();
-    let shown_cb = Arc::clone(&shown);
-    let outcome = llm::stream_chat_keep_thinking_fields(
-        settings,
-        &turns,
-        cancel,
-        None,
-        llm::runaway_chars_for(&settings.llm_base_url),
-        Some(false),
-        Some(80),
-        move |kind, delta| {
-            let mut buf = shown_cb.lock();
-            let (emit_kind, emit_text) = match kind {
-                "reset" => {
-                    buf.clear();
-                    ("quick-reset", String::new())
-                }
-                "content" => {
-                    if buf.contains('\n') {
-                        return;
-                    }
-                    let room = QUICK_REPLY_CHARS.saturating_sub(buf.chars().count());
-                    if room == 0 {
-                        return;
-                    }
-                    let mut piece = String::new();
-                    for ch in delta.chars() {
-                        if ch == '\n' || piece.chars().count() >= room {
-                            break;
-                        }
-                        piece.push(ch);
-                    }
-                    if piece.is_empty() {
-                        return;
-                    }
-                    buf.push_str(&piece);
-                    ("quick", piece)
-                }
-                "status" => ("status", delta.to_string()),
-                _ => return,
-            };
-            let _ = app_emit.emit(
-                "llm-chat-delta",
-                LlmChatDelta {
-                    request_id: req.clone(),
-                    thread_id: tid.clone(),
-                    text: emit_text,
-                    kind: emit_kind.into(),
-                },
-            );
-        },
-    )
-    .await;
-    match outcome {
-        Err(error) if llm::is_cancelled_error(&error) => return Err(error),
-        Err(error) if crate::llm::http_error::is_connection_message(&error) => return Err(error),
-        Err(error) if llm::is_thinking_off_rejected(&error) => {
-            remember_quick_reply_rejection(settings);
-            return Ok(());
-        }
-        Err(_) => return Ok(()),
-        Ok(_) => {}
-    }
-    let text = one_short_line(&shown.lock());
-    if text.is_empty() {
-        return Ok(());
-    }
-    state
-        .db
-        .insert_llm_message_full(
-            thread_id,
-            "assistant",
-            &text,
-            "",
-            "",
-            "",
-            "",
-            crate::db::LLM_MESSAGE_QUICK,
-        )
-        .map(|_| ())
-        .map_err(|err| err.to_string())
-}
 
 fn take_steers(state: &AppState) -> Vec<crate::state::QueuedSteer> {
     let steers = {
@@ -2521,49 +2343,6 @@ async fn llm_send_inner<R: Runtime>(
             ));
         }
     }
-    match stream_quick_reply(
-        app,
-        state,
-        &settings,
-        &thread.id,
-        &request_id,
-        &content,
-        cancel.clone(),
-    )
-    .await
-    {
-        Ok(()) => {}
-        Err(error) if llm::is_cancelled_error(&error) => {
-            let _ = persist_steers(state, &thread.id);
-            return Ok(send_cancelled(
-                thread,
-                user_message,
-                &settings.llm_base_url,
-                warning,
-            ));
-        }
-        Err(error) if crate::llm::http_error::is_connection_message(&error) => {
-            let error = llm::endpoints::failure_for_pinned_job(&settings, &error);
-            let _ = app.emit(
-                "llm-chat-error",
-                LlmChatError {
-                    request_id: request_id.clone(),
-                    thread_id: thread.id.clone(),
-                    message: error.clone(),
-                },
-            );
-            let _ = persist_steers(state, &thread.id);
-            busy.take().map(|mut guard| guard.finish());
-            kick_pending_ocr(app, Arc::clone(state));
-            return Ok(send_error(
-                thread,
-                user_message,
-                &settings.llm_base_url,
-                &error,
-            ));
-        }
-        Err(_) => {}
-    }
     let web_search_requested = web_search;
     start_context_probe(
         app,
@@ -2587,9 +2366,12 @@ async fn llm_send_inner<R: Runtime>(
     let user_suffix = plan.user_suffix;
     let web_search = plan.web_search;
     let tools_schema = plan.tools_schema;
-    let write_note_schema = tools::write_note_only_schema();
     let Some(split) = plan.split else {
-        discard_unfitted_question(&state.db, &user_message.id, reused_id.is_some());
+        discard_unfitted_question(
+            &state.db,
+            &user_message.id,
+            reused_id.is_some() || reuse,
+        );
         return Ok(send_error(
             thread,
             user_message,
@@ -2758,7 +2540,11 @@ async fn llm_send_inner<R: Runtime>(
     );
     // A long question may clip the summary inside this request. That clip is not stored.
     if stats.question_exceeds {
-        discard_unfitted_question(&state.db, &user_message.id, reused_id.is_some());
+        discard_unfitted_question(
+            &state.db,
+            &user_message.id,
+            reused_id.is_some() || reuse,
+        );
         return Ok(send_error(
             thread,
             user_message,
@@ -2942,11 +2728,7 @@ async fn llm_send_inner<R: Runtime>(
             } else {
                 &settings
             };
-            let schema = if offer_note_write {
-                &write_note_schema
-            } else {
-                &tools_schema
-            };
+            let schema = &tools_schema;
             let streamed = llm::stream_chat(
                 call_settings,
                 &turns_now,
@@ -3385,7 +3167,34 @@ async fn llm_send_inner<R: Runtime>(
                     // tool replies stay contiguous for local servers.
                     let mut page_turns: Vec<crate::llm::office_check::QueuedPages> = Vec::new();
                     let mut office_saved = false;
-                    for tc in out.tool_calls {
+                    let tool_call_list = out.tool_calls.clone();
+                    let parallel_prefetch: Option<Vec<ToolExec>> =
+                        if tool_call_list.len() >= 2
+                            && tool_call_list
+                                .iter()
+                                .all(|tc| tools::tool_may_run_in_parallel(&tc.name))
+                        {
+                            let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
+                            let futs: Vec<_> = tool_call_list
+                                .iter()
+                                .map(|tc| {
+                                    execute_tool_off_runtime(
+                                        Arc::clone(&state_arc),
+                                        thread.id.clone(),
+                                        tc.name.clone(),
+                                        tc.arguments.clone(),
+                                        thread_scope.clone(),
+                                        web_search,
+                                        request_id.clone(),
+                                        read_stamps.clone(),
+                                    )
+                                })
+                                .collect();
+                            Some(futures_util::future::join_all(futs).await)
+                        } else {
+                            None
+                        };
+                    for (parallel_index, tc) in tool_call_list.clone().into_iter().enumerate() {
                         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                             cancel_tools = true;
                         }
@@ -3486,7 +3295,9 @@ async fn llm_send_inner<R: Runtime>(
                             read_url_in_round += 1;
                         }
                         let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
-                        let run = if tc.name == tools::TOOL_LOOK_IMAGE {
+                        let run = if let Some(ref execs) = parallel_prefetch {
+                            ToolRun::Done(execs[parallel_index].clone())
+                        } else if tc.name == tools::TOOL_LOOK_IMAGE {
                             let args: serde_json::Value = serde_json::from_str(&tc.arguments)
                                 .unwrap_or_else(|_| serde_json::json!({}));
                             let sources = state.db.list_llm_sources(&thread.id).unwrap_or_default();
@@ -6264,6 +6075,55 @@ async fn rewrite_incomplete_answer<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::ToolCall;
+
+    /// Mirrors the parallel-prefetch apply loop: cap skips must not shift prefetched results.
+    fn parallel_round_tool_contents(
+        calls: &[ToolCall],
+        prefetched: &[tools::ToolExec],
+    ) -> Vec<(String, String)> {
+        let mut law_calls = 0usize;
+        let mut out = Vec::with_capacity(calls.len());
+        for (i, tc) in calls.iter().enumerate() {
+            if tc.name == tools::TOOL_LAW && law_calls >= tools::MAX_LAW_CALLS {
+                out.push((tc.id.clone(), tools::law_call_limit_message().to_string()));
+                continue;
+            }
+            if tc.name == tools::TOOL_LAW {
+                law_calls += 1;
+            }
+            out.push((tc.id.clone(), prefetched[i].content.clone()));
+        }
+        out
+    }
+
+    #[test]
+    fn parallel_prefetch_keeps_index_aligned_results_past_law_cap() {
+        let calls: Vec<ToolCall> = (0..11)
+            .map(|n| ToolCall {
+                id: format!("law-{n}"),
+                name: tools::TOOL_LAW.into(),
+                arguments: "{}".into(),
+            })
+            .chain(std::iter::once(ToolCall {
+                id: "usage-1".into(),
+                name: tools::TOOL_READ_USAGE.into(),
+                arguments: r#"{"topic":"status"}"#.into(),
+            }))
+            .collect();
+        let mut prefetched: Vec<tools::ToolExec> = (0..10)
+            .map(|n| tools::ToolExec::text(format!("民法 第{n}条")))
+            .collect();
+        prefetched.push(tools::ToolExec::text("民法 第10条"));
+        prefetched.push(tools::ToolExec::text("いまの設定です"));
+        let results = parallel_round_tool_contents(&calls, &prefetched);
+        assert_eq!(results.len(), 12);
+        assert_eq!(results[10].0, "law-10");
+        assert_eq!(results[10].1, tools::law_call_limit_message());
+        assert_eq!(results[11].0, "usage-1");
+        assert_eq!(results[11].1, "いまの設定です");
+        assert_ne!(results[11].1, results[9].1);
+    }
 
     /// Tool output is appended after `assemble_turns` already sized the context, so it has
     /// to be trimmed here or the request overflows the window.
@@ -7691,7 +7551,7 @@ mod tests {
         assert!(both.web_search);
         assert_eq!(
             both.tools_schema,
-            tools::tools_schema_with(true, false, false, false, true, false)
+            tools::tools_schema_with(true, false, false, true, true, false)
         );
         assert!(schema_names(&both.tools_schema).contains(&tools::TOOL_SEARCH.to_string()));
         assert!(!schema_names(&both.tools_schema).contains(&tools::TOOL_SEARCH_WEB.to_string()));
@@ -7704,7 +7564,7 @@ mod tests {
             .contains("インデックスを検索するツールがあります"));
         assert_eq!(
             index_only.tools_schema,
-            tools::tools_schema_with(false, false, false, false, true, false)
+            tools::tools_schema_with(false, false, false, true, true, false)
         );
 
         state.db.set_llm_thread_search(&created.id, false).unwrap();
@@ -8064,112 +7924,12 @@ mod tests {
             .unwrap_or_default()
     }
 
-    fn is_quick_reply_request(body: &str) -> bool {
-        body.contains("argos-quick-reply")
-    }
-
-    fn write_quick_reply(sock: &mut std::net::TcpStream) {
-        let bytes = content_stop("確認します。");
-        let _ = std::io::Write::write_all(sock, &bytes);
-        let _ = std::io::Write::flush(sock);
-    }
-
     fn serve_script(script: Vec<Vec<u8>>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         serve_script_after_first(script, || {})
     }
 
-    /// Records every request, including instant replies. `reject_quick` answers
-    /// those with the thinking-off refusal instead of a short line.
-    fn serve_chat_and_record_quick(
-        answers: Vec<Vec<u8>>,
-        reject_quick: bool,
-    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let record = seen.clone();
-        std::thread::spawn(move || {
-            let mut answers = answers.into_iter();
-            for _ in 0..8 {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                let buf = read_http_request(&mut sock);
-                let body = http_body(&buf);
-                record.lock().unwrap().push(body.clone());
-                if is_quick_reply_request(&body) {
-                    if reject_quick {
-                        let payload = r#"{"error":{"message":"Mistral 5 supports low, high and max reasoning effort. Thinking cannot be disabled.","type":"invalid_request_error"}}"#;
-                        let bytes = http_status(400, "Bad Request", payload);
-                        let _ = std::io::Write::write_all(&mut sock, &bytes);
-                    } else {
-                        write_quick_reply(&mut sock);
-                    }
-                    let _ = std::io::Write::flush(&mut sock);
-                    continue;
-                }
-                let Some(answer) = answers.next() else {
-                    return;
-                };
-                let _ = std::io::Write::write_all(&mut sock, &answer);
-                let _ = std::io::Write::flush(&mut sock);
-            }
-        });
-        (port, seen)
-    }
-
-    /// Records every request. Quick replies can be refused once, or whenever they
-    /// still carry `stream_options`. Later quick replies are answered normally.
-    fn serve_quick_with_first_refusal(
-        answers: Vec<Vec<u8>>,
-        refuse_stream_options: bool,
-        busy_once: bool,
-    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let record = seen.clone();
-        std::thread::spawn(move || {
-            let mut answers = answers.into_iter();
-            let mut quick_seen = 0usize;
-            for _ in 0..10 {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                let buf = read_http_request(&mut sock);
-                let body = http_body(&buf);
-                record.lock().unwrap().push(body.clone());
-                if is_quick_reply_request(&body) {
-                    quick_seen += 1;
-                    if refuse_stream_options && body.contains("stream_options") {
-                        let bytes = http_status(
-                            400,
-                            "Bad Request",
-                            r#"{"error":"Extra inputs are not permitted"}"#,
-                        );
-                        let _ = std::io::Write::write_all(&mut sock, &bytes);
-                    } else if busy_once && quick_seen == 1 {
-                        let bytes =
-                            http_status(400, "Bad Request", r#"{"error":"server is busy"}"#);
-                        let _ = std::io::Write::write_all(&mut sock, &bytes);
-                    } else {
-                        write_quick_reply(&mut sock);
-                    }
-                    let _ = std::io::Write::flush(&mut sock);
-                    continue;
-                }
-                let Some(answer) = answers.next() else {
-                    return;
-                };
-                let _ = std::io::Write::write_all(&mut sock, &answer);
-                let _ = std::io::Write::flush(&mut sock);
-            }
-        });
-        (port, seen)
-    }
-
     /// Like `serve_script`, but runs `on_first` once the first real request has been read
-    /// and before its scripted response is written. Quick replies are answered aside.
+    /// and before its scripted response is written.
     fn serve_script_on_index(
         script: Vec<Vec<u8>>,
         index: usize,
@@ -8189,10 +7949,6 @@ mod tests {
                     };
                     let buf = read_http_request(&mut sock);
                     let body = http_body(&buf);
-                    if is_quick_reply_request(&body) {
-                        write_quick_reply(&mut sock);
-                        continue;
-                    }
                     record.lock().unwrap().push(body);
                     if real == index {
                         if let Some(hook) = on_index.take() {
@@ -8226,10 +7982,6 @@ mod tests {
                     };
                     let buf = read_http_request(&mut sock);
                     let body = http_body(&buf);
-                    if is_quick_reply_request(&body) {
-                        write_quick_reply(&mut sock);
-                        continue;
-                    }
                     record.lock().unwrap().push(body);
                     if let Some(hook) = on_first.take() {
                         hook();
@@ -8297,10 +8049,6 @@ mod tests {
                     };
                     let buf = read_http_request(&mut sock);
                     let body = http_body(&buf);
-                    if is_quick_reply_request(&body) {
-                        write_quick_reply(&mut sock);
-                        continue;
-                    }
                     record.lock().unwrap().push(body);
                     let _ = std::io::Write::write_all(&mut sock, &response);
                     let _ = std::io::Write::flush(&mut sock);
@@ -8313,10 +8061,6 @@ mod tests {
                 };
                 let buf = read_http_request(&mut sock);
                 let body = http_body(&buf);
-                if is_quick_reply_request(&body) {
-                    write_quick_reply(&mut sock);
-                    continue;
-                }
                 record.lock().unwrap().push(body);
                 // The client is now blocked in the stream. Stop it, and keep the
                 // socket up long enough for that stop to win over a dropped connection.
@@ -8453,22 +8197,6 @@ mod tests {
     }
 
     #[test]
-    fn quick_reply_prompt_only_acknowledges() {
-        let turns = quick_reply_turns("明日の予定は？");
-        let system = &turns[0].content;
-        assert!(system.contains(QUICK_REPLY_MARKER));
-        assert!(system.contains("ツール"));
-        assert!(system.contains("会話履歴"));
-        assert!(system.contains("確認します。"));
-        assert!(system.contains("調べてみます。"));
-        assert!(system.contains("知らない"));
-        assert!(system.contains("履歴が見えない"));
-        assert!(system.contains("繰り返す"));
-        assert!(!system.contains("存じ上げません"));
-        assert!(!system.contains("再度質問"));
-    }
-
-    #[test]
     fn context_meter_follows_the_priority_window_when_switching_is_off() {
         let dir = std::env::temp_dir().join(format!(
             "argos-priority-meter-{}",
@@ -8566,9 +8294,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llm_send_stores_a_short_reply_before_the_answer() {
+    async fn llm_send_never_stores_a_quick_reply_message() {
         let (dir, db, thread, result, requests) = send_question(
-            "quick-reply",
+            "no-quick-reply",
             4,
             vec![content_stop("本文です。")],
             false,
@@ -8577,81 +8305,8 @@ mod tests {
         .await;
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(requests.len(), 1, "{requests:?}");
-        assert!(requests[0].contains("\"tools\""));
-        assert!(!requests[0].contains("確認します。"));
+        assert!(!requests[0].contains("argos-quick-reply"));
         let messages = db.list_llm_messages(&thread.id).unwrap();
-        let quick = messages
-            .iter()
-            .find(|message| message.kind == crate::db::LLM_MESSAGE_QUICK)
-            .expect("quick reply");
-        assert_eq!(quick.content, "確認します。");
-        let answer = final_answer(&messages);
-        assert_eq!(answer.content, "本文です。");
-        let quick_at = messages
-            .iter()
-            .position(|message| message.id == quick.id)
-            .unwrap();
-        let answer_at = messages
-            .iter()
-            .position(|message| message.id == answer.id)
-            .unwrap();
-        assert!(quick_at < answer_at);
-        drop(db);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_rejected_endpoint_and_thinking_off_skip_the_quick_reply() {
-        let mut settings = crate::db::Settings::default();
-        settings.llm_base_url = "http://127.0.0.1:9/v1".into();
-        settings.llm_model = "sushi/mistral5-cache".into();
-        settings.llm_thinking = "on".into();
-        forget_quick_reply_rejection(&settings);
-        assert!(!skip_quick_reply(&settings));
-        remember_quick_reply_rejection(&settings);
-        assert!(skip_quick_reply(&settings));
-        settings.llm_model = "other-model".into();
-        assert!(!skip_quick_reply(&settings));
-        settings.llm_model = "sushi/mistral5-cache".into();
-        settings.llm_base_url = "http://127.0.0.1:10/v1".into();
-        assert!(!skip_quick_reply(&settings));
-        settings.llm_base_url = "http://127.0.0.1:9/v1".into();
-        forget_quick_reply_rejection(&settings);
-        assert!(!skip_quick_reply(&settings));
-        settings.llm_thinking = "off".into();
-        assert!(skip_quick_reply(&settings));
-    }
-
-    #[tokio::test]
-    async fn llm_send_skips_the_quick_reply_when_thinking_is_off() {
-        let dir = std::env::temp_dir().join(format!("argos-quick-off-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (port, seen) = serve_chat_and_record_quick(vec![content_stop("本文です。")], false);
-        let state = test_state(&dir, port, 4);
-        {
-            let mut settings = state.settings.write();
-            settings.llm_thinking = "off".into();
-        }
-        let app = tauri::test::mock_app();
-        let result = llm_send_inner(
-            app.handle(),
-            &state,
-            None,
-            "解除はできますか？".into(),
-            Some(false),
-            false,
-        )
-        .await
-        .expect("llm_send");
-        assert!(result.error.is_none(), "{:?}", result.error);
-        let requests = seen.lock().unwrap().clone();
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        assert!(
-            !requests[0].contains("argos-quick-reply"),
-            "{}",
-            requests[0]
-        );
-        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
         assert!(
             messages
                 .iter()
@@ -8659,317 +8314,7 @@ mod tests {
             "{messages:?}"
         );
         assert_eq!(final_answer(&messages).content, "本文です。");
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn llm_send_skips_later_quick_replies_after_thinking_off_is_rejected() {
-        let dir = std::env::temp_dir().join(format!("argos-quick-reject-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (port, seen) = serve_chat_and_record_quick(
-            vec![
-                content_stop("一度目の本文です。"),
-                content_stop("二度目の本文です。"),
-            ],
-            true,
-        );
-        let state = test_state(&dir, port, 4);
-        {
-            let mut settings = state.settings.write();
-            settings.llm_model = "sushi/mistral5".into();
-            settings.llm_thinking = "on".into();
-        }
-        let app = tauri::test::mock_app();
-        let first = llm_send_inner(
-            app.handle(),
-            &state,
-            None,
-            "明日の予定は？".into(),
-            Some(false),
-            false,
-        )
-        .await
-        .expect("first send");
-        assert!(first.error.is_none(), "{:?}", first.error);
-        let second = llm_send_inner(
-            app.handle(),
-            &state,
-            Some(first.thread.id.clone()),
-            "さっきの続きは？".into(),
-            Some(false),
-            false,
-        )
-        .await
-        .expect("second send");
-        assert!(second.error.is_none(), "{:?}", second.error);
-        let requests = seen.lock().unwrap().clone();
-        let quick: Vec<_> = requests
-            .iter()
-            .filter(|body| body.contains("argos-quick-reply"))
-            .collect();
-        assert_eq!(quick.len(), 1, "{requests:?}");
-        assert!(
-            quick[0].contains("\"enable_thinking\":false"),
-            "{}",
-            quick[0]
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|body| !body.contains("argos-quick-reply"))
-                .count(),
-            2,
-            "{requests:?}"
-        );
-        let messages = state.db.list_llm_messages(&first.thread.id).unwrap();
-        assert!(
-            messages
-                .iter()
-                .all(|message| message.kind != crate::db::LLM_MESSAGE_QUICK),
-            "{messages:?}"
-        );
-        assert_eq!(final_answer(&messages).content, "二度目の本文です。");
-        let settings = state.settings.read().clone();
-        forget_quick_reply_rejection(&settings);
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn unrelated_quick_reply_400_skips_later_quick_replies_without_dropping_thinking_off() {
-        let dir = std::env::temp_dir().join(format!("argos-quick-max-tokens-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let record = seen.clone();
-        std::thread::spawn(move || {
-            let mut answers = vec![
-                content_stop("一度目の本文です。"),
-                content_stop("二度目の本文です。"),
-            ]
-            .into_iter();
-            for _ in 0..8 {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                let buf = read_http_request(&mut sock);
-                let body = http_body(&buf);
-                record.lock().unwrap().push(body.clone());
-                if is_quick_reply_request(&body) {
-                    let bytes = http_status(
-                        400,
-                        "Bad Request",
-                        r#"{"error":{"message":"Unsupported parameter: 'max_tokens'"}}"#,
-                    );
-                    let _ = std::io::Write::write_all(&mut sock, &bytes);
-                    let _ = std::io::Write::flush(&mut sock);
-                    continue;
-                }
-                if body.contains("image_url") {
-                    let payload = r#"{"choices":[{"message":{"content":"書き起こし本文"}}]}"#;
-                    let bytes = http_status(200, "OK", payload);
-                    let _ = std::io::Write::write_all(&mut sock, &bytes);
-                    let _ = std::io::Write::flush(&mut sock);
-                    continue;
-                }
-                let Some(answer) = answers.next() else {
-                    return;
-                };
-                let _ = std::io::Write::write_all(&mut sock, &answer);
-                let _ = std::io::Write::flush(&mut sock);
-            }
-        });
-        let state = test_state(&dir, port, 4);
-        {
-            let mut settings = state.settings.write();
-            settings.llm_model = "quick-max-tokens-model".into();
-            settings.llm_thinking = "on".into();
-        }
-        let app = tauri::test::mock_app();
-        let first = llm_send_inner(
-            app.handle(),
-            &state,
-            None,
-            "明日の予定は？".into(),
-            Some(false),
-            false,
-        )
-        .await
-        .expect("first send");
-        assert!(first.error.is_none(), "{:?}", first.error);
-        let second = llm_send_inner(
-            app.handle(),
-            &state,
-            Some(first.thread.id.clone()),
-            "さっきの続きは？".into(),
-            Some(false),
-            false,
-        )
-        .await
-        .expect("second send");
-        assert!(second.error.is_none(), "{:?}", second.error);
-        let requests = seen.lock().unwrap().clone();
-        let quick: Vec<_> = requests
-            .iter()
-            .filter(|body| body.contains("argos-quick-reply"))
-            .collect();
-        assert_eq!(quick.len(), 1, "{requests:?}");
-        let settings = state.settings.read().clone();
-        assert!(skip_quick_reply(&settings));
-        assert!(
-            !llm::thinking::thinking_off_rejected_for(&settings.llm_base_url, &settings.llm_model),
-            "an unrelated quick-reply 400 must not mark thinking-off as refused"
-        );
-        let text = llm::transcribe_image(
-            &settings,
-            "image/png",
-            &[0x89, 0x50, 0x4e, 0x47],
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .expect("image transcription still sends thinking-off");
-        assert_eq!(text, "書き起こし本文");
-        let requests = seen.lock().unwrap().clone();
-        let vision = requests
-            .iter()
-            .find(|body| body.contains("image_url"))
-            .expect("vision request");
-        assert!(
-            vision.contains("\"enable_thinking\":false"),
-            "unrelated quick-reply refusal must not omit thinking-off: {vision}"
-        );
-        forget_quick_reply_rejection(&settings);
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn llm_send_keeps_quick_replies_when_stream_options_are_rejected_generically() {
-        let dir = std::env::temp_dir().join(format!("argos-quick-usage-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (port, seen) = serve_quick_with_first_refusal(
-            vec![
-                content_stop("一度目の本文です。"),
-                content_stop("二度目の本文です。"),
-            ],
-            true,
-            false,
-        );
-        let state = test_state(&dir, port, 4);
-        let app = tauri::test::mock_app();
-        let first = llm_send_inner(
-            app.handle(),
-            &state,
-            None,
-            "明日の予定は？".into(),
-            Some(false),
-            false,
-        )
-        .await
-        .expect("first send");
-        assert!(first.error.is_none(), "{:?}", first.error);
-        let second = llm_send_inner(
-            app.handle(),
-            &state,
-            Some(first.thread.id.clone()),
-            "さっきの続きは？".into(),
-            Some(false),
-            false,
-        )
-        .await
-        .expect("second send");
-        assert!(second.error.is_none(), "{:?}", second.error);
-        let requests = seen.lock().unwrap().clone();
-        let quick: Vec<_> = requests
-            .iter()
-            .filter(|body| body.contains("argos-quick-reply"))
-            .collect();
-        assert_eq!(quick.len(), 2, "{requests:?}");
-        assert!(
-            quick.iter().all(|body| !body.contains("stream_options")),
-            "{quick:?}"
-        );
-        let messages = state.db.list_llm_messages(&first.thread.id).unwrap();
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|message| message.kind == crate::db::LLM_MESSAGE_QUICK)
-                .count(),
-            2,
-            "{messages:?}"
-        );
-        let settings = state.settings.read().clone();
-        forget_quick_reply_rejection(&settings);
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn llm_send_does_not_cache_a_busy_quick_reply() {
-        let dir = std::env::temp_dir().join(format!("argos-quick-busy-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (port, seen) = serve_quick_with_first_refusal(
-            vec![
-                content_stop("一度目の本文です。"),
-                content_stop("二度目の本文です。"),
-            ],
-            false,
-            true,
-        );
-        let state = test_state(&dir, port, 4);
-        {
-            let mut settings = state.settings.write();
-            settings.llm_model = "busy-quick-model".into();
-        }
-        let app = tauri::test::mock_app();
-        let first = llm_send_inner(
-            app.handle(),
-            &state,
-            None,
-            "明日の予定は？".into(),
-            Some(false),
-            false,
-        )
-        .await
-        .expect("first send");
-        assert!(first.error.is_none(), "{:?}", first.error);
-        let second = llm_send_inner(
-            app.handle(),
-            &state,
-            Some(first.thread.id.clone()),
-            "さっきの続きは？".into(),
-            Some(false),
-            false,
-        )
-        .await
-        .expect("second send");
-        assert!(second.error.is_none(), "{:?}", second.error);
-        let requests = seen.lock().unwrap().clone();
-        let quick: Vec<_> = requests
-            .iter()
-            .filter(|body| body.contains("argos-quick-reply"))
-            .collect();
-        assert!(
-            quick.len() >= 2,
-            "a busy instant reply must not skip the next turn: {requests:?}"
-        );
-        let messages = state.db.list_llm_messages(&first.thread.id).unwrap();
-        assert!(
-            messages
-                .iter()
-                .any(|message| message.kind == crate::db::LLM_MESSAGE_QUICK),
-            "the retry or the next turn still stores a quick reply: {messages:?}"
-        );
-        assert_eq!(final_answer(&messages).content, "二度目の本文です。");
-        let settings = state.settings.read().clone();
-        assert!(
-            !skip_quick_reply(&settings),
-            "a busy refusal must not stay in the rejection cache"
-        );
-        forget_quick_reply_rejection(&settings);
-        drop(state);
+        drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -8987,12 +8332,6 @@ mod tests {
             answer.tokens_estimated,
             "the scripted stream has no usage, so the count is estimated"
         );
-        let quick = messages
-            .iter()
-            .find(|message| message.kind == crate::db::LLM_MESSAGE_QUICK)
-            .expect("quick reply");
-        assert_eq!(quick.elapsed_ms, 0);
-        assert_eq!(quick.generated_tokens, 0);
         let saved = result.assistant_message.expect("assistant row");
         assert_eq!(saved.elapsed_ms, answer.elapsed_ms);
         assert_eq!(saved.generated_tokens, answer.generated_tokens);
@@ -9425,7 +8764,8 @@ mod tests {
     async fn resend_keeps_the_shown_question_when_it_does_not_fit() {
         let dir = std::env::temp_dir().join(format!("argos-resend-fit-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let state = test_state(&dir, 1, 4);
+        let (port, _seen) = serve_script(vec![content_stop("使わない")]);
+        let state = test_state(&dir, port, 4);
         {
             let mut settings = state.settings.write();
             settings.llm_max_context_tokens = 64;
@@ -9442,20 +8782,18 @@ mod tests {
         )
         .await
         .expect("first");
-        assert!(first.error.is_some(), "{:?}", first.error);
+        assert_eq!(
+            first.error.as_deref(),
+            Some(crate::llm::http_error::QUESTION_DOES_NOT_FIT_ERROR)
+        );
         let kept = state.db.list_llm_messages(&first.thread.id).unwrap();
         assert_eq!(
             kept.iter()
                 .filter(|message| message.role == "user" && message.content == question)
                 .count(),
-            1,
-            "a failed first send leaves the question on screen"
+            0,
+            "a refused question is removed from history so the input can restore it"
         );
-        let (port, _seen) = serve_script(vec![content_stop("使わない")]);
-        {
-            let mut settings = state.settings.write();
-            settings.llm_base_url = format!("http://127.0.0.1:{port}/v1");
-        }
         let second = llm_send_inner(
             app.handle(),
             &state,
@@ -12178,10 +11516,6 @@ mod tests {
                     };
                     let buf = read_http_request(&mut sock);
                     let body = http_body(&buf);
-                    if is_quick_reply_request(&body) {
-                        write_quick_reply(&mut sock);
-                        continue;
-                    }
                     record.lock().unwrap().push(body);
                     if i == 1 {
                         db.update_note_memo(&note_id, edited).unwrap();

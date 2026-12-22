@@ -27,6 +27,9 @@ pub const LEADING_ASSISTANT_USER: &str = "（直前の結果を踏まえて続�
 pub const SUMMARY_TRIGGER_RATIO: f64 = 0.8;
 /// Oldest exchanges removed together so the next sends keep the same prefix.
 pub const TRIM_EXCHANGE_BATCH: usize = 4;
+/// Past user turns whose tool results become stubs advance in batches so the
+/// assembled prefix stays byte-stable across consecutive sends.
+pub const TOOL_STUB_USER_BATCH: usize = 2;
 /// Old tool output that is not itself a cited source.
 pub const OLD_TOOL_STUB: &str = "既読 （ツール結果の本文は省略しました）";
 
@@ -2184,9 +2187,30 @@ fn first_recent_index(built: &[BuiltTurn]) -> usize {
     users[start]
 }
 
+/// Tool-result stubbing lags user-turn growth in [`TOOL_STUB_USER_BATCH`] steps so
+/// one new user turn does not rewrite the previous tool stub every send.
+fn tool_stub_cutoff_index(built: &[BuiltTurn]) -> usize {
+    let users: Vec<usize> = built
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| is_real_user(row))
+        .map(|(index, _)| index)
+        .collect();
+    let excess = users.len().saturating_sub(RECENT_USER_TURNS);
+    if excess == 0 {
+        return first_recent_index(built);
+    }
+    let batched = (excess / TOOL_STUB_USER_BATCH) * TOOL_STUB_USER_BATCH;
+    if batched == 0 {
+        return 0;
+    }
+    let slot = batched.min(users.len() - RECENT_USER_TURNS);
+    users[slot]
+}
+
 fn apply_age_stubs(built: &mut [BuiltTurn], pool: &[LlmSourceRow]) {
     let recent = recent_user_ids(built);
-    let recent_from = first_recent_index(built);
+    let tool_cutoff = tool_stub_cutoff_index(built);
     for (index, row) in built.iter_mut().enumerate() {
         if row.summary {
             continue;
@@ -2198,7 +2222,7 @@ fn apply_age_stubs(built: &mut [BuiltTurn], pool: &[LlmSourceRow]) {
                 let rendered = render_user_content(&row.question, &own, pool, true);
                 assign_user_content(row, rendered);
             }
-        } else if row.turn.role == "tool" && index < recent_from {
+        } else if row.turn.role == "tool" && index < tool_cutoff {
             row.turn.content = stub_old_tool(&row.turn.content, pool, row.turn.name.as_deref());
         }
     }
@@ -3895,7 +3919,8 @@ mod tests {
 
     #[test]
     fn old_tool_result_outside_the_recent_window_is_a_fixed_stub() {
-        let mut tool = msg("t1", "tool", &"検索メモ".repeat(80));
+        let body = "検索メモ".repeat(80);
+        let mut tool = msg("t1", "tool", &body);
         tool.tool_call_id = "c1".into();
         let history = vec![
             msg("u1", "user", "最初"),
@@ -3903,13 +3928,59 @@ mod tests {
             msg("a1", "assistant", "答え"),
             msg("u2", "user", "途中"),
             msg("a2", "assistant", "続き"),
-            msg("u3", "user", "最新"),
+            msg("u3", "user", "三つ目"),
+            msg("a3", "assistant", "了解"),
+            msg("u4", "user", "最新"),
         ];
         let (turns, _) = assemble_turns("役割", &[], &history, 80_000);
         let old = turns.iter().find(|turn| turn.role == "tool").unwrap();
         assert_eq!(old.content, OLD_TOOL_STUB);
         assert!(turns.iter().any(|turn| turn.content == "最新"));
     }
+
+    #[test]
+    fn tool_stub_cutoff_waits_for_a_full_batch() {
+        let system = BuiltTurn {
+            turn: ChatTurn::text("system", "役割"),
+            sources: Vec::new(),
+            original_sources: Vec::new(),
+            question: String::new(),
+            message_id: String::new(),
+            tool_backup: None,
+            summary: false,
+            carries_summary: false,
+        };
+        let mut built = vec![system.clone()];
+        for id in ["u1", "u2", "u3"] {
+            built.push(built_user(id, id, false));
+            built.push(BuiltTurn {
+                turn: ChatTurn::text("assistant", "ok"),
+                sources: Vec::new(),
+                original_sources: Vec::new(),
+                question: String::new(),
+                message_id: format!("a-{id}"),
+                tool_backup: None,
+                summary: false,
+                carries_summary: false,
+            });
+        }
+        assert_eq!(
+            tool_stub_cutoff_index(&built),
+            0,
+            "one excess user should not advance the tool stub line yet"
+        );
+        assert!(
+            tool_stub_cutoff_index(&built) < first_recent_index(&built),
+            "deferred cutoff stubs no tools before the recent window"
+        );
+        built.push(built_user("u4", "u4", false));
+        assert_eq!(
+            tool_stub_cutoff_index(&built),
+            first_recent_index(&built),
+            "a full batch restores the usual cutoff"
+        );
+    }
+
 
     #[test]
     fn pdf_page_stub_uses_the_page_and_keeps_the_cite_number() {
@@ -4651,7 +4722,9 @@ mod tests {
             msg("a1", "assistant", "答え"),
             msg("u2", "user", "途中"),
             msg("a2", "assistant", "続き"),
-            msg("u3", "user", "最新"),
+            msg("u3", "user", "三つ目"),
+            msg("a3", "assistant", "了解"),
+            msg("u4", "user", "最新"),
         ];
         let (turns, _) = assemble_turns("役割", &[kept], &history, 80_000);
         let old = turns.iter().find(|turn| turn.role == "tool").unwrap();
@@ -4793,6 +4866,8 @@ mod tests {
             msg("u2", "user", "読んで"),
             tool,
             msg("u3", "user", "続き"),
+            msg("a3", "assistant", "了解"),
+            msg("u4", "user", "最新"),
         ];
         let (turns, _) = assemble_turns("役割", &[kept, other.clone()], &history, 80_000);
         let tool_turn = turns.iter().find(|turn| turn.role == "tool").unwrap();
@@ -4816,7 +4891,9 @@ mod tests {
                 msg("a1", "assistant", "答え"),
                 msg("u2", "user", "途中"),
                 msg("a2", "assistant", "続き"),
-                msg("u3", "user", "最新"),
+                msg("u3", "user", "三つ目"),
+                msg("a3", "assistant", "了解"),
+                msg("u4", "user", "最新"),
             ];
             let (turns, _) = assemble_turns("役割", &[other.clone()], &history, 80_000);
             turns.into_iter().find(|turn| turn.role == "tool").unwrap()
@@ -5642,7 +5719,10 @@ mod tests {
             msg("u1", "user", "調べて"),
             assistant,
             tool,
-            msg("u2", "user", "続き"),
+            msg("a1", "assistant", "答え"),
+            msg("u2", "user", "途中"),
+            msg("a2", "assistant", "続き"),
+            msg("u3", "user", "三つ目"),
         ];
         let schema = 2_410;
         let budget = 200_000;
@@ -5671,9 +5751,9 @@ mod tests {
         );
         let assistant_turn = turns.iter().find(|turn| turn.role == "assistant").unwrap();
         assert!(turn_tokens(assistant_turn) < estimate_tokens(calls) + 4);
-        assert_eq!(before, 47_567);
-        assert_eq!(used, 2_568);
-        assert_eq!(naive, 92_560);
+        assert_eq!(before, 47_554);
+        assert_eq!(used, 2_586);
+        assert_eq!(naive, 92_578);
         assert_eq!(used, assembled);
         assert!(used < 62_400, "warning stays off: {used} / 78,000");
     }
@@ -5774,7 +5854,10 @@ mod tests {
             msg("u1", "user", "読んで"),
             assistant,
             tool,
-            msg("u2", "user", "次へ"),
+            msg("a1", "assistant", "答え"),
+            msg("u2", "user", "途中"),
+            msg("a2", "assistant", "続き"),
+            msg("u3", "user", "次へ"),
         ];
         let (before, used) = empty_draft_matches_next_send(
             "役割",
@@ -5786,8 +5869,8 @@ mod tests {
         let next = history_with_question(&history, "");
         let (turns, _) = assemble_turns("役割", std::slice::from_ref(&hit), &next, 200_000);
         assert!(turns.iter().all(|turn| !turn.content.contains(&body)));
-        assert_eq!(before, 27_513);
-        assert_eq!(used, 2_545);
+        assert_eq!(before, 27_514);
+        assert_eq!(used, 2_563);
     }
 
     #[test]
@@ -5804,7 +5887,10 @@ mod tests {
             msg("u1", "user", "ノート"),
             assistant,
             tool,
-            msg("u2", "user", "次へ"),
+            msg("a1", "assistant", "答え"),
+            msg("u2", "user", "途中"),
+            msg("a2", "assistant", "続き"),
+            msg("u3", "user", "次へ"),
         ];
         let (before, used) = empty_draft_matches_next_send("役割", &[], &history, 2_410, 200_000);
         let next = history_with_question(&history, "");
@@ -5813,8 +5899,8 @@ mod tests {
         assert!(turns
             .iter()
             .any(|turn| turn.content.contains(OLD_TOOL_STUB)));
-        assert_eq!(before, 9_938);
-        assert_eq!(used, 2_477);
+        assert_eq!(before, 9_956);
+        assert_eq!(used, 2_495);
     }
 
     #[test]

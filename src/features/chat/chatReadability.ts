@@ -314,7 +314,6 @@ function layoutTurn<T extends TranscriptMessage>(
 
   const entries: ProcessEntry[] = [];
   const artifactMessageIds: string[] = [];
-  const quicks: T[] = [];
   const visible: { message: T; isAnswer: boolean; suppressProcess: boolean }[] = [];
   body.forEach((message, index) => {
     if (message.role === "tool") {
@@ -328,7 +327,6 @@ function layoutTurn<T extends TranscriptMessage>(
       return;
     }
     if (isQuickMessage(message)) {
-      quicks.push(message);
       return;
     }
     if (message.role !== "assistant" || isNoticeMessage(message)) {
@@ -371,15 +369,6 @@ function layoutTurn<T extends TranscriptMessage>(
   });
 
   const items: TranscriptItem<T>[] = [];
-  for (const message of quicks) {
-    items.push({
-      kind: "message",
-      message,
-      userId,
-      isAnswer: false,
-      suppressProcess: false,
-    });
-  }
   items.push({
     kind: "process",
     userId,

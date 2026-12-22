@@ -1,7 +1,7 @@
 /** Coalesce rapid stream chunks after the first paint of each phase. */
 export const LIVE_STREAM_FLUSH_MS = 75;
 
-export type LiveStreamPhase = "thinking" | "content" | "quick";
+export type LiveStreamPhase = "thinking" | "content";
 
 export type LiveStreamBatcher = {
   onDelta: (kind?: string) => void;
@@ -13,7 +13,6 @@ export type LiveStreamBatcher = {
 export function liveStreamPhase(kind?: string): LiveStreamPhase | null {
   const value = kind ?? "content";
   if (value === "reasoning") return "thinking";
-  if (value === "quick") return "quick";
   if (value === "content" || value === "") return "content";
   return null;
 }

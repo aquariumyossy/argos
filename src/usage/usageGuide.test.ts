@@ -19,6 +19,7 @@ describe("shared usage source", () => {
       "ウェブ検索",
       "インデックス共有",
       "チャットから変える設定",
+      "チャットのツール",
     ]);
     expect(renderUsageText()).toBe(
       guide.sections.map((section) => `${section.title}\n${section.body}`).join("\n\n"),

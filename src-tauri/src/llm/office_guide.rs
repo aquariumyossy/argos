@@ -1,6 +1,15 @@
 //! Word / Excel formatting rules. Sent only when the model calls `read_usage`
 //! with `topic` = `office`, not on every chat request.
 
+/// Edit-time cautions kept out of the compact tool schema. Stable text only.
+pub fn edit_office_policy() -> &'static str {
+    "edit_office の注意。元の添付は変えない。最初は新規保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。fresh で元の版からやり直す。編集の確認は取らない。overwrite は利用者が同意したときだけ。\
+指定しなかった書式は残す。番号は legal_level。本文外。階層は飛ばさない。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。\
+文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。\
+作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。\
+Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。"
+}
+
 /// Stable text. Do not interpolate per request; prompt caching depends on it.
 pub fn office_format_guide() -> &'static str {
     "Word と Excel の書式。create_docx、create_xlsx、edit_office で使う。\
@@ -39,6 +48,13 @@ cells（range に bold、fill、border、align、valign、wrap、format、font�
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_policy_holds_creator_and_overwrite_rules() {
+        let policy = edit_office_policy();
+        assert!(policy.contains("overwrite は利用者が同意したときだけ"));
+        assert!(policy.contains("dc:creator"));
+    }
 
     #[test]
     fn guide_holds_the_numbering_and_layout_rules() {

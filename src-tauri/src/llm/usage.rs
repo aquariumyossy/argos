@@ -49,6 +49,7 @@ mod tests {
         }
         assert!(text.contains("APIキー、接続先の URL、Google カレンダーの iCal URL は、設定画面でだけ変えます。"));
         assert!(text.contains("topic を status にして現状を確認します"));
+        assert!(text.contains("look_image だけが画素を送る"));
         assert!(!text.contains("思考をオフ"));
     }
 }

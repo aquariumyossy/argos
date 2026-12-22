@@ -154,17 +154,17 @@ pub const MAX_THREAD_SCOPES: usize = 8;
 
 fn calendar_tool_description(index_search: bool) -> &'static str {
     if index_search {
-        "このPCの予定表から、期間内の予定を日付の早い順に返す。予定・期日・会議・今日・今週・明日はこちらを使う。search_index の「直近は30日前」はファイルとメール用で、予定には使わない。資料が要るときは、返った件名や当事者名を search_index の query にする。"
+        "このPCの予定表。予定・期日・会議はこちら（索引の期間はファイル用）。資料は search_index。詳細は read_usage。"
     } else {
-        "このPCの予定表から、期間内の予定を日付の早い順に返す。予定・期日・会議・今日・今週・明日はこちらを使う。"
+        "このPCの予定表。予定・期日・会議・今日・今週・明日。詳細は read_usage。"
     }
 }
 
 fn read_url_tool_description(index_search: bool) -> &'static str {
     if index_search {
-        "公開ウェブの1件の URL の本文を読む。search_index の（ウェブ）スニペットでは足りないときだけ使う。ユーザーがメッセージに貼った URL は既に出典に付いているので呼ばない。一度に複数呼ぶときは重要なものから最大2件。"
+        "公開ウェブの URL 本文。検索スニペットで足りないときだけ。貼付 URL は呼ばない。最大2件。詳細は read_usage。"
     } else {
-        "公開ウェブの1件の URL の本文を読む。search_web のスニペットでは足りないときだけ使う。ユーザーがメッセージに貼った URL は既に出典に付いているので呼ばない。一度に複数呼ぶときは重要なものから最大2件。"
+        "公開ウェブの URL 本文。search_web のスニペットで足りないときだけ。詳細は read_usage。"
     }
 }
 
@@ -238,30 +238,20 @@ pub fn tools_schema_with(
     index_search: bool,
     calendar: bool,
 ) -> Value {
+    let _ = look_image;
     let mut search_desc = if remote_only && web_search {
-        "別PCの共有ファイルだけを検索する。このPCのファイルとメールは対象外。ウェブ検索が有効なときは同じ語で公開ウェブも同時に検索する。添付出典で足りるときは呼ばない。\
-クエリは単語を空白区切り（例: 『解雇 有効性 裁判例』）。法令ファイルは『民法 第555条』。条文の本文は law_article。\
-時期は after / before（YYYY-MM-DD）。送信者は from。0件なら語を減らすか期間を広げる。ウェブ結果は（ウェブ）と付く。"
+        "別PC共有の索引とウェブを同時に検索。添付で足りるときは呼ばない。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
     } else if remote_only {
-        "別PCの共有ファイルだけを検索する。このPCのファイルとメールは対象外。添付出典で足りるときは呼ばない。\
-クエリは単語を空白区切り（例: 『解雇 有効性 裁判例』）。法令ファイルは『民法 第555条』。条文の本文は law_article。\
-時期は after / before（YYYY-MM-DD）。送信者は from。0件なら語を減らすか期間を広げる。"
+        "別PC共有の索引だけを検索。添付で足りるときは呼ばない。クエリ・期間・path_prefix と restrict の詳細は read_usage。"
     } else if web_search {
-        "Argosの索引を検索する（ファイルとメール）。ウェブ検索が有効なときは同じ語で公開ウェブも同時に検索する。添付出典で足りるときは呼ばない。\
-クエリは単語を空白区切り（例: 『解雇 有効性 裁判例』）。法令ファイルは『民法 第555条』。条文の本文は law_article。\
-時期は after / before（YYYY-MM-DD）。送信者は from。0件なら語を減らすか期間を広げる。ウェブ結果は（ウェブ）と付く。"
+        "索引（ファイルとメール）とウェブを同時に検索。添付で足りるときは呼ばない。クエリ・期間・送信者・ウェブ抜粋の扱いは read_usage。"
     } else {
-        "Argosの索引を検索する（ファイルとメール）。添付出典で足りるときは呼ばない。\
-クエリは単語を空白区切り（例: 『解雇 有効性 裁判例』）。法令ファイルは『民法 第555条』。条文の本文は law_article。\
-時期は after / before（YYYY-MM-DD）。送信者は from。0件なら語を減らすか期間を広げる。"
+        "索引（ファイルとメール）を検索。添付で足りるときは呼ばない。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
     }
     .to_string();
     if remote_index && !remote_only {
-        search_desc.push_str(
-            "別PCの共有フォルダも検索する。その出典には（リモート）が付く。メールと送信者はこのPCだけ。期間はホストが対応しているときだけ別PCにも効く。",
-        );
+        search_desc.push_str("別PC共有も対象（出典は（リモート））。");
     }
-    search_desc.push_str("exts と restrict は任意。類似文書は横断検索。");
     let calendar_desc = calendar_tool_description(index_search);
     let mut tools = Vec::new();
     if index_search {
@@ -277,16 +267,16 @@ pub fn tools_schema_with(
                         "query": { "type": "string", "description": "検索語（単語を空白区切り。\"...\" で完全一致、-語 で除外）" },
                         "path_prefix": {
                             "type": "string",
-                            "description": "優先するフォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。省略時は横断。"
+                            "description": "優先フォルダのフルパス。フォルダ内だけに限定するには restrict: true。詳細は read_usage。"
                         },
                         "path_prefixes": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "優先する複数フォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。"
+                            "description": "優先フォルダ（複数）。restrict: true で限定。詳細は read_usage。"
                         },
                         "restrict": {
                             "type": "boolean",
-                            "description": "true なら指定フォルダだけ。省略時は優先。"
+                            "description": "true なら指定フォルダ内だけ。"
                         },
                         "exts": {
                             "type": "array",
@@ -397,12 +387,11 @@ pub fn tools_schema_with(
                 }
             }
         }));
-    if look_image {
-        tools.push(json!({
+    tools.push(json!({
             "type": "function",
             "function": {
                 "name": TOOL_LOOK_IMAGE,
-                "description": "必要なときだけ呼ぶ。画素を送るのはこの呼び出しだけ。スキャンはAI補正で索引保存",
+                "description": "必要なときだけ。画素はこの呼び出しだけ。スキャンは索引のOCRを見返す。詳細は read_usage。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -419,7 +408,6 @@ pub fn tools_schema_with(
                 }
             }
         }));
-    }
     if web_search {
         tools.push(json!({
             "type": "function",
@@ -528,8 +516,8 @@ pub fn tools_schema_with(
     tools.push(json!({
         "type": "function",
         "function": {
-            "name": TOOL_EDIT_OFFICE,
-            "description": "添付または出力フォルダの .docx / .xlsx を編集する。元の添付は変えない。最初の編集は新しいファイルを保存し、同じ会話の続きは、元のファイル名を渡しても、前回の編集済みファイルに上書きする。別の会話のファイルは上書きしない。元の版からやり直すときだけ fresh を true にする。編集の確認は取らない。ただし overwrite は利用者が同意したときだけ。指定しなかった書式は残す。番号はlegal_level。本文外。階層は飛ばさない。書式の詳細は、先に read_usage の topic を office にして読む。取り違えると失敗する。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。",
+                "name": TOOL_EDIT_OFFICE,
+                "description": "添付または出力の .docx / .xlsx を編集。番号は legal_level。本文外。階層は飛ばさない。1回の呼び出しにすべて入れる。書式・上書き・作成者（dc:creator）と最終更新者（cp:lastModifiedBy）の制約は read_usage の topic=office。取り違えると失敗する。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -693,7 +681,9 @@ pub fn read_usage_text(args: &Value) -> String {
         .iter()
         .any(|name| topic.eq_ignore_ascii_case(name))
     {
-        return crate::llm::office_guide::office_format_guide().to_string();
+        let guide = crate::llm::office_guide::office_format_guide();
+        let policy = crate::llm::office_guide::edit_office_policy();
+        return format!("{policy}\n\n{guide}");
     }
     let mut text = crate::llm::usage::usage_reference();
     text.push('\n');
@@ -755,6 +745,23 @@ pub fn max_tool_rounds(rounds: u32) -> usize {
     crate::db::normalize_tool_rounds(rounds) as usize
 }
 
+/// Read-only tools that may run concurrently in one model round without reordering
+/// `tool_call_id` replies or violating thread safety.
+pub fn tool_may_run_in_parallel(name: &str) -> bool {
+    matches!(
+        name,
+        TOOL_LAW
+            | TOOL_READ
+            | TOOL_LIST_NOTES
+            | TOOL_READ_NOTE
+            | TOOL_LIST_CALENDAR
+            | TOOL_LIST_FOLDERS
+            | TOOL_READ_USAGE
+            | crate::llm::created_files::TOOL_SHOW_OUTPUT
+            | "list_output_files"
+    )
+}
+
 /// A round that only calls `law_article` does not spend the tool-round budget.
 pub fn counts_toward_tool_round(names: &[impl AsRef<str>]) -> bool {
     names.iter().any(|name| name.as_ref() != TOOL_LAW)
@@ -795,6 +802,7 @@ fn hit_body(hit: &SearchHit) -> String {
     hit_body_capped(hit, TOOL_BODY_CAP)
 }
 
+#[derive(Clone)]
 pub struct ToolExec {
     pub content: String,
     pub consumed: Vec<(String, i64)>,
@@ -4908,11 +4916,11 @@ mod tests {
         let props = &search["function"]["parameters"]["properties"];
         assert_eq!(
             props["path_prefix"]["description"],
-            "優先するフォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。省略時は横断。"
+            "優先フォルダのフルパス。フォルダ内だけに限定するには restrict: true。詳細は read_usage。"
         );
         assert_eq!(
             props["path_prefixes"]["description"],
-            "優先する複数フォルダのフルパス。これだけではフォルダ内に限定しない。フォルダ内だけに限定するには restrict: true も指定する。"
+            "優先フォルダ（複数）。restrict: true で限定。詳細は read_usage。"
         );
     }
 
@@ -5212,9 +5220,10 @@ mod tests {
             "このPCの索引"
         );
         let schema = tools_schema(false, true, true, false).to_string();
-        assert!(schema.contains("別PCの共有ファイルだけ"));
-        assert!(!schema.contains("（ファイルとメール）"));
+        assert!(schema.contains("別PC共有"));
         assert!(!schema.contains("メールと送信者はこのPCだけ"));
+        let usage = crate::llm::usage::usage_reference();
+        assert!(usage.contains("path_prefix"));
     }
 
     #[test]
@@ -6401,6 +6410,17 @@ mod tests {
     }
 
     #[test]
+    fn read_only_tools_may_run_in_parallel_in_model_order() {
+        assert!(tool_may_run_in_parallel(TOOL_LAW));
+        assert!(tool_may_run_in_parallel(TOOL_READ));
+        assert!(tool_may_run_in_parallel(TOOL_READ_NOTE));
+        assert!(!tool_may_run_in_parallel(TOOL_SEARCH));
+        assert!(!tool_may_run_in_parallel(TOOL_WRITE_NOTE));
+        assert!(!tool_may_run_in_parallel(TOOL_LOOK_IMAGE));
+        assert!(!tool_may_run_in_parallel(TOOL_EDIT_OFFICE));
+    }
+
+    #[test]
     fn arg_i64_reads_numbers_and_numeric_strings() {
         assert_eq!(arg_i64(Some(&json!(12))), Some(12));
         assert_eq!(arg_i64(Some(&json!("12"))), Some(12));
@@ -6409,20 +6429,14 @@ mod tests {
     }
 
     #[test]
-    fn look_image_is_offered_only_for_a_stored_image_and_counts_as_a_round() {
-        let plain = tools_schema(false, false, false, false);
-        let with = tools_schema(false, false, false, true);
-        assert!(!plain.to_string().contains(TOOL_LOOK_IMAGE));
-        let offered = with.to_string();
+    fn look_image_stays_in_the_schema_for_kv_prefix_stability() {
+        let schema = tools_schema(false, false, false, false);
+        let offered = schema.to_string();
         assert!(offered.contains(TOOL_LOOK_IMAGE), "{offered}");
-        assert!(
-            offered.contains("画素を送るのはこの呼び出しだけ"),
-            "{offered}"
-        );
         assert!(offered.contains("focus"), "{offered}");
-        assert!(
-            crate::llm::context::tool_schema_tokens(&with)
-                > crate::llm::context::tool_schema_tokens(&plain)
+        assert_eq!(
+            tools_schema(false, false, false, false),
+            tools_schema(false, false, false, true)
         );
         assert!(counts_toward_tool_round(&[TOOL_LOOK_IMAGE]));
         assert!(!counts_toward_tool_round(&[TOOL_LAW]));
@@ -6600,8 +6614,9 @@ mod tests {
         assert_eq!(12.min(MAX_LAW_ARTICLES), MAX_LAW_ARTICLES);
         assert!(law_call_limit_message().contains("10回"));
         let on = tools_schema(true, false, false, false).to_string();
-        assert!(on.contains("公開ウェブも同時に検索"));
+        assert!(on.contains("ウェブ"));
         assert!(on.contains(TOOL_READ_URL));
+        assert!(crate::llm::usage::usage_reference().contains("（ウェブ）と付く"));
         assert!(on.contains("read_url"));
         assert_eq!(max_tool_rounds(8), MAX_TOOL_ROUNDS);
         assert_eq!(max_tool_rounds(0), 0);
@@ -6978,36 +6993,34 @@ mod tests {
             .unwrap()["function"]["description"]
             .as_str()
             .unwrap();
-        assert!(desc.chars().count() <= 766, "{}", desc.chars().count());
-        assert!(tools_schema(false, false, false, true)
+        assert!(desc.chars().count() <= 320, "{}", desc.chars().count());
+        assert!(tools_schema(false, false, false, false)
             .to_string()
             .contains(TOOL_EDIT_OFFICE));
-        assert!(desc.contains("編集の確認は取らない。ただし overwrite は利用者が同意したときだけ"));
         assert!(desc.contains("dc:creator"));
         assert!(desc.contains("cp:lastModifiedBy"));
-        assert!(desc.contains("clear_creator"));
-        assert!(desc.contains("clear_last_modified_by"));
-        assert!(desc.contains(crate::office_edit::LLM_DOC_AUTHOR_SENTINEL));
-        assert!(desc.contains("チャットで利用者に聞いてください"));
-        assert!(desc.contains("この2項目は変えない"));
-        assert!(desc.contains("数値のセルも置換できる"));
-        assert!(desc.contains("計算式の入ったセルは変えない"));
-        assert!(desc.contains("前回の編集済みファイルに上書きする"));
-        assert!(desc.contains("元の添付は変えない"));
-        assert!(desc.contains("元のファイル名を渡しても"));
-        assert!(desc.contains("fresh"));
-        assert!(desc.contains("最初の編集は新しいファイルを保存"));
+        assert!(desc.contains("legal_level"));
         assert!(desc.contains("1回の呼び出しにすべて入れる"));
-        assert!(desc.contains("候補が複数なら呼ばず"));
-        assert!(desc.contains("名前を推測して入れたり消したりせず"));
         assert!(desc.contains("read_usage"));
         assert!(desc.contains("取り違えると失敗する"));
+        let policy = crate::llm::office_guide::edit_office_policy();
+        assert!(policy.contains("編集の確認は取らない。overwrite は利用者が同意したときだけ"));
+        assert!(policy.contains(crate::office_edit::LLM_DOC_AUTHOR_SENTINEL));
+        assert!(policy.contains("チャットで利用者に聞いてください"));
+        assert!(policy.contains("この2項目は変えない"));
+        assert!(policy.contains("数値のセルも置換できる"));
+        assert!(policy.contains("計算式の入ったセルは変えない"));
+        assert!(policy.contains("前回の編集済みファイルに上書きする"));
+        assert!(policy.contains("元の添付は変えない"));
+        assert!(policy.contains("fresh"));
+        assert!(policy.contains("候補が複数なら呼ばず"));
         let guide = crate::llm::office_guide::office_format_guide();
         assert!(guide.contains("行数を指定すると本文は 1 行送り、段落後は 0"));
         assert!(guide.contains("見出しスタイルの書体は変わる"));
         assert!(guide.contains("箇条書きの記号は変えない"));
-        assert!(desc.contains("別の会話のファイルは上書きしない"));
-        assert!(desc.contains("番号はlegal_level。本文外。階層は飛ばさない。"));
+        assert!(policy.contains("別の会話のファイルは上書きしない"));
+        assert!(desc.contains("legal_level"));
+        assert!(desc.contains("階層は飛ばさない"));
         assert!(!desc.contains("heading_numbers。"));
         assert!(!desc.contains("Excel では tracked と comment は使えず"));
         assert!(!desc.contains("前回の出力ファイル名を filename に渡して続きを編集する"));
@@ -7029,16 +7042,14 @@ mod tests {
         assert!(guide.contains("heading_numbers を渡した階層だけ変え、無ければ文書の形式を残す。"));
         let usage = crate::llm::usage::usage_reference();
         assert_eq!(read_usage_text(&serde_json::json!({})), usage);
-        assert_eq!(
-            read_usage_text(&serde_json::json!({"topic": "office"})),
-            guide
-        );
+        let office_usage =
+            read_usage_text(&serde_json::json!({"topic": "office"}));
+        assert!(office_usage.contains(policy));
+        assert!(office_usage.contains(guide));
         for alias in ["WORD", "Excel", "Docx", "xlsx", "Format", "書式"] {
-            assert_eq!(
-                read_usage_text(&serde_json::json!({"topic": alias})),
-                guide,
-                "{alias}"
-            );
+            let alias_usage = read_usage_text(&serde_json::json!({"topic": alias}));
+            assert!(alias_usage.contains(policy), "{alias}");
+            assert!(alias_usage.contains(guide), "{alias}");
         }
         let unknown = read_usage_text(&serde_json::json!({"topic": "other"}));
         assert!(unknown.starts_with(&usage), "{unknown}");
@@ -7114,10 +7125,13 @@ mod tests {
             );
         }
         let both = tools_schema(true, false, false, false).to_string();
-        assert!(both.contains("Argosの索引を検索する（ファイルとメール）。ウェブ検索が有効なときは同じ語で公開ウェブも同時に検索する。"));
-        assert!(both.contains("search_index の（ウェブ）スニペット"));
-        assert!(both.contains("search_index の query"));
+        assert!(both.contains("read_usage"));
+        assert!(both.contains(TOOL_SEARCH));
+        assert!(both.contains(TOOL_LOOK_IMAGE));
         assert!(!both.contains(TOOL_SEARCH_WEB));
+        let usage = crate::llm::usage::usage_reference();
+        assert!(usage.contains("path_prefix は優先するだけで"));
+        assert!(usage.contains("（ウェブ）と付く"));
         let line = format_web_search_system_line();
         assert!(line.contains("search_index を呼ぶと同じ語で公開ウェブも検索します"));
         assert!(
@@ -7183,7 +7197,7 @@ mod tests {
         assert!(!neither_text.contains(TOOL_READ_URL), "{neither_text}");
         assert!(neither_text.contains(TOOL_READ));
         assert!(neither_text.contains(TOOL_LIST_NOTES));
-        assert!(neither_text.contains("予定・期日・会議・今日・今週・明日はこちらを使う"));
+        assert!(neither_text.contains("list_calendar"));
         assert!(!neither_text.contains("search_index"));
 
         let only_web_line = format_web_only_system_line();
@@ -7222,9 +7236,7 @@ mod tests {
                     assert_eq!(line.contains("list_calendar"), calendar, "{line}");
                     if calendar {
                         assert_eq!(line, format_calendar_system_line());
-                        assert!(schema
-                            .to_string()
-                            .contains("予定・期日・会議・今日・今週・明日はこちらを使う"));
+                        assert!(schema.to_string().contains("予定表"));
                     } else {
                         assert!(line.is_empty());
                         assert!(!schema.to_string().contains(TOOL_LIST_CALENDAR));
