@@ -139,8 +139,8 @@ pub fn index_sync_message(
         &path,
         &title,
         msg.send_time.max(0) as u64,
-        &units,
         size,
+        &units,
         &meta,
     )
 }
@@ -170,8 +170,8 @@ pub fn index_sync_file(
         &path,
         &title,
         file.upload_time.max(0) as u64,
-        &units,
         body.as_bytes().len() as u64,
+        &units,
         &meta,
     )
 }

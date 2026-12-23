@@ -955,7 +955,7 @@ pub async fn open_hit(app: AppHandle, path: String) -> Result<(), String> {
         {
             let url = crate::chatwork::message_open_url(&room_id, &message_id)
                 .ok_or_else(|| "Chatwork のパスが不正です".to_string())?;
-            return open_web_url(app, url).await;
+            return open_web_url(app, url);
         }
         return Err("Chatwork の添付ファイルはブラウザから開けません。".into());
     }
