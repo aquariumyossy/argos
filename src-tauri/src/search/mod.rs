@@ -304,7 +304,7 @@ pub fn filter_hits_by_path_prefix(
     }
     hits.into_iter()
         .filter(|h| {
-            if crate::mail::is_outlook_path(&h.path) {
+            if crate::chatwork::uses_mail_index(&h.path) {
                 return false;
             }
             pathutil::path_starts_with(&h.path, prefix)
@@ -315,7 +315,7 @@ pub fn filter_hits_by_path_prefix(
 /// Drop email documents (for LAN remote responses).
 pub fn filter_out_email_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
     hits.into_iter()
-        .filter(|h| h.doc_kind != "email" && !crate::mail::is_outlook_path(&h.path))
+        .filter(|h| h.doc_kind != "email" && !crate::chatwork::uses_mail_index(&h.path))
         .collect()
 }
 
@@ -554,7 +554,7 @@ fn should_query_mail(
     exts: Option<&[String]>,
     filter: &SearchFilter,
 ) -> bool {
-    if !settings.mail_enabled {
+    if !settings.mail_enabled && !settings.chatwork_enabled {
         return false;
     }
     if let Some(paths) = filter.mail_paths.as_ref() {
@@ -636,7 +636,7 @@ fn search_local_with_mail(
     let prefix = path_prefix.map(str::trim).filter(|s| !s.is_empty());
     if let Some(p) = prefix {
         if p.starts_with("mailfolder:") {
-            if !settings.mail_enabled {
+            if !settings.mail_enabled && !settings.chatwork_enabled {
                 return Ok(Vec::new());
             }
             let Some(mail_be) = mail else {
@@ -1022,7 +1022,7 @@ pub fn run_path_matches(
     user_dict: &UserDictMatcher,
 ) -> Result<Vec<SearchHit>, String> {
     let rewritten = apply_user_dictionary(query, user_dict);
-    if crate::mail::is_outlook_path(path) {
+    if crate::chatwork::uses_mail_index(path) {
         let Some(mail_be) = mail else {
             return Ok(Vec::new());
         };
@@ -1069,7 +1069,7 @@ pub fn run_preview_file(
     user_dict: &UserDictMatcher,
 ) -> Result<PreviewFile, String> {
     let matches = run_path_matches(settings, local, mail, query, path, user_dict)?;
-    let backend = if crate::mail::is_outlook_path(path) {
+    let backend = if crate::chatwork::uses_mail_index(path) {
         mail.ok_or_else(|| "メールインデックスがありません".to_string())?
     } else {
         local

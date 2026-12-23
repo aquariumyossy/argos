@@ -44,6 +44,13 @@ export const SETTINGS_NUMBER_BOUNDS = {
     empty: 0,
     step: 60,
   }),
+  chatworkSyncIntervalMins: numberBound({
+    min: 0,
+    max: 7 * 24 * 60,
+    fallback: 60,
+    empty: 0,
+    step: 5,
+  }),
   llmTimeoutMs: numberBound({ min: 5000, max: 1_800_000, fallback: 1_800_000 }),
   llmMaxContextTokens: numberBound({ min: 16_384, max: 1_048_576, fallback: 131_072 }),
   llmSearchTopK: numberBound({ min: 1, max: 16, fallback: 4 }),

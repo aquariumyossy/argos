@@ -1,11 +1,20 @@
 import type { SearchHit } from "./types";
 
+export function isChatworkHit(hit: SearchHit): boolean {
+  return hit.path.toLowerCase().startsWith("chatwork:");
+}
+
 export function isOutlookHit(hit: SearchHit): boolean {
+  if (isChatworkHit(hit)) return false;
   return (
     hit.source === "outlook" ||
     hit.docKind === "email" ||
     hit.path.startsWith("outlook:")
   );
+}
+
+export function isVirtualMailHit(hit: SearchHit): boolean {
+  return isOutlookHit(hit) || isChatworkHit(hit);
 }
 
 /** First `outlook:` path among the candidates, or null. Mail is not a file path. */
@@ -20,7 +29,11 @@ export function outlookOpenPath(
 }
 
 export function parentDir(path: string): string | null {
-  if (path.startsWith("outlook:") || path.startsWith("mailfolder:")) {
+  if (
+    path.startsWith("outlook:") ||
+    path.toLowerCase().startsWith("chatwork:") ||
+    path.startsWith("mailfolder:")
+  ) {
     return null;
   }
   const normalized = path.replace(/\//g, "\\").replace(/\\+$/, "");
@@ -90,6 +103,9 @@ export function scopeChipLabel(path: string, label?: string | null): string {
   }
   if (path.startsWith("outlook:")) {
     return "Outlook メール";
+  }
+  if (path.toLowerCase().startsWith("chatwork:")) {
+    return "Chatwork";
   }
   const normalized = path.replace(/\//g, "\\").replace(/\\+$/, "");
   const base = normalized.split("\\").filter(Boolean).pop();

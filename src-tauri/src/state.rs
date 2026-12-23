@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{Db, Settings};
 use crate::indexer::Indexer;
+use crate::chatwork::ChatworkHandle;
 use crate::mail::MailStaHandle;
 use crate::remote_server::RemoteServerHandle;
 use crate::search::tantivy_backend::TantivyBackend;
@@ -68,6 +69,8 @@ pub struct AppState {
     pub user_dict: Arc<RwLock<UserDictMatcher>>,
     /// Outlook Classic COM worker (STA). Always present; errors if Outlook missing.
     pub mail: MailStaHandle,
+    /// Chatwork HTTP sync (read-only API).
+    pub chatwork: ChatworkHandle,
     /// Built-in statute database and its search index. Not a user folder.
     pub statute: Arc<StatuteService>,
     /// Serializes Outlook + iCal calendar sync (manual waits, periodic skips).
@@ -119,6 +122,7 @@ impl AppState {
         let remote_server = RemoteServerHandle::new();
         let user_dict = Self::build_user_dict(&db);
         let mail = MailStaHandle::start(db.clone(), mail_backend.clone())?;
+        let chatwork = ChatworkHandle::new(db.clone(), mail_backend.clone(), &data_dir);
         let statute = Arc::new(StatuteService::open(&data_dir));
 
         Ok((
@@ -133,6 +137,7 @@ impl AppState {
                 watcher: RwLock::new(None),
                 user_dict: Arc::new(RwLock::new(user_dict)),
                 mail,
+                chatwork,
                 statute,
                 calendar_sync: parking_lot::Mutex::new(()),
                 llm_job: RwLock::new(None),

@@ -191,7 +191,7 @@ fn reject_virtual(raw: &str) -> Result<(), String> {
     if lower.starts_with("http://") || lower.starts_with("https://") || trimmed.contains("://") {
         return Err("ウェブのURLは複製できません。索引のファイルのパスを指定してください。".into());
     }
-    if crate::mail::is_outlook_path(trimmed)
+    if crate::chatwork::uses_mail_index(trimmed)
         || lower.starts_with("outlookcal:")
         || lower.starts_with("note:")
         || lower.starts_with("mailfolder:")

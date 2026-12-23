@@ -488,6 +488,7 @@ mod tests {
                 crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
             )),
             mail,
+            chatwork: crate::chatwork::ChatworkHandle::new(db.clone(), mail_backend.clone(), &dir),
             statute,
             calendar_sync: parking_lot::Mutex::new(()),
             llm_job: parking_lot::RwLock::new(None),

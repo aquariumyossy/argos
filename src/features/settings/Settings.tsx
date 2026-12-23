@@ -76,6 +76,10 @@ type SettingsData = {
   mailIndexAttachments: boolean;
   mailThreadCollapse: boolean;
   mailLastSyncAt: string;
+  chatworkEnabled: boolean;
+  chatworkSyncIntervalMins: number;
+  chatworkIndexAttachments: boolean;
+  chatworkLastSyncAt: string;
   calendarEnabled: boolean;
   calendarDaysBack: number;
   calendarDaysAhead: number;
@@ -144,6 +148,16 @@ type SearchWordRow = {
   reading?: string;
   posLabel?: string;
 };
+type ChatworkRoomRow = {
+  id: number;
+  roomId: string;
+  name: string;
+  typeLabel: string;
+  selected: boolean;
+  memberCount?: number;
+  indexedCount?: number;
+};
+
 type EmailFolderRow = {
   id: number;
   storeId: string;
@@ -167,7 +181,17 @@ type CalendarFolderRow = {
   eventCount?: number;
 };
 
-type TabId = "howto" | "folders" | "mail" | "calendar" | "words" | "options" | "llm" | "remote" | "credits";
+type TabId =
+  | "howto"
+  | "folders"
+  | "mail"
+  | "chatwork"
+  | "calendar"
+  | "words"
+  | "options"
+  | "llm"
+  | "remote"
+  | "credits";
 
 type IndexProgressPayload = {
   folderId: number;
@@ -184,6 +208,16 @@ type MailSyncProgressPayload = {
   message: string;
   indexedTotal: number;
   folderIndexed: number;
+};
+
+type ChatworkSyncProgressPayload = {
+  phase: string;
+  roomLabel: string;
+  current: number;
+  total: number;
+  message: string;
+  indexedTotal: number;
+  roomIndexed: number;
 };
 
 function llmUrlLooksRemote(url: string): boolean {
@@ -426,6 +460,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "howto", label: "操作方法" },
   { id: "folders", label: "フォルダ設定" },
   { id: "mail", label: "メール設定" },
+  { id: "chatwork", label: "Chatwork" },
   { id: "calendar", label: "予定表" },
   { id: "words", label: "辞書登録" },
   { id: "options", label: "各種設定" },
@@ -689,6 +724,10 @@ function normalizeSettings(s: SettingsData): SettingsData {
   if (typeof s.mailIndexAttachments !== "boolean") s.mailIndexAttachments = true;
   if (typeof s.mailThreadCollapse !== "boolean") s.mailThreadCollapse = true;
   if (typeof s.mailLastSyncAt !== "string") s.mailLastSyncAt = "";
+  if (typeof s.chatworkEnabled !== "boolean") s.chatworkEnabled = false;
+  if (typeof s.chatworkSyncIntervalMins !== "number") s.chatworkSyncIntervalMins = 60;
+  if (typeof s.chatworkIndexAttachments !== "boolean") s.chatworkIndexAttachments = true;
+  if (typeof s.chatworkLastSyncAt !== "string") s.chatworkLastSyncAt = "";
   if (typeof s.calendarEnabled !== "boolean") s.calendarEnabled = false;
   if (typeof s.calendarDaysBack !== "number") s.calendarDaysBack = 7;
   if (typeof s.calendarDaysAhead !== "number") s.calendarDaysAhead = 60;
@@ -854,6 +893,15 @@ export default function Settings() {
     null,
   );
   const [mailIndexedCount, setMailIndexedCount] = useState(0);
+  const [chatworkRooms, setChatworkRooms] = useState<ChatworkRoomRow[]>([]);
+  const [chatworkTokenDraft, setChatworkTokenDraft] = useState("");
+  const [chatworkHasToken, setChatworkHasToken] = useState(false);
+  const [chatworkTest, setChatworkTest] = useState<LlmRowTestState | null>(null);
+  const [chatworkBusy, setChatworkBusy] = useState(false);
+  const [chatworkProgress, setChatworkProgress] = useState<ChatworkSyncProgressPayload | null>(
+    null,
+  );
+  const [chatworkIndexedCount, setChatworkIndexedCount] = useState(0);
   const settingsRef = useRef<SettingsData | null>(null);
   const dirtyChatFields = useRef(new Set<ChatEditableField>());
   const numberDraftsRef = useRef<Partial<Record<SettingsNumberKey, string>>>({});
@@ -943,6 +991,21 @@ export default function Settings() {
       setMailIndexedCount(await invoke<number>("mail_indexed_count"));
     } catch {
       setMailIndexedCount(0);
+    }
+    try {
+      setChatworkHasToken(await invoke<boolean>("chatwork_has_token"));
+    } catch {
+      setChatworkHasToken(false);
+    }
+    try {
+      setChatworkIndexedCount(await invoke<number>("chatwork_indexed_count"));
+    } catch {
+      setChatworkIndexedCount(0);
+    }
+    try {
+      setChatworkRooms(await invoke<ChatworkRoomRow[]>("chatwork_list_rooms"));
+    } catch {
+      setChatworkRooms([]);
     }
     try {
       const ip = await invoke<string | null>("get_lan_ip_hint");
@@ -1158,6 +1221,35 @@ export default function Settings() {
   }, [tab]);
 
   useEffect(() => {
+    if (tab !== "chatwork") return;
+    void invoke<ChatworkRoomRow[]>("chatwork_list_rooms")
+      .then(setChatworkRooms)
+      .catch(console.error);
+    void invoke<number>("chatwork_indexed_count")
+      .then(setChatworkIndexedCount)
+      .catch(console.error);
+    void invoke<boolean>("chatwork_has_token")
+      .then(setChatworkHasToken)
+      .catch(console.error);
+  }, [tab]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<ChatworkSyncProgressPayload>("chatwork-sync-progress", (event) => {
+      const p = event.payload;
+      setChatworkProgress(p);
+      if (typeof p.indexedTotal === "number") {
+        setChatworkIndexedCount(p.indexedTotal);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
     let unlisten: (() => void) | undefined;
     listen<MailSyncProgressPayload>("calendar-sync-progress", (event) => {
       setCalendarProgress(event.payload);
@@ -1237,6 +1329,121 @@ export default function Settings() {
     } catch (err) {
       setMessage(`選択の保存に失敗: ${String(err)}`);
       await reload();
+    }
+  }
+
+  async function clearChatworkToken() {
+    setChatworkBusy(true);
+    try {
+      await invoke("chatwork_clear_token");
+      setChatworkTokenDraft("");
+      setChatworkHasToken(false);
+      setChatworkTest(null);
+      setMessage("API トークンを削除しました");
+    } catch (err) {
+      setMessage(`トークンの削除に失敗: ${String(err)}`);
+    } finally {
+      setChatworkBusy(false);
+    }
+  }
+
+  async function saveChatworkToken() {
+    const token = chatworkTokenDraft.trim();
+    setChatworkBusy(true);
+    try {
+      if (token) {
+        await invoke("chatwork_set_token", { token });
+        setChatworkTokenDraft("");
+        setChatworkHasToken(true);
+        setMessage("API トークンを保存しました");
+      } else {
+        await invoke("chatwork_clear_token");
+        setChatworkHasToken(false);
+        setMessage("API トークンを削除しました");
+      }
+      setChatworkTest(null);
+    } catch (err) {
+      setMessage(`トークンの保存に失敗: ${String(err)}`);
+    } finally {
+      setChatworkBusy(false);
+    }
+  }
+
+  async function testChatworkConnection() {
+    setChatworkTest({ phase: "testing", message: "テスト中…" });
+    try {
+      const info = await invoke<{
+        accountName: string;
+        organization: string;
+        status: string;
+      }>("chatwork_test_connection");
+      const org = info.organization ? `（${info.organization}）` : "";
+      setChatworkTest({
+        phase: "ok",
+        message: `${info.status}：${info.accountName}${org}`,
+      });
+    } catch (e) {
+      setChatworkTest({
+        phase: "error",
+        message: formatInvokeError(e),
+      });
+    }
+  }
+
+  async function refreshChatworkRooms() {
+    setChatworkBusy(true);
+    try {
+      const rows = await invoke<ChatworkRoomRow[]>("chatwork_refresh_room_catalog");
+      setChatworkRooms(rows);
+      setMessage(`Chatwork ルーム ${rows.length} 件を取得しました`);
+    } catch (err) {
+      setMessage(`ルーム取得失敗: ${String(err)}`);
+    } finally {
+      setChatworkBusy(false);
+    }
+  }
+
+  async function toggleChatworkRoom(room: ChatworkRoomRow, selected: boolean) {
+    const next = chatworkRooms.map((r) =>
+      r.roomId === room.roomId ? { ...r, selected } : r,
+    );
+    setChatworkRooms(next);
+    const ids = next.filter((r) => r.selected).map((r) => r.roomId);
+    try {
+      await invoke("chatwork_set_selected_rooms", { roomIds: ids });
+    } catch (err) {
+      setMessage(`選択の保存に失敗: ${String(err)}`);
+      await reload();
+    }
+  }
+
+  async function runChatworkSync() {
+    if (!settings) return;
+    setChatworkBusy(true);
+    setChatworkProgress(null);
+    try {
+      if (!settings.chatworkEnabled) {
+        const saved = await invoke<SettingsData>("update_settings", {
+          settings: { ...settings, chatworkEnabled: true },
+        });
+        setSettings(saved);
+      }
+      const stats = await invoke<{
+        indexed: number;
+        skipped: number;
+        errors: number;
+        rooms: number;
+      }>("chatwork_run_sync");
+      setMessage(
+        `Chatwork 同期完了: インデックス登録 ${stats.indexed} / スキップ ${stats.skipped} / エラー ${stats.errors}`,
+      );
+      setChatworkIndexedCount(await invoke<number>("chatwork_indexed_count"));
+      await reload();
+    } catch (err) {
+      setMessage(`Chatwork 同期失敗: ${String(err)}`);
+    } finally {
+      setChatworkBusy(false);
+      setChatworkProgress(null);
     }
   }
 
@@ -2810,6 +3017,197 @@ export default function Settings() {
             </ul>
           
 </SettingsSection>
+          {message ? <p className="msg">{message}</p> : null}
+        </div>
+      ) : null}
+
+      {tab === "chatwork" ? (
+        <div
+          className="tab-panel"
+          role="region"
+          id="panel-chatwork"
+          aria-labelledby="tab-chatwork"
+        >
+          <SettingsSection
+            title="Chatwork 検索"
+            tip="Chatwork 公式 API（読み取り専用）でルームの最新メッセージを取り込み、Outlook メールと同じ検索で探せます。LAN のインデックス共有には含まれません。"
+          >
+            <ol className="mail-flow">
+              <li>API トークンを保存</li>
+              <li>接続テスト</li>
+              <li>ルームを選んで同期</li>
+            </ol>
+          </SettingsSection>
+
+          <SettingsSection
+            title="1. API トークン"
+            tip="Chatwork の「サービス連携」で発行した API トークンを入力します。トークンはこの PC に暗号化して保存され、画面には再表示しません。"
+          >
+            <div className="options-form">
+              <label>
+                <span className="field-label">API トークン</span>
+                <span className="field-leader" aria-hidden="true" />
+                <input
+                  type="password"
+                  aria-label="Chatwork API トークン"
+                  autoComplete="off"
+                  placeholder={chatworkHasToken ? "保存済み（上書きする場合のみ入力）" : ""}
+                  value={chatworkTokenDraft}
+                  onChange={(e) => setChatworkTokenDraft(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="row">
+              <button
+                type="button"
+                className="primary"
+                disabled={chatworkBusy}
+                onClick={() => void saveChatworkToken()}
+              >
+                トークンを保存
+              </button>
+              <button
+                type="button"
+                disabled={chatworkBusy || !chatworkHasToken}
+                onClick={() => void clearChatworkToken()}
+              >
+                トークンを削除
+              </button>
+              <span className="muted">
+                {chatworkHasToken ? "トークン：設定済み" : "トークン：未設定"}
+              </span>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
+            title="2. 接続テスト・同期設定"
+            tip="接続できたら同期のオン／オフと間隔を決め、「設定を保存」を押してください。"
+          >
+            <div className="row">
+              <button
+                type="button"
+                disabled={chatworkBusy || !chatworkHasToken || chatworkTest?.phase === "testing"}
+                onClick={() => void testChatworkConnection()}
+              >
+                {chatworkTest?.phase === "testing" ? "テスト中…" : "接続テスト"}
+              </button>
+              {chatworkTest ? (
+                <p
+                  className={
+                    chatworkTest.phase === "error"
+                      ? "llm-endpoint-test-result is-error"
+                      : "llm-endpoint-test-result"
+                  }
+                  role="status"
+                >
+                  {chatworkTest.message}
+                </p>
+              ) : null}
+            </div>
+            <div className="options-form">
+              <OnOffField
+                label="Chatwork をインデックスする"
+                checked={!!settings?.chatworkEnabled}
+                onChange={(on) => {
+                  if (!settings) return;
+                  setSettings({ ...settings, chatworkEnabled: on });
+                }}
+              />
+              <SettingNumberRow label="自動同期間隔（分・0 で手動のみ）">
+                {renderNumberInput("chatworkSyncIntervalMins")}
+              </SettingNumberRow>
+              <OnOffField
+                label="添付ファイルも読み込む"
+                checked={!!settings?.chatworkIndexAttachments}
+                onChange={(on) => {
+                  if (!settings) return;
+                  setSettings({ ...settings, chatworkIndexAttachments: on });
+                }}
+              />
+            </div>
+            <div className="row">
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void saveSettings()}
+              >
+                設定を保存
+              </button>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
+            title="3. ルームの選択・同期"
+            tip="ルーム一覧を取得し、同期したいルームにチェックを入れてから「今すぐ同期」を実行します。"
+          >
+            <div className="row">
+              <button
+                type="button"
+                disabled={chatworkBusy || !chatworkHasToken}
+                onClick={() => void refreshChatworkRooms()}
+              >
+                ルーム一覧を取得
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={chatworkBusy || !chatworkHasToken}
+                onClick={() => void runChatworkSync()}
+              >
+                {chatworkBusy
+                  ? chatworkProgress
+                    ? chatworkProgress.message || "同期中…"
+                    : "同期中…"
+                  : "今すぐ同期"}
+              </button>
+            </div>
+            <p className="field-status">
+              最終同期: {settings?.chatworkLastSyncAt || "未実行"} / インデックス済み{" "}
+              {chatworkIndexedCount.toLocaleString()} 件
+              {chatworkRooms.length > 0
+                ? ` / 選択中 ${chatworkRooms.filter((r) => r.selected).length.toLocaleString()} / ${chatworkRooms.length.toLocaleString()} ルーム`
+                : null}
+            </p>
+            <ul className="folder-list">
+              {chatworkRooms.length === 0 ? (
+                <li className="empty">
+                  まだルームがありません。上の「ルーム一覧を取得」を実行してください。
+                </li>
+              ) : (
+                chatworkRooms.map((r) => {
+                  const count = r.indexedCount ?? 0;
+                  return (
+                    <li
+                      key={r.roomId}
+                      className={
+                        r.selected
+                          ? "folder-item mail-folder-item is-selected"
+                          : "folder-item mail-folder-item"
+                      }
+                    >
+                      <div className="folder-item-top">
+                        <label className="mail-folder-select">
+                          <input
+                            type="checkbox"
+                            checked={r.selected}
+                            onChange={(e) => void toggleChatworkRoom(r, e.target.checked)}
+                          />
+                          <span className="folder-main">
+                            <span className="folder-path" title={r.name}>
+                              {r.name}
+                            </span>
+                            <span className="folder-count" title="インデックス済みの件数">
+                              {count.toLocaleString()} 件
+                            </span>
+                          </span>
+                        </label>
+                      </div>
+                    </li>
+                  );
+                })
+              )}
+            </ul>
+          </SettingsSection>
           {message ? <p className="msg">{message}</p> : null}
         </div>
       ) : null}

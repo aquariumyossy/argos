@@ -1010,7 +1010,7 @@ fn source_title(hit: &SearchHit) -> String {
     } else {
         hit.title.as_str()
     };
-    if hit.doc_kind != "email" && !crate::mail::is_outlook_path(&hit.path) {
+    if hit.doc_kind != "email" && !crate::chatwork::uses_mail_index(&hit.path) {
         return with_ocr_citation_mark(title.to_string(), &hit.unit_label);
     }
     let from = hit.mail_from.trim();
@@ -1767,7 +1767,7 @@ const DIVERSITY_SCORE_RATIO: f32 = 0.7;
 /// Directory holding the file, or empty when the path has no folder to speak of (Outlook
 /// items, which scope through `mail_folder` instead).
 fn parent_folder(path: &str) -> String {
-    if crate::mail::is_outlook_path(path) {
+    if crate::chatwork::uses_mail_index(path) {
         return String::new();
     }
     let normalized = crate::pathutil::simplify_windows_path(path);
@@ -4481,7 +4481,7 @@ fn execute_tool_inner(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             // One email is one unit, so its neighbours are unrelated messages.
-            if with_neighbors && !crate::mail::is_outlook_path(&hit.path) {
+            if with_neighbors && !crate::chatwork::uses_mail_index(&hit.path) {
                 for nid in neighbor_ids(&paragraph_id) {
                     if let Some(n) = preview_hit(state, &nid, also_remote)? {
                         persist_hit(
@@ -7344,6 +7344,7 @@ mod tests {
                 crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
             )),
             mail,
+            chatwork: crate::chatwork::ChatworkHandle::new(db.clone(), mail_backend.clone(), &dir),
             statute,
             calendar_sync: parking_lot::Mutex::new(()),
             llm_job: parking_lot::RwLock::new(None),

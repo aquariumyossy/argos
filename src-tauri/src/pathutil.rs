@@ -5,7 +5,7 @@
 /// On non-Windows, a POSIX path that already uses `/` is left as `/` so
 /// local tests can open the same files.
 pub fn simplify_windows_path(s: &str) -> String {
-    if crate::mail::is_outlook_path(s) {
+    if crate::chatwork::uses_mail_index(s) {
         return s.to_string();
     }
     #[cfg(not(windows))]
@@ -57,7 +57,7 @@ fn trim_trailing_slash(s: &str) -> String {
 /// Case-insensitive path prefix check (Windows).
 /// Virtual schemes such as `outlook:` are never treated as filesystem paths.
 pub fn path_starts_with(path: &str, prefix: &str) -> bool {
-    if crate::mail::is_outlook_path(path) || crate::mail::is_outlook_path(prefix) {
+    if crate::chatwork::uses_mail_index(path) || crate::chatwork::uses_mail_index(prefix) {
         return path.eq_ignore_ascii_case(prefix);
     }
     let path = simplify_windows_path(path);

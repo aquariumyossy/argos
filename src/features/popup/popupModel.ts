@@ -3,6 +3,7 @@ import {
   fileBaseName,
   formatMailDateYmd,
   formatMailFolderMeta,
+  isChatworkHit,
   isOutlookHit,
   scopeChipLabel,
 } from "../preview/hitMeta";
@@ -50,7 +51,7 @@ const EXT_TYPE: Record<string, string> = {
 /** Virtual keys such as `outlook:0000…` are never shown as a location line. */
 export function isInternalIdPath(path: string): boolean {
   const t = path.trim();
-  return /^outlook:/i.test(t) || /^mailfolder:/i.test(t);
+  return /^outlook:/i.test(t) || /^chatwork:/i.test(t) || /^mailfolder:/i.test(t);
 }
 
 export function simplifyWindowsPath(path: string): string {
@@ -172,17 +173,19 @@ export function isStatuteHit(hit: Pick<SearchHit, "path" | "docKind">): boolean 
 
 export function hitTypeLabel(hit: SearchHit): string {
   if (isStatuteHit(hit)) return "法令";
+  if (isChatworkHit(hit)) return "Chatwork";
   if (isOutlookHit(hit)) return "メール";
   return extTypeLabel(extFromPath(hit.path));
 }
 
 /** Date already carried on the hit. File mtimes are not part of the search payload. */
 export function hitDateLabel(hit: SearchHit): string {
-  if (!isOutlookHit(hit)) return "";
+  if (!isOutlookHit(hit) && !isChatworkHit(hit)) return "";
   return formatMailDateYmd(hit.mailDate);
 }
 
 export function selectedHitLabel(hit: SearchHit): string {
+  if (isChatworkHit(hit)) return hit.title.trim() || "Chatwork";
   if (isOutlookHit(hit) || isInternalIdPath(hit.path)) {
     return hit.title.trim() || "メール";
   }

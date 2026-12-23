@@ -70,7 +70,7 @@ fn folder_public_root(folder: &RemoteShareFolder) -> String {
 
 fn equivalent_paths(hit: &str, folders: &[RemoteShareFolder]) -> Vec<String> {
     let hit = pathutil::simplify_windows_path(hit);
-    if hit.is_empty() || crate::mail::is_outlook_path(&hit) {
+    if hit.is_empty() || crate::chatwork::uses_mail_index(&hit) {
         return Vec::new();
     }
     let mut out = vec![hit.clone()];
@@ -129,7 +129,7 @@ pub fn path_is_remotely_shared(path: &str, snap: &RemoteShareSnapshot) -> bool {
     if snap.shared_ids.is_empty() {
         return false;
     }
-    if path.trim().is_empty() || crate::mail::is_outlook_path(path) {
+    if path.trim().is_empty() || crate::chatwork::uses_mail_index(path) {
         return false;
     }
     let Some(id) = owning_folder_id(path, snap) else {
@@ -256,6 +256,7 @@ mod tests {
     fn outlook_paths_are_never_shared() {
         let s = snap(&[folder(1, r"C:\Data", "")], &[1]);
         assert!(!path_is_remotely_shared("outlook:store/entry", &s));
+        assert!(!path_is_remotely_shared("chatwork:1/2", &s));
     }
 
     #[test]

@@ -28,6 +28,7 @@ import {
   formatMailDateYmd,
   formatMailFolderMeta,
   formatMailScopeLabel,
+  isChatworkHit,
   isOutlookHit,
   outlookOpenPath,
   parentDir,
@@ -1006,6 +1007,7 @@ export default function PreviewView({
   }
 
   const mail = preview ? isOutlookHit(preview) : false;
+  const chatwork = preview ? isChatworkHit(preview) : false;
   const fromSearch = target.origin === "search";
   const isImage = (target.kind ?? "").toLowerCase() === "image";
   const remote = (target.source || "").toLowerCase() === "remote";
@@ -1112,16 +1114,18 @@ export default function PreviewView({
           </p>
         ) : null}
         <div className="preview-path" title={target.path}>
-          {preview && mail
+          {preview && (mail || chatwork)
             ? [
                 preview.mailFolder
-                  ? formatMailFolderMeta(preview.mailFolder)
+                  ? chatwork
+                    ? preview.mailFolder
+                    : formatMailFolderMeta(preview.mailFolder)
                   : "",
                 preview.mailFrom,
                 formatMailDateYmd(preview.mailDate),
               ]
                 .filter(Boolean)
-                .join(" · ") || "Outlook メール"
+                .join(" · ") || (chatwork ? "Chatwork" : "Outlook メール")
             : target.path}
         </div>
         <div className="preview-actions">
@@ -1138,8 +1142,16 @@ export default function PreviewView({
           <button
             type="button"
             className="hit-action-btn"
-            title={mail ? "Outlookで開く (Enter)" : "ファイルを開く (Enter)"}
-            aria-label={mail ? "Outlookで開く" : "ファイルを開く"}
+            title={
+              chatwork
+                ? "Chatworkで開く (Enter)"
+                : mail
+                  ? "Outlookで開く (Enter)"
+                  : "ファイルを開く (Enter)"
+            }
+            aria-label={
+              chatwork ? "Chatworkで開く" : mail ? "Outlookで開く" : "ファイルを開く"
+            }
             onClick={() => void openFile()}
             disabled={!preview}
           >

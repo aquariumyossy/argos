@@ -1656,7 +1656,7 @@ const GENERIC_PATH_SEGMENTS: &[&str] = &[
 /// Only the parent folders count: the file name is already indexed as `title`. Outlook
 /// virtual paths are skipped, their folder scoping goes through `mail_folder`.
 fn path_match_strength(path: &str, tokens: &[String]) -> f32 {
-    if tokens.is_empty() || crate::mail::is_outlook_path(path) {
+    if tokens.is_empty() || crate::chatwork::uses_mail_index(path) {
         return 0.0;
     }
     let normalized = pathutil::simplify_windows_path(path);
@@ -2071,7 +2071,7 @@ impl TantivyBackend {
                         if !hit.mail_folder.eq_ignore_ascii_case(folder) {
                             continue;
                         }
-                    } else if crate::mail::is_outlook_path(&hit.path)
+                    } else if crate::chatwork::uses_mail_index(&hit.path)
                         || !pathutil::path_starts_with(&hit.path, prefix)
                     {
                         continue;

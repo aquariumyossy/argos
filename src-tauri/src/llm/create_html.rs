@@ -552,7 +552,7 @@ fn sanitize_template_path(raw: &str) -> Result<String, String> {
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || trimmed.contains("://")
-        || crate::mail::is_outlook_path(trimmed)
+        || crate::chatwork::uses_mail_index(trimmed)
         || lower.starts_with("note:")
         || lower.starts_with("mailfolder:")
     {
