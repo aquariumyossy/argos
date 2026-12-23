@@ -186,6 +186,29 @@ fn chatwork_sync_still_enabled(db: &Db) -> bool {
     db.load_settings().chatwork_enabled
 }
 
+/// Purge a room that was unchecked mid-sync and skip further work on it.
+fn ensure_chatwork_room_still_selected(
+    db: &Db,
+    backend: &TantivyBackend,
+    room_id: &str,
+) -> Result<bool, String> {
+    if db
+        .is_chatwork_room_selected(room_id)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(true);
+    }
+    let paths = db
+        .list_indexed_chatwork_paths_for_room(room_id)
+        .map_err(|e| e.to_string())?;
+    if !paths.is_empty() {
+        backend.delete_paths(&paths)?;
+        db.delete_chatwork_messages_by_paths(&paths)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(false)
+}
+
 fn run_sync_inner<F>(
     db: &Db,
     backend: &TantivyBackend,
@@ -283,6 +306,9 @@ where
         );
         pace_request(&client.rate);
         let room_id = room.room_id.clone();
+        if !ensure_chatwork_room_still_selected(db, backend, &room_id)? {
+            continue;
+        }
         let messages = match client.room_messages(&room_id) {
             Ok(m) => m,
             Err(ChatworkError::RateLimited { .. }) => {
@@ -321,10 +347,16 @@ where
                 let _ = purge_all_chatwork_from_index(db, backend);
                 break 'rooms;
             }
+            if !ensure_chatwork_room_still_selected(db, backend, &room_id)? {
+                break;
+            }
             if let Err(err) = index_sync_message(backend, &msg, index_attachments) {
                 eprintln!("argos: chatwork index failed ({path}): {err}");
                 stats.errors += 1;
                 continue;
+            }
+            if !ensure_chatwork_room_still_selected(db, backend, &room_id)? {
+                break;
             }
             let _ = db.upsert_chatwork_message(
                 &path,
@@ -353,11 +385,25 @@ where
         }
 
         if index_attachments {
+            if !chatwork_sync_still_enabled(db) {
+                let _ = purge_all_chatwork_from_index(db, backend);
+                break 'rooms;
+            }
+            if !ensure_chatwork_room_still_selected(db, backend, &room_id)? {
+                continue;
+            }
             pace_request(&client.rate);
             if let Some(files) =
                 sync::handle_room_files_result(client.room_files(&room_id), &mut stats, &mut rate_limited)
             {
                 for file in files {
+                    if !chatwork_sync_still_enabled(db) {
+                        let _ = purge_all_chatwork_from_index(db, backend);
+                        break 'rooms;
+                    }
+                    if !ensure_chatwork_room_still_selected(db, backend, &room_id)? {
+                        break;
+                    }
                     if client.rate.should_stop_for_rate_limit() {
                         sync::mark_rate_limited(&mut stats, &mut rate_limited);
                         break;
@@ -417,9 +463,15 @@ where
                         stats.skipped += 1;
                         continue;
                     }
+                    if !ensure_chatwork_room_still_selected(db, backend, &room_id)? {
+                        break;
+                    }
                     if index_sync_file(backend, &room_id, &room.name, &file, &text).is_err() {
                         stats.errors += 1;
                         continue;
+                    }
+                    if !ensure_chatwork_room_still_selected(db, backend, &room_id)? {
+                        break;
                     }
                     let _ = db.upsert_chatwork_message(
                         &file_path,

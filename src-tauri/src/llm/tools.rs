@@ -1648,14 +1648,14 @@ fn run_index_search(
     let mode = settings.search_mode.clone();
     let user_dict = state.user_dict.read().clone();
     if list_mail {
-        let Some(mail_paths) = filter.mail_paths_union() else {
+        if filter.mail_paths_union().is_none() {
             return Ok(Vec::new());
-        };
-        return search::list_mail_hits(
+        }
+        return search::list_mail_hits_for_filter(
             state.mail_backend.as_ref(),
-            &mail_paths,
+            &settings,
+            filter,
             k,
-            settings.mail_thread_collapse,
         );
     }
     // Hybrid and remote modes would drop SearchOpts inside run_search_with_opts.

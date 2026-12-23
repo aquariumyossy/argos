@@ -4673,6 +4673,32 @@ impl Db {
         Ok(())
     }
 
+    pub fn is_chatwork_room_selected(&self, room_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let selected: Option<i64> = conn
+            .query_row(
+                "SELECT selected FROM chatwork_rooms WHERE room_id=?1",
+                [room_id],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(selected == Some(1))
+    }
+
+    pub fn list_indexed_chatwork_paths_for_room(
+        &self,
+        room_id: &str,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path FROM chatwork_messages
+             WHERE status='indexed' AND room_id=?1
+             ORDER BY path",
+        )?;
+        let rows = stmt.query_map([room_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    }
+
     pub fn get_chatwork_message_by_path(
         &self,
         path: &str,

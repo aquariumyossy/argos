@@ -99,7 +99,18 @@ pub struct OpenIndexResult {
 /// `\\?\` and `\\?\UNC\` prefixes are stripped the same way `path_starts_with` does,
 /// so an extended path still finds the simplified path stored in the index.
 fn mail_scheme_prefix_query(field: Field, scheme: &str) -> Result<Box<dyn Query>, String> {
-    let pattern = format!("(?i)^{scheme}");
+    // tantivy-fst regexes match the whole term and reject `^` / `$`; suffix with `.*`.
+    let mut body = String::new();
+    for c in scheme.chars() {
+        if matches!(
+            c,
+            '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '\\'
+        ) {
+            body.push('\\');
+        }
+        body.push(c);
+    }
+    let pattern = format!("(?i){body}.*");
     let query = RegexQuery::from_pattern(&pattern, field).map_err(|e| format!("{pattern}: {e}"))?;
     Ok(Box::new(BoostQuery::new(Box::new(query), 0.0)))
 }
@@ -2822,6 +2833,9 @@ impl SearchBackend for TantivyBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extractor::segment::SearchUnit;
+    use crate::mail::OUTLOOK_SCHEME;
+    use crate::search::SearchOpts;
 
     #[test]
     fn parse_space_and_comma_delimiters() {
@@ -4320,5 +4334,85 @@ mod tests {
         writer.commit().expect("commit raw docs");
         drop(writer);
         backend.reader.reload().expect("reload");
+    }
+
+    #[test]
+    fn mail_scheme_prefix_query_filters_high_volume_other_scheme() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-mail-scheme-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = TantivyBackend::open_mail(&dir).expect("open mail").backend;
+        let kw = "schemefilterprobe";
+        for i in 0..250u32 {
+            let path = format!("chatwork:1/{i}");
+            let body = format!("{kw} chatwork body");
+            backend
+                .index_email(
+                    &path,
+                    "t",
+                    1_700_000_000,
+                    body.len() as u64,
+                    &[SearchUnit {
+                        text: body,
+                        page: None,
+                        unit_id: 0,
+                        label: "本文".into(),
+                        kind: "message".into(),
+                    }],
+                    &EmailDocMeta {
+                        from: "u".into(),
+                        date_unix: 1_700_000_000,
+                        conversation_id: String::new(),
+                        folder: "f".into(),
+                    },
+                )
+                .expect("index chatwork");
+        }
+        for i in 0..5u32 {
+            let path = format!("outlook:o{i}");
+            let body = format!("{kw} outlook body");
+            backend
+                .index_email(
+                    &path,
+                    "t",
+                    1_700_000_000,
+                    body.len() as u64,
+                    &[SearchUnit {
+                        text: body,
+                        page: None,
+                        unit_id: 0,
+                        label: "本文".into(),
+                        kind: "message".into(),
+                    }],
+                    &EmailDocMeta {
+                        from: "u".into(),
+                        date_unix: 1_700_000_000,
+                        conversation_id: String::new(),
+                        folder: "f".into(),
+                    },
+                )
+                .expect("index outlook");
+        }
+        let hits = backend
+            .search_filtered_schemes(
+                kw,
+                10,
+                None,
+                None,
+                false,
+                SearchOpts::default(),
+                None,
+                &[OUTLOOK_SCHEME],
+            )
+            .expect("scheme filter must compile and run");
+        assert_eq!(hits.len(), 5);
+        assert!(hits.iter().all(|h| h.path.starts_with("outlook:")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
