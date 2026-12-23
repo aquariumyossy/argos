@@ -2733,6 +2733,7 @@ mod tests {
         let statute = std::sync::Arc::new(
             crate::statute::StatuteService::open_offline(dir).expect("statute"),
         );
+        let chatwork = crate::chatwork::ChatworkHandle::new(db.clone(), mail_backend.clone(), dir);
         crate::state::AppState {
             db,
             settings: std::sync::Arc::new(parking_lot::RwLock::new(settings)),
