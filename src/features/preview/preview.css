@@ -95,6 +95,17 @@
   margin-bottom: 8px;
 }
 
+.preview-remote-badge {
+  display: inline-block;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--muted) 35%, transparent);
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin-bottom: 8px;
+}
+
 .preview-notice {
   font-size: 12px;
   color: var(--accent);

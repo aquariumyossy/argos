@@ -90,6 +90,11 @@ fn sanitize_request(raw: &str) -> Result<String, String> {
     Ok(simplified)
 }
 
+/// Whether a path string is allowed for remote preview (no `..`, outlook, URLs, etc.).
+pub fn preview_path_syntax_ok(raw: &str) -> bool {
+    sanitize_request(raw).is_ok()
+}
+
 /// Join an indexed path onto its folder without canonicalizing.
 ///
 /// The page-number migration probes the folder once. Canonicalizing an
@@ -168,6 +173,13 @@ mod tests {
         let dir = tempfile_dir::Dir::new();
         let db = Db::open(&dir.path.join("argos.db")).unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn preview_path_syntax_ok_rejects_traversal_and_outlook() {
+        assert!(!preview_path_syntax_ok(r"C:\docs\..\secret.txt"));
+        assert!(!preview_path_syntax_ok("outlook:item/abc"));
+        assert!(preview_path_syntax_ok(r"C:\docs\memo.txt"));
     }
 
     #[test]

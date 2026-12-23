@@ -787,17 +787,19 @@ pub async fn preview_file(
     state: State<'_, Arc<AppState>>,
     query: String,
     path: String,
+    source: Option<String>,
 ) -> Result<PreviewFileResult, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let settings = state.settings.read().clone();
         let user_dict = state.user_dict.read().clone();
-        search::run_preview_file(
+        search::run_list_preview_file(
             &settings,
             state.backend.as_ref(),
             Some(state.mail_backend.as_ref()),
             &query,
             &path,
+            source.as_deref(),
             &user_dict,
         )
         .map(|p| PreviewFileResult {

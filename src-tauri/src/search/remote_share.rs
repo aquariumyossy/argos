@@ -68,11 +68,27 @@ fn folder_public_root(folder: &RemoteShareFolder) -> String {
     }
 }
 
+fn longest_matching_public_prefix_len(hit: &str, folders: &[RemoteShareFolder]) -> usize {
+    folders
+        .iter()
+        .filter_map(|folder| {
+            let public = folder_public_root(folder);
+            if public.is_empty() || !pathutil::path_starts_with(hit, &public) {
+                None
+            } else {
+                Some(public.len())
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 fn equivalent_paths(hit: &str, folders: &[RemoteShareFolder]) -> Vec<String> {
     let hit = pathutil::simplify_windows_path(hit);
     if hit.is_empty() || crate::mail::is_outlook_path(&hit) {
         return Vec::new();
     }
+    let longest_public = longest_matching_public_prefix_len(&hit, folders);
     let mut out = vec![hit.clone()];
     for folder in folders {
         if folder.path.is_empty() {
@@ -83,6 +99,9 @@ fn equivalent_paths(hit: &str, folders: &[RemoteShareFolder]) -> Vec<String> {
             continue;
         }
         if pathutil::path_starts_with(&hit, &public) {
+            if longest_public > 0 && public.len() < longest_public {
+                continue;
+            }
             let rewritten = pathutil::rewrite_prefix(&hit, &public, &folder.path);
             if !out.iter().any(|p| p.eq_ignore_ascii_case(&rewritten)) {
                 out.push(rewritten);
@@ -98,30 +117,112 @@ fn equivalent_paths(hit: &str, folders: &[RemoteShareFolder]) -> Vec<String> {
     out
 }
 
-pub fn owning_folder_id(path: &str, snap: &RemoteShareSnapshot) -> Option<i64> {
-    let eqs = equivalent_paths(path, &snap.folders);
-    if eqs.is_empty() {
-        return None;
+fn folder_has_distinct_public(folder: &RemoteShareFolder) -> bool {
+    let public = folder_public_root(folder);
+    !public.is_empty() && !public.eq_ignore_ascii_case(&folder.path)
+}
+
+/// Mapped drive with a separate `public_path`, or a folder registered directly as UNC.
+fn folder_public_axis_eligible(folder: &RemoteShareFolder) -> bool {
+    if folder.path.is_empty() {
+        return false;
     }
+    let public = folder_public_root(folder);
+    if public.is_empty() {
+        return false;
+    }
+    folder_has_distinct_public(folder) || folder.path.starts_with(r"\\")
+}
+
+fn hit_in_public_namespace(hit: &str, folders: &[RemoteShareFolder]) -> bool {
+    folders.iter().any(|folder| {
+        folder_public_axis_eligible(folder)
+            && pathutil::path_starts_with(hit, &folder_public_root(folder))
+    })
+}
+
+fn best_public_owner_on_hit(hit: &str, folders: &[RemoteShareFolder]) -> Option<(usize, i64)> {
     let mut best: Option<(usize, i64)> = None;
-    for folder in &snap.folders {
-        if folder.path.is_empty() {
+    for folder in folders {
+        if !folder_public_axis_eligible(folder) {
             continue;
         }
         let public = folder_public_root(folder);
-        let matched = eqs.iter().any(|candidate| {
-            pathutil::path_starts_with(candidate, &folder.path)
-                || (!public.is_empty() && pathutil::path_starts_with(candidate, &public))
-        });
-        if !matched {
+        if !pathutil::path_starts_with(hit, &public) {
             continue;
         }
-        let score = folder.path.len();
+        let score = public.len();
         if best.is_none_or(|(len, _)| score > len) {
             best = Some((score, folder.id));
         }
     }
-    best.map(|(_, id)| id)
+    best
+}
+
+fn best_local_owner(
+    candidates: &[String],
+    folders: &[RemoteShareFolder],
+) -> Option<(usize, i64)> {
+    let mut best: Option<(usize, i64)> = None;
+    for folder in folders {
+        if folder.path.is_empty() {
+            continue;
+        }
+        let mut score = 0usize;
+        for candidate in candidates {
+            if pathutil::path_starts_with(candidate, &folder.path) {
+                score = score.max(folder.path.len());
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+        if best.is_none_or(|(len, _)| score > len) {
+            best = Some((score, folder.id));
+        }
+    }
+    best
+}
+
+fn local_folder_nested_under_public_owner(
+    local_id: i64,
+    public_owner_id: i64,
+    folders: &[RemoteShareFolder],
+) -> bool {
+    let Some(local) = folders.iter().find(|f| f.id == local_id) else {
+        return false;
+    };
+    let Some(owner) = folders.iter().find(|f| f.id == public_owner_id) else {
+        return false;
+    };
+    pathutil::path_starts_with(&local.path, &owner.path)
+        && !local.path.eq_ignore_ascii_case(&owner.path)
+}
+
+pub fn owning_folder_id(path: &str, snap: &RemoteShareSnapshot) -> Option<i64> {
+    let hit = pathutil::simplify_windows_path(path);
+    if hit.is_empty() {
+        return None;
+    }
+    let eqs = equivalent_paths(path, &snap.folders);
+    if eqs.is_empty() {
+        return None;
+    }
+    let local_best = best_local_owner(&eqs, &snap.folders);
+    if hit_in_public_namespace(&hit, &snap.folders) {
+        let public_best = best_public_owner_on_hit(&hit, &snap.folders);
+        return match (public_best, local_best) {
+            (Some((_, pub_id)), Some((_, loc_id)))
+                if local_folder_nested_under_public_owner(loc_id, pub_id, &snap.folders) =>
+            {
+                Some(loc_id)
+            }
+            (Some((_, pub_id)), _) => Some(pub_id),
+            (None, Some((_, loc_id))) => Some(loc_id),
+            (None, None) => None,
+        };
+    }
+    local_best.map(|(_, id)| id)
 }
 
 /// Whether `path` may appear in a LAN remote response.
@@ -231,6 +332,98 @@ mod tests {
         let s = snap(&[folder(1, r"C:\Share", r"\\pc\share")], &[1]);
         assert!(path_is_remotely_shared(r"\\pc\share\a.txt", &s));
         assert!(path_is_remotely_shared(r"C:\Share\a.txt", &s));
+    }
+
+    #[test]
+    fn unshared_local_child_wins_over_shared_parent_with_long_unc() {
+        let s = snap(
+            &[
+                folder(1, r"C:\W", r"\\long\unc\share"),
+                folder(2, r"C:\W\secret", ""),
+            ],
+            &[1],
+        );
+        assert!(!path_is_remotely_shared(r"C:\W\secret\note.txt", &s));
+        assert!(!path_is_remotely_shared(
+            r"\\long\unc\share\secret\note.txt",
+            &s,
+        ));
+        assert!(path_is_remotely_shared(r"C:\W\open.txt", &s));
+    }
+
+    #[test]
+    fn unshared_mapped_drive_child_wins_over_shared_root() {
+        let s = snap(
+            &[
+                folder(1, r"Z:\", r"\\nas\share"),
+                folder(2, r"Z:\Secret", ""),
+            ],
+            &[1],
+        );
+        assert!(!path_is_remotely_shared(r"Z:\Secret\payroll.txt", &s));
+        assert!(path_is_remotely_shared(r"Z:\open.txt", &s));
+    }
+
+    #[test]
+    fn shared_child_wins_over_unshared_parent_long_unc_on_hit() {
+        let s = snap(
+            &[
+                folder(1, r"C:\Vault", r"\\nas\long"),
+                folder(2, r"C:\Vault\published", r"\\nas\long\published"),
+            ],
+            &[2],
+        );
+        assert!(path_is_remotely_shared(
+            r"\\nas\long\published\memo.txt",
+            &s,
+        ));
+        assert!(!path_is_remotely_shared(r"\\nas\long\private\memo.txt", &s));
+    }
+
+    #[test]
+    fn unc_registered_secret_not_leaked_via_shared_mapped_drive_root() {
+        let s = snap(
+            &[
+                folder(1, r"Z:\", r"\\nas\share"),
+                folder(2, r"\\nas\share\Secret", ""),
+            ],
+            &[1],
+        );
+        assert!(!path_is_remotely_shared(
+            r"\\nas\share\Secret\payroll.txt",
+            &s,
+        ));
+    }
+
+    #[test]
+    fn unc_registered_shared_subfolder_not_denied_by_unshared_mapped_drive() {
+        let s = snap(
+            &[
+                folder(1, r"Z:\", r"\\nas\share"),
+                folder(2, r"\\nas\share\published", ""),
+            ],
+            &[2],
+        );
+        assert!(path_is_remotely_shared(
+            r"\\nas\share\published\doc.txt",
+            &s,
+        ));
+    }
+
+    #[test]
+    fn unshared_child_wins_over_shared_parent_on_longer_public_prefix() {
+        let s = snap(
+            &[
+                folder(1, r"C:\Users\team\SharedWork", r"\\nas\share"),
+                folder(2, r"Z:\Secret", r"\\nas\share\Secret"),
+            ],
+            &[1],
+        );
+        assert!(!path_is_remotely_shared(
+            r"\\nas\share\Secret\payroll.txt",
+            &s,
+        ));
+        assert!(path_is_remotely_shared(r"\\nas\share\open.txt", &s));
     }
 
     #[test]
