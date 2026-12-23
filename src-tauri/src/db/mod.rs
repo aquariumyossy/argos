@@ -4210,6 +4210,98 @@ impl Db {
         Ok(rows.flatten().collect())
     }
 
+    /// Indexed Chatwork messages in range. `from_substr` matches `sender_name`; `room_name`
+    /// filters the Chatwork room label (parallel to Outlook folder).
+    pub fn list_indexed_chatwork_paths_in_range(
+        &self,
+        after_unix: Option<i64>,
+        before_unix: Option<i64>,
+        from_substr: Option<&str>,
+        room_name: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let from = from_substr
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
+        let room = room_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path FROM chatwork_messages
+             WHERE status='indexed' AND send_time_unix > 0
+               AND (?1 IS NULL OR send_time_unix >= ?1)
+               AND (?2 IS NULL OR send_time_unix <= ?2)
+               AND (?3 IS NULL OR sender_name LIKE ?3 COLLATE NOCASE)
+               AND (?4 IS NULL OR room_name = ?4 COLLATE NOCASE)
+             ORDER BY send_time_unix DESC
+             LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![after_unix, before_unix, from, room, limit as i64],
+            |row| row.get(0),
+        )?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_indexed_chatwork_paths(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path FROM chatwork_messages WHERE status='indexed' ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_indexed_chatwork_attachment_paths(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path FROM chatwork_messages
+             WHERE status='indexed' AND instr(path, '/f/') > 0
+             ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_indexed_chatwork_paths_for_rooms_except(
+        &self,
+        keep_room_ids: &[String],
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        if keep_room_ids.is_empty() {
+            return self.list_indexed_chatwork_paths();
+        }
+        let placeholders = (0..keep_room_ids.len())
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT path FROM chatwork_messages
+             WHERE status='indexed' AND room_id NOT IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> = keep_room_ids
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn delete_chatwork_messages_by_paths(&self, paths: &[String]) -> Result<(), rusqlite::Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        for path in paths {
+            conn.execute("DELETE FROM chatwork_messages WHERE path=?1", rusqlite::params![path])?;
+        }
+        Ok(())
+    }
+
     pub fn clear_all_email_messages(&self) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM email_messages", [])?;

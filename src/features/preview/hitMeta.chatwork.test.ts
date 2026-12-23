@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isChatworkHit, isOutlookHit } from "./hitMeta";
+import { isChatworkHit, isOutlookHit, outlookOpenPath } from "./hitMeta";
 import type { SearchHit } from "./types";
 
 function hit(path: string): SearchHit {
@@ -31,5 +31,11 @@ describe("hitMeta chatwork", () => {
 
   it("keeps outlook separate", () => {
     expect(isOutlookHit(hit("outlook:store/entry"))).toBe(true);
+  });
+
+  it("outlookOpenPath includes chatwork virtual paths", () => {
+    expect(outlookOpenPath("chatwork:10/20")).toBe("chatwork:10/20");
+    expect(outlookOpenPath(undefined, "chatwork:10/20")).toBe("chatwork:10/20");
+    expect(outlookOpenPath("C:\\file.txt")).toBeNull();
   });
 });

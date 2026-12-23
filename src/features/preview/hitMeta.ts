@@ -17,13 +17,14 @@ export function isVirtualMailHit(hit: SearchHit): boolean {
   return isOutlookHit(hit) || isChatworkHit(hit);
 }
 
-/** First `outlook:` path among the candidates, or null. Mail is not a file path. */
+/** First virtual mail path (`outlook:` or `chatwork:`) among the candidates, or null. */
 export function outlookOpenPath(
   ...paths: Array<string | null | undefined>
 ): string | null {
   for (const path of paths) {
     const trimmed = (path ?? "").trim();
-    if (trimmed.toLowerCase().startsWith("outlook:")) return trimmed;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("outlook:") || lower.startsWith("chatwork:")) return trimmed;
   }
   return null;
 }

@@ -196,6 +196,14 @@ pub fn attachment_fill_ok(fill: AttachmentFill) -> bool {
     fill != AttachmentFill::Transient
 }
 
+pub(crate) fn attachment_fill_after_file_download_url(ok: bool) -> AttachmentFill {
+    if ok {
+        AttachmentFill::Complete
+    } else {
+        AttachmentFill::Transient
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +237,18 @@ mod tests {
         };
         assert!(!needs_message_index(Some(&ex), "abc"));
         assert!(needs_message_index(Some(&ex), "def"));
+    }
+
+    #[test]
+    fn file_download_url_failure_is_transient() {
+        assert_eq!(
+            attachment_fill_after_file_download_url(false),
+            AttachmentFill::Transient
+        );
+        assert_eq!(
+            attachment_fill_after_file_download_url(true),
+            AttachmentFill::Complete
+        );
     }
 
     #[test]

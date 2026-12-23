@@ -40,7 +40,11 @@ beforeEach(() => {
         units: [
           {
             id: "p1",
-            title: path.startsWith("outlook:") ? "受信メール" : "契約書",
+            title: path.startsWith("outlook:")
+              ? "受信メール"
+              : path.toLowerCase().startsWith("chatwork:")
+                ? "進捗"
+                : "契約書",
             snippet: "抜粋本文",
             path,
             score: 1,
@@ -134,6 +138,31 @@ describe("embedded preview", () => {
     });
     expect(mockInvoke).not.toHaveBeenCalledWith("open_hit", expect.anything());
     menu.remove();
+  });
+
+  it("opens a chatwork citation without llm_attached_file_path", async () => {
+    render(
+      <aside data-chat-preview-pane>
+        <PreviewView
+          embedded
+          target={{
+            ...target,
+            path: "chatwork:10/20",
+            sourceId: "src-1",
+            title: "進捗",
+          }}
+          onClose={() => {}}
+        />
+      </aside>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Chatworkで開く" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_hit", { path: "chatwork:10/20" });
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "llm_attached_file_path",
+      expect.anything(),
+    );
   });
 
   it("opens an outlook citation without resolving it as a file", async () => {

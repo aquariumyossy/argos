@@ -2,6 +2,10 @@
 
 pub const CHATWORK_SCHEME: &str = "chatwork:";
 
+pub fn is_chatwork_file_path(path: &str) -> bool {
+    matches!(parse_chatwork_path(path), Some(ChatworkPathKind::File { .. }))
+}
+
 pub fn is_chatwork_path(path: &str) -> bool {
     path.len() > CHATWORK_SCHEME.len()
         && path

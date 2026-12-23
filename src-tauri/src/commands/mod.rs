@@ -261,6 +261,14 @@ pub fn update_settings(
             .collect();
 
     commit_settings(state.inner(), &settings)?;
+    if previous.chatwork_enabled && !settings.chatwork_enabled {
+        state.chatwork.purge_all_indexed()?;
+    } else if settings.chatwork_enabled
+        && previous.chatwork_index_attachments
+        && !settings.chatwork_index_attachments
+    {
+        state.chatwork.purge_attachment_index()?;
+    }
     state
         .db
         .delete_ical_events_except(&ical_keep)
@@ -1366,7 +1374,8 @@ pub fn chatwork_set_selected_rooms(
     state
         .db
         .set_chatwork_rooms_selected(&room_ids)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    state.chatwork.purge_index_except_rooms(&room_ids)
 }
 
 #[tauri::command]

@@ -132,6 +132,45 @@ impl ChatworkHandle {
         self.syncing.store(false, Ordering::SeqCst);
         result
     }
+
+    fn purge_paths(&self, paths: &[String]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.backend.delete_paths(paths)?;
+        self.db
+            .delete_chatwork_messages_by_paths(paths)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn purge_all_indexed(&self) -> Result<(), String> {
+        let paths = self
+            .db
+            .list_indexed_chatwork_paths()
+            .map_err(|e| e.to_string())?;
+        self.purge_paths(&paths)
+    }
+
+    pub fn purge_index_except_rooms(&self, keep_room_ids: &[String]) -> Result<(), String> {
+        let paths = self
+            .db
+            .list_indexed_chatwork_paths_for_rooms_except(keep_room_ids)
+            .map_err(|e| e.to_string())?;
+        self.purge_paths(&paths)
+    }
+
+    pub fn purge_attachment_index(&self) -> Result<(), String> {
+        let paths = self
+            .db
+            .list_indexed_chatwork_attachment_paths()
+            .map_err(|e| e.to_string())?;
+        self.purge_paths(&paths)
+    }
+}
+
+pub(crate) fn should_touch_chatwork_last_sync(rate_limited: bool) -> bool {
+    !rate_limited
 }
 
 fn run_sync_inner<F>(
@@ -161,6 +200,17 @@ where
     let mut client = Client::new(token)?;
     let index_attachments = settings.chatwork_index_attachments;
 
+    if !index_attachments {
+        let paths = db
+            .list_indexed_chatwork_attachment_paths()
+            .map_err(|e| e.to_string())?;
+        if !paths.is_empty() {
+            backend.delete_paths(&paths)?;
+            db.delete_chatwork_messages_by_paths(&paths)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
     if index_attachments {
         let _ = attach::prepare_temp_dir();
     } else {
@@ -176,6 +226,7 @@ where
     let mut stats = ChatworkSyncStats::default();
     stats.rooms = rooms.len() as u32;
     let total_rooms = rooms.len() as u32;
+    let mut rate_limited = false;
 
     send_progress(
         on_progress,
@@ -192,6 +243,8 @@ where
     for (ri, room) in rooms.iter().enumerate() {
         if client.rate.should_stop_for_rate_limit() {
             eprintln!("argos: chatwork sync stopped (rate limit)");
+            rate_limited = true;
+            stats.errors += 1;
             break;
         }
         send_progress(
@@ -209,7 +262,11 @@ where
         let room_id = room.room_id.clone();
         let messages = match client.room_messages(&room_id) {
             Ok(m) => m,
-            Err(ChatworkError::RateLimited { .. }) => break,
+            Err(ChatworkError::RateLimited { .. }) => {
+                rate_limited = true;
+                stats.errors += 1;
+                break;
+            }
             Err(e) => {
                 eprintln!("argos: chatwork messages error ({}): {e}", room.name);
                 stats.errors += 1;
@@ -280,19 +337,23 @@ where
                     let mut text = String::new();
                     let mut fill = AttachmentFill::Complete;
                     if sync::chatwork_file_supported(&file.filename, file.filesize) {
-                        if let (Some(dir), Ok(dl)) = (
-                            temp_dir.as_ref(),
-                            client.file_download_url(&room_id, &file.file_id.to_string()),
-                        ) {
-                            let (extracted, f) =
-                                attach::extract_chatwork_file(
-                                    &mut extract_host,
-                                    dir,
-                                    &dl.download_url,
-                                    &file.filename,
-                                );
-                            text = extracted;
-                            fill = f;
+                        if let Some(dir) = temp_dir.as_ref() {
+                            match client.file_download_url(&room_id, &file.file_id.to_string())
+                            {
+                                Ok(dl) => {
+                                    let (extracted, f) = attach::extract_chatwork_file(
+                                        &mut extract_host,
+                                        dir,
+                                        &dl.download_url,
+                                        &file.filename,
+                                    );
+                                    text = extracted;
+                                    fill = f;
+                                }
+                                Err(_) => {
+                                    fill = sync::attachment_fill_after_file_download_url(false);
+                                }
+                            }
                         }
                     }
                     if !sync::attachment_fill_ok(fill) {
@@ -333,7 +394,9 @@ where
         thread::sleep(Duration::from_millis(400));
     }
 
-    let _ = db.touch_chatwork_last_sync();
+    if should_touch_chatwork_last_sync(rate_limited) {
+        let _ = db.touch_chatwork_last_sync();
+    }
     send_progress(
         on_progress,
         db,
@@ -390,5 +453,11 @@ mod tests {
     #[test]
     fn path_exported() {
         assert!(is_chatwork_path("chatwork:1/2"));
+    }
+
+    #[test]
+    fn rate_limit_skips_last_sync_touch() {
+        assert!(!should_touch_chatwork_last_sync(true));
+        assert!(should_touch_chatwork_last_sync(false));
     }
 }
