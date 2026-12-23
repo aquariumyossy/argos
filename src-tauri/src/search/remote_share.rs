@@ -122,16 +122,29 @@ fn folder_has_distinct_public(folder: &RemoteShareFolder) -> bool {
     !public.is_empty() && !public.eq_ignore_ascii_case(&folder.path)
 }
 
+/// Mapped drive with a separate `public_path`, or a folder registered directly as UNC.
+fn folder_public_axis_eligible(folder: &RemoteShareFolder) -> bool {
+    if folder.path.is_empty() {
+        return false;
+    }
+    let public = folder_public_root(folder);
+    if public.is_empty() {
+        return false;
+    }
+    folder_has_distinct_public(folder) || folder.path.starts_with(r"\\")
+}
+
 fn hit_in_public_namespace(hit: &str, folders: &[RemoteShareFolder]) -> bool {
     folders.iter().any(|folder| {
-        folder_has_distinct_public(folder) && pathutil::path_starts_with(hit, &folder_public_root(folder))
+        folder_public_axis_eligible(folder)
+            && pathutil::path_starts_with(hit, &folder_public_root(folder))
     })
 }
 
 fn best_public_owner_on_hit(hit: &str, folders: &[RemoteShareFolder]) -> Option<(usize, i64)> {
     let mut best: Option<(usize, i64)> = None;
     for folder in folders {
-        if !folder_has_distinct_public(folder) {
+        if !folder_public_axis_eligible(folder) {
             continue;
         }
         let public = folder_public_root(folder);
@@ -365,6 +378,36 @@ mod tests {
             &s,
         ));
         assert!(!path_is_remotely_shared(r"\\nas\long\private\memo.txt", &s));
+    }
+
+    #[test]
+    fn unc_registered_secret_not_leaked_via_shared_mapped_drive_root() {
+        let s = snap(
+            &[
+                folder(1, r"Z:\", r"\\nas\share"),
+                folder(2, r"\\nas\share\Secret", ""),
+            ],
+            &[1],
+        );
+        assert!(!path_is_remotely_shared(
+            r"\\nas\share\Secret\payroll.txt",
+            &s,
+        ));
+    }
+
+    #[test]
+    fn unc_registered_shared_subfolder_not_denied_by_unshared_mapped_drive() {
+        let s = snap(
+            &[
+                folder(1, r"Z:\", r"\\nas\share"),
+                folder(2, r"\\nas\share\published", ""),
+            ],
+            &[2],
+        );
+        assert!(path_is_remotely_shared(
+            r"\\nas\share\published\doc.txt",
+            &s,
+        ));
     }
 
     #[test]
