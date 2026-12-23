@@ -4506,14 +4506,19 @@ impl Db {
         rooms: &[ChatworkRoomRow],
     ) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
-        let selected: std::collections::HashSet<String> = {
-            let mut stmt = conn.prepare("SELECT room_id FROM chatwork_rooms WHERE selected=1")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let prior_selected: std::collections::HashMap<String, bool> = {
+            let mut stmt = conn.prepare("SELECT room_id, selected FROM chatwork_rooms")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })?;
             rows.flatten().collect()
         };
         conn.execute("DELETE FROM chatwork_rooms", [])?;
         for r in rooms {
-            let is_selected = selected.contains(&r.room_id);
+            let is_selected = prior_selected
+                .get(&r.room_id)
+                .copied()
+                .unwrap_or(r.selected);
             conn.execute(
                 "INSERT INTO chatwork_rooms(room_id, name, type_label, member_count, selected)
                  VALUES(?1,?2,?3,?4,?5)",
