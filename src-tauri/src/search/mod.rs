@@ -1372,15 +1372,15 @@ mod tests {
     use super::{
         assemble_preview_file, build_search_filter, collapse_email_threads,
         filter_shared_mail_index_hits, include_builtin_statutes, list_mail_hits,
-        narrow_filter_to_prefix, preview_chunk_window, preview_keep_mask, run_preview_file,
-        run_preview, sort_hits_by_mail_date, DateFilter, SearchFilter, SearchHit, TantivyBackend,
-        UserDictMatcher,
+        narrow_filter_to_prefix, preview_chunk_window, preview_keep_mask, run_preview,
+        run_preview_file, search_local_with_mail, sort_hits_by_mail_date, DateFilter, SearchFilter,
+        SearchHit, SearchOpts, TantivyBackend, UserDictMatcher,
     };
     use crate::chatwork::sync::{index_sync_message, SyncMessage};
     use crate::db::{Db, Settings};
     use crate::extractor::segment::SearchUnit;
     use crate::extractor::ExtractedDoc;
-    use crate::search::tantivy_backend::EmailDocMeta;
+    use crate::search::tantivy_backend::{EmailDocMeta, PATH_OR_CAP};
 
     #[test]
     fn builtin_statutes_stay_out_of_normal_search() {
@@ -2007,9 +2007,9 @@ mod tests {
                 .unwrap();
         let outlook = filter.outlook_mail_paths.as_ref().unwrap();
         assert!(outlook.contains(&"outlook:keep".to_string()));
-        assert!(outlook.len() <= tantivy_backend::PATH_OR_CAP);
+        assert!(outlook.len() <= PATH_OR_CAP);
         let chatwork = filter.chatwork_mail_paths.as_ref().unwrap();
-        assert_eq!(chatwork.len(), tantivy_backend::PATH_OR_CAP);
+        assert_eq!(chatwork.len(), PATH_OR_CAP);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
