@@ -327,9 +327,12 @@ where
 
         if index_attachments {
             pace_request(&client.rate);
-            if let Ok(files) = client.room_files(&room_id) {
+            if let Some(files) =
+                sync::handle_room_files_result(client.room_files(&room_id), &mut stats, &mut rate_limited)
+            {
                 for file in files {
                     if client.rate.should_stop_for_rate_limit() {
+                        sync::mark_rate_limited(&mut stats, &mut rate_limited);
                         break;
                     }
                     let file_path =
@@ -350,11 +353,21 @@ where
                                     text = extracted;
                                     fill = f;
                                 }
-                                Err(_) => {
-                                    fill = sync::attachment_fill_after_file_download_url(false);
+                                Err(e) => {
+                                    match sync::handle_file_download_url_err(
+                                        e,
+                                        &mut stats,
+                                        &mut rate_limited,
+                                    ) {
+                                        Some(f) => fill = f,
+                                        None => break,
+                                    }
                                 }
                             }
                         }
+                    }
+                    if rate_limited {
+                        break;
                     }
                     if !sync::attachment_fill_ok(fill) {
                         stats.errors += 1;
@@ -389,6 +402,9 @@ where
                     );
                     stats.indexed += 1;
                 }
+            }
+            if rate_limited {
+                break;
             }
         }
         thread::sleep(Duration::from_millis(400));

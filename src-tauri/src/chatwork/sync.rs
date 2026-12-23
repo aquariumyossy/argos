@@ -10,7 +10,7 @@ use crate::mail::attach::{
 };
 use crate::search::tantivy_backend::{EmailDocMeta, TantivyBackend};
 
-use super::api::{ChatworkApiFile, ChatworkApiMessage};
+use super::api::{ChatworkApiFile, ChatworkApiMessage, ChatworkError};
 use super::path::{make_chatwork_file_path, make_chatwork_message_path};
 
 #[derive(Debug, Clone)]
@@ -204,6 +204,45 @@ pub(crate) fn attachment_fill_after_file_download_url(ok: bool) -> AttachmentFil
     }
 }
 
+pub(crate) fn mark_rate_limited(stats: &mut ChatworkSyncStats, rate_limited: &mut bool) {
+    *rate_limited = true;
+    stats.errors = stats.errors.saturating_add(1);
+}
+
+pub(crate) fn handle_room_files_result(
+    result: Result<Vec<ChatworkApiFile>, ChatworkError>,
+    stats: &mut ChatworkSyncStats,
+    rate_limited: &mut bool,
+) -> Option<Vec<ChatworkApiFile>> {
+    match result {
+        Ok(files) => Some(files),
+        Err(ChatworkError::RateLimited { .. }) => {
+            mark_rate_limited(stats, rate_limited);
+            None
+        }
+        Err(e) => {
+            eprintln!("argos: chatwork room_files error: {e}");
+            stats.errors = stats.errors.saturating_add(1);
+            None
+        }
+    }
+}
+
+/// `None` means HTTP 429 — caller must stop the attachment loop.
+pub(crate) fn handle_file_download_url_err(
+    err: ChatworkError,
+    stats: &mut ChatworkSyncStats,
+    rate_limited: &mut bool,
+) -> Option<AttachmentFill> {
+    match err {
+        ChatworkError::RateLimited { .. } => {
+            mark_rate_limited(stats, rate_limited);
+            None
+        }
+        _ => Some(attachment_fill_after_file_download_url(false)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +279,36 @@ mod tests {
     }
 
     #[test]
+    fn room_files_rate_limited_records_error_and_skips_last_sync_touch() {
+        let mut stats = ChatworkSyncStats::default();
+        let mut rate_limited = false;
+        assert!(handle_room_files_result(
+            Err(ChatworkError::RateLimited { reset_unix: None }),
+            &mut stats,
+            &mut rate_limited,
+        )
+        .is_none());
+        assert!(rate_limited);
+        assert_eq!(stats.errors, 1);
+        assert!(!crate::chatwork::should_touch_chatwork_last_sync(rate_limited));
+    }
+
+    #[test]
+    fn file_download_url_rate_limited_records_error_and_skips_last_sync_touch() {
+        let mut stats = ChatworkSyncStats::default();
+        let mut rate_limited = false;
+        assert!(handle_file_download_url_err(
+            ChatworkError::RateLimited { reset_unix: Some(1) },
+            &mut stats,
+            &mut rate_limited,
+        )
+        .is_none());
+        assert!(rate_limited);
+        assert_eq!(stats.errors, 1);
+        assert!(!crate::chatwork::should_touch_chatwork_last_sync(rate_limited));
+    }
+
+    #[test]
     fn file_download_url_failure_is_transient() {
         assert_eq!(
             attachment_fill_after_file_download_url(false),
@@ -249,6 +318,21 @@ mod tests {
             attachment_fill_after_file_download_url(true),
             AttachmentFill::Complete
         );
+        let mut stats = ChatworkSyncStats::default();
+        let mut rate_limited = false;
+        assert_eq!(
+            handle_file_download_url_err(
+                ChatworkError::Http {
+                    status: 500,
+                    message: "err".into()
+                },
+                &mut stats,
+                &mut rate_limited,
+            ),
+            Some(AttachmentFill::Transient)
+        );
+        assert!(!rate_limited);
+        assert_eq!(stats.errors, 0);
     }
 
     #[test]
