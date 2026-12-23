@@ -459,7 +459,7 @@ export default function PreviewView({
             );
             setPreviewFile({
               units: [seed],
-              excerpt: true,
+              excerpt: false,
               matchIds: [seed.id],
             });
           } else if (seed.previewText) {
@@ -483,7 +483,7 @@ export default function PreviewView({
             );
             setPreviewFile({
               units: [seed],
-              excerpt: true,
+              excerpt: false,
               matchIds: [seed.id],
             });
           } else {
@@ -515,7 +515,7 @@ export default function PreviewView({
           setRemotePreviewNote(remotePreviewFallbackNote(e));
           setPreviewFile({
             units: [seed],
-            excerpt: true,
+            excerpt: false,
             matchIds: [seed.id],
           });
         } else if (seed.previewText) {

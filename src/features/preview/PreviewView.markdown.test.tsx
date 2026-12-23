@@ -285,6 +285,12 @@ describe("markdown and pdf preview", () => {
       />,
     );
     expect(await screen.findByText("抜粋だけ")).toBeTruthy();
+    expect(
+      screen.getByText(/ホストを更新するとファイル全体のプレビューが使えます/),
+    ).toBeTruthy();
+    expect(
+      screen.queryByText("長いファイルのため、マッチ周辺の抜粋です"),
+    ).toBeNull();
     expect(document.querySelector("[data-markdown-page]")).toBeNull();
   });
 
