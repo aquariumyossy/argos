@@ -145,11 +145,7 @@ impl ChatworkHandle {
     }
 
     pub fn purge_all_indexed(&self) -> Result<(), String> {
-        let paths = self
-            .db
-            .list_indexed_chatwork_paths()
-            .map_err(|e| e.to_string())?;
-        self.purge_paths(&paths)
+        purge_all_chatwork_from_index(&self.db, &self.backend)
     }
 
     pub fn purge_index_except_rooms(&self, keep_room_ids: &[String]) -> Result<(), String> {
@@ -171,6 +167,23 @@ impl ChatworkHandle {
 
 pub(crate) fn should_touch_chatwork_last_sync(rate_limited: bool) -> bool {
     !rate_limited
+}
+
+fn purge_all_chatwork_from_index(db: &Db, backend: &TantivyBackend) -> Result<(), String> {
+    let paths = db
+        .list_indexed_chatwork_paths()
+        .map_err(|e| e.to_string())?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    backend.delete_paths(&paths)?;
+    db.delete_chatwork_messages_by_paths(&paths)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn chatwork_sync_still_enabled(db: &Db) -> bool {
+    db.load_settings().chatwork_enabled
 }
 
 fn run_sync_inner<F>(
@@ -211,20 +224,26 @@ where
         }
     }
 
+    let mut stats = ChatworkSyncStats::default();
+    stats.rooms = rooms.len() as u32;
+
     if index_attachments {
-        let _ = attach::prepare_temp_dir();
-    } else {
         attach::cleanup_default_temp_dir();
     }
     let temp_dir = if index_attachments {
-        attach::prepare_temp_dir().ok()
+        match attach::prepare_temp_dir() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("argos: chatwork attachment temp dir: {e}");
+                stats.errors += 1;
+                None
+            }
+        }
     } else {
+        attach::cleanup_default_temp_dir();
         None
     };
     let mut extract_host = ExtractHost::new();
-
-    let mut stats = ChatworkSyncStats::default();
-    stats.rooms = rooms.len() as u32;
     let total_rooms = rooms.len() as u32;
     let mut rate_limited = false;
 
@@ -240,7 +259,11 @@ where
         0,
     );
 
-    for (ri, room) in rooms.iter().enumerate() {
+    'rooms: for (ri, room) in rooms.iter().enumerate() {
+        if !chatwork_sync_still_enabled(db) {
+            let _ = purge_all_chatwork_from_index(db, backend);
+            break 'rooms;
+        }
         if client.rate.should_stop_for_rate_limit() {
             eprintln!("argos: chatwork sync stopped (rate limit)");
             rate_limited = true;
@@ -294,6 +317,10 @@ where
                 room_indexed += 1;
                 continue;
             }
+            if !chatwork_sync_still_enabled(db) {
+                let _ = purge_all_chatwork_from_index(db, backend);
+                break 'rooms;
+            }
             if let Err(err) = index_sync_message(backend, &msg, index_attachments) {
                 eprintln!("argos: chatwork index failed ({path}): {err}");
                 stats.errors += 1;
@@ -340,6 +367,11 @@ where
                     let mut text = String::new();
                     let mut fill = AttachmentFill::Complete;
                     if sync::chatwork_file_supported(&file.filename, file.filesize) {
+                        if temp_dir.is_none() {
+                            fill = AttachmentFill::Transient;
+                            stats.errors += 1;
+                            continue;
+                        }
                         if let Some(dir) = temp_dir.as_ref() {
                             match client.file_download_url(&room_id, &file.file_id.to_string())
                             {
@@ -404,13 +436,15 @@ where
                 }
             }
             if rate_limited {
-                break;
+                break 'rooms;
             }
         }
         thread::sleep(Duration::from_millis(400));
     }
 
-    if should_touch_chatwork_last_sync(rate_limited) {
+    if !chatwork_sync_still_enabled(db) {
+        let _ = purge_all_chatwork_from_index(db, backend);
+    } else if should_touch_chatwork_last_sync(rate_limited) {
         let _ = db.touch_chatwork_last_sync();
     }
     send_progress(
@@ -475,5 +509,41 @@ mod tests {
     fn rate_limit_skips_last_sync_touch() {
         assert!(!should_touch_chatwork_last_sync(true));
         assert!(should_touch_chatwork_last_sync(false));
+    }
+
+    #[test]
+    fn purge_index_except_rooms_empty_lists_all_paths_without_deadlock() {
+        let dir = std::env::temp_dir().join(format!("argos-cw-purge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("argos.db");
+        let db = Arc::new(Db::open(&db_path).unwrap());
+        let backend = Arc::new(
+            TantivyBackend::open_mail(&dir.join("index-mail"))
+                .unwrap()
+                .backend,
+        );
+        db.upsert_chatwork_message(
+            "chatwork:1/1",
+            "1",
+            "1",
+            "R",
+            "U",
+            100,
+            100,
+            "h",
+            "indexed",
+        )
+        .unwrap();
+        let handle = ChatworkHandle::new(db.clone(), backend, &dir);
+        assert!(db
+            .list_indexed_chatwork_paths_for_rooms_except(&[])
+            .unwrap()
+            .contains(&"chatwork:1/1".to_string()));
+        handle.purge_index_except_rooms(&[]).unwrap();
+        assert_eq!(
+            db.count_indexed_chatwork_messages().unwrap(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

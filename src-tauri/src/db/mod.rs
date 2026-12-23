@@ -4272,7 +4272,11 @@ impl Db {
     ) -> Result<Vec<String>, rusqlite::Error> {
         let conn = self.conn.lock();
         if keep_room_ids.is_empty() {
-            return self.list_indexed_chatwork_paths();
+            let mut stmt = conn.prepare(
+                "SELECT path FROM chatwork_messages WHERE status='indexed' ORDER BY path",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            return Ok(rows.flatten().collect());
         }
         let placeholders = (0..keep_room_ids.len())
             .map(|_| "?")
@@ -10494,7 +10498,23 @@ mod last_used_chat_tests {
             "indexed",
         )
         .unwrap();
-        assert_eq!(db.count_indexed_chatwork_messages().unwrap(), 1);
+        db.upsert_chatwork_message(
+            "chatwork:99/f/7",
+            "99",
+            "7",
+            "Team",
+            "U",
+            100,
+            100,
+            "filehash",
+            "indexed",
+        )
+        .unwrap();
+        let attachments = db.list_indexed_chatwork_attachment_paths().unwrap();
+        assert_eq!(attachments, vec!["chatwork:99/f/7".to_string()]);
+        assert_eq!(db.count_indexed_chatwork_messages().unwrap(), 2);
+        let paths = db.list_indexed_chatwork_paths_for_rooms_except(&[]).unwrap();
+        assert_eq!(paths.len(), 2);
         let row = db
             .get_chatwork_message_by_path("chatwork:99/1")
             .unwrap()

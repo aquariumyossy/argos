@@ -123,12 +123,43 @@ pub struct SearchFilter {
     pub date: DateFilter,
     pub mail_from: Option<String>,
     pub sort_date: bool,
-    /// `None` = unconstrained. `Some(empty)` = no matching paths (skip that index).
-    pub mail_paths: Option<Vec<String>>,
+    /// Outlook paths for mail-index date/sender filters (`None` = unconstrained for Outlook).
+    pub outlook_mail_paths: Option<Vec<String>>,
+    /// Chatwork paths for mail-index date/sender filters (`None` = unconstrained for Chatwork).
+    pub chatwork_mail_paths: Option<Vec<String>>,
     pub file_paths: Option<Vec<String>>,
 }
 
 impl SearchFilter {
+    pub fn mail_paths_union(&self) -> Option<Vec<String>> {
+        match (&self.outlook_mail_paths, &self.chatwork_mail_paths) {
+            (None, None) => None,
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (Some(a), Some(b)) => {
+                let mut v = a.clone();
+                v.extend(b.iter().cloned());
+                Some(v)
+            }
+        }
+    }
+
+    fn mail_index_constrained_empty(&self, settings: &Settings) -> bool {
+        if !self.is_constrained() {
+            return false;
+        }
+        let outlook_ok = !settings.mail_enabled
+            || self
+                .outlook_mail_paths
+                .as_ref()
+                .is_some_and(|p| !p.is_empty());
+        let chatwork_ok = !settings.chatwork_enabled
+            || self
+                .chatwork_mail_paths
+                .as_ref()
+                .is_some_and(|p| !p.is_empty());
+        !(outlook_ok || chatwork_ok)
+    }
     pub fn skip_files(&self) -> bool {
         self.mail_from
             .as_deref()
@@ -163,7 +194,8 @@ pub fn build_search_filter(
             date,
             mail_from: from.map(|s| s.to_string()),
             sort_date,
-            mail_paths: None,
+            outlook_mail_paths: None,
+            chatwork_mail_paths: None,
             file_paths: None,
         });
     }
@@ -171,30 +203,32 @@ pub fn build_search_filter(
     let mail_folder = prefix.and_then(|p| p.strip_prefix("mailfolder:"));
     let fs_prefix = prefix.filter(|p| !p.starts_with("mailfolder:"));
 
-    let mail_paths = if skip_files || mail_folder.is_some() || fs_prefix.is_none() {
-        let mut paths = db
-            .list_indexed_email_paths_in_range(
+    let (outlook_mail_paths, chatwork_mail_paths) = if skip_files || mail_folder.is_some() || fs_prefix.is_none()
+    {
+        let outlook_mail_paths = Some(
+            db.list_indexed_email_paths_in_range(
                 date.after_unix,
                 date.before_unix,
                 from,
                 mail_folder,
-                SQL_PATH_CAP,
+                tantivy_backend::PATH_OR_CAP,
             )
-            .map_err(|e| e.to_string())?;
-        let chatwork_paths = db
-            .list_indexed_chatwork_paths_in_range(
+            .map_err(|e| e.to_string())?,
+        );
+        let chatwork_mail_paths = Some(
+            db.list_indexed_chatwork_paths_in_range(
                 date.after_unix,
                 date.before_unix,
                 from,
                 mail_folder,
-                SQL_PATH_CAP,
+                tantivy_backend::PATH_OR_CAP,
             )
-            .map_err(|e| e.to_string())?;
-        paths.extend(chatwork_paths);
-        Some(paths)
+            .map_err(|e| e.to_string())?,
+        );
+        (outlook_mail_paths, chatwork_mail_paths)
     } else {
         // Filesystem folder scope: mail index is not queried.
-        Some(Vec::new())
+        (Some(Vec::new()), Some(Vec::new()))
     };
 
     let file_paths = if skip_files || mail_folder.is_some() {
@@ -221,7 +255,8 @@ pub fn build_search_filter(
         date,
         mail_from: from.map(|s| s.to_string()),
         sort_date,
-        mail_paths,
+        outlook_mail_paths,
+        chatwork_mail_paths,
         file_paths,
     })
 }
@@ -594,10 +629,8 @@ fn should_query_mail(
     if !settings.mail_enabled && !settings.chatwork_enabled {
         return false;
     }
-    if let Some(paths) = filter.mail_paths.as_ref() {
-        if paths.is_empty() && filter.is_constrained() {
-            return false;
-        }
+    if filter.mail_index_constrained_empty(settings) {
+        return false;
     }
     if let Some(p) = path_prefix.map(str::trim).filter(|s| !s.is_empty()) {
         return p.starts_with("mailfolder:");
@@ -607,6 +640,23 @@ fn should_query_mail(
     }
     // Extension filters are file-oriented; skip mail when an ext filter is set.
     exts.map(|e| e.is_empty()).unwrap_or(true)
+}
+
+fn mail_index_scheme_prefixes(settings: &Settings) -> Vec<&'static str> {
+    let mut schemes = Vec::with_capacity(2);
+    if settings.mail_enabled {
+        schemes.push(crate::mail::OUTLOOK_SCHEME);
+    }
+    if settings.chatwork_enabled {
+        schemes.push(crate::chatwork::CHATWORK_SCHEME);
+    }
+    schemes
+}
+
+fn merge_mail_hits_truncated(mut hits: Vec<SearchHit>, limit: usize) -> Vec<SearchHit> {
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.truncate(limit);
+    hits
 }
 
 fn search_mail(
@@ -619,14 +669,61 @@ fn search_mail(
     opts: SearchOpts,
     filter: &SearchFilter,
 ) -> Result<Vec<SearchHit>, String> {
-    let allow = filter.mail_paths.as_deref();
-    if let Some(paths) = allow {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
+    let schemes = mail_index_scheme_prefixes(settings);
+    if schemes.is_empty() {
+        return Ok(Vec::new());
     }
-    let hits = mail.search_filtered(query, limit, path_prefix, None, pos_filter, opts, allow)?;
-    Ok(filter_shared_mail_index_hits(hits, settings))
+    let fetch = limit.saturating_mul(8).max(limit).min(400);
+    let unconstrained = filter.outlook_mail_paths.is_none() && filter.chatwork_mail_paths.is_none();
+    let mut hits = if unconstrained {
+        mail.search_filtered_schemes(
+            query,
+            fetch,
+            path_prefix,
+            None,
+            pos_filter,
+            opts,
+            None,
+            &schemes,
+        )?
+    } else {
+        let mut merged = Vec::new();
+        if settings.mail_enabled {
+            if let Some(paths) = filter.outlook_mail_paths.as_deref() {
+                if !paths.is_empty() {
+                    merged.extend(mail.search_filtered_schemes(
+                        query,
+                        fetch,
+                        path_prefix,
+                        None,
+                        pos_filter,
+                        opts,
+                        Some(paths),
+                        &[crate::mail::OUTLOOK_SCHEME],
+                    )?);
+                }
+            }
+        }
+        if settings.chatwork_enabled {
+            if let Some(paths) = filter.chatwork_mail_paths.as_deref() {
+                if !paths.is_empty() {
+                    merged.extend(mail.search_filtered_schemes(
+                        query,
+                        fetch,
+                        path_prefix,
+                        None,
+                        pos_filter,
+                        opts,
+                        Some(paths),
+                        &[crate::chatwork::CHATWORK_SCHEME],
+                    )?);
+                }
+            }
+        }
+        merged
+    };
+    hits = filter_shared_mail_index_hits(hits, settings);
+    Ok(merge_mail_hits_truncated(hits, limit))
 }
 
 fn search_files(
@@ -995,6 +1092,12 @@ fn run_preview_inner(
 ) -> Result<Option<SearchHit>, String> {
     let prefer_mail = crate::chatwork::uses_mail_index(hit_id);
     if prefer_mail {
+        if crate::chatwork::is_chatwork_path(hit_id) && !settings.chatwork_enabled {
+            return Ok(None);
+        }
+        if crate::mail::is_outlook_path(hit_id) && !settings.mail_enabled {
+            return Ok(None);
+        }
         if let Some(mail_be) = mail {
             if let Some(hit) = mail_be.preview(hit_id)? {
                 return Ok(Some(hit));
@@ -1808,9 +1911,10 @@ mod tests {
         let filter =
             build_search_filter(&db, DateFilter::default(), Some("Aさん"), None, None, false)
                 .unwrap();
-        let paths = filter.mail_paths.as_ref().unwrap();
-        assert!(paths.iter().any(|p| p == "outlook:a"));
-        assert!(paths.iter().any(|p| p == "chatwork:10/1"));
+        let outlook = filter.outlook_mail_paths.as_ref().unwrap();
+        let chatwork = filter.chatwork_mail_paths.as_ref().unwrap();
+        assert!(outlook.iter().any(|p| p == "outlook:a"));
+        assert!(chatwork.iter().any(|p| p == "chatwork:10/1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1860,10 +1964,159 @@ mod tests {
         assert!(filter.skip_files());
         assert_eq!(filter.file_paths.as_deref(), Some(&[][..]));
         assert_eq!(
-            filter.mail_paths.as_deref(),
+            filter.outlook_mail_paths.as_deref(),
             Some(&["outlook:a".to_string()][..])
         );
+        assert_eq!(filter.chatwork_mail_paths.as_deref(), Some(&[][..]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn date_filter_outlook_paths_not_dropped_when_chatwork_exceeds_path_or_cap() {
+        let (dir, db) = temp_db();
+        db.upsert_email_message(
+            "outlook:keep",
+            "s",
+            "e",
+            "",
+            "受信トレイ",
+            "Aさん",
+            "件名",
+            1_700_000_000,
+            "h",
+            "indexed",
+        )
+        .unwrap();
+        for i in 0..2050u32 {
+            let path = format!("chatwork:99/{i}");
+            db.upsert_chatwork_message(
+                &path,
+                "99",
+                &i.to_string(),
+                "Team",
+                "other",
+                1_700_000_000,
+                1_700_000_000,
+                "h",
+                "indexed",
+            )
+            .unwrap();
+        }
+        let filter =
+            build_search_filter(&db, DateFilter::default(), Some("Aさん"), None, None, false)
+                .unwrap();
+        let outlook = filter.outlook_mail_paths.as_ref().unwrap();
+        assert!(outlook.contains(&"outlook:keep".to_string()));
+        assert!(outlook.len() <= tantivy_backend::PATH_OR_CAP);
+        let chatwork = filter.chatwork_mail_paths.as_ref().unwrap();
+        assert_eq!(chatwork.len(), tantivy_backend::PATH_OR_CAP);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn index_mail_keyword(backend: &TantivyBackend, path: &str, score_word: &str) {
+        let body = format!("body contains {score_word} for search");
+        backend
+            .index_email(
+                path,
+                "title",
+                1_700_000_000,
+                body.len() as u64,
+                &[SearchUnit {
+                    text: body,
+                    page: None,
+                    unit_id: 0,
+                    label: "本文".into(),
+                    kind: "message".into(),
+                }],
+                &EmailDocMeta {
+                    from: "u".into(),
+                    date_unix: 1_700_000_000,
+                    conversation_id: String::new(),
+                    folder: "f".into(),
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn mail_index_search_does_not_starve_enabled_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-mail-starve-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mail = TantivyBackend::open_mail(&dir).unwrap().backend;
+        let kw = "starveprobe";
+        for i in 0..5 {
+            index_mail_keyword(&mail, &format!("outlook:o{i}"), kw);
+            index_mail_keyword(&mail, &format!("chatwork:1/{i}"), kw);
+        }
+        let filter = SearchFilter::default();
+        let opts = SearchOpts::default();
+        let mut settings = Settings::default();
+        settings.chatwork_enabled = false;
+        settings.mail_enabled = true;
+        let file_index = TantivyBackend::open(&dir.join("files")).unwrap().backend;
+        let hits = search_local_with_mail(
+            &settings,
+            &file_index,
+            Some(&mail),
+            None,
+            kw,
+            3,
+            None,
+            None,
+            false,
+            opts,
+            &filter,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| h.path.starts_with("outlook:")));
+
+        settings.mail_enabled = false;
+        settings.chatwork_enabled = true;
+        let hits = search_local_with_mail(
+            &settings,
+            &file_index,
+            Some(&mail),
+            None,
+            kw,
+            3,
+            None,
+            None,
+            false,
+            opts,
+            &filter,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| h.path.starts_with("chatwork:")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_chatwork_hidden_when_disabled() {
+        let dir = std::env::temp_dir().join(format!("argos-cw-prev-off-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_index = TantivyBackend::open(&dir.join("files")).unwrap().backend;
+        let mail = TantivyBackend::open_mail(&dir.join("mail")).unwrap().backend;
+        let msg = SyncMessage {
+            room_id: "10".into(),
+            message_id: "20".into(),
+            room_name: "R".into(),
+            account_name: "U".into(),
+            body: "本文".into(),
+            send_time: 100,
+            update_time: 100,
+            attachments: vec![],
+        };
+        index_sync_message(&mail, &msg, false).unwrap();
+        let mut settings = Settings::default();
+        settings.chatwork_enabled = false;
+        let hit = run_preview(&settings, &file_index, Some(&mail), "chatwork:10/20#0").unwrap();
+        assert!(hit.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

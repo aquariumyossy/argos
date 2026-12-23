@@ -98,6 +98,12 @@ pub struct OpenIndexResult {
 /// accepts both separators, but `C:\cases\alpha` does not match `C:\cases\alpha2`.
 /// `\\?\` and `\\?\UNC\` prefixes are stripped the same way `path_starts_with` does,
 /// so an extended path still finds the simplified path stored in the index.
+fn mail_scheme_prefix_query(field: Field, scheme: &str) -> Result<Box<dyn Query>, String> {
+    let pattern = format!("(?i)^{scheme}");
+    let query = RegexQuery::from_pattern(&pattern, field).map_err(|e| format!("{pattern}: {e}"))?;
+    Ok(Box::new(BoostQuery::new(Box::new(query), 0.0)))
+}
+
 fn path_prefix_query(field: Field, prefix: &str) -> Result<Box<dyn Query>, String> {
     let simplified = pathutil::simplify_windows_path(prefix);
     let base = scope_base(&simplified);
@@ -1868,6 +1874,7 @@ impl TantivyBackend {
         opts: SearchOpts,
         path_allowlist: Option<&[String]>,
         share: Option<&RemoteShareSnapshot>,
+        mail_path_schemes: Option<&[&str]>,
     ) -> Result<Vec<(f32, SearchHit)>, String> {
         // Query-time only. Pages already indexed keep their spelling. A query that
         // still has half-width kana is matched against that spelling and the
@@ -2014,6 +2021,30 @@ impl TantivyBackend {
                         Ok(q) => clauses.push((Occur::Must, q)),
                         Err(e) => {
                             eprintln!("argos: path scope query skipped ({prefix}): {e}");
+                        }
+                    }
+                }
+            }
+            if self.kind == IndexKind::Mail {
+                if let Some(schemes) = mail_path_schemes.filter(|s| !s.is_empty()) {
+                    if schemes.len() == 1 {
+                        match mail_scheme_prefix_query(self.fields.path, schemes[0]) {
+                            Ok(q) => clauses.push((Occur::Must, q)),
+                            Err(e) => eprintln!("argos: mail scheme query skipped: {e}"),
+                        }
+                    } else {
+                        let shoulds: Result<Vec<(Occur, Box<dyn Query>)>, String> = schemes
+                            .iter()
+                            .map(|scheme| {
+                                mail_scheme_prefix_query(self.fields.path, scheme)
+                                    .map(|q| (Occur::Should, q))
+                            })
+                            .collect();
+                        match shoulds {
+                            Ok(shoulds) => {
+                                clauses.push((Occur::Must, Box::new(BooleanQuery::new(shoulds))));
+                            }
+                            Err(e) => eprintln!("argos: mail scheme query skipped: {e}"),
                         }
                     }
                 }
@@ -2256,6 +2287,7 @@ impl TantivyBackend {
             SearchOpts::default(),
             None,
             None,
+            None,
         )?;
         // Fallback if TermQuery missed due to path normalization drift: prefix scope.
         if scored.is_empty() {
@@ -2267,6 +2299,7 @@ impl TantivyBackend {
                 pos_filter_enabled,
                 None,
                 SearchOpts::default(),
+                None,
                 None,
                 None,
             )?;
@@ -2425,6 +2458,31 @@ impl TantivyBackend {
             opts,
             path_allowlist,
             None,
+            None,
+        )
+    }
+
+    pub fn search_filtered_schemes(
+        &self,
+        query: &str,
+        limit: usize,
+        path_prefix: Option<&str>,
+        exts: Option<&[String]>,
+        pos_filter_enabled: bool,
+        opts: SearchOpts,
+        path_allowlist: Option<&[String]>,
+        mail_path_schemes: &[&str],
+    ) -> Result<Vec<SearchHit>, String> {
+        self.search_filtered_share(
+            query,
+            limit,
+            path_prefix,
+            exts,
+            pos_filter_enabled,
+            opts,
+            path_allowlist,
+            None,
+            Some(mail_path_schemes),
         )
     }
 
@@ -2456,6 +2514,7 @@ impl TantivyBackend {
             opts,
             path_allowlist,
             Some(share),
+            None,
         )
     }
 
@@ -2470,6 +2529,7 @@ impl TantivyBackend {
         opts: SearchOpts,
         path_allowlist: Option<&[String]>,
         share: Option<&RemoteShareSnapshot>,
+        mail_path_schemes: Option<&[&str]>,
     ) -> Result<Vec<SearchHit>, String> {
         if let Some(paths) = path_allowlist {
             if paths.is_empty() {
@@ -2487,6 +2547,7 @@ impl TantivyBackend {
             opts,
             path_allowlist,
             share,
+            mail_path_schemes,
         )?;
 
         let mut order: Vec<String> = Vec::new();

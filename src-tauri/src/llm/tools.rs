@@ -1648,12 +1648,12 @@ fn run_index_search(
     let mode = settings.search_mode.clone();
     let user_dict = state.user_dict.read().clone();
     if list_mail {
-        let Some(mail_paths) = filter.mail_paths.as_ref() else {
+        let Some(mail_paths) = filter.mail_paths_union() else {
             return Ok(Vec::new());
         };
         return search::list_mail_hits(
             state.mail_backend.as_ref(),
-            mail_paths,
+            &mail_paths,
             k,
             settings.mail_thread_collapse,
         );
