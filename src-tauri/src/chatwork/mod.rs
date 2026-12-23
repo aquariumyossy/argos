@@ -356,6 +356,7 @@ where
                 continue;
             }
             if !ensure_chatwork_room_still_selected(db, backend, &room_id)? {
+                let _ = backend.delete_paths(std::slice::from_ref(&path));
                 break;
             }
             let _ = db.upsert_chatwork_message(
@@ -471,6 +472,7 @@ where
                         continue;
                     }
                     if !ensure_chatwork_room_still_selected(db, backend, &room_id)? {
+                        let _ = backend.delete_paths(std::slice::from_ref(&file_path));
                         break;
                     }
                     let _ = db.upsert_chatwork_message(

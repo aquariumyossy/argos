@@ -2111,7 +2111,7 @@ mod tests {
             .index_email(
                 path,
                 "title",
-                date_unix,
+                date_unix.max(0) as u64,
                 body.len() as u64,
                 &[SearchUnit {
                     text: body,
