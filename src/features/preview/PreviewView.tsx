@@ -81,10 +81,12 @@ function applyPreviewFileResult(
   file: PreviewFileResult,
   seed: SearchHit,
   target: PreviewTarget,
+  options?: { substituteSeedWhenEmpty?: boolean },
 ): PreviewFileResult {
+  const substituteSeed = options?.substituteSeedWhenEmpty !== false;
   const units = file.units.length
     ? file.units
-    : seed.previewText
+    : substituteSeed && seed.previewText
       ? [seed]
       : [];
   if (!units.length) {
@@ -245,7 +247,7 @@ export default function PreviewView({
   const [pdfScrollNonce, setPdfScrollNonce] = useState(0);
   const [pdfImagePhase, setPdfImagePhase] = useState<"idle" | "ready">("idle");
   const [remotePreviewMode, setRemotePreviewMode] = useState<
-    "idle" | "full" | "fallback"
+    "idle" | "pending" | "full" | "fallback"
   >("idle");
   const [remotePreviewNote, setRemotePreviewNote] = useState("");
   const [pdfPhaseTarget, setPdfPhaseTarget] = useState(target);
@@ -443,7 +445,17 @@ export default function PreviewView({
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (isRemote && (seed.previewText ?? "").trim()) {
+      setRemotePreviewMode("pending");
+      setPreviewFile({
+        units: [seed],
+        excerpt: false,
+        matchIds: [seed.id],
+      });
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     void invoke<PreviewFileResult>("preview_file", {
       query: (target.query ?? "").trim(),
       path: target.path,
@@ -474,7 +486,26 @@ export default function PreviewView({
           setLoading(false);
           return;
         }
-        const merged = applyPreviewFileResult(file, seed, target);
+        if (isRemote && file.units.length === 0) {
+          if (seed.previewText) {
+            setRemotePreviewMode("fallback");
+            setRemotePreviewNote(
+              "リモートプレビューを取得できませんでした（検索抜粋を表示）",
+            );
+            setPreviewFile({
+              units: [seed],
+              excerpt: false,
+              matchIds: [seed.id],
+            });
+          } else {
+            setPreviewFile({ units: [], excerpt: false, matchIds: [] });
+          }
+          setLoading(false);
+          return;
+        }
+        const merged = applyPreviewFileResult(file, seed, target, {
+          substituteSeedWhenEmpty: !isRemote,
+        });
         if (!merged.units.length) {
           if (isRemote && seed.previewText) {
             setRemotePreviewMode("fallback");

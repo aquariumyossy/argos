@@ -1070,8 +1070,9 @@ pub fn run_list_preview_file(
     user_dict: &UserDictMatcher,
 ) -> Result<PreviewFile, String> {
     if source.is_some_and(|s| s.eq_ignore_ascii_case("remote")) {
+        let rewritten = apply_user_dictionary(query, user_dict);
         let remote = RemoteArgosBackend::from_settings(settings)?;
-        return remote.preview_file(query, path);
+        return remote.preview_file(&rewritten, path);
     }
     run_preview_file(settings, local, mail, query, path, user_dict)
 }
@@ -1242,15 +1243,30 @@ pub fn ensure_server_token(settings: &mut Settings) {
 #[cfg(test)]
 mod tests {
     use super::{
-        assemble_preview_file, build_search_filter, collapse_email_threads,
-        include_builtin_statutes, list_mail_hits, narrow_filter_to_prefix, preview_chunk_window,
-        preview_keep_mask, run_preview_file, sort_hits_by_mail_date, DateFilter, SearchFilter,
-        SearchHit, TantivyBackend, UserDictMatcher,
+        apply_user_dictionary, assemble_preview_file, build_search_filter,
+        collapse_email_threads, include_builtin_statutes, list_mail_hits,
+        narrow_filter_to_prefix, preview_chunk_window, preview_keep_mask, run_preview_file,
+        sort_hits_by_mail_date, DateFilter, SearchFilter, SearchHit, TantivyBackend,
+        UserDictMatcher,
     };
     use crate::db::{Db, Settings};
     use crate::extractor::segment::SearchUnit;
     use crate::extractor::ExtractedDoc;
     use crate::search::tantivy_backend::EmailDocMeta;
+
+    #[test]
+    fn remote_preview_file_query_uses_client_user_dictionary_not_host() {
+        let client = UserDictMatcher::from_words(vec!["弁済による代位".to_string()]);
+        let host = UserDictMatcher::from_words(vec!["別の語".to_string()]);
+        let raw = "契約 弁済による代位";
+        let client_sent = apply_user_dictionary(raw, &client);
+        let host_only = apply_user_dictionary(raw, &host);
+        assert_ne!(client_sent, raw);
+        assert_eq!(host_only, raw);
+        assert_ne!(client_sent, host_only);
+        let no_dict = UserDictMatcher::from_words(Vec::<String>::new());
+        assert_eq!(apply_user_dictionary(raw, &no_dict), raw);
+    }
 
     #[test]
     fn builtin_statutes_stay_out_of_normal_search() {

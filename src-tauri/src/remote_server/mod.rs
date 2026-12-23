@@ -459,9 +459,15 @@ async fn preview_file(
     let backend = state.backend.clone();
     let mail_backend = state.mail_backend.clone();
     let settings = local_settings(&state.settings.read());
-    let user_dict = state.user_dict.read().clone();
+    let loopback_dict = state.user_dict.read().clone();
     let query = body.query;
+    let lan = !loopback;
     let mut preview = tokio::task::spawn_blocking(move || {
+        let user_dict = if lan {
+            UserDictMatcher::from_words(Vec::<String>::new())
+        } else {
+            loopback_dict
+        };
         run_preview_file(
             &settings,
             backend.as_ref(),
