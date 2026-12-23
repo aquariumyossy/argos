@@ -15,6 +15,7 @@ import NoteDestPicker, { keepToNote } from "../notes/NoteDestPicker";
 import { highlightText } from "../search/highlightText";
 import {
   formatMailScopeLabel,
+  isChatworkHit,
   isOutlookHit,
   isRemoteOnlyScope,
   parentDir,
@@ -1173,7 +1174,13 @@ export default function Popup() {
     async (path?: string) => {
       const target = path ?? hits[index]?.path;
       if (!target) return;
-      if (target.startsWith("outlook:") || target.toLowerCase().startsWith("statute:")) return;
+      if (
+        target.startsWith("outlook:")
+        || target.toLowerCase().startsWith("chatwork:")
+        || target.toLowerCase().startsWith("statute:")
+      ) {
+        return;
+      }
       setActionError("");
       try {
         await invoke("open_containing_folder", { path: target });
@@ -1507,7 +1514,7 @@ export default function Popup() {
         }
         case "open-folder": {
           const hit = hits[index];
-          if (!hit || !isOutlookHit(hit)) void openFolder();
+          if (!hit || (!isOutlookHit(hit) && !isChatworkHit(hit))) void openFolder();
           return;
         }
         case "open-result":
@@ -1605,6 +1612,8 @@ export default function Popup() {
 
   const currentHit = hits[index];
   const currentIsMail = currentHit ? isOutlookHit(currentHit) : false;
+  const currentIsChatwork = currentHit ? isChatworkHit(currentHit) : false;
+  const currentSkipFolder = currentIsMail || currentIsChatwork;
   const suggestOverlayVisible = isSuggestOverlayVisible({
     suggestOpen,
     suggestionCount: suggestions.length,
@@ -2252,6 +2261,7 @@ export default function Popup() {
               return hits.map((hit, i) => {
                 const level = scoreLevel(hit.score, maxScore);
                 const mailHit = isOutlookHit(hit);
+                const chatworkHit = isChatworkHit(hit);
                 const nestParagraphs =
                   (hit.paragraphs?.length ?? 0) > 0 &&
                   !(mailHit && (hit.paragraphs?.length ?? 0) <= 1);
@@ -2441,8 +2451,20 @@ export default function Popup() {
                       <button
                         type="button"
                         className="hit-action-btn"
-                        title={mailHit ? "メールを開く (Enter)" : "ファイルを開く (Enter)"}
-                        aria-label={mailHit ? "メールを開く" : "ファイルを開く"}
+                        title={
+                          chatworkHit
+                            ? "Chatworkで開く (Enter)"
+                            : mailHit
+                              ? "メールを開く (Enter)"
+                              : "ファイルを開く (Enter)"
+                        }
+                        aria-label={
+                          chatworkHit
+                            ? "Chatworkで開く"
+                            : mailHit
+                              ? "メールを開く"
+                              : "ファイルを開く"
+                        }
                         onClick={(e) => {
                           e.stopPropagation();
                           void openSelected(hit.path);
@@ -2451,7 +2473,7 @@ export default function Popup() {
                         <IconOpenFile />
                       </button>
                       )}
-                      {!mailHit && !isStatuteHit(hit) ? (
+                      {!mailHit && !chatworkHit && !isStatuteHit(hit) ? (
                         <button
                           type="button"
                           className="hit-action-btn"
@@ -2513,12 +2535,18 @@ export default function Popup() {
           <button
             type="button"
             className="popup-footer-action"
-            title={currentIsMail ? "メールを開く (Enter)" : "ファイルを開く (Enter)"}
+            title={
+              currentIsChatwork
+                ? "Chatworkで開く (Enter)"
+                : currentIsMail
+                  ? "メールを開く (Enter)"
+                  : "ファイルを開く (Enter)"
+            }
             onClick={() => void openSelected()}
           >
             Enter 開く
           </button>
-          {!currentIsMail ? (
+          {!currentSkipFolder ? (
             <button
               type="button"
               className="popup-footer-action"

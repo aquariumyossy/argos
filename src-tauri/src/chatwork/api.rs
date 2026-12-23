@@ -291,8 +291,9 @@ impl Client {
 
 fn sanitize_error_body(body: &str) -> String {
     let trimmed = body.trim();
-    if trimmed.len() > 240 {
-        format!("{}…", &trimmed[..240])
+    if trimmed.chars().count() > 240 {
+        let short: String = trimmed.chars().take(240).collect();
+        format!("{short}…")
     } else if trimmed.is_empty() {
         "不明なエラー".into()
     } else {
@@ -350,5 +351,13 @@ mod tests {
             message: "unauthorized".into(),
         };
         assert!(err.to_string().contains("401"));
+    }
+
+    #[test]
+    fn sanitize_error_body_truncates_japanese_without_panic() {
+        let body = "エラー".repeat(300);
+        let out = super::sanitize_error_body(&body);
+        assert!(out.ends_with('…'));
+        assert!(out.chars().count() <= 241);
     }
 }

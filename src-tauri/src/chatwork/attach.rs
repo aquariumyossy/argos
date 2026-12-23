@@ -80,7 +80,7 @@ pub fn extract_chatwork_file(
         Ok(p) => p,
         Err(err) => {
             eprintln!("argos: chatwork file download failed ({file_name}): {err}");
-            return (String::new(), AttachmentFill::Complete);
+            return (String::new(), AttachmentFill::Transient);
         }
     };
     let mut attachments = vec![MailAttachment {
@@ -106,10 +106,28 @@ pub fn extract_chatwork_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extract_host::ExtractHost;
+    use crate::mail::attach::AttachmentFill;
 
     #[test]
     fn sanitize_strips_path_chars() {
         assert_eq!(sanitize_file_name(r"a/b\c"), "a_b_c");
         assert_eq!(sanitize_file_name("  "), "file.bin");
+    }
+
+    #[test]
+    fn download_failure_returns_transient() {
+        let dir = std::env::temp_dir().join(format!("argos-cw-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut host = ExtractHost::new();
+        let (text, fill) = extract_chatwork_file(
+            &mut host,
+            &dir,
+            "http://127.0.0.1:9/invalid",
+            "note.pdf",
+        );
+        assert!(text.is_empty());
+        assert_eq!(fill, AttachmentFill::Transient);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

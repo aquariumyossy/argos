@@ -69,7 +69,7 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows::Win32::Foundation::LocalFree;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
 
     let mut in_blob = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
@@ -89,7 +89,7 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("トークンの暗号化に失敗しました ({e})"))?;
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
         let out = slice.to_vec();
-        let _ = LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData as _));
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
         Ok(out)
     }
 }
@@ -99,7 +99,7 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows::Win32::Foundation::LocalFree;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
 
     let mut in_blob = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
@@ -119,7 +119,7 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|_| "トークンの復号に失敗しました。再入力してください。".to_string())?;
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
         let out = slice.to_vec();
-        let _ = LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData as _));
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
         Ok(out)
     }
 }

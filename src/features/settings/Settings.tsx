@@ -1349,18 +1349,13 @@ export default function Settings() {
 
   async function saveChatworkToken() {
     const token = chatworkTokenDraft.trim();
+    if (!token) return;
     setChatworkBusy(true);
     try {
-      if (token) {
-        await invoke("chatwork_set_token", { token });
-        setChatworkTokenDraft("");
-        setChatworkHasToken(true);
-        setMessage("API トークンを保存しました");
-      } else {
-        await invoke("chatwork_clear_token");
-        setChatworkHasToken(false);
-        setMessage("API トークンを削除しました");
-      }
+      await invoke("chatwork_set_token", { token });
+      setChatworkTokenDraft("");
+      setChatworkHasToken(true);
+      setMessage("API トークンを保存しました");
       setChatworkTest(null);
     } catch (err) {
       setMessage(`トークンの保存に失敗: ${String(err)}`);

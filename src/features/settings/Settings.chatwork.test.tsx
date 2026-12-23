@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Settings from "./Settings";
 
@@ -138,5 +138,18 @@ describe("Settings Chatwork tab", () => {
     await openChatworkTab();
     expect(screen.getByText("自動同期間隔（分・0 で手動のみ）")).toBeTruthy();
     expect(screen.getByLabelText("添付ファイルも読み込む")).toBeTruthy();
+  });
+
+  it("does not clear token when saving with an empty input", async () => {
+    install();
+    await openChatworkTab();
+    fireEvent.click(screen.getByRole("button", { name: "トークンを保存" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const cleared = mockInvoke.mock.calls.some((c) => c[0] === "chatwork_clear_token");
+    const set = mockInvoke.mock.calls.some((c) => c[0] === "chatwork_set_token");
+    expect(cleared).toBe(false);
+    expect(set).toBe(false);
   });
 });
