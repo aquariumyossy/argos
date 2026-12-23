@@ -764,8 +764,6 @@ fn map_llm_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<LlmSourceRow> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ChatworkRoomRow {
     pub id: i64,
     pub room_id: String,

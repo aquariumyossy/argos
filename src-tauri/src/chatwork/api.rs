@@ -3,7 +3,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{HeaderMap, HeaderValue};
-use reqwest::blocking::Client;
+use reqwest::blocking::Client as HttpClient;
 use serde::Deserialize;
 
 const API_BASE: &str = "https://api.chatwork.com/v2";
@@ -146,7 +146,7 @@ pub struct FileDownloadResponse {
 }
 
 pub struct Client {
-    http: Client,
+    http: HttpClient,
     token: String,
     pub rate: RateLimitState,
 }
@@ -157,7 +157,7 @@ impl Client {
         if token.is_empty() {
             return Err("API トークンが未設定です".into());
         }
-        let http = Client::builder()
+        let http = HttpClient::builder()
             .timeout(Duration::from_secs(90))
             .user_agent("Argos Chatwork Sync")
             .build()
