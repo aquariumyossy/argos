@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Settings;
 
-use super::{filter_hits_by_exts, filter_hits_by_path_prefix, SearchBackend, SearchHit, SearchOpts};
+use super::{
+    filter_hits_by_exts, filter_hits_by_path_prefix, PreviewFile, SearchBackend, SearchHit,
+    SearchOpts,
+};
 
 #[derive(Serialize)]
 struct SearchRequest<'a> {
@@ -23,6 +26,19 @@ struct PathMatchesRequest<'a> {
     path: &'a str,
     limit: usize,
 }
+
+#[derive(Serialize)]
+struct PreviewFileRequest<'a> {
+    query: &'a str,
+    path: &'a str,
+}
+
+/// Returned when the host has no `POST /preview_file` (v1.46.x and older).
+pub const REMOTE_PREVIEW_FILE_UNSUPPORTED: &str =
+    "REMOTE_PREVIEW_UNSUPPORTED:ホストを更新するとファイル全体のプレビューが使えます";
+
+/// Host or network failure while loading a remote file preview.
+pub const REMOTE_PREVIEW_FILE_FAILED: &str = "REMOTE_PREVIEW_FAILED:";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -190,6 +206,50 @@ impl RemoteArgosBackend {
         }
         hits.truncate(limit);
         Ok(hits)
+    }
+
+    /// Indexed units for one remote file (host `POST /preview_file`).
+    pub fn preview_file(&self, query: &str, path: &str) -> Result<PreviewFile, String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(PreviewFile {
+                units: Vec::new(),
+                excerpt: false,
+                match_ids: Vec::new(),
+            });
+        }
+        let url = format!("{}/preview_file", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&PreviewFileRequest { query, path })
+            .send()
+            .map_err(|e| format!("{REMOTE_PREVIEW_FILE_FAILED}{e}"))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err("リモート認証に失敗しました（トークンを確認）".into());
+        }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            return Err(REMOTE_PREVIEW_FILE_UNSUPPORTED.into());
+        }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "{REMOTE_PREVIEW_FILE_FAILED}HTTP {}",
+                resp.status()
+            ));
+        }
+        let mut body: PreviewFile = resp
+            .json()
+            .map_err(|e| format!("{REMOTE_PREVIEW_FILE_FAILED}{e}"))?;
+        let want = crate::pathutil::simplify_windows_path(path);
+        body.units
+            .retain(|h| crate::pathutil::simplify_windows_path(&h.path).eq_ignore_ascii_case(&want));
+        for unit in &mut body.units {
+            unit.source = "remote".into();
+        }
+        Ok(body)
     }
 
     fn post_search(&self, body: &impl Serialize) -> Result<SearchResponse, String> {

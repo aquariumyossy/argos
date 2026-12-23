@@ -98,10 +98,15 @@ function unit(id: string, path: string, previewText: string, page?: number) {
 }
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async (cmd: string, args?: { path?: string }) => {
+  invoke: vi.fn(async (cmd: string, args?: { path?: string; source?: string }) => {
     const path = args?.path ?? "";
     if (cmd === "get_settings") return { fontSize: 14 };
     if (cmd === "preview_file") {
+      if (args?.source === "remote") {
+        throw new Error(
+          "REMOTE_PREVIEW_UNSUPPORTED:ホストを更新するとファイル全体のプレビューが使えます",
+        );
+      }
       if (path.endsWith("複数.docx")) {
         return {
           units: [
@@ -480,7 +485,7 @@ describe("rendered preview for indexed files", () => {
     expect(screen.getByRole("button", { name: "テキストで表示" })).toBeTruthy();
   });
 
-  it("keeps a remote hit on the text excerpt", async () => {
+  it("falls back to the search excerpt when remote full preview is unavailable", async () => {
     render(
       <PreviewView
         target={{
@@ -495,6 +500,9 @@ describe("rendered preview for indexed files", () => {
     );
     expect(await screen.findByText("抜粋だけ")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Wordで開く" })).toBeNull();
-    expect(screen.getByText("リモートのため抜粋のみ")).toBeTruthy();
+    expect(
+      screen.getByText(/ホストを更新するとファイル全体のプレビューが使えます/),
+    ).toBeTruthy();
+    expect(screen.queryByText("リモート", { selector: ".preview-remote-badge" })).toBeNull();
   });
 });
