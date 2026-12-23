@@ -63,7 +63,7 @@ pub fn collect_path_units(
     if path.is_empty() {
         return Ok(Vec::new());
     }
-    let backend = if mail::is_outlook_path(path) {
+    let backend = if crate::chatwork::uses_mail_index(path) {
         mail
     } else {
         local

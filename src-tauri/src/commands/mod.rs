@@ -209,6 +209,8 @@ pub fn update_settings(
     settings.calendar_days_back = settings.calendar_days_back.clamp(0, 365);
     settings.calendar_days_ahead = settings.calendar_days_ahead.clamp(1, 365);
     settings.calendar_sync_interval_secs = settings.calendar_sync_interval_secs.min(7 * 24 * 3600);
+    settings.chatwork_sync_interval_mins =
+        settings.chatwork_sync_interval_mins.min(7 * 24 * 60);
     settings.calendar_ical_feeds =
         crate::mail::ical::normalize_ical_feeds(settings.calendar_ical_feeds)?;
     settings.llm_base_url = crate::llm::normalize_base_url(&settings.llm_base_url);
@@ -259,6 +261,14 @@ pub fn update_settings(
             .collect();
 
     commit_settings(state.inner(), &settings)?;
+    if previous.chatwork_enabled && !settings.chatwork_enabled {
+        state.chatwork.purge_all_indexed()?;
+    } else if settings.chatwork_enabled
+        && previous.chatwork_index_attachments
+        && !settings.chatwork_index_attachments
+    {
+        state.chatwork.purge_attachment_index()?;
+    }
     state
         .db
         .delete_ical_events_except(&ical_keep)
@@ -945,6 +955,20 @@ pub fn hide_preview_window(app: AppHandle) {
 
 #[tauri::command]
 pub async fn open_hit(app: AppHandle, path: String) -> Result<(), String> {
+    if crate::chatwork::is_chatwork_path(&path) {
+        let kind = crate::chatwork::parse_chatwork_path(&path)
+            .ok_or_else(|| "Chatwork のパスが不正です".to_string())?;
+        if let crate::chatwork::ChatworkPathKind::Message {
+            room_id,
+            message_id,
+        } = kind
+        {
+            let url = crate::chatwork::message_open_url(&room_id, &message_id)
+                .ok_or_else(|| "Chatwork のパスが不正です".to_string())?;
+            return open_web_url(app, url);
+        }
+        return Err("Chatwork の添付ファイルはブラウザから開けません。".into());
+    }
     if mail::is_outlook_path(&path) {
         let (store_id, entry_id) = mail::parse_outlook_path(&path)
             .ok_or_else(|| "Outlook メールのパスが不正です".to_string())?;
@@ -1283,6 +1307,110 @@ pub async fn mail_run_sync(
 #[tauri::command]
 pub fn mail_indexed_count(state: State<'_, Arc<AppState>>) -> Result<u32, String> {
     state.db.count_indexed_emails().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn chatwork_has_token(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    Ok(state.chatwork.has_token())
+}
+
+#[tauri::command]
+pub fn chatwork_set_token(
+    state: State<'_, Arc<AppState>>,
+    token: String,
+) -> Result<(), String> {
+    state.chatwork.save_token(&token)
+}
+
+#[tauri::command]
+pub fn chatwork_clear_token(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.chatwork.clear_token()
+}
+
+#[tauri::command]
+pub async fn chatwork_test_connection(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::chatwork::ChatworkConnectionInfo, String> {
+    let cw = state.chatwork.clone();
+    tauri::async_runtime::spawn_blocking(move || cw.test_connection())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn chatwork_list_rooms(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::db::ChatworkRoomRow>, String> {
+    state.db.list_chatwork_rooms().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn chatwork_refresh_room_catalog(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::db::ChatworkRoomRow>, String> {
+    let listed = state.chatwork.list_rooms_from_api()?;
+    let rows: Vec<crate::db::ChatworkRoomRow> = listed
+        .into_iter()
+        .map(|r| crate::db::ChatworkRoomRow {
+            id: 0,
+            room_id: r.room_id.to_string(),
+            name: r.name,
+            type_label: r.r#type,
+            selected: false,
+            member_count: r.member_count.unwrap_or(0),
+            indexed_count: 0,
+        })
+        .collect();
+    state
+        .db
+        .replace_chatwork_room_catalog(&rows)
+        .map_err(|e| e.to_string())?;
+    state.db.list_chatwork_rooms().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn chatwork_set_selected_rooms(
+    state: State<'_, Arc<AppState>>,
+    room_ids: Vec<String>,
+) -> Result<(), String> {
+    state
+        .db
+        .set_chatwork_rooms_selected(&room_ids)
+        .map_err(|e| e.to_string())?;
+    state.chatwork.purge_index_except_rooms(&room_ids)
+}
+
+#[tauri::command]
+pub async fn chatwork_run_sync(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::chatwork::ChatworkSyncStats, String> {
+    if !state.settings.read().chatwork_enabled {
+        return Err("Chatwork 同期が無効です。設定で有効にしてください。".into());
+    }
+    if !state.chatwork.has_token() {
+        return Err("API トークンが未設定です。".into());
+    }
+    let cw = state.chatwork.clone();
+    let app2 = app.clone();
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        cw.sync_all(move |p| {
+            let _ = app2.emit("chatwork-sync-progress", &p);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let refreshed = state.db.load_settings();
+    *state.settings.write() = refreshed;
+    Ok(stats)
+}
+
+#[tauri::command]
+pub fn chatwork_indexed_count(state: State<'_, Arc<AppState>>) -> Result<u32, String> {
+    state
+        .db
+        .count_indexed_chatwork_messages()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -103,6 +103,18 @@ pub struct Settings {
     pub ocr_engine: String,
     /// When true, background OCR does not claim the next file.
     pub ocr_paused: bool,
+    /// Index Chatwork messages via Official API v2 (read-only).
+    #[serde(default)]
+    pub chatwork_enabled: bool,
+    /// Periodic Chatwork sync interval (minutes). 0 = manual only.
+    #[serde(default)]
+    pub chatwork_sync_interval_mins: u64,
+    /// Index Chatwork file attachments (supported formats only).
+    #[serde(default = "default_true")]
+    pub chatwork_index_attachments: bool,
+    /// Last successful Chatwork sync (RFC3339), empty if never.
+    #[serde(default)]
+    pub chatwork_last_sync_at: String,
 }
 
 /// Anything other than the two Japanese PP-OCRv6 tiers is Windows OCR.
@@ -455,6 +467,7 @@ pub fn keep_db_managed_sync_fields(settings: &mut Settings, stored: &Settings) {
     settings.mail_last_sync_at = stored.mail_last_sync_at.clone();
     settings.calendar_last_sync_at = stored.calendar_last_sync_at.clone();
     settings.calendar_truncated = stored.calendar_truncated;
+    settings.chatwork_last_sync_at = stored.chatwork_last_sync_at.clone();
 }
 pub const DEFAULT_SEARXNG_TIMEOUT_MS: u32 = 8_000;
 pub const DEFAULT_LLM_WEB_SEARCH_TOP_K: u32 = 5;
@@ -514,6 +527,10 @@ impl Default for Settings {
             office_self_check: true,
             ocr_engine: "windows".into(),
             ocr_paused: false,
+            chatwork_enabled: false,
+            chatwork_sync_interval_mins: 60,
+            chatwork_index_attachments: true,
+            chatwork_last_sync_at: String::new(),
         }
     }
 }
@@ -743,6 +760,34 @@ fn map_llm_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<LlmSourceRow> {
         stored_relpath: row.get::<_, String>(16).unwrap_or_default(),
         ocr_status: row.get::<_, String>(17).unwrap_or_default(),
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatworkRoomRow {
+    pub id: i64,
+    pub room_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub type_label: String,
+    pub selected: bool,
+    #[serde(default)]
+    pub member_count: u32,
+    #[serde(default)]
+    pub indexed_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatworkMessageRow {
+    pub path: String,
+    pub room_id: String,
+    pub message_id: String,
+    pub room_name: String,
+    pub sender_name: String,
+    pub send_time_unix: i64,
+    pub update_time_unix: i64,
+    pub content_hash: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1406,6 +1451,26 @@ impl Db {
               conversation_id TEXT PRIMARY KEY,
               path TEXT NOT NULL,
               date_unix INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS chatwork_rooms (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              room_id TEXT NOT NULL UNIQUE,
+              name TEXT NOT NULL DEFAULT '',
+              type_label TEXT NOT NULL DEFAULT '',
+              member_count INTEGER NOT NULL DEFAULT 0,
+              selected INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS chatwork_messages (
+              path TEXT PRIMARY KEY,
+              room_id TEXT NOT NULL,
+              message_id TEXT NOT NULL,
+              room_name TEXT NOT NULL DEFAULT '',
+              sender_name TEXT NOT NULL DEFAULT '',
+              send_time_unix INTEGER NOT NULL DEFAULT 0,
+              update_time_unix INTEGER NOT NULL DEFAULT 0,
+              content_hash TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'pending',
+              indexed_at TEXT
             );
             CREATE TABLE IF NOT EXISTS calendar_folders (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2130,6 +2195,16 @@ impl Db {
                     }
                     "ocr_engine" => s.ocr_engine = normalize_ocr_engine(&row.1),
                     "ocr_paused" => s.ocr_paused = row.1 == "1" || row.1 == "true",
+                    "chatwork_enabled" => {
+                        s.chatwork_enabled = row.1 == "1" || row.1 == "true"
+                    }
+                    "chatwork_sync_interval_mins" => {
+                        s.chatwork_sync_interval_mins = row.1.parse().unwrap_or(60)
+                    }
+                    "chatwork_index_attachments" => {
+                        s.chatwork_index_attachments = !(row.1 == "0" || row.1 == "false")
+                    }
+                    "chatwork_last_sync_at" => s.chatwork_last_sync_at = row.1,
                     _ => {}
                 }
             }
@@ -2262,6 +2337,24 @@ impl Db {
                 "ocr_paused",
                 if s.ocr_paused { "1" } else { "0" }.to_string(),
             ),
+            (
+                "chatwork_enabled",
+                if s.chatwork_enabled { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "chatwork_sync_interval_mins",
+                s.chatwork_sync_interval_mins.to_string(),
+            ),
+            (
+                "chatwork_index_attachments",
+                if s.chatwork_index_attachments {
+                    "1"
+                } else {
+                    "0"
+                }
+                .to_string(),
+            ),
+            ("chatwork_last_sync_at", s.chatwork_last_sync_at.clone()),
         ];
         for (k, v) in pairs {
             conn.execute(
@@ -4117,6 +4210,102 @@ impl Db {
         Ok(rows.flatten().collect())
     }
 
+    /// Indexed Chatwork messages in range. `from_substr` matches `sender_name`; `room_name`
+    /// filters the Chatwork room label (parallel to Outlook folder).
+    pub fn list_indexed_chatwork_paths_in_range(
+        &self,
+        after_unix: Option<i64>,
+        before_unix: Option<i64>,
+        from_substr: Option<&str>,
+        room_name: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let from = from_substr
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
+        let room = room_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path FROM chatwork_messages
+             WHERE status='indexed' AND send_time_unix > 0
+               AND (?1 IS NULL OR send_time_unix >= ?1)
+               AND (?2 IS NULL OR send_time_unix <= ?2)
+               AND (?3 IS NULL OR sender_name LIKE ?3 COLLATE NOCASE)
+               AND (?4 IS NULL OR room_name = ?4 COLLATE NOCASE)
+             ORDER BY send_time_unix DESC
+             LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![after_unix, before_unix, from, room, limit as i64],
+            |row| row.get(0),
+        )?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_indexed_chatwork_paths(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path FROM chatwork_messages WHERE status='indexed' ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_indexed_chatwork_attachment_paths(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path FROM chatwork_messages
+             WHERE status='indexed' AND instr(path, '/f/') > 0
+             ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_indexed_chatwork_paths_for_rooms_except(
+        &self,
+        keep_room_ids: &[String],
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        if keep_room_ids.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT path FROM chatwork_messages WHERE status='indexed' ORDER BY path",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            return Ok(rows.flatten().collect());
+        }
+        let placeholders = (0..keep_room_ids.len())
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT path FROM chatwork_messages
+             WHERE status='indexed' AND room_id NOT IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> = keep_room_ids
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn delete_chatwork_messages_by_paths(&self, paths: &[String]) -> Result<(), rusqlite::Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        for path in paths {
+            conn.execute("DELETE FROM chatwork_messages WHERE path=?1", rusqlite::params![path])?;
+        }
+        Ok(())
+    }
+
     pub fn clear_all_email_messages(&self) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM email_messages", [])?;
@@ -4404,6 +4593,205 @@ impl Db {
             |r| r.get(0),
         )?;
         Ok(n as u32)
+    }
+
+    // --- Chatwork metadata ---
+
+    pub fn replace_chatwork_room_catalog(
+        &self,
+        rooms: &[ChatworkRoomRow],
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let prior_selected: std::collections::HashMap<String, bool> = {
+            let mut stmt = conn.prepare("SELECT room_id, selected FROM chatwork_rooms")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })?;
+            rows.flatten().collect()
+        };
+        conn.execute("DELETE FROM chatwork_rooms", [])?;
+        for r in rooms {
+            let is_selected = prior_selected
+                .get(&r.room_id)
+                .copied()
+                .unwrap_or(r.selected);
+            conn.execute(
+                "INSERT INTO chatwork_rooms(room_id, name, type_label, member_count, selected)
+                 VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    r.room_id,
+                    r.name,
+                    r.type_label,
+                    r.member_count as i64,
+                    if is_selected { 1 } else { 0 }
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_chatwork_rooms(&self) -> Result<Vec<ChatworkRoomRow>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.room_id, r.name, r.type_label, r.selected, r.member_count,
+                    (SELECT COUNT(*) FROM chatwork_messages m
+                     WHERE m.status='indexed' AND m.room_id = r.room_id) AS indexed_count
+             FROM chatwork_rooms r
+             ORDER BY r.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ChatworkRoomRow {
+                id: row.get(0)?,
+                room_id: row.get(1)?,
+                name: row.get(2)?,
+                type_label: row.get(3)?,
+                selected: row.get::<_, i64>(4)? != 0,
+                member_count: row.get::<_, i64>(5)? as u32,
+                indexed_count: row.get::<_, i64>(6)? as u32,
+            })
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_selected_chatwork_rooms(&self) -> Result<Vec<ChatworkRoomRow>, rusqlite::Error> {
+        Ok(self
+            .list_chatwork_rooms()?
+            .into_iter()
+            .filter(|r| r.selected)
+            .collect())
+    }
+
+    pub fn set_chatwork_rooms_selected(&self, room_ids: &[String]) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute("UPDATE chatwork_rooms SET selected=0", [])?;
+        for id in room_ids {
+            conn.execute(
+                "UPDATE chatwork_rooms SET selected=1 WHERE room_id=?1",
+                rusqlite::params![id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn is_chatwork_room_selected(&self, room_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let selected: Option<i64> = conn
+            .query_row(
+                "SELECT selected FROM chatwork_rooms WHERE room_id=?1",
+                [room_id],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(selected == Some(1))
+    }
+
+    pub fn list_indexed_chatwork_paths_for_room(
+        &self,
+        room_id: &str,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path FROM chatwork_messages
+             WHERE status='indexed' AND room_id=?1
+             ORDER BY path",
+        )?;
+        let rows = stmt.query_map([room_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn get_chatwork_message_by_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<ChatworkMessageRow>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path, room_id, message_id, room_name, sender_name, send_time_unix,
+                    update_time_unix, content_hash, status
+             FROM chatwork_messages WHERE path=?1",
+        )?;
+        let mut rows = stmt.query_map([path], |row| {
+            Ok(ChatworkMessageRow {
+                path: row.get(0)?,
+                room_id: row.get(1)?,
+                message_id: row.get(2)?,
+                room_name: row.get(3)?,
+                sender_name: row.get(4)?,
+                send_time_unix: row.get(5)?,
+                update_time_unix: row.get(6)?,
+                content_hash: row.get(7)?,
+                status: row.get(8)?,
+            })
+        })?;
+        if let Some(Ok(m)) = rows.next() {
+            return Ok(Some(m));
+        }
+        Ok(None)
+    }
+
+    pub fn upsert_chatwork_message(
+        &self,
+        path: &str,
+        room_id: &str,
+        message_id: &str,
+        room_name: &str,
+        sender_name: &str,
+        send_time_unix: i64,
+        update_time_unix: i64,
+        content_hash: &str,
+        status: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO chatwork_messages(
+                path, room_id, message_id, room_name, sender_name,
+                send_time_unix, update_time_unix, content_hash, status, indexed_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(path) DO UPDATE SET
+                room_id=excluded.room_id,
+                message_id=excluded.message_id,
+                room_name=excluded.room_name,
+                sender_name=excluded.sender_name,
+                send_time_unix=excluded.send_time_unix,
+                update_time_unix=excluded.update_time_unix,
+                content_hash=excluded.content_hash,
+                status=excluded.status,
+                indexed_at=excluded.indexed_at",
+            rusqlite::params![
+                path,
+                room_id,
+                message_id,
+                room_name,
+                sender_name,
+                send_time_unix,
+                update_time_unix,
+                content_hash,
+                status,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_indexed_chatwork_messages(&self) -> Result<u32, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chatwork_messages WHERE status='indexed'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as u32)
+    }
+
+    pub fn touch_chatwork_last_sync(&self) -> Result<(), rusqlite::Error> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('chatwork_last_sync_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![now],
+        )?;
+        Ok(())
     }
 
     // --- Notes ---
@@ -10097,5 +10485,67 @@ mod last_used_chat_tests {
         assert!(on.search_enabled);
         assert!(db.get_llm_thread(&created.id).unwrap().unwrap().search_enabled);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chatwork_settings_and_messages_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("argos-db-cw-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("argos.db");
+        let db = Db::open(&path).unwrap();
+        let mut s = Settings::default();
+        s.chatwork_enabled = true;
+        s.chatwork_sync_interval_mins = 30;
+        db.save_settings(&s).unwrap();
+        let loaded = db.load_settings();
+        assert!(loaded.chatwork_enabled);
+        assert_eq!(loaded.chatwork_sync_interval_mins, 30);
+        db.replace_chatwork_room_catalog(&[ChatworkRoomRow {
+            id: 0,
+            room_id: "99".into(),
+            name: "Team".into(),
+            type_label: "group".into(),
+            selected: true,
+            member_count: 3,
+            indexed_count: 0,
+        }])
+        .unwrap();
+        let rooms = db.list_selected_chatwork_rooms().unwrap();
+        assert_eq!(rooms.len(), 1);
+        db.upsert_chatwork_message(
+            "chatwork:99/1",
+            "99",
+            "1",
+            "Team",
+            "U",
+            100,
+            100,
+            "abc",
+            "indexed",
+        )
+        .unwrap();
+        db.upsert_chatwork_message(
+            "chatwork:99/f/7",
+            "99",
+            "7",
+            "Team",
+            "U",
+            100,
+            100,
+            "filehash",
+            "indexed",
+        )
+        .unwrap();
+        let attachments = db.list_indexed_chatwork_attachment_paths().unwrap();
+        assert_eq!(attachments, vec!["chatwork:99/f/7".to_string()]);
+        assert_eq!(db.count_indexed_chatwork_messages().unwrap(), 2);
+        let paths = db.list_indexed_chatwork_paths_for_rooms_except(&[]).unwrap();
+        assert_eq!(paths.len(), 2);
+        let row = db
+            .get_chatwork_message_by_path("chatwork:99/1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.content_hash, "abc");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

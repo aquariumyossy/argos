@@ -8154,6 +8154,7 @@ mod tests {
         let statute = std::sync::Arc::new(
             crate::statute::StatuteService::open_offline(dir).expect("statute db"),
         );
+        let chatwork = crate::chatwork::ChatworkHandle::new(db.clone(), mail_backend.clone(), dir);
         std::sync::Arc::new(crate::state::AppState {
             db,
             settings: std::sync::Arc::new(parking_lot::RwLock::new(settings)),
@@ -8167,6 +8168,7 @@ mod tests {
                 crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
             )),
             mail,
+            chatwork,
             statute,
             calendar_sync: parking_lot::Mutex::new(()),
             llm_job: parking_lot::RwLock::new(None),

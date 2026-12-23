@@ -54,6 +54,20 @@ const mailHit: SearchHit = {
   docKind: "email",
 };
 
+const chatworkHit: SearchHit = {
+  id: "chatwork:99/1001",
+  title: "進捗共有",
+  snippet: "売掛金の確認をお願いします",
+  path: "chatwork:99/1001",
+  score: 2,
+  source: "local",
+  previewText: "",
+  highlightTerms: ["売掛金"],
+  mailFrom: "利用者",
+  mailFolder: "案件ルーム",
+  docKind: "email",
+};
+
 function suggestion(term: string) {
   return {
     term,
@@ -284,6 +298,25 @@ describe("Popup keyboard", () => {
     expect((input as HTMLInputElement).value).toBe("売掛金残高");
     expect(screen.queryByRole("listbox", { name: "検索候補" })).toBeNull();
     expect(mockInvoke.mock.calls.filter((c) => c[0] === "open_hit")).toHaveLength(0);
+  });
+
+  it("Shift+Enter on a chatwork hit does not open containing folder", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "suggest_search_terms") return [suggestion("売掛金")];
+      if (cmd === "search_query") return [chatworkHit];
+      if (cmd === "list_folders") return [];
+      if (cmd === "list_search_words") return [];
+      if (cmd === "get_settings") return { calendarEnabled: false };
+      if (cmd === "record_search_query") return null;
+      return null;
+    });
+    const { default: Popup } = await import("./Popup");
+    render(<Popup />);
+    await typeQuery("売掛金");
+    fireEvent.keyDown(window, { key: "Enter", shiftKey: true });
+    expect(
+      mockInvoke.mock.calls.filter((c) => c[0] === "open_containing_folder"),
+    ).toHaveLength(0);
   });
 
   it("hides the history hint after result navigation until the query changes", async () => {

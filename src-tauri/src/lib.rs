@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 pub mod chat;
+pub mod chatwork;
 pub mod commands;
 pub mod db;
 pub mod docx_fmt;
@@ -237,6 +238,9 @@ pub fn run() {
             let _ = std::thread::Builder::new()
                 .name("mail-attach-temp-clean".into())
                 .spawn(crate::mail::attach::cleanup_default_temp_dir);
+            let _ = std::thread::Builder::new()
+                .name("chatwork-attach-temp-clean".into())
+                .spawn(crate::chatwork::attach::cleanup_default_temp_dir);
             let (state, needs_full_reindex) = AppState::open().map_err(|e| {
                 eprintln!("failed to open app state: {e}");
                 Box::<dyn std::error::Error>::from(e)
@@ -377,13 +381,15 @@ pub fn run() {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                         let state = app_handle.state::<Arc<AppState>>();
-                        let (mail_on, mail_interval, cal_on, cal_interval) = {
+                        let (mail_on, mail_interval, cal_on, cal_interval, cw_on, cw_interval) = {
                             let s = state.settings.read();
                             (
                                 s.mail_enabled,
                                 s.mail_sync_interval_secs,
                                 s.calendar_enabled,
                                 s.calendar_sync_interval_secs,
+                                s.chatwork_enabled,
+                                s.chatwork_sync_interval_mins.saturating_mul(60),
                             )
                         };
                         let mail_due = sync_due(
@@ -424,7 +430,22 @@ pub fn run() {
                             })
                             .await;
                         }
-                        if mail_due || cal_due {
+                        let cw_due = sync_due(
+                            cw_on,
+                            cw_interval,
+                            &state.settings.read().chatwork_last_sync_at,
+                        );
+                        if cw_due {
+                            let cw = state.chatwork.clone();
+                            let app2 = app_handle.clone();
+                            let _ = tauri::async_runtime::spawn_blocking(move || {
+                                let _ = cw.sync_all(move |p| {
+                                    let _ = app2.emit("chatwork-sync-progress", &p);
+                                });
+                            })
+                            .await;
+                        }
+                        if mail_due || cal_due || cw_due {
                             let state = app_handle.state::<Arc<AppState>>();
                             let refreshed = state.db.load_settings();
                             *state.settings.write() = refreshed;
@@ -514,6 +535,15 @@ pub fn run() {
             commands::mail_list_selected_folder_names,
             commands::mail_run_sync,
             commands::mail_indexed_count,
+            commands::chatwork_has_token,
+            commands::chatwork_set_token,
+            commands::chatwork_clear_token,
+            commands::chatwork_test_connection,
+            commands::chatwork_list_rooms,
+            commands::chatwork_refresh_room_catalog,
+            commands::chatwork_set_selected_rooms,
+            commands::chatwork_run_sync,
+            commands::chatwork_indexed_count,
             commands::calendar_list_folders,
             commands::calendar_refresh_folder_catalog,
             commands::calendar_set_selected_folders,

@@ -410,7 +410,7 @@ async fn preview(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if let Some(ref mut h) = hit {
         if h.doc_kind == "email"
-            || crate::mail::is_outlook_path(&h.path)
+            || crate::chatwork::uses_mail_index(&h.path)
             || !share.path_is_shared(&h.path)
         {
             return Ok(Json(PreviewResponse { hit: None }));
@@ -539,7 +539,7 @@ async fn path_matches(
         }));
     }
 
-    if crate::mail::is_outlook_path(&path) {
+    if crate::chatwork::uses_mail_index(&path) {
         return Ok(Json(SearchResponse {
             hits: Vec::new(),
             ..SearchResponse::default()

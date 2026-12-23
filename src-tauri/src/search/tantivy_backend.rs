@@ -98,6 +98,23 @@ pub struct OpenIndexResult {
 /// accepts both separators, but `C:\cases\alpha` does not match `C:\cases\alpha2`.
 /// `\\?\` and `\\?\UNC\` prefixes are stripped the same way `path_starts_with` does,
 /// so an extended path still finds the simplified path stored in the index.
+fn mail_scheme_prefix_query(field: Field, scheme: &str) -> Result<Box<dyn Query>, String> {
+    // tantivy-fst regexes match the whole term and reject `^` / `$`; suffix with `.*`.
+    let mut body = String::new();
+    for c in scheme.chars() {
+        if matches!(
+            c,
+            '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '\\'
+        ) {
+            body.push('\\');
+        }
+        body.push(c);
+    }
+    let pattern = format!("(?i){body}.*");
+    let query = RegexQuery::from_pattern(&pattern, field).map_err(|e| format!("{pattern}: {e}"))?;
+    Ok(Box::new(BoostQuery::new(Box::new(query), 0.0)))
+}
+
 fn path_prefix_query(field: Field, prefix: &str) -> Result<Box<dyn Query>, String> {
     let simplified = pathutil::simplify_windows_path(prefix);
     let base = scope_base(&simplified);
@@ -1656,7 +1673,7 @@ const GENERIC_PATH_SEGMENTS: &[&str] = &[
 /// Only the parent folders count: the file name is already indexed as `title`. Outlook
 /// virtual paths are skipped, their folder scoping goes through `mail_folder`.
 fn path_match_strength(path: &str, tokens: &[String]) -> f32 {
-    if tokens.is_empty() || crate::mail::is_outlook_path(path) {
+    if tokens.is_empty() || crate::chatwork::uses_mail_index(path) {
         return 0.0;
     }
     let normalized = pathutil::simplify_windows_path(path);
@@ -1868,6 +1885,7 @@ impl TantivyBackend {
         opts: SearchOpts,
         path_allowlist: Option<&[String]>,
         share: Option<&RemoteShareSnapshot>,
+        mail_path_schemes: Option<&[&str]>,
     ) -> Result<Vec<(f32, SearchHit)>, String> {
         // Query-time only. Pages already indexed keep their spelling. A query that
         // still has half-width kana is matched against that spelling and the
@@ -2018,6 +2036,30 @@ impl TantivyBackend {
                     }
                 }
             }
+            if self.kind == IndexKind::Mail {
+                if let Some(schemes) = mail_path_schemes.filter(|s| !s.is_empty()) {
+                    if schemes.len() == 1 {
+                        match mail_scheme_prefix_query(self.fields.path, schemes[0]) {
+                            Ok(q) => clauses.push((Occur::Must, q)),
+                            Err(e) => eprintln!("argos: mail scheme query skipped: {e}"),
+                        }
+                    } else {
+                        let shoulds: Result<Vec<(Occur, Box<dyn Query>)>, String> = schemes
+                            .iter()
+                            .map(|scheme| {
+                                mail_scheme_prefix_query(self.fields.path, scheme)
+                                    .map(|q| (Occur::Should, q))
+                            })
+                            .collect();
+                        match shoulds {
+                            Ok(shoulds) => {
+                                clauses.push((Occur::Must, Box::new(BooleanQuery::new(shoulds))));
+                            }
+                            Err(e) => eprintln!("argos: mail scheme query skipped: {e}"),
+                        }
+                    }
+                }
+            }
             if clauses.len() == 1 {
                 clauses.remove(0).1
             } else {
@@ -2071,7 +2113,7 @@ impl TantivyBackend {
                         if !hit.mail_folder.eq_ignore_ascii_case(folder) {
                             continue;
                         }
-                    } else if crate::mail::is_outlook_path(&hit.path)
+                    } else if crate::chatwork::uses_mail_index(&hit.path)
                         || !pathutil::path_starts_with(&hit.path, prefix)
                     {
                         continue;
@@ -2256,6 +2298,7 @@ impl TantivyBackend {
             SearchOpts::default(),
             None,
             None,
+            None,
         )?;
         // Fallback if TermQuery missed due to path normalization drift: prefix scope.
         if scored.is_empty() {
@@ -2267,6 +2310,7 @@ impl TantivyBackend {
                 pos_filter_enabled,
                 None,
                 SearchOpts::default(),
+                None,
                 None,
                 None,
             )?;
@@ -2425,6 +2469,31 @@ impl TantivyBackend {
             opts,
             path_allowlist,
             None,
+            None,
+        )
+    }
+
+    pub fn search_filtered_schemes(
+        &self,
+        query: &str,
+        limit: usize,
+        path_prefix: Option<&str>,
+        exts: Option<&[String]>,
+        pos_filter_enabled: bool,
+        opts: SearchOpts,
+        path_allowlist: Option<&[String]>,
+        mail_path_schemes: &[&str],
+    ) -> Result<Vec<SearchHit>, String> {
+        self.search_filtered_share(
+            query,
+            limit,
+            path_prefix,
+            exts,
+            pos_filter_enabled,
+            opts,
+            path_allowlist,
+            None,
+            Some(mail_path_schemes),
         )
     }
 
@@ -2456,6 +2525,7 @@ impl TantivyBackend {
             opts,
             path_allowlist,
             Some(share),
+            None,
         )
     }
 
@@ -2470,6 +2540,7 @@ impl TantivyBackend {
         opts: SearchOpts,
         path_allowlist: Option<&[String]>,
         share: Option<&RemoteShareSnapshot>,
+        mail_path_schemes: Option<&[&str]>,
     ) -> Result<Vec<SearchHit>, String> {
         if let Some(paths) = path_allowlist {
             if paths.is_empty() {
@@ -2487,6 +2558,7 @@ impl TantivyBackend {
             opts,
             path_allowlist,
             share,
+            mail_path_schemes,
         )?;
 
         let mut order: Vec<String> = Vec::new();
@@ -2761,6 +2833,9 @@ impl SearchBackend for TantivyBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extractor::segment::SearchUnit;
+    use crate::mail::OUTLOOK_SCHEME;
+    use crate::search::SearchOpts;
 
     #[test]
     fn parse_space_and_comma_delimiters() {
@@ -4259,5 +4334,85 @@ mod tests {
         writer.commit().expect("commit raw docs");
         drop(writer);
         backend.reader.reload().expect("reload");
+    }
+
+    #[test]
+    fn mail_scheme_prefix_query_filters_high_volume_other_scheme() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-mail-scheme-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = TantivyBackend::open_mail(&dir).expect("open mail").backend;
+        let kw = "schemefilterprobe";
+        for i in 0..250u32 {
+            let path = format!("chatwork:1/{i}");
+            let body = format!("{kw} chatwork body");
+            backend
+                .index_email(
+                    &path,
+                    "t",
+                    1_700_000_000,
+                    body.len() as u64,
+                    &[SearchUnit {
+                        text: body,
+                        page: None,
+                        unit_id: 0,
+                        label: "本文".into(),
+                        kind: "message".into(),
+                    }],
+                    &EmailDocMeta {
+                        from: "u".into(),
+                        date_unix: 1_700_000_000,
+                        conversation_id: String::new(),
+                        folder: "f".into(),
+                    },
+                )
+                .expect("index chatwork");
+        }
+        for i in 0..5u32 {
+            let path = format!("outlook:o{i}");
+            let body = format!("{kw} outlook body");
+            backend
+                .index_email(
+                    &path,
+                    "t",
+                    1_700_000_000,
+                    body.len() as u64,
+                    &[SearchUnit {
+                        text: body,
+                        page: None,
+                        unit_id: 0,
+                        label: "本文".into(),
+                        kind: "message".into(),
+                    }],
+                    &EmailDocMeta {
+                        from: "u".into(),
+                        date_unix: 1_700_000_000,
+                        conversation_id: String::new(),
+                        folder: "f".into(),
+                    },
+                )
+                .expect("index outlook");
+        }
+        let hits = backend
+            .search_filtered_schemes(
+                kw,
+                10,
+                None,
+                None,
+                false,
+                SearchOpts::default(),
+                None,
+                &[OUTLOOK_SCHEME],
+            )
+            .expect("scheme filter must compile and run");
+        assert_eq!(hits.len(), 5);
+        assert!(hits.iter().all(|h| h.path.starts_with("outlook:")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

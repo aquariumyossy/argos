@@ -475,6 +475,7 @@ mod tests {
         let mail = crate::mail::MailStaHandle::start(db.clone(), mail_backend.clone()).unwrap();
         let statute =
             Arc::new(crate::statute::StatuteService::open_offline(&dir).expect("statute"));
+        let chatwork = crate::chatwork::ChatworkHandle::new(db.clone(), mail_backend.clone(), &dir);
         let state = Arc::new(AppState {
             db,
             settings: Arc::new(parking_lot::RwLock::new(settings)),
@@ -488,6 +489,7 @@ mod tests {
                 crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
             )),
             mail,
+            chatwork,
             statute,
             calendar_sync: parking_lot::Mutex::new(()),
             llm_job: parking_lot::RwLock::new(None),

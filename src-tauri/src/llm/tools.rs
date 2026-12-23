@@ -1010,7 +1010,7 @@ fn source_title(hit: &SearchHit) -> String {
     } else {
         hit.title.as_str()
     };
-    if hit.doc_kind != "email" && !crate::mail::is_outlook_path(&hit.path) {
+    if hit.doc_kind != "email" && !crate::chatwork::uses_mail_index(&hit.path) {
         return with_ocr_citation_mark(title.to_string(), &hit.unit_label);
     }
     let from = hit.mail_from.trim();
@@ -1648,14 +1648,14 @@ fn run_index_search(
     let mode = settings.search_mode.clone();
     let user_dict = state.user_dict.read().clone();
     if list_mail {
-        let Some(mail_paths) = filter.mail_paths.as_ref() else {
+        if filter.mail_paths_union().is_none() {
             return Ok(Vec::new());
-        };
-        return search::list_mail_hits(
+        }
+        return search::list_mail_hits_for_filter(
             state.mail_backend.as_ref(),
-            mail_paths,
+            &settings,
+            filter,
             k,
-            settings.mail_thread_collapse,
         );
     }
     // Hybrid and remote modes would drop SearchOpts inside run_search_with_opts.
@@ -1767,7 +1767,7 @@ const DIVERSITY_SCORE_RATIO: f32 = 0.7;
 /// Directory holding the file, or empty when the path has no folder to speak of (Outlook
 /// items, which scope through `mail_folder` instead).
 fn parent_folder(path: &str) -> String {
-    if crate::mail::is_outlook_path(path) {
+    if crate::chatwork::uses_mail_index(path) {
         return String::new();
     }
     let normalized = crate::pathutil::simplify_windows_path(path);
@@ -4481,7 +4481,7 @@ fn execute_tool_inner(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             // One email is one unit, so its neighbours are unrelated messages.
-            if with_neighbors && !crate::mail::is_outlook_path(&hit.path) {
+            if with_neighbors && !crate::chatwork::uses_mail_index(&hit.path) {
                 for nid in neighbor_ids(&paragraph_id) {
                     if let Some(n) = preview_hit(state, &nid, also_remote)? {
                         persist_hit(
@@ -7331,6 +7331,7 @@ mod tests {
         let statute = std::sync::Arc::new(
             crate::statute::StatuteService::open_offline(dir).expect("statute"),
         );
+        let chatwork = crate::chatwork::ChatworkHandle::new(db.clone(), mail_backend.clone(), dir);
         std::sync::Arc::new(crate::state::AppState {
             db,
             settings: std::sync::Arc::new(parking_lot::RwLock::new(settings)),
@@ -7344,6 +7345,7 @@ mod tests {
                 crate::search::UserDictMatcher::from_words(std::iter::empty::<String>()),
             )),
             mail,
+            chatwork,
             statute,
             calendar_sync: parking_lot::Mutex::new(()),
             llm_job: parking_lot::RwLock::new(None),
