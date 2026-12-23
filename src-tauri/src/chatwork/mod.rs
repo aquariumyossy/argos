@@ -20,8 +20,8 @@ use crate::mail::attach::AttachmentFill;
 use crate::search::tantivy_backend::TantivyBackend;
 
 pub use path::{
-    is_chatwork_path, make_chatwork_file_path, make_chatwork_message_path, message_open_url,
-    parse_chatwork_path, ChatworkPathKind, CHATWORK_SCHEME,
+    is_chatwork_file_path, is_chatwork_path, make_chatwork_file_path, make_chatwork_message_path,
+    message_open_url, parse_chatwork_path, ChatworkPathKind, CHATWORK_SCHEME,
 };
 
 /// Outlook mail and Chatwork both live in the dedicated mail Tantivy index.

@@ -1745,7 +1745,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn preview_chatwork_uses_local_mail_index() {
         let dir = std::env::temp_dir().join(format!(
             "argos-cw-preview-{}",
@@ -1768,13 +1767,13 @@ mod tests {
             attachments: vec![],
         };
         index_sync_message(&mail, &msg, false).unwrap();
-        let path = "chatwork:10/20";
+        let doc_key = "chatwork:10/20#0";
         let mut settings = Settings::default();
         settings.search_mode = "local".into();
-        let hit = run_preview(&settings, &file_index, Some(&mail), path)
+        let hit = run_preview(&settings, &file_index, Some(&mail), doc_key)
             .unwrap()
             .expect("chatwork hit");
-        assert_eq!(hit.path, path);
+        assert_eq!(hit.path, "chatwork:10/20");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
