@@ -13,9 +13,10 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::db::{Db, Settings};
 use crate::search::{
     assemble_search_scopes, build_search_filter, filter_hits_by_exts, filter_hits_by_path_prefix,
-    filter_out_email_hits, parse_date_range, run_local_search_multi, run_path_matches, run_preview,
-    DateFilter, RemoteShareSnapshot, ScopeListOpts, SearchBackend, SearchHit, SearchOpts,
-    SearchScopesResult, TantivyBackend, UserDictMatcher, MAX_SEARCH_PREFIXES,
+    filter_out_email_hits, parse_date_range, run_local_search_multi, run_path_matches,
+    run_preview, run_preview_file, DateFilter, PreviewFile, RemoteShareSnapshot, ScopeListOpts,
+    SearchBackend, SearchHit, SearchOpts, SearchScopesResult, TantivyBackend, UserDictMatcher,
+    MAX_SEARCH_PREFIXES,
 };
 
 #[derive(Clone)]
@@ -420,6 +421,68 @@ async fn preview(
 }
 
 #[derive(Deserialize)]
+struct PreviewFileHttpRequest {
+    query: String,
+    path: String,
+}
+
+fn empty_preview_file() -> PreviewFile {
+    PreviewFile {
+        units: Vec::new(),
+        excerpt: false,
+        match_ids: Vec::new(),
+    }
+}
+
+async fn preview_file(
+    State(state): State<ServerState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PreviewFileHttpRequest>,
+) -> Result<Json<PreviewFile>, (StatusCode, String)> {
+    let loopback = is_loopback_addr(addr);
+    require_auth(&headers, &state.token, loopback)?;
+    let path = body.path.trim().to_string();
+    if path.is_empty() || !crate::indexed_read::preview_path_syntax_ok(&path) {
+        return Ok(Json(empty_preview_file()));
+    }
+    if !loopback {
+        if crate::mail::is_outlook_path(&path) {
+            return Ok(Json(empty_preview_file()));
+        }
+        let share = state.share.lock().clone();
+        if !share.path_is_shared(&path) {
+            return Ok(Json(empty_preview_file()));
+        }
+    }
+
+    let backend = state.backend.clone();
+    let mail_backend = state.mail_backend.clone();
+    let settings = local_settings(&state.settings.read());
+    let user_dict = state.user_dict.read().clone();
+    let query = body.query;
+    let mut preview = tokio::task::spawn_blocking(move || {
+        run_preview_file(
+            &settings,
+            backend.as_ref(),
+            Some(mail_backend.as_ref()),
+            &query,
+            &path,
+            &user_dict,
+        )
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if !loopback {
+        for unit in &mut preview.units {
+            unit.source = "remote".into();
+        }
+    }
+    Ok(Json(preview))
+}
+
+#[derive(Deserialize)]
 struct PathMatchesRequest {
     query: String,
     path: String,
@@ -622,6 +685,7 @@ fn router(state: ServerState) -> Router {
         .route("/search", post(search))
         .route("/path_matches", post(path_matches))
         .route("/preview", post(preview))
+        .route("/preview_file", post(preview_file))
         .route("/calendar", get(calendar))
         .layer(loopback_cors())
         .with_state(state)
@@ -960,6 +1024,140 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn share_state(token: &str, folder_path: &str) -> (std::path::PathBuf, ServerState) {
+        let (dir, state) = test_state(token);
+        let row = state.db.add_folder(folder_path, "").unwrap();
+        let mut folder = state.db.get_folder(row.id).unwrap().unwrap();
+        folder.share_remote = true;
+        *state.share.lock() = RemoteShareSnapshot::from_folders(&[folder]);
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn loopback_preview_file_ok_without_auth() {
+        let (dir, state) = test_state("");
+        let app = router(state);
+        let body = serde_json::json!({
+            "query": "契約",
+            "path": r"C:\cases\memo.txt"
+        });
+        let resp = oneshot(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri("/preview_file")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert!(v["units"].is_array());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_loopback_preview_file_without_token_is_401() {
+        let (dir, state) = test_state("secret");
+        let app = router(state);
+        let body = serde_json::json!({
+            "query": "契約",
+            "path": r"C:\cases\memo.txt"
+        });
+        let resp = oneshot(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri("/preview_file")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            lan_info(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_preview_file_rejects_outlook_and_traversal_with_empty_units() {
+        let (dir, state) = share_state("secret", r"C:\Share");
+        let app = router(state);
+        for path in ["outlook:item/1", r"C:\Share\..\secret.txt"] {
+            let body = serde_json::json!({ "query": "q", "path": path });
+            let resp = oneshot(
+                app.clone(),
+                Request::builder()
+                    .method("POST")
+                    .uri("/preview_file")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+                lan_info(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let v = body_json(resp).await;
+            assert_eq!(v["units"].as_array().map(|a| a.len()), Some(0), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_preview_file_non_shared_path_returns_empty_units() {
+        let (dir, state) = share_state("secret", r"C:\Share");
+        let app = router(state);
+        let body = serde_json::json!({
+            "query": "契約",
+            "path": r"C:\Other\memo.txt"
+        });
+        let resp = oneshot(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri("/preview_file")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            lan_info(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["units"].as_array().map(|a| a.len()), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_preview_file_shared_path_ok_with_token() {
+        let (dir, state) = share_state("secret", r"C:\Share");
+        let app = router(state);
+        let body = serde_json::json!({
+            "query": "契約",
+            "path": r"C:\Share\memo.txt"
+        });
+        let resp = oneshot(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri("/preview_file")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            lan_info(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert!(v["units"].is_array());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

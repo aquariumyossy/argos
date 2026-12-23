@@ -1059,6 +1059,23 @@ pub fn run_list_path_matches(
     run_path_matches(settings, local, mail, query, path, user_dict)
 }
 
+/// Full-file preview: remote hits use the host `/preview_file`.
+pub fn run_list_preview_file(
+    settings: &Settings,
+    local: &TantivyBackend,
+    mail: Option<&TantivyBackend>,
+    query: &str,
+    path: &str,
+    source: Option<&str>,
+    user_dict: &UserDictMatcher,
+) -> Result<PreviewFile, String> {
+    if source.is_some_and(|s| s.eq_ignore_ascii_case("remote")) {
+        let remote = RemoteArgosBackend::from_settings(settings)?;
+        return remote.preview_file(query, path);
+    }
+    run_preview_file(settings, local, mail, query, path, user_dict)
+}
+
 /// Indexed units for one file in document order, optionally trimmed to a match window.
 pub fn run_preview_file(
     settings: &Settings,

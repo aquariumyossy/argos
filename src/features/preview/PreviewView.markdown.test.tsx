@@ -78,10 +78,15 @@ function setUserAgent(value: string) {
 }
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async (cmd: string, args?: { path?: string }) => {
+  invoke: vi.fn(async (cmd: string, args?: { path?: string; source?: string }) => {
     const path = args?.path ?? "";
     if (cmd === "get_settings") return { fontSize: 14 };
     if (cmd === "preview_file") {
+      if (args?.source === "remote") {
+        throw new Error(
+          "REMOTE_PREVIEW_UNSUPPORTED:ホストを更新するとファイル全体のプレビューが使えます",
+        );
+      }
       if (path.endsWith("複数.pdf")) {
         const hit = (
           id: string,

@@ -61,6 +61,46 @@ import "./preview.css";
 
 const KEEP_TOAST_MS = 2200;
 
+const REMOTE_PREVIEW_UNSUPPORTED =
+  "REMOTE_PREVIEW_UNSUPPORTED:ホストを更新するとファイル全体のプレビューが使えます";
+const REMOTE_PREVIEW_FAILED = "REMOTE_PREVIEW_FAILED:";
+
+function remotePreviewFallbackNote(err: unknown): string {
+  const msg =
+    err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
+  if (msg.startsWith(REMOTE_PREVIEW_UNSUPPORTED)) {
+    return "ホストを更新するとファイル全体のプレビューが使えます（現在は検索抜粋のみ）";
+  }
+  if (msg.startsWith(REMOTE_PREVIEW_FAILED)) {
+    return "リモートプレビューの読み込みに失敗しました（検索抜粋を表示）";
+  }
+  return "リモートプレビューを表示できませんでした（検索抜粋を表示）";
+}
+
+function applyPreviewFileResult(
+  file: PreviewFileResult,
+  seed: SearchHit,
+  target: PreviewTarget,
+): PreviewFileResult {
+  const units = file.units.length
+    ? file.units
+    : seed.previewText
+      ? [seed]
+      : [];
+  if (!units.length) {
+    return { units: [], excerpt: false, matchIds: [] };
+  }
+  const present = new Set(units.map((u) => u.id));
+  const rawIds = file.matchIds.length
+    ? file.matchIds
+    : target.paragraphId
+      ? [target.paragraphId]
+      : [units[0]!.id];
+  const inUnits = rawIds.filter((id) => present.has(id));
+  const matchIds = inUnits.length ? inUnits : units[0] ? [units[0].id] : [];
+  return { ...file, units, matchIds };
+}
+
 function MarkdownPage({ text }: { text: string }) {
   const html = useMemo(() => formatLegalMdHtml(text), [text]);
   return (
@@ -204,6 +244,10 @@ export default function PreviewView({
   >([]);
   const [pdfScrollNonce, setPdfScrollNonce] = useState(0);
   const [pdfImagePhase, setPdfImagePhase] = useState<"idle" | "ready">("idle");
+  const [remotePreviewMode, setRemotePreviewMode] = useState<
+    "idle" | "full" | "fallback"
+  >("idle");
+  const [remotePreviewNote, setRemotePreviewNote] = useState("");
   const [pdfPhaseTarget, setPdfPhaseTarget] = useState(target);
   if (pdfPhaseTarget !== target) {
     setPdfPhaseTarget(target);
@@ -298,6 +342,8 @@ export default function PreviewView({
     setImageUrl(null);
     setImagePages([]);
     setCanSaveTranscript(false);
+    setRemotePreviewMode("idle");
+    setRemotePreviewNote("");
     if ((target.kind ?? "").toLowerCase() === "image") {
       setPreviewFile({
         units: [seed],
@@ -387,15 +433,7 @@ export default function PreviewView({
       })();
       return;
     }
-    if ((target.source || "").toLowerCase() === "remote") {
-      setPreviewFile({
-        units: [seed],
-        excerpt: true,
-        matchIds: [seed.id],
-      });
-      setLoading(false);
-      return;
-    }
+    const isRemote = (target.source || "").toLowerCase() === "remote";
     if (usesChatAttachedBody(target)) {
       setPreviewFile({
         units: [seed],
@@ -409,11 +447,22 @@ export default function PreviewView({
     void invoke<PreviewFileResult>("preview_file", {
       query: (target.query ?? "").trim(),
       path: target.path,
+      source: isRemote ? "remote" : null,
     })
       .then((file) => {
         if (seq !== previewSeq.current) return;
         if (!file || !Array.isArray(file.units)) {
-          if (seed.previewText) {
+          if (isRemote && seed.previewText) {
+            setRemotePreviewMode("fallback");
+            setRemotePreviewNote(
+              "リモートプレビューを取得できませんでした（検索抜粋を表示）",
+            );
+            setPreviewFile({
+              units: [seed],
+              excerpt: true,
+              matchIds: [seed.id],
+            });
+          } else if (seed.previewText) {
             setPreviewFile({
               units: [seed],
               excerpt: false,
@@ -425,33 +474,34 @@ export default function PreviewView({
           setLoading(false);
           return;
         }
-        const units = file.units.length
-          ? file.units
-          : seed.previewText
-            ? [seed]
-            : [];
-        if (!units.length) {
-          setPreviewFile({ units: [], excerpt: false, matchIds: [] });
+        const merged = applyPreviewFileResult(file, seed, target);
+        if (!merged.units.length) {
+          if (isRemote && seed.previewText) {
+            setRemotePreviewMode("fallback");
+            setRemotePreviewNote(
+              "リモートプレビューを取得できませんでした（検索抜粋を表示）",
+            );
+            setPreviewFile({
+              units: [seed],
+              excerpt: true,
+              matchIds: [seed.id],
+            });
+          } else {
+            setPreviewFile({ units: [], excerpt: false, matchIds: [] });
+          }
           setLoading(false);
           return;
         }
-        const rawIds = file.matchIds.length
-          ? file.matchIds
-          : target.paragraphId
-            ? [target.paragraphId]
-            : [units[0]!.id];
-        const present = new Set(units.map((u) => u.id));
-        const inUnits = rawIds.filter((id) => present.has(id));
-        const matchIds = inUnits.length
-          ? inUnits
-          : units[0]
-            ? [units[0].id]
-            : [];
-        setPreviewFile({ ...file, units, matchIds });
+        if (isRemote) {
+          setRemotePreviewMode("full");
+          setRemotePreviewNote("");
+        }
+        setPreviewFile(merged);
         const want = target.paragraphId || seed.id;
-        const unit = units.find((u) => u.id === want) ?? units[0];
+        const unit =
+          merged.units.find((u) => u.id === want) ?? merged.units[0];
         if (unit) {
-          const found = matchIds.findIndex((id) => id === unit.id);
+          const found = merged.matchIds.findIndex((id) => id === unit.id);
           setMatchNavIndex(found >= 0 ? found : 0);
           setPreviewUnitId(unit.id);
           setPreview(unit);
@@ -460,7 +510,15 @@ export default function PreviewView({
       })
       .catch((e) => {
         if (seq !== previewSeq.current) return;
-        if (seed.previewText) {
+        if (isRemote && seed.previewText) {
+          setRemotePreviewMode("fallback");
+          setRemotePreviewNote(remotePreviewFallbackNote(e));
+          setPreviewFile({
+            units: [seed],
+            excerpt: true,
+            matchIds: [seed.id],
+          });
+        } else if (seed.previewText) {
           setPreviewFile({
             units: [seed],
             excerpt: false,
@@ -1235,8 +1293,13 @@ export default function PreviewView({
             </button>
           </div>
         ) : null}
-        {preview?.source === "remote" ? (
-          <div className="preview-excerpt-note">リモートのため抜粋のみ</div>
+        {remotePreviewNote ? (
+          <div className="preview-excerpt-note">{remotePreviewNote}</div>
+        ) : null}
+        {preview?.source === "remote" && remotePreviewMode === "full" ? (
+          <span className="preview-remote-badge" aria-label="リモート">
+            リモート
+          </span>
         ) : null}
         {!richOffice && layoutNotice ? (
           <div className="preview-excerpt-note">{layoutNotice}</div>
@@ -1288,7 +1351,6 @@ export default function PreviewView({
           </div>
         ) : null}
         {previewFile?.excerpt &&
-        preview?.source !== "remote" &&
         preview &&
         !isImage &&
         !richOffice &&
