@@ -361,20 +361,6 @@ fn walk_inline(tree: &Tree, fields: &Fields, element: usize, out: &mut Paragraph
 }
 
 impl Paragraph {
-    /// Visible text, with tabs and breaks, without markers.
-    pub fn plain(&self, tree: &Tree) -> String {
-        let mut out = String::new();
-        for item in &self.items {
-            match *item {
-                Inline::Text(index) => out.push_str(&tree.text(index)),
-                Inline::Tab(_) => out.push('\t'),
-                Inline::Break(_) => out.push('\n'),
-                _ => {}
-            }
-        }
-        out
-    }
-
     /// Visible text with formula, equation, and drawing markers.
     pub fn marked(&self, tree: &Tree, fields: &Fields) -> String {
         let mut out = String::new();
