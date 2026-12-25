@@ -977,6 +977,19 @@ export default function Chat() {
     return true;
   }, []);
 
+  const refreshActiveModel = useCallback((threadId?: string | null) => {
+    const id = (threadId ?? activeIdRef.current ?? "").trim();
+    void invoke<string>("llm_active_model", id ? { threadId: id } : {})
+      .then((name) => {
+        const current = (activeIdRef.current ?? "").trim();
+        if (current !== id) return;
+        setActiveModel(typeof name === "string" ? name.trim() : "");
+      })
+      .catch(() => {
+        /* keep the last name */
+      });
+  }, []);
+
   const loadThreads = useCallback(async () => {
     const list = await invoke<LlmThreadRow[]>("llm_list_threads");
     setThreads(list);
@@ -990,10 +1003,11 @@ export default function Chat() {
     const openedId = current?.id ?? null;
     if (pendingThreadId.current == null || pendingThreadId.current === openedId) {
       activeIdRef.current = openedId;
+      refreshActiveModel(openedId);
     }
     await loadThreadContent(current);
     return current?.id ?? null;
-  }, [loadThreadContent]);
+  }, [loadThreadContent, refreshActiveModel]);
 
   useEffect(() => {
     const q = listQuery.trim();
@@ -1055,19 +1069,6 @@ export default function Chat() {
       });
   }, []);
 
-  const refreshActiveModel = useCallback((threadId?: string | null) => {
-    const id = (threadId ?? activeIdRef.current ?? "").trim();
-    void invoke<string>("llm_active_model", id ? { threadId: id } : {})
-      .then((name) => {
-        const current = (activeIdRef.current ?? "").trim();
-        if (id && current && current !== id) return;
-        setActiveModel(typeof name === "string" ? name.trim() : "");
-      })
-      .catch(() => {
-        /* keep the last name */
-      });
-  }, []);
-
   const refreshIndexedFolders = useCallback(async () => {
     try {
       const rows = await invoke<unknown[]>("list_folders");
@@ -1094,7 +1095,6 @@ export default function Chat() {
       }
       const openedThread = await loadThreads();
       refreshThinkingBudget(openedThread);
-      refreshActiveModel(openedThread);
       await refreshIndexedFolders();
       setError("");
       try {
@@ -1112,7 +1112,6 @@ export default function Chat() {
     applySettings,
     focusComposer,
     loadThreads,
-    refreshActiveModel,
     refreshIndexedFolders,
     refreshThinkingBudget,
   ]);
@@ -1813,6 +1812,7 @@ export default function Chat() {
       contentEpoch.current += 1;
       setActive(t);
       activeIdRef.current = t.id;
+      refreshActiveModel(t.id);
       setMessages([]);
       setSources([]);
       liveBatcherRef.current?.flush();
