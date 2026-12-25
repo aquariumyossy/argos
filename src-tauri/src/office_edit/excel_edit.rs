@@ -44,10 +44,15 @@ pub(crate) fn resolve(
                 cells::coordinate(target.column, target.row)
             ));
         }
+        let mut target = target.clone();
+        if let CellValue::Formula(body) = &mut target.value {
+            let names: Vec<&str> = sheets.iter().map(|sheet| sheet.name.as_str()).collect();
+            *body = crate::llm::create_office::normalize_formula_for(body, &names)?;
+        }
         placed.push(Placed {
             entry: sheet.entry,
             sheet: sheet.name.clone(),
-            target: target.clone(),
+            target,
         });
     }
     Ok(placed)

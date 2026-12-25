@@ -1659,12 +1659,14 @@ fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
     let mut used_names = Vec::new();
     let mut used_chars = 0usize;
     let mut sheets = Vec::new();
+    let mut requested_names: Vec<String> = Vec::new();
     for (i, item) in raw.iter().enumerate() {
         let obj = item
             .as_object()
             .ok_or_else(|| "シートはオブジェクトにしてください。".to_string())?;
         let raw_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let name = unique_sheet_name(raw_name, i, &mut used_names);
+        requested_names.push(raw_name.trim().to_string());
         let format = crate::xlsx_fmt::parse_sheet_format(obj)?;
         let rows_v = obj
             .get("rows")
@@ -1721,7 +1723,33 @@ fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
             looks: sheet_looks,
         });
     }
+    follow_written_sheet_names(&mut sheets, &requested_names);
     Ok(sheets)
+}
+
+/// Sheet names are folded or cleaned when a workbook is made, so formulas that
+/// use the requested spelling are pointed at the written one.
+fn follow_written_sheet_names(sheets: &mut [Sheet], requested: &[String]) {
+    let renames: Vec<(String, String)> = requested
+        .iter()
+        .enumerate()
+        .filter(|&(i, old)| {
+            !old.is_empty()
+                && !requested[..i].contains(old)
+                && !sheets
+                    .iter()
+                    .any(|sheet| sheet.name.eq_ignore_ascii_case(old))
+        })
+        .map(|(i, old)| (old.clone(), sheets[i].name.clone()))
+        .collect();
+    for cell in sheets
+        .iter_mut()
+        .flat_map(|sheet| sheet.rows.iter_mut().flatten())
+    {
+        if let XCell::Formula { expr, .. } = cell {
+            *expr = crate::office_edit::rewrite_sheet_refs(expr, &renames);
+        }
+    }
 }
 
 fn parse_xlsx_cell(cell: &Value) -> Result<(XCell, crate::xlsx_fmt::CellLook), String> {
@@ -1772,7 +1800,7 @@ fn classify_cell_string(raw: &str) -> Result<XCell, String> {
         return Ok(XCell::Empty);
     }
     if folded.starts_with('=') || folded.starts_with('＝') {
-        let expr = normalize_formula(&folded)?;
+        let expr = normalize_formula(raw)?;
         return Ok(XCell::Formula { expr, cache: None });
     }
     if let Some(n) = looks_like_number(&folded) {
@@ -2841,50 +2869,44 @@ fn round_excel(n: f64, digits: f64) -> Option<f64> {
 }
 
 pub(crate) fn normalize_formula(raw: &str) -> Result<String, String> {
-    let folded = fold_width(raw);
-    let body = folded
-        .trim()
-        .trim_start_matches('=')
-        .trim_start_matches('＝')
-        .trim();
-    if body.is_empty() {
+    normalize_formula_for(raw, &[])
+}
+
+/// `sheet_names` are the workbook's sheets, so an unquoted reference keeps one
+/// verbatim even when it holds characters that look like full-width operators.
+pub(crate) fn normalize_formula_for(raw: &str, sheet_names: &[&str]) -> Result<String, String> {
+    let (chars, kept) = fold_formula(raw, sheet_names)?;
+    let mut i = 0usize;
+    let mut end = chars.len();
+    while i < end && chars[i].is_whitespace() {
+        i += 1;
+    }
+    while i < end && chars[i] == '=' {
+        i += 1;
+    }
+    while i < end && chars[i].is_whitespace() {
+        i += 1;
+    }
+    while end > i && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    if i == end {
         return Err("数式が空です。".into());
     }
-    if body.chars().count() > MAX_FORMULA_CHARS {
+    if end - i > MAX_FORMULA_CHARS {
         return Err("数式が長すぎます。".into());
     }
-    let chars: Vec<char> = body.chars().collect();
+    let chars = &chars[..end];
     let mut out = String::new();
-    let mut i = 0usize;
-    let mut in_str = false;
     while i < chars.len() {
         let c = chars[i];
         if c.is_control() || c == '|' || c == '[' || c == ']' {
             return Err(blocked_formula());
         }
-        if in_str {
-            out.push(c);
-            if c == '"' {
-                if chars.get(i + 1) == Some(&'"') {
-                    out.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_str = true;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if is_name_start(c) {
+        if !kept[i] && is_name_start(c) {
             let start = i;
-            let end = end_of_name(&chars, start);
-            let dotted = end_of_dotted_name(&chars, start);
+            let end = end_of_name(chars, start);
+            let dotted = end_of_dotted_name(chars, start);
             let mut j = dotted;
             while j < chars.len() && chars[j].is_whitespace() {
                 j += 1;
@@ -2907,13 +2929,102 @@ pub(crate) fn normalize_formula(raw: &str) -> Result<String, String> {
         out.push(c);
         i += 1;
     }
-    if in_str {
-        return Err("数式の引用符が閉じていません。".into());
-    }
     if has_blocked_call(&out) {
         return Err(blocked_formula());
     }
     Ok(out)
+}
+
+/// Full-width characters become ASCII except inside string literals and sheet
+/// names, which stay as written. The flags mark those verbatim characters.
+fn fold_formula(raw: &str, sheet_names: &[&str]) -> Result<(Vec<char>, Vec<bool>), String> {
+    let raw: Vec<char> = raw.chars().collect();
+    let mut chars: Vec<char> = raw.iter().map(|&c| fold_char(c)).collect();
+    let mut kept = vec![false; raw.len()];
+    let mut i = 0usize;
+    while i < raw.len() {
+        let (open, quote) = (raw[i], chars[i]);
+        i += 1;
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        // A literal opened in ASCII is closed only by the ASCII quote.
+        let closes = |c: char| c == quote || c == open;
+        loop {
+            let Some(&c) = raw.get(i) else {
+                return Err("数式の引用符が閉じていません。".into());
+            };
+            if !closes(c) {
+                chars[i] = c;
+                kept[i] = true;
+                i += 1;
+            } else if raw.get(i + 1).copied().is_some_and(closes) {
+                chars[i..i + 2].fill(quote);
+                kept[i..i + 2].fill(true);
+                i += 2;
+            } else {
+                i += 1;
+                break;
+            }
+        }
+    }
+    for bang in 0..raw.len() {
+        if kept[bang] || chars[bang] != '!' {
+            continue;
+        }
+        let mut end = bang;
+        loop {
+            let start = sheet_name_start(&raw, end, sheet_names);
+            // `#REF!` is an error value, not a sheet.
+            if start == end || chars[start] == '#' {
+                break;
+            }
+            chars[start..end].copy_from_slice(&raw[start..end]);
+            kept[start..end].fill(true);
+            // `first:last!A1` names two sheets; `S!A1:S!B2` has a cell before `:`.
+            if start == 0 || chars[start - 1] != ':' {
+                break;
+            }
+            end = start - 1;
+            let before = sheet_name_start(&raw, end, sheet_names);
+            let name: String = raw[before..end].iter().copied().map(fold_char).collect();
+            if looks_like_cell(&name) {
+                break;
+            }
+        }
+    }
+    Ok((chars, kept))
+}
+
+/// Where the unquoted sheet name that ends before `end` begins.
+fn sheet_name_start(raw: &[char], end: usize, sheet_names: &[&str]) -> usize {
+    let mut start = end;
+    let mut depth = 0usize;
+    while start > 0 {
+        match raw[start - 1] {
+            '）' => depth += 1,
+            '（' if depth > 0 => depth -= 1,
+            '（' => break,
+            c if ends_sheet_name(c) => break,
+            _ => {}
+        }
+        start -= 1;
+    }
+    for name in sheet_names {
+        let name: Vec<char> = name.chars().collect();
+        if raw[..end].ends_with(&name) {
+            let at = end - name.len();
+            if at < start && (at == 0 || raw[at - 1] == '（' || ends_sheet_name(raw[at - 1])) {
+                start = at;
+            }
+        }
+    }
+    start
+}
+
+fn ends_sheet_name(c: char) -> bool {
+    let c = fold_char(c);
+    c.is_whitespace() || "+-*/^&=<>,:;()\"'!{}".contains(c)
 }
 
 fn end_of_name(chars: &[char], start: usize) -> usize {
@@ -3482,15 +3593,17 @@ fn coerce_array<'a>(value: &'a Value, what: &str) -> Result<&'a Vec<Value>, Stri
 }
 
 fn fold_width(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\u{3000}' => ' ',
-            c if ('\u{FF01}'..='\u{FF5E}').contains(&c) => {
-                char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
-            }
-            c => c,
-        })
-        .collect()
+    s.chars().map(fold_char).collect()
+}
+
+fn fold_char(c: char) -> char {
+    match c {
+        '\u{3000}' => ' ',
+        c if ('\u{FF01}'..='\u{FF5E}').contains(&c) => {
+            char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+        }
+        c => c,
+    }
 }
 
 fn single_line(s: &str) -> String {
@@ -3517,6 +3630,65 @@ mod tests {
     use super::*;
     use calamine::{open_workbook_auto, Data, Reader};
     use std::io::Read;
+
+    #[test]
+    fn formula_width_folding_keeps_sheet_names_and_strings() {
+        for (raw, want) in [
+            ("='見積（１）'!B2", "'見積（１）'!B2"),
+            (
+                "＝\"（税込）　\"&'見積（１）'!A2",
+                "\"（税込）　\"&'見積（１）'!A2",
+            ),
+            ("＝＂「Ａ」＂＂　！＂＆ｂ１", "\"「Ａ」\"\"　！\"&B1"),
+            ("='O''Brien（２）'!a1＋１", "'O''Brien（２）'!A1+1"),
+            ("=第１期!A1+見積（１）!b2", "第１期!A1+見積（１）!B2"),
+            ("＝ＳＵＭ（第１期！Ａ１：Ａ３）", "SUM(第１期!A1:A3)"),
+            (
+                "=IF（A1＞０，第１期！ａ１，１月（案）!A1）",
+                "IF(A1>0,第１期!A1,１月（案）!A1)",
+            ),
+            (
+                "=SUM（第１期！Ａ１：第１期！Ａ３）",
+                "SUM(第１期!A1:第１期!A3)",
+            ),
+            ("=SUM(第１期:第３期!A1)", "SUM(第１期:第３期!A1)"),
+            ("＝＃ＲＥＦ！＋１", "#REF!+1"),
+        ] {
+            assert_eq!(normalize_formula(raw).unwrap(), want, "{raw}");
+        }
+        assert_eq!(
+            normalize_formula_for("=売上－原価!B2－１", &["売上－原価"]).unwrap(),
+            "売上－原価!B2-1"
+        );
+        for raw in ["=A1｜B1", "='[x.xlsx]S'!A1", "=\"a|b\""] {
+            assert!(normalize_formula(raw).is_err(), "{raw}");
+        }
+        assert!(normalize_formula("=\"閉じない").is_err());
+    }
+
+    #[test]
+    fn new_workbook_formulas_follow_the_written_sheet_names() {
+        let sheets = parse_sheets(&serde_json::json!({"sheets": [
+            {"name": "見積（１）", "rows": [["（税込）"]]},
+            {"name": "第１期", "rows": [[
+                "='見積（１）'!A1&\"（税込）\"",
+                "＝第１期！Ａ１",
+                {"formula": "='見積(1)'!A1"}
+            ]]}
+        ]}))
+        .unwrap();
+        let formulas: Vec<&str> = sheets[1].rows[0]
+            .iter()
+            .map(|cell| match cell {
+                XCell::Formula { expr, .. } => expr.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(
+            formulas,
+            ["'見積(1)'!A1&\"（税込）\"", "第1期!A1", "'見積(1)'!A1"]
+        );
+    }
 
     struct Tmp(PathBuf);
 

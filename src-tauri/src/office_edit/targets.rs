@@ -27,7 +27,7 @@ pub(crate) enum CellValue {
     /// A JSON number, kept as written.
     Number(String),
     Bool(bool),
-    /// Formula body without the leading `=`, already checked.
+    /// Checked but still as written: sheet names are needed to normalize it.
     Formula(String),
 }
 
@@ -178,10 +178,10 @@ fn parse_cell(item: &Map<String, Value>) -> Result<Target, String> {
         let Some(formula) = formula.as_str() else {
             return Err(format!("セル {raw} の formula は文字列にしてください。"));
         };
-        CellValue::Formula(
-            crate::llm::create_office::normalize_formula(formula)
-                .map_err(|err| format!("セル {raw}: {err}"))?,
-        )
+        crate::llm::create_office::normalize_formula(formula)
+            .map_err(|err| format!("セル {raw}: {err}"))?;
+        // Kept as written; it is normalized again with the workbook's sheet names.
+        CellValue::Formula(formula.to_string())
     } else {
         match written {
             Some(Value::String(text)) => CellValue::Text(text.clone()),

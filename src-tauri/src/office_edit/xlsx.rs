@@ -414,7 +414,7 @@ fn rewrite_formula_parts(xml: &str, renames: &[(String, String)]) -> String {
     })
 }
 
-pub(super) fn rewrite_sheet_refs(text: &str, renames: &[(String, String)]) -> String {
+pub(crate) fn rewrite_sheet_refs(text: &str, renames: &[(String, String)]) -> String {
     if renames.is_empty() || !text.contains('!') {
         return text.to_string();
     }

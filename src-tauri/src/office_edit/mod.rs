@@ -19,6 +19,8 @@ mod word_ops;
 mod xlsx;
 mod xmlscan;
 
+pub(crate) use xlsx::rewrite_sheet_refs;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

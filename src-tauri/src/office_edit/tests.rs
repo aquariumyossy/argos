@@ -5930,3 +5930,42 @@ fn ruby_is_read_as_base_text_and_never_overwritten() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn excel_target_formulas_keep_sheet_names_and_strings() {
+    let dir = temp_dir("targets-formula-names");
+    let src = dir.join("期別.xlsx");
+    let workbook = format!(
+        r#"<workbook xmlns="{SHEET_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="見積（１）" sheetId="1" r:id="rId1"/><sheet name="売上－原価" sheetId="2" r:id="rId2"/></sheets></workbook>"#
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+    let sheet = format!(r#"<worksheet xmlns="{SHEET_NS}"><sheetData/></worksheet>"#);
+    write_zip(
+        &src,
+        &[
+            ("xl/workbook.xml", workbook.as_str()),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/sheet1.xml", sheet.as_str()),
+            ("xl/worksheets/sheet2.xml", sheet.as_str()),
+        ],
+    );
+    let edited = edit_args(
+        &src,
+        &dir,
+        json!({"targets": [
+            {"cell": "A1", "formula": "=\"（税込）　\"&'見積（１）'!A2"},
+            {"cell": "B1", "formula": "＝ＳＵＭ（見積（１）！Ｂ２：Ｂ３）"},
+            {"cell": "C1", "formula": "=売上－原価!B2－１"}
+        ]}),
+    )
+    .unwrap();
+    let written = read_entry(&edited.path, "xl/worksheets/sheet1.xml");
+    for formula in [
+        "<f>\"（税込）　\"&amp;'見積（１）'!A2</f>",
+        "<f>SUM(見積（１）!B2:B3)</f>",
+        "<f>売上－原価!B2-1</f>",
+    ] {
+        assert!(written.contains(formula), "{formula}: {written}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
