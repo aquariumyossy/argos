@@ -179,7 +179,7 @@ pub(crate) fn write_paragraph(
     let found = word::paragraph(tree, fields, element);
     if found.has_formula {
         return Err(format!(
-            "{place} には数式フィールドがあるため、位置指定では書き換えません。"
+            "{place} には数式フィールドがあるため、位置指定では書き換えません。固定値にしてから書き換えるなら、同じ呼び出しで freeze_formulas: true も指定してください。"
         ));
     }
     if found.has_field {

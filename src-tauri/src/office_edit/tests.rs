@@ -5501,3 +5501,97 @@ fn excel_replacement_over_a_formula_result_is_reported() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn word_formulas_freeze_only_when_asked() {
+    let dir = temp_dir("freeze");
+    let src = dir.join("見積.docx");
+    let nested = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> = </w:instrText></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> MERGEFIELD 単価 </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>50</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:instrText xml:space="preserve"> * 2 </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>100</w:t><w:fldChar w:fldCharType="end"/><w:t>円</w:t></w:r>"#;
+    let body = format!(
+        "<w:p><w:r><w:t>小計</w:t></w:r>{}</w:p><w:p>{}</w:p><w:p>{nested}</w:p><w:p>{}</w:p><w:p>{}</w:p>",
+        simple_field("=SUM(ABOVE)", "1,500"),
+        complex_field("=A1+B1", "2,700"),
+        complex_field("PAGE", "3"),
+        complex_field("=1+2", ""),
+    );
+    word_file(&src, &body);
+    let before = read_entry(&src, "word/document.xml");
+
+    let warned = edit_path(
+        &src,
+        &dir.join("out"),
+        "2026-12-25 00-00-00",
+        &request(&[("1,500", "1,800")], &[]),
+    )
+    .unwrap();
+    assert!(
+        warned.report.contains("置換した「1,500」は数式フィールドの表示値を含みます"),
+        "{}",
+        warned.report
+    );
+    assert!(read_entry(&warned.path, "word/document.xml").contains("fldSimple"));
+
+    let plain = edit_path(
+        &src,
+        &dir.join("out"),
+        "2026-12-25 00-00-01",
+        &request(&[("小計", "合計")], &[]),
+    )
+    .unwrap();
+    assert!(!plain.report.contains("数式フィールド"), "{}", plain.report);
+
+    let frozen = edit_args(&src, &dir, json!({"freeze_formulas": true})).unwrap();
+    assert!(
+        frozen.report.contains("数式を固定値にした: 3 個"),
+        "{}",
+        frozen.report
+    );
+    assert!(frozen.report.contains("表示値のない数式 1 個"), "{}", frozen.report);
+    assert_docx_xml_well_formed(&frozen.path);
+    let document = read_entry(&frozen.path, "word/document.xml");
+    assert!(
+        document.contains(r#"<w:t>小計</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>1,500</w:t></w:r></w:p>"#),
+        "{document}"
+    );
+    assert!(
+        document.contains(r#"<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>2,700</w:t></w:r></w:p>"#),
+        "{document}"
+    );
+    assert!(
+        document.contains(r#"<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>100</w:t><w:t>円</w:t></w:r></w:p>"#),
+        "{document}"
+    );
+    assert!(document.contains(" PAGE "), "{document}");
+    assert!(!document.contains("MERGEFIELD"), "{document}");
+    assert!(before.contains("MERGEFIELD"));
+
+    let then_written = edit_args(
+        &src,
+        &dir,
+        json!({"freeze_formulas": true, "targets": [{"index": 2, "text": "2,970"}]}),
+    )
+    .unwrap();
+    assert!(
+        read_entry(&then_written.path, "word/document.xml")
+            .contains(r#"<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">2,970</w:t></w:r>"#),
+        "{}",
+        read_entry(&then_written.path, "word/document.xml")
+    );
+    let refused = edit_args(&src, &dir, json!({"targets": [{"index": 2, "text": "x"}]})).unwrap_err();
+    assert!(refused.contains("freeze_formulas"), "{refused}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn freezing_needs_a_formula_field_in_a_word_file() {
+    let dir = temp_dir("freeze-none");
+    let src = dir.join("文書.docx");
+    word_file(&src, &format!("<w:p>{}</w:p>", complex_field("PAGE", "1")));
+    let err = edit_args(&src, &dir, json!({"freeze_formulas": true})).unwrap_err();
+    assert!(err.contains("固定できる数式フィールドがありません"), "{err}");
+    let sheet = dir.join("表.xlsx");
+    write_one_sheet_xlsx(&sheet, "<si><t>a</t></si>", r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#);
+    let err = edit_args(&sheet, &dir, json!({"freeze_formulas": true})).unwrap_err();
+    assert!(err.contains("Word の指定です"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}

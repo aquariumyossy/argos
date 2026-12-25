@@ -36,6 +36,12 @@ pub fn edit(
         owned.revision_date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     }
     let req = &owned;
+    let frozen = if req.freeze_formulas {
+        super::word_freeze::freeze(entries)
+    } else {
+        Default::default()
+    };
+    let formula_notes = super::word_freeze::result_edit_notes(entries, req);
     let mut stories = Vec::new();
     for (index, (name, bytes)) in entries.iter().enumerate() {
         if !is_word_story(name) {
@@ -103,6 +109,14 @@ pub fn edit(
     }
 
     let mut stats = ChangeStats::from_request(req);
+    stats.frozen = frozen.count;
+    stats.notes.extend(frozen.notes);
+    if req.freeze_formulas && frozen.count == 0 {
+        stats
+            .notes
+            .push("固定できる数式フィールドはありませんでした。".into());
+    }
+    stats.notes.extend(formula_notes);
 
     for (index, edit) in req.paragraphs.iter().enumerate() {
         let hit = &hits[index];
