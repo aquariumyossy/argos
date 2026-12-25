@@ -1,5 +1,6 @@
 //! Edit WordprocessingML text without touching paragraph or run properties.
 
+use super::targets::Target;
 use super::xmlscan::{
     apply_word_regions, attr_local_value, collect_attr_local, decode_xml_bytes,
     duplicate_fallback_ranges, group_nodes, joined, leaf_texts, lock_at, locked_story_ranges,
@@ -35,6 +36,12 @@ pub fn edit(
         owned.revision_date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     }
     let req = &owned;
+    let frozen = if req.freeze_formulas {
+        super::word_freeze::freeze(entries)
+    } else {
+        Default::default()
+    };
+    let formula_notes = super::word_freeze::result_edit_notes(entries, req);
     let mut stories = Vec::new();
     for (index, (name, bytes)) in entries.iter().enumerate() {
         if !is_word_story(name) {
@@ -54,6 +61,18 @@ pub fn edit(
     if stories.is_empty() {
         return Err("本文のない .docx です。".into());
     }
+
+    let word_targets = req
+        .targets
+        .iter()
+        .map(|target| match target {
+            Target::Word { spot, text } => Ok((*spot, text.as_str())),
+            Target::Cell(_) => {
+                Err("cell は Excel の指定です。Word は index か table・row・column を使います。")
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    super::word_ops::check_targets(&req.operations, &word_targets)?;
 
     let mut hits = Vec::new();
     for edit in &req.paragraphs {
@@ -91,6 +110,14 @@ pub fn edit(
     }
 
     let mut stats = ChangeStats::from_request(req);
+    stats.frozen = frozen.count;
+    stats.notes.extend(frozen.notes);
+    if req.freeze_formulas && frozen.count == 0 {
+        stats
+            .notes
+            .push("固定できる数式フィールドはありませんでした。".into());
+    }
+    stats.notes.extend(formula_notes);
 
     for (index, edit) in req.paragraphs.iter().enumerate() {
         let hit = &hits[index];
@@ -231,8 +258,23 @@ pub fn edit(
                 .into(),
         );
     }
+    if !word_targets.is_empty() {
+        let (entry, xml) = document_xml(entries)?;
+        let written = super::word_edit::apply_targets(&xml, &word_targets)?;
+        entries[entry].1 = written.xml.into_bytes();
+        stats.positions += written.count;
+        stats.notes.extend(written.notes);
+    }
     if req.word_format.requested() || req.paragraphs.iter().any(|item| item.patch.requested()) {
         stats.formatting = super::docx_format::apply(entries, req, &mut stats.notes)?;
+    }
+    if !req.operations.is_empty() {
+        let (entry, xml) = document_xml(entries)?;
+        let (next, written) = super::word_ops::apply(&xml, &req.operations)?;
+        entries[entry].1 = next.into_bytes();
+        stats.cloned = written.cloned;
+        stats.deleted = written.deleted;
+        stats.notes.extend(written.notes);
     }
     super::edit_doc_props(entries, req, &mut stats);
     super::authors::apply(entries, &req.core_authors, &mut stats)?;
@@ -240,6 +282,15 @@ pub fn edit(
     super::note_unreachable_misses(entries, &mut stats);
     super::note_remaining_authors(entries, req, &mut stats, false);
     Ok(stats)
+}
+
+fn document_xml(entries: &[(String, Vec<u8>)]) -> Result<(usize, String), String> {
+    let entry = entries
+        .iter()
+        .position(|(name, _)| name.replace('\\', "/") == "word/document.xml")
+        .ok_or("本文のない .docx です。")?;
+    let xml = decode_xml_bytes(&entries[entry].1).ok_or("本文を文字列として読めません。")?;
+    Ok((entry, xml))
 }
 
 fn fill_near_misses(entries: &[(String, Vec<u8>)], stats: &mut ChangeStats) {

@@ -413,27 +413,27 @@ fn docx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_DOCX,
-            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。blocks に heading、paragraph、bullets、numbered、table、page_break を上から入れる。番号は見出しの legal_level。書式の詳細は、先に read_usage の topic を office にして読む。既存ファイルは edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Word (.docx) を作り出力フォルダに保存する。blocks を上から並べる。番号は見出しの legal_level。書式は先に read_usage の topic=office。既存ファイルは edit_office。保存名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 打ち合わせメモ" },
-                    "font": { "type": "string", "description": "文書の書体。例: 游明朝" },
-                    "east_asia_font": { "type": "string", "description": "日本語の書体。省略時は font。" },
-                    "size": { "type": "number", "description": "本文のポイント。例: 12" },
+                    "filename": { "type": "string", "description": "拡張子なしのファイル名。" },
+                    "font": { "type": "string", "description": "書体。例: 游明朝" },
+                    "east_asia_font": { "type": "string", "description": "日本語の書体。" },
+                    "size": { "type": "number" },
                     "page": {
                         "type": "object",
-                        "description": "用紙・余白・字数×行数。",
+                        "description": "用紙・余白・字数×行数。詳細は read_usage。",
                         "properties": {
                             "paper": { "type": "string", "description": "A4, A3, B5, Letter" },
                             "orientation": { "type": "string", "description": "portrait または landscape" },
-                            "margin_mm": { "type": "number", "description": "上下左右の余白（mm）" },
+                            "margin_mm": { "type": "number" },
                             "margin_top_mm": { "type": "number" },
                             "margin_bottom_mm": { "type": "number" },
                             "margin_left_mm": { "type": "number" },
                             "margin_right_mm": { "type": "number" },
-                            "chars_per_line": { "type": "integer", "description": "1行の字数" },
-                            "lines_per_page": { "type": "integer", "description": "1ページの行数" }
+                            "chars_per_line": { "type": "integer" },
+                            "lines_per_page": { "type": "integer" }
                         }
                     },
                     "page_number": {
@@ -441,30 +441,30 @@ fn docx_schema() -> Value {
                     },
                     "heading_numbers": {
                         "type": "array",
-                        "description": "見出し番号。階層ごとに {level, format, prefix, suffix, space}。",
+                        "description": "見出し番号。詳細は read_usage。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "level": { "type": "integer", "description": "1〜5。legal_level と同じ階層。" },
-                                "format": { "type": "string", "description": "番号の種類。" },
-                                "prefix": { "type": "string", "description": "番号の前。例: 第" },
-                                "suffix": { "type": "string", "description": "番号の後。例: 条" },
-                                "space": { "type": "boolean", "description": "false なら番号の後の全角スペースを付けない。" }
+                                "format": { "type": "string" },
+                                "prefix": { "type": "string" },
+                                "suffix": { "type": "string" },
+                                "space": { "type": "boolean" }
                             },
                             "required": ["level", "format"]
                         }
                     },
                     "blocks": {
                         "type": "array",
-                        "description": "上から順のブロック。type は heading, paragraph, bullets, numbered, table, page_break。",
+                        "description": "上から順のブロック。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "type": { "type": "string", "description": "heading, paragraph, bullets, numbered, table, page_break" },
                                 "level": { "type": "integer", "description": "見出しの見た目 1〜3。" },
                                 "legal_level": { "type": "integer", "description": "見出し番号の階層 1〜5。本文には付けない。" },
-                                "text": { "type": "string", "description": "heading と paragraph の本文。" },
-                                "restart": { "type": "boolean", "description": "true なら番号を 1 に戻す。" },
+                                "text": { "type": "string" },
+                                "restart": { "type": "boolean" },
                                 "items": {
                                     "type": "array",
                                     "description": "bullets または numbered の項目。",
@@ -477,7 +477,7 @@ fn docx_schema() -> Value {
                                 },
                                 "rows": {
                                     "type": "array",
-                                    "description": "table の行。セルは文字列、または text / align / bold。",
+                                    "description": "table の行。セルは文字列か {text, align, bold}。",
                                     "items": {
                                         "type": "array",
                                         "items": {
@@ -488,35 +488,35 @@ fn docx_schema() -> Value {
                                         }
                                     }
                                 },
-                                "header": { "type": "boolean", "description": "table の先頭行を見出しにする。省略時は true。" },
-                                "borders": { "type": "string", "description": "table の罫線。single（省略時）、double、none。" },
+                                "header": { "type": "boolean" },
+                                "borders": { "type": "string", "description": "罫線。single、double、none。" },
                                 "widths_mm": {
                                     "type": "array",
                                     "items": { "type": "number" },
-                                    "description": "table の列幅（mm）。列数と一致させる。"
+                                    "description": "列幅（mm）。列数分。"
                                 },
                                 "runs": {
                                     "type": "array",
-                                    "description": "段落内の部分書式。text の代わり。各要素は {text, font, size, bold, italic, underline}。",
+                                    "description": "text の代わりの {text, font, size, bold, italic, underline}。",
                                     "items": { "type": "object" }
                                 },
-                                "font": { "type": "string", "description": "この段落の書体。省略時は文書の書体。" },
-                                "size": { "type": "number", "description": "この段落の文字サイズ（ポイント）。" },
+                                "font": { "type": "string", "description": "この段落の書体。" },
+                                "size": { "type": "number" },
                                 "bold": { "type": "boolean" },
                                 "italic": { "type": "boolean" },
                                 "underline": { "type": "boolean" },
-                                "align": { "type": "string", "description": "left, center, right, justify。表ではセルの配置。" },
-                                "line_spacing": { "type": "number", "description": "行間の倍率" },
-                                "line_spacing_pt": { "type": "number", "description": "固定行間（ポイント）" },
+                                "align": { "type": "string", "description": "left, center, right, justify" },
+                                "line_spacing": { "type": "number" },
+                                "line_spacing_pt": { "type": "number" },
                                 "indent_left_mm": { "type": "number" },
                                 "indent_right_mm": { "type": "number" },
-                                "first_line_mm": { "type": "number", "description": "最初の行の字下げ（mm）" },
-                                "hanging_mm": { "type": "number", "description": "ぶら下げ（mm）" },
-                                "indent_left_chars": { "type": "number", "description": "左インデント（文字数）" },
+                                "first_line_mm": { "type": "number" },
+                                "hanging_mm": { "type": "number" },
+                                "indent_left_chars": { "type": "number" },
                                 "indent_right_chars": { "type": "number" },
                                 "first_line_chars": { "type": "number" },
                                 "hanging_chars": { "type": "number" },
-                                "page_break_before": { "type": "boolean", "description": "この段落の前で改ページする。" }
+                                "page_break_before": { "type": "boolean" }
                             },
                             "required": ["type"]
                         }
@@ -533,23 +533,23 @@ fn xlsx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_XLSX,
-            "description": "新しい Excel (.xlsx) を作り、Argos の出力フォルダに保存する。シート、値、数式（例: =SUM(A1:A3)）が使える。書式の詳細は、先に read_usage の topic を office にして読む。既存ファイルは edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Excel (.xlsx) を作り出力フォルダに保存する。数式は =SUM(A1:A3) の形。書式は先に read_usage の topic=office。既存ファイルは edit_office。保存名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 売上集計" },
-                    "font": { "type": "string", "description": "ブックの書体。例: 游ゴシック、游明朝" },
-                    "size": { "type": "number", "description": "ブックの文字サイズ（ポイント）。例: 11" },
+                    "filename": { "type": "string", "description": "拡張子なしのファイル名。" },
+                    "font": { "type": "string", "description": "書体。例: 游ゴシック" },
+                    "size": { "type": "number" },
                     "sheets": {
                         "type": "array",
-                        "description": "シート。name と rows。列幅・行高・固定・結合・印刷・セル書式も渡せる。",
+                        "description": "シート。列幅などの書式は read_usage。",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "name": { "type": "string", "description": "シート名。31文字以内。" },
+                                "name": { "type": "string", "description": "31文字以内。" },
                                 "rows": {
                                     "type": "array",
-                                    "description": "上から順の行。セルは値、= の数式、または {v, format, ...}。",
+                                    "description": "行の配列。セルは値、=数式、{v, format}。",
                                     "items": { "type": "array", "items": {} }
                                 },
                                 "columns": {
@@ -562,7 +562,7 @@ fn xlsx_schema() -> Value {
                                     "description": "行の高さ（ポイント）。{row, height}。",
                                     "items": { "type": "object" }
                                 },
-                                "freeze": { "type": "integer", "description": "固定する先頭行数。1 なら見出し行。" },
+                                "freeze": { "type": "integer" },
                                 "merges": {
                                     "type": "array",
                                     "items": { "type": "string" },
@@ -1659,12 +1659,14 @@ fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
     let mut used_names = Vec::new();
     let mut used_chars = 0usize;
     let mut sheets = Vec::new();
+    let mut requested_names: Vec<String> = Vec::new();
     for (i, item) in raw.iter().enumerate() {
         let obj = item
             .as_object()
             .ok_or_else(|| "シートはオブジェクトにしてください。".to_string())?;
         let raw_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let name = unique_sheet_name(raw_name, i, &mut used_names);
+        requested_names.push(raw_name.trim().to_string());
         let format = crate::xlsx_fmt::parse_sheet_format(obj)?;
         let rows_v = obj
             .get("rows")
@@ -1721,7 +1723,83 @@ fn parse_sheets(args: &Value) -> Result<Vec<Sheet>, String> {
             looks: sheet_looks,
         });
     }
+    follow_written_sheet_names(&mut sheets, &requested_names);
     Ok(sheets)
+}
+
+/// Sheet names are folded or cleaned when a workbook is made, so formulas that
+/// use the requested spelling are pointed at the written one.
+fn follow_written_sheet_names(sheets: &mut [Sheet], requested: &[String]) {
+    let renames: Vec<(String, String)> = requested
+        .iter()
+        .enumerate()
+        .filter(|&(i, old)| {
+            !old.is_empty()
+                && !requested[..i].contains(old)
+                && !sheets
+                    .iter()
+                    .any(|sheet| sheet.name.eq_ignore_ascii_case(old))
+        })
+        .map(|(i, old)| (old.clone(), sheets[i].name.clone()))
+        .collect();
+    // A 3-D reference (`first:last!A1`) names two sheets at once.
+    let written = |name: &String| {
+        let renamed = renames.iter().find(|(old, _)| old == name);
+        renamed.map_or_else(|| name.clone(), |(_, new)| new.clone())
+    };
+    let names = requested.iter().filter(|name| !name.is_empty());
+    let spans: Vec<(String, [String; 2])> = names
+        .clone()
+        .flat_map(|first| names.clone().map(move |last| (first, last)))
+        .map(|(first, last)| {
+            let new = [written(first), written(last)];
+            (format!("{first}:{last}"), new)
+        })
+        .filter(|(old, new)| *old != new.join(":"))
+        .collect();
+    let mut all = renames.clone();
+    all.extend(spans.iter().map(|(old, new)| (old.clone(), new.join(":"))));
+    for cell in sheets
+        .iter_mut()
+        .flat_map(|sheet| sheet.rows.iter_mut().flatten())
+    {
+        if let XCell::Formula { expr, .. } = cell {
+            for (old, new) in &spans {
+                *expr = rename_bare_span(expr, old, new);
+            }
+            *expr = crate::office_edit::rewrite_sheet_refs(expr, &all);
+        }
+    }
+}
+
+/// Renames an unquoted `first:last!`, quoting it only when a name needs that.
+fn rename_bare_span(expr: &str, old: &str, new: &[String; 2]) -> String {
+    let plain = new.iter().all(|name| {
+        !looks_like_cell(name) && is_plain_sheet_name(&name.chars().collect::<Vec<_>>())
+    });
+    let span = new.join(":");
+    let replacement = if plain {
+        format!("{span}!")
+    } else {
+        format!("'{}'!", span.replace('\'', "''"))
+    };
+    let needle = format!("{old}!");
+    let mut out = String::new();
+    let mut from = 0usize;
+    for (at, _) in expr.match_indices(&needle) {
+        // `S!A:S!B` is a range of two qualified addresses, not a span.
+        let inside = expr[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_name_char(c) || "!$.'".contains(c));
+        if !inside {
+            out.push_str(&expr[from..at]);
+            out.push_str(&replacement);
+            from = at + needle.len();
+        }
+    }
+    out.push_str(&expr[from..]);
+    out
 }
 
 fn parse_xlsx_cell(cell: &Value) -> Result<(XCell, crate::xlsx_fmt::CellLook), String> {
@@ -1772,7 +1850,7 @@ fn classify_cell_string(raw: &str) -> Result<XCell, String> {
         return Ok(XCell::Empty);
     }
     if folded.starts_with('=') || folded.starts_with('＝') {
-        let expr = normalize_formula(&folded)?;
+        let expr = normalize_formula(raw)?;
         return Ok(XCell::Formula { expr, cache: None });
     }
     if let Some(n) = looks_like_number(&folded) {
@@ -2840,51 +2918,45 @@ fn round_excel(n: f64, digits: f64) -> Option<f64> {
     }
 }
 
-fn normalize_formula(raw: &str) -> Result<String, String> {
-    let folded = fold_width(raw);
-    let body = folded
-        .trim()
-        .trim_start_matches('=')
-        .trim_start_matches('＝')
-        .trim();
-    if body.is_empty() {
+pub(crate) fn normalize_formula(raw: &str) -> Result<String, String> {
+    normalize_formula_for(raw, &[])
+}
+
+/// `sheet_names` are the workbook's sheets, so an unquoted reference keeps one
+/// verbatim even when it holds characters that look like full-width operators.
+pub(crate) fn normalize_formula_for(raw: &str, sheet_names: &[&str]) -> Result<String, String> {
+    let (chars, kept) = fold_formula(raw, sheet_names)?;
+    let mut i = 0usize;
+    let mut end = chars.len();
+    while i < end && chars[i].is_whitespace() {
+        i += 1;
+    }
+    while i < end && chars[i] == '=' {
+        i += 1;
+    }
+    while i < end && chars[i].is_whitespace() {
+        i += 1;
+    }
+    while end > i && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    if i == end {
         return Err("数式が空です。".into());
     }
-    if body.chars().count() > MAX_FORMULA_CHARS {
+    if end - i > MAX_FORMULA_CHARS {
         return Err("数式が長すぎます。".into());
     }
-    let chars: Vec<char> = body.chars().collect();
+    let chars = &chars[..end];
     let mut out = String::new();
-    let mut i = 0usize;
-    let mut in_str = false;
     while i < chars.len() {
         let c = chars[i];
         if c.is_control() || c == '|' || c == '[' || c == ']' {
             return Err(blocked_formula());
         }
-        if in_str {
-            out.push(c);
-            if c == '"' {
-                if chars.get(i + 1) == Some(&'"') {
-                    out.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_str = true;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if is_name_start(c) {
+        if !kept[i] && is_name_start(c) {
             let start = i;
-            let end = end_of_name(&chars, start);
-            let dotted = end_of_dotted_name(&chars, start);
+            let end = end_of_name(chars, start);
+            let dotted = end_of_dotted_name(chars, start);
             let mut j = dotted;
             while j < chars.len() && chars[j].is_whitespace() {
                 j += 1;
@@ -2907,13 +2979,133 @@ fn normalize_formula(raw: &str) -> Result<String, String> {
         out.push(c);
         i += 1;
     }
-    if in_str {
-        return Err("数式の引用符が閉じていません。".into());
-    }
     if has_blocked_call(&out) {
         return Err(blocked_formula());
     }
     Ok(out)
+}
+
+/// Full-width characters become ASCII except inside string literals and sheet
+/// names, which stay as written. The flags mark those verbatim characters.
+fn fold_formula(raw: &str, sheet_names: &[&str]) -> Result<(Vec<char>, Vec<bool>), String> {
+    let raw: Vec<char> = raw.chars().collect();
+    let mut chars: Vec<char> = raw.iter().map(|&c| fold_char(c)).collect();
+    let mut kept = vec![false; raw.len()];
+    let mut i = 0usize;
+    while i < raw.len() {
+        let (open, quote) = (raw[i], chars[i]);
+        i += 1;
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        // A literal opened in ASCII is closed only by the ASCII quote.
+        let closes = |c: char| c == quote || c == open;
+        loop {
+            let Some(&c) = raw.get(i) else {
+                return Err("数式の引用符が閉じていません。".into());
+            };
+            if !closes(c) {
+                chars[i] = c;
+                kept[i] = true;
+                i += 1;
+            } else if raw.get(i + 1).copied().is_some_and(closes) {
+                chars[i..i + 2].fill(quote);
+                kept[i..i + 2].fill(true);
+                i += 2;
+            } else {
+                i += 1;
+                break;
+            }
+        }
+    }
+    let mut to_quote = Vec::new();
+    for bang in 0..raw.len() {
+        if kept[bang] || chars[bang] != '!' {
+            continue;
+        }
+        let mut end = bang;
+        let mut needs_quote = false;
+        loop {
+            let start = sheet_name_start(&raw, end, sheet_names);
+            // `#REF!` and `#DIV/0!` are error values, not sheets.
+            if start == end
+                || chars[start] == '#'
+                || (chars[start..end] == ['0'] && chars[..start].ends_with(&['/']))
+            {
+                break;
+            }
+            chars[start..end].copy_from_slice(&raw[start..end]);
+            kept[start..end].fill(true);
+            needs_quote |= !is_plain_sheet_name(&raw[start..end]);
+            // `first:last!A1` names two sheets. In `S!A1:S!B2` or `S!A:S!B` the
+            // part before `:` is an address.
+            let three_d = start > 0 && chars[start - 1] == ':' && {
+                let before = sheet_name_start(&raw, start - 1, sheet_names);
+                let name: String = raw[before..start - 1]
+                    .iter()
+                    .copied()
+                    .map(fold_char)
+                    .filter(|&c| c != '$')
+                    .collect();
+                !name.is_empty()
+                    && !looks_like_cell(&name)
+                    && (before == 0 || chars[before - 1] != '!')
+            };
+            if !three_d {
+                if needs_quote {
+                    to_quote.push((start, bang));
+                }
+                break;
+            }
+            end = start - 1;
+        }
+    }
+    for (start, end) in to_quote.into_iter().rev() {
+        for at in [end, start] {
+            chars.insert(at, '\'');
+            kept.insert(at, true);
+        }
+    }
+    Ok((chars, kept))
+}
+
+/// Excel always accepts a quoted sheet name, and may need the quotes around
+/// punctuation (full-width included) or a leading digit.
+fn is_plain_sheet_name(name: &[char]) -> bool {
+    name.iter()
+        .enumerate()
+        .all(|(at, &c)| c == '_' || c.is_alphabetic() || (at > 0 && c.is_numeric()))
+}
+
+/// Where the unquoted sheet name that ends before `end` begins.
+fn sheet_name_start(raw: &[char], end: usize, sheet_names: &[&str]) -> usize {
+    let mut start = end;
+    let mut depth = 0usize;
+    while start > 0 {
+        match raw[start - 1] {
+            '）' => depth += 1,
+            '（' if depth > 0 => depth -= 1,
+            '（' => break,
+            c if ends_sheet_name(c) => break,
+            _ => {}
+        }
+        start -= 1;
+    }
+    for name in sheet_names {
+        let name: Vec<char> = name.chars().collect();
+        if raw[..end].ends_with(&name) {
+            let at = end - name.len();
+            if at < start && (at == 0 || raw[at - 1] == '（' || ends_sheet_name(raw[at - 1])) {
+                start = at;
+            }
+        }
+    }
+    start
+}
+
+fn ends_sheet_name(c: char) -> bool {
+    let c = fold_char(c);
+    c.is_whitespace() || "+-*/^&=<>,:;()\"'!{}".contains(c)
 }
 
 fn end_of_name(chars: &[char], start: usize) -> usize {
@@ -3482,15 +3674,17 @@ fn coerce_array<'a>(value: &'a Value, what: &str) -> Result<&'a Vec<Value>, Stri
 }
 
 fn fold_width(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\u{3000}' => ' ',
-            c if ('\u{FF01}'..='\u{FF5E}').contains(&c) => {
-                char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
-            }
-            c => c,
-        })
-        .collect()
+    s.chars().map(fold_char).collect()
+}
+
+fn fold_char(c: char) -> char {
+    match c {
+        '\u{3000}' => ' ',
+        c if ('\u{FF01}'..='\u{FF5E}').contains(&c) => {
+            char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+        }
+        c => c,
+    }
 }
 
 fn single_line(s: &str) -> String {
@@ -3517,6 +3711,130 @@ mod tests {
     use super::*;
     use calamine::{open_workbook_auto, Data, Reader};
     use std::io::Read;
+
+    #[test]
+    fn formula_width_folding_keeps_sheet_names_and_strings() {
+        for (raw, want) in [
+            ("='見積（１）'!B2", "'見積（１）'!B2"),
+            (
+                "＝\"（税込）　\"&'見積（１）'!A2",
+                "\"（税込）　\"&'見積（１）'!A2",
+            ),
+            ("＝＂「Ａ」＂＂　！＂＆ｂ１", "\"「Ａ」\"\"　！\"&B1"),
+            ("='O''Brien（２）'!a1＋１", "'O''Brien（２）'!A1+1"),
+            ("=第１期!A1+見積（１）!b2", "第１期!A1+'見積（１）'!B2"),
+            ("＝ＳＵＭ（第１期！Ａ１：Ａ３）", "SUM(第１期!A1:A3)"),
+            (
+                "=IF（A1＞０，第１期！ａ１，１月（案）!A1）",
+                "IF(A1>0,第１期!A1,'１月（案）'!A1)",
+            ),
+            (
+                "=SUM（第１期！Ａ１：第１期！Ａ３）",
+                "SUM(第１期!A1:第１期!A3)",
+            ),
+            ("=SUM(第１期:第３期!A1)", "SUM(第１期:第３期!A1)"),
+            ("＝＃ＲＥＦ！＋１", "#REF!+1"),
+            ("=＃ＤＩＶ／０！", "#DIV/0!"),
+        ] {
+            assert_eq!(normalize_formula(raw).unwrap(), want, "{raw}");
+        }
+        assert_eq!(
+            normalize_formula_for("=売上－原価!B2－１", &["売上－原価"]).unwrap(),
+            "'売上－原価'!B2-1"
+        );
+        for raw in ["=A1｜B1", "='[x.xlsx]S'!A1", "=\"a|b\""] {
+            assert!(normalize_formula(raw).is_err(), "{raw}");
+        }
+        assert!(normalize_formula("=\"閉じない").is_err());
+    }
+
+    #[test]
+    fn absolute_and_three_d_references_keep_their_sheets() {
+        for (raw, want) in [
+            (
+                "=SUM(見積（１）!$A$1:見積（１）!$B$2)",
+                "SUM('見積（１）'!$A$1:'見積（１）'!$B$2)",
+            ),
+            (
+                "＝ＳＵＭ（第１期！＄Ａ＄１：第１期！＄Ａ＄３）",
+                "SUM(第１期!$A$1:第１期!$A$3)",
+            ),
+            (
+                "=SUM(見積（１）!$A1:見積（１）!B$2)",
+                "SUM('見積（１）'!$A1:'見積（１）'!B$2)",
+            ),
+            (
+                "=SUM(見積（１）!A:見積（１）!B)",
+                "SUM('見積（１）'!A:'見積（１）'!B)",
+            ),
+            ("=SUM(第１期!$1:第１期!$5)", "SUM(第１期!$1:第１期!$5)"),
+            (
+                "=SUM(見積（１）:見積（３）!A1)",
+                "SUM('見積（１）:見積（３）'!A1)",
+            ),
+            ("=SUM(１月:３月!A1)", "SUM('１月:３月'!A1)"),
+            (
+                "=SUM(見積（１）：第３期！Ａ１)",
+                "SUM('見積（１）:第３期'!A1)",
+            ),
+            (
+                "=SUM(INDEX(A1:A3,1):見積（１）!B2)",
+                "SUM(INDEX(A1:A3,1):'見積（１）'!B2)",
+            ),
+        ] {
+            assert_eq!(normalize_formula(raw).unwrap(), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn new_workbook_three_d_refs_follow_the_written_sheet_names() {
+        let formulas = [
+            ("=SUM(１月:３月!A1)", "SUM('1月:3月'!A1)"),
+            ("=SUM('１月:３月'!$A$1:$B$2)", "SUM('1月:3月'!$A$1:$B$2)"),
+            ("=SUM(第１期:第３期!A1)", "SUM(第1期:第3期!A1)"),
+            ("=SUM(集計:３月!A1)", "SUM('集計:3月'!A1)"),
+            ("=第１期!A1:第３期!B2", "第1期!A1:第3期!B2"),
+        ];
+        let row: Vec<&str> = formulas.iter().map(|(raw, _)| *raw).collect();
+        let sheets = parse_sheets(&serde_json::json!({"sheets": [
+            {"name": "集計", "rows": [row]},
+            {"name": "１月", "rows": [[1]]},
+            {"name": "３月", "rows": [[2]]},
+            {"name": "第１期", "rows": [[3]]},
+            {"name": "第３期", "rows": [[4]]}
+        ]}))
+        .unwrap();
+        for (cell, (raw, want)) in sheets[0].rows[0].iter().zip(formulas) {
+            let XCell::Formula { expr, .. } = cell else {
+                panic!("{raw} is not a formula");
+            };
+            assert_eq!(expr, want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn new_workbook_formulas_follow_the_written_sheet_names() {
+        let sheets = parse_sheets(&serde_json::json!({"sheets": [
+            {"name": "見積（１）", "rows": [["（税込）"]]},
+            {"name": "第１期", "rows": [[
+                "='見積（１）'!A1&\"（税込）\"",
+                "＝第１期！Ａ１",
+                {"formula": "='見積(1)'!A1"}
+            ]]}
+        ]}))
+        .unwrap();
+        let formulas: Vec<&str> = sheets[1].rows[0]
+            .iter()
+            .map(|cell| match cell {
+                XCell::Formula { expr, .. } => expr.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(
+            formulas,
+            ["'見積(1)'!A1&\"（税込）\"", "第1期!A1", "'見積(1)'!A1"]
+        );
+    }
 
     struct Tmp(PathBuf);
 

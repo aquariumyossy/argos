@@ -197,6 +197,14 @@ fn edit_office_authored(args: &Value) -> Vec<String> {
         push_field(&mut out, &item, "text");
         push_runs(&mut out, item.get("runs"));
     }
+    for item in objects_of(args.get("targets")) {
+        push_field(&mut out, &item, "text");
+        push_field(&mut out, &item, "value");
+    }
+    for item in objects_of(args.get("operations")) {
+        push_field(&mut out, &item, "text");
+        push_json_strings(&mut out, item.get("texts").unwrap_or(&Value::Null));
+    }
     if let Some(xlsx) = args.get("xlsx") {
         push_field(&mut out, xlsx, "font");
         for sheet in objects_of(xlsx.get("sheets")) {
@@ -467,6 +475,13 @@ mod tests {
         assert!(error.contains('这'));
         assert!(error.contains('확'));
         assert!(error.contains("書き直してください"));
+        for positioned in [
+            json!({"targets": [{"index": 1, "text": "这个"}]}),
+            json!({"targets": [{"cell": "A1", "value": "这个"}]}),
+            json!({"operations": [{"op": "clone", "table": 1, "row": 1, "texts": [null, "这个"]}]}),
+        ] {
+            assert!(foreign_char_tool_error("edit_office", &positioned).is_some());
+        }
         let author = json!({"creator": "这个", "clear_creator": false});
         assert!(foreign_char_tool_error("edit_office", &author)
             .unwrap()

@@ -4,11 +4,12 @@
 
 use std::collections::HashMap;
 
+use super::targets::Target;
 use super::text::{replace_pieces_flex, ReplaceHit};
 use super::xmlscan::{
-    attr_local_value, decode_xml_bytes, group_nodes, joined, leaf_texts, map_element_attr,
-    map_leaf_local, next_tag, render_nodes, replace_in_group, rewrite_group, scan_text_nodes,
-    ParaGroup, ScanOpt, TextNode,
+    attr_local_value, decode_xml_bytes, group_nodes, groups_by_element, joined, leaf_texts,
+    map_element_attr, map_leaf_local, next_tag, render_nodes, replace_in_group, rewrite_group,
+    scan_text_nodes, ParaGroup, ScanOpt, TextNode,
 };
 use super::{push_leftover, ChangeStats, EditRequest, Leftover, Probe, MAX_LEFTOVERS};
 
@@ -45,7 +46,7 @@ struct Cell {
     inline_at: Option<usize>,
 }
 
-pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<ChangeStats, String> {
+pub fn edit(entries: &mut Vec<(String, Vec<u8>)>, req: &EditRequest) -> Result<ChangeStats, String> {
     let shared_entry = find_entry(entries, |name| file_name(name) == "sharedstrings.xml");
     let workbook_entry = find_entry(entries, |name| file_name(name) == "workbook.xml");
     let rel_entry = find_entry(entries, |name| file_name(name) == "workbook.xml.rels");
@@ -89,6 +90,16 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
     if shared.is_none() && sheets.is_empty() {
         return Err("セルのない .xlsx です。".into());
     }
+    let cell_targets_wanted = req
+        .targets
+        .iter()
+        .map(|target| match target {
+            Target::Cell(cell) => Ok(cell),
+            Target::Word { .. } => Err("index と table は Word の指定です。Excel は cell を使います。"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let placed = super::excel_edit::resolve(entries, &cell_targets_wanted)?;
+    let headers = super::cells::table_headers(entries);
 
     let targets = cell_targets(shared.as_ref(), &sheets);
     let mut chosen: Vec<(CellTarget, String)> = Vec::new();
@@ -173,10 +184,16 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
     }
     for sheet in sheets {
         let mut xml = render_nodes(&sheet.story.xml, &sheet.story.nodes);
+        note_literal_formula_results(&sheet.name, &sheet.story.xml, &xml, req, &mut stats);
         xml = rewrite_formula_parts(&xml, &renames);
         let (next, _) = replace_numeric_values(&xml, &sheet.name, req, &mut stats);
         xml = next;
         entries[sheet.entry].1 = xml.into_bytes();
+    }
+    if !placed.is_empty() {
+        let written = super::excel_edit::apply(entries, &placed, &renames)?;
+        stats.positions += written.count;
+        stats.notes.extend(written.notes);
     }
     super::edit_doc_props(entries, req, &mut stats);
     if req.excel.requested() {
@@ -188,11 +205,10 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
         stats.notes.extend(report.notes);
     }
     // A string or numeric write can leave a cached formula result stale.
-    // fullCalcOnLoad asks Excel to recalculate on open. The calc chain is left
-    // as-is: dropping xl/calcChain.xml would also require its relationship and
-    // content type, and Excel rebuilds the chain when it recalculates.
+    // fullCalcOnLoad asks Excel to recalculate on open.
     if stats.changed() {
-        if let Some(index) = workbook_entry {
+        // Dropping calcChain.xml shifts the entries, so the earlier index is stale.
+        if let Some(index) = find_entry(entries, |name| file_name(name) == "workbook.xml") {
             if let Some(xml) = decode_xml_bytes(&entries[index].1) {
                 entries[index].1 = ensure_full_calc_on_load(&xml).into_bytes();
             }
@@ -201,7 +217,23 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
     fill_near_misses(entries, &mut stats);
     super::note_unreachable_misses(entries, &mut stats);
     super::note_remaining_authors(entries, req, &mut stats, true);
+    check_table_headers(entries, &headers)?;
     Ok(stats)
+}
+
+/// Targets and replacements alike must leave table headers as they were.
+fn check_table_headers(
+    entries: &[(String, Vec<u8>)],
+    before: &[super::cells::TableHeader],
+) -> Result<(), String> {
+    let after = super::cells::table_headers(entries);
+    match before.iter().zip(&after).find(|(a, b)| a.value != b.value) {
+        Some((header, _)) => Err(format!(
+            "シート「{}」の {} はテーブル「{}」の見出しのため、書き換えません。テーブルの列名と食い違うと Excel がファイルを壊れていると扱います。見出しは Excel で直してください。",
+            header.sheet, header.cell, header.table
+        )),
+        None => Ok(()),
+    }
 }
 
 fn fill_near_misses(entries: &[(String, Vec<u8>)], stats: &mut ChangeStats) {
@@ -400,7 +432,7 @@ fn rewrite_formula_parts(xml: &str, renames: &[(String, String)]) -> String {
     })
 }
 
-fn rewrite_sheet_refs(text: &str, renames: &[(String, String)]) -> String {
+pub(crate) fn rewrite_sheet_refs(text: &str, renames: &[(String, String)]) -> String {
     if renames.is_empty() || !text.contains('!') {
         return text.to_string();
     }
@@ -531,16 +563,17 @@ fn sheet_name_ok(name: &str) -> bool {
 fn cell_targets(shared: Option<&Story>, sheets: &[SheetPart]) -> Vec<CellTarget> {
     let mut targets = Vec::new();
     let si_groups = shared
-        .map(|story| si_group_indexes(&story.groups))
+        .map(|story| first_group_by_element(&story.xml, &story.nodes, &story.groups, "si"))
         .unwrap_or_default();
     for (sheet_index, sheet) in sheets.iter().enumerate() {
-        let inline_groups = group_indexes(&sheet.story.groups, "is");
-        for cell in worksheet_cells(&sheet.story.xml) {
+        let story = &sheet.story;
+        let inline_groups = first_group_by_element(&story.xml, &story.nodes, &story.groups, "is");
+        for cell in worksheet_cells(&story.xml) {
             if cell.typ == "s" {
                 let Ok(index) = cell.value.trim().parse::<usize>() else {
                     continue;
                 };
-                let Some(&group) = si_groups.get(index) else {
+                let Some(&Some(group)) = si_groups.get(index) else {
                     continue;
                 };
                 let text = shared
@@ -555,7 +588,7 @@ fn cell_targets(shared: Option<&Story>, sheets: &[SheetPart]) -> Vec<CellTarget>
                 let Some(at) = cell.inline_at else {
                     continue;
                 };
-                let Some(&group) = inline_groups.get(at) else {
+                let Some(&Some(group)) = inline_groups.get(at) else {
                     continue;
                 };
                 let text = joined(&sheet.story.nodes, &sheet.story.groups[group].visible);
@@ -614,19 +647,32 @@ pub fn check(entries: &[(String, Vec<u8>)], probes: &[Probe]) -> (Vec<Leftover>,
         let groups = group_nodes(&nodes);
         (nodes, groups)
     });
-    let si_text = shared_story.as_ref().map(|(nodes, groups)| {
-        group_indexes(groups, "si")
-            .into_iter()
-            .map(|index| joined(nodes, &groups[index].visible))
-            .collect::<Vec<_>>()
-    });
-    let phonetics = shared_story.as_ref().map(|(nodes, groups)| {
-        phonetic_by_si(
-            nodes,
-            groups,
-            si_text.as_ref().map(|items| items.len()).unwrap_or(0),
-        )
-    });
+    let si_text = shared_xml
+        .as_ref()
+        .zip(shared_story.as_ref())
+        .map(|(xml, (nodes, groups))| {
+            first_group_by_element(xml, nodes, groups, "si")
+                .into_iter()
+                .map(|slot| {
+                    slot.map(|index| joined(nodes, &groups[index].visible))
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        });
+    let phonetics = shared_xml
+        .as_ref()
+        .zip(shared_story.as_ref())
+        .map(|(xml, (nodes, groups))| {
+            groups_by_element(xml, nodes, groups, "si", "rPh")
+                .into_iter()
+                .map(|reads| {
+                    reads
+                        .into_iter()
+                        .map(|index| joined(nodes, &groups[index].visible))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
     let workbook = entries.iter().find_map(|(name, bytes)| {
         (file_name(name) == "workbook.xml")
             .then(|| decode_xml_bytes(bytes))
@@ -658,7 +704,7 @@ pub fn check(entries: &[(String, Vec<u8>)], probes: &[Probe]) -> (Vec<Leftover>,
                 .unwrap_or_else(|| file_name(name));
             let nodes = scan_text_nodes(&xml, &sheet_scan());
             let groups = group_nodes(&nodes);
-            let inline_groups = group_indexes(&groups, "is");
+            let inline_groups = first_group_by_element(&xml, &nodes, &groups, "is");
             for cell in worksheet_cells(&xml) {
                 let location = cell_location(&sheet_name, &cell.coord);
                 if cell.typ == "s" {
@@ -696,8 +742,8 @@ pub fn check(entries: &[(String, Vec<u8>)], probes: &[Probe]) -> (Vec<Leftover>,
                 } else if cell.typ == "inlineStr" {
                     if let Some(text) = cell
                         .inline_at
-                        .and_then(|at| inline_groups.get(at))
-                        .map(|&group| joined(&nodes, &groups[group].visible))
+                        .and_then(|at| inline_groups.get(at).copied().flatten())
+                        .map(|group| joined(&nodes, &groups[group].visible))
                     {
                         for probe in probes {
                             push_leftover(
@@ -863,23 +909,6 @@ pub fn check(entries: &[(String, Vec<u8>)], probes: &[Probe]) -> (Vec<Leftover>,
     (leftovers, truncated)
 }
 
-fn phonetic_by_si(nodes: &[TextNode], groups: &[ParaGroup], count: usize) -> Vec<Vec<String>> {
-    let mut out = vec![Vec::new(); count];
-    let mut current = None;
-    for group in groups {
-        if group.local == "si" {
-            current = Some(current.map(|index: usize| index + 1).unwrap_or(0));
-        } else if group.local == "rPh" {
-            if let Some(index) = current {
-                if let Some(slot) = out.get_mut(index) {
-                    slot.push(joined(nodes, &group.visible));
-                }
-            }
-        }
-    }
-    out
-}
-
 fn formula_texts(xml: &str) -> Vec<(String, String)> {
     leaf_texts(xml)
         .into_iter()
@@ -914,7 +943,7 @@ fn worksheet_cells(xml: &str) -> Vec<Cell> {
             if let Some(cell) = open.as_mut() {
                 cell.formula = true;
             }
-        } else if !tag.is_end && tag.local == "is" && !tag.is_self {
+        } else if !tag.is_end && tag.local == "is" {
             if let Some(cell) = open.as_mut() {
                 cell.inline_at = Some(inline_count);
             }
@@ -936,6 +965,49 @@ fn worksheet_cells(xml: &str) -> Vec<Cell> {
         pos = tag.end;
     }
     cells
+}
+
+/// Replacements also rewrite a formula's cached text. When the old wording is
+/// written inside the formula, recalculation brings it back.
+fn note_literal_formula_results(
+    sheet: &str,
+    before: &str,
+    after: &str,
+    req: &EditRequest,
+    stats: &mut ChangeStats,
+) {
+    let results = |xml: &str| {
+        worksheet_cells(xml)
+            .into_iter()
+            .filter(|cell| cell.formula && cell.typ == "str")
+            .map(|cell| (cell.coord, cell.value))
+            .collect::<Vec<_>>()
+    };
+    let changed: Vec<String> = results(before)
+        .into_iter()
+        .zip(results(after))
+        .filter(|((_, old), (_, new))| old != new)
+        .map(|((coord, _), _)| coord)
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let grid = super::cells::Grid::parse(before);
+    for coord in changed {
+        let literal = super::cells::parse_coordinate(&coord)
+            .and_then(|(column, row)| grid.cell(column, row))
+            .and_then(|cell| grid.formula(cell))
+            .is_some_and(|formula| {
+                req.replacements
+                    .iter()
+                    .any(|item| super::text::contains_match(&formula.text, &item.find))
+            });
+        if literal {
+            stats.notes.push(format!(
+                "シート「{sheet}」セル {coord} は計算式の結果の表示だけが変わりました。数式の中に旧文字列があるので、再計算で元に戻ります。数式を変えるには targets の formula と replace_formula: true を使ってください。"
+            ));
+        }
+    }
 }
 
 /// Replace numeric `<v>` values in place. The first matching replacement wins.
@@ -1026,7 +1098,7 @@ fn formula_value_matches(cell: &Cell, find: &str) -> bool {
 
 /// Drop thousands separators and yen signs, and fold full-width digits.
 /// Anything else (including 円) means this is not a pure number.
-fn normalize_number(raw: &str) -> Option<f64> {
+pub(super) fn normalize_number(raw: &str) -> Option<f64> {
     let mut out = String::new();
     for ch in raw.chars() {
         if ch.is_whitespace() || matches!(ch, ',' | '，' | '¥' | '￥') {
@@ -1052,14 +1124,14 @@ fn normalize_number(raw: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-fn format_plain_number(value: f64) -> String {
+pub(super) fn format_plain_number(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < (1i64 << 53) as f64 {
         return (value as i64).to_string();
     }
     value.to_string()
 }
 
-fn ensure_full_calc_on_load(xml: &str) -> String {
+pub(super) fn ensure_full_calc_on_load(xml: &str) -> String {
     let mut found = false;
     let mut out = String::new();
     let mut pos = 0usize;
@@ -1113,7 +1185,7 @@ fn with_full_calc(tag: &str) -> String {
     tag.to_string()
 }
 
-fn read_sheet_names(xml: &str) -> Vec<(String, String)> {
+pub(super) fn read_sheet_names(xml: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while let Some(tag) = next_tag(xml, pos) {
@@ -1130,7 +1202,7 @@ fn read_sheet_names(xml: &str) -> Vec<(String, String)> {
     out
 }
 
-fn read_sheet_rels(xml: &str) -> HashMap<String, String> {
+pub(super) fn read_sheet_rels(xml: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let mut pos = 0usize;
     while let Some(tag) = next_tag(xml, pos) {
@@ -1160,7 +1232,7 @@ fn raw_attr(tag: &str, key: &str) -> Option<String> {
     Some(super::xmlscan::unescape_text(value))
 }
 
-fn sheet_part_names(
+pub(super) fn sheet_part_names(
     sheets: &[(String, String)],
     rels: &HashMap<String, String>,
 ) -> HashMap<String, String> {
@@ -1208,16 +1280,17 @@ fn sheet_scan() -> ScanOpt {
     }
 }
 
-fn si_group_indexes(groups: &[ParaGroup]) -> Vec<usize> {
-    group_indexes(groups, "si")
-}
-
-fn group_indexes(groups: &[ParaGroup], local: &str) -> Vec<usize> {
-    groups
-        .iter()
-        .enumerate()
-        .filter(|(_, group)| group.local == local)
-        .map(|(index, _)| index)
+/// The text group of each `<si>` or `<is>`, in element order. `None` when the
+/// element holds no text.
+fn first_group_by_element(
+    xml: &str,
+    nodes: &[TextNode],
+    groups: &[ParaGroup],
+    local: &str,
+) -> Vec<Option<usize>> {
+    groups_by_element(xml, nodes, groups, local, local)
+        .into_iter()
+        .map(|found| found.first().copied())
         .collect()
 }
 
@@ -1225,16 +1298,16 @@ fn find_entry(entries: &[(String, Vec<u8>)], pred: impl Fn(&str) -> bool) -> Opt
     entries.iter().position(|(name, _)| pred(name))
 }
 
-fn is_worksheet(name: &str) -> bool {
+pub(super) fn is_worksheet(name: &str) -> bool {
     let path = norm_part(name);
     path.starts_with("xl/worksheets/") && path.ends_with(".xml")
 }
 
-fn norm_part(name: &str) -> String {
+pub(super) fn norm_part(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
-fn file_name(name: &str) -> String {
+pub(super) fn file_name(name: &str) -> String {
     norm_part(name)
         .rsplit('/')
         .next()

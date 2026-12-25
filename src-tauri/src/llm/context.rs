@@ -1573,6 +1573,7 @@ pub fn assemble_turns_with_suffix(
     // refuse the send. Attachments are truncated. Earlier turns are dropped only
     // after recent source bodies have been shortened.
     let question_exceeds = must_fit_tokens(&built) > max_tokens;
+    append_office_outlines(&mut built, max_tokens);
 
     let shown_ids: HashSet<String> = built
         .iter()
@@ -1631,6 +1632,56 @@ pub fn assemble_turns_with_suffix(
         consumed,
     };
     (turns, stats)
+}
+
+/// Structure outlines for .docx / .xlsx files attached whole, once per file,
+/// newest turn first. A quoted passage gets none, since the outline would show
+/// text that was not attached. Added after fitting, so an outline never pushes out
+/// document text and is left out when it does not fit. Nothing is saved to the
+/// database.
+fn append_office_outlines(built: &mut [BuiltTurn], max_tokens: usize) {
+    let mut room = max_tokens.saturating_sub(tokens_of(built));
+    let mut outlined: HashSet<String> = HashSet::new();
+    for row in built.iter_mut().rev() {
+        if row.summary || row.turn.role != "user" || row.question.is_empty() {
+            continue;
+        }
+        let mut paths: Vec<String> = Vec::new();
+        let blocks: String = row
+            .sources
+            .iter()
+            .filter(|source| source.origin.eq_ignore_ascii_case("attach"))
+            .filter(|source| crate::llm::grain::is_file_grain(&source.grain))
+            .filter(|source| {
+                let header = citation_header_line(source, source.cite_no, false);
+                row.turn.content.lines().any(|line| line == header)
+            })
+            .filter(|source| {
+                let key = source.path.trim().to_lowercase();
+                let first = !outlined.contains(&key) && !paths.contains(&key);
+                if first {
+                    paths.push(key);
+                }
+                first
+            })
+            .filter_map(|source| {
+                crate::office_edit::outline::attachment_outline(std::path::Path::new(
+                    source.path.trim(),
+                ))
+            })
+            .map(|outline| format!("{outline}\n"))
+            .collect();
+        let cost = estimate_tokens(&blocks);
+        if blocks.is_empty() || cost > room {
+            continue;
+        }
+        let question = format!("【質問】\n{}", row.question);
+        if let Some(at) = row.turn.content.rfind(&question) {
+            row.turn.content.insert_str(at, &blocks);
+            room -= cost;
+            outlined.extend(paths);
+        }
+    }
 }
 
 fn render_user_content(
@@ -4164,6 +4215,108 @@ mod tests {
         let user = turns.iter().find(|turn| turn.role == "user").unwrap();
         assert!(user.content.contains(body), "{}", user.content);
         assert!(!user.content.contains("文字のみ"), "{}", user.content);
+    }
+
+    /// A two-paragraph .docx whose outline shows `P2: （空）`.
+    fn outline_docx() -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("argos-ctx-outline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("契約.docx");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        std::io::Write::write_all(
+            &mut zip,
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>BODY</w:t></w:r></w:p><w:p/></w:body></w:document>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        (dir, path)
+    }
+
+    fn attached(
+        mut source: LlmSourceRow,
+        cite_no: i64,
+        path: &std::path::Path,
+        user_id: &str,
+    ) -> LlmSourceRow {
+        source.cite_no = cite_no;
+        source.path = path.to_string_lossy().into_owned();
+        source.title = "契約.docx".into();
+        source.paragraph_id.clear();
+        source.injected_user_message_id = user_id.into();
+        source
+    }
+
+    #[test]
+    fn a_quoted_passage_does_not_carry_the_whole_outline() {
+        let (dir, path) = outline_docx();
+        let quote = attached(src("q", "attach", 0, "引用した段落"), 1, &path, "");
+        let history = [msg("u1", "user", "直して")];
+        let (turns, _) = assemble_turns("役割", &[quote], &history, 8_000);
+        let user = turns.iter().find(|turn| turn.role == "user").unwrap();
+        assert!(user.content.contains("引用した段落"), "{}", user.content);
+        assert!(!user.content.contains("P2: （空）"), "{}", user.content);
+        assert!(!user.content.contains("BODY"), "{}", user.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_attached_twice_is_outlined_once() {
+        let (dir, path) = outline_docx();
+        let history = [
+            msg("u1", "user", "見て"),
+            msg("a1", "assistant", "確認しました"),
+            msg("u2", "user", "直して"),
+        ];
+        for (first_turn, second_turn) in [("", ""), ("u1", "")] {
+            let sources = [
+                attached(src_file("a", "attach", 0, "抽出A"), 1, &path, first_turn),
+                attached(src_file("b", "attach", 1, "抽出B"), 2, &path, second_turn),
+            ];
+            let (turns, _) = assemble_turns("役割", &sources, &history, 8_000);
+            let outlines: Vec<usize> = turns
+                .iter()
+                .map(|turn| turn.content.matches("P2: （空）").count())
+                .collect();
+            assert_eq!(outlines.iter().sum::<usize>(), 1, "{outlines:?}");
+            assert_eq!(outlines.last(), Some(&1), "{outlines:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn office_attachments_carry_a_structure_outline_that_is_not_stored() {
+        let (dir, path) = outline_docx();
+
+        let mut file = src_file("f", "attach", 0, "抽出した本文");
+        file.cite_no = 1;
+        file.path = path.to_string_lossy().into_owned();
+        file.title = "契約.docx".into();
+        file.paragraph_id.clear();
+        let history = [msg("u1", "user", "直して")];
+        let (turns, stats) = assemble_turns("役割", std::slice::from_ref(&file), &history, 8_000);
+        let user = turns.iter().find(|turn| turn.role == "user").unwrap();
+        let outline = user.content.find("P2: （空）").expect(&user.content);
+        let question = user.content.rfind("【質問】").unwrap();
+        assert!(outline < question, "{}", user.content);
+        assert!(user.content.contains("抽出した本文"), "{}", user.content);
+        assert_eq!(history[0].content, "直して");
+        assert_eq!(file.body, "抽出した本文");
+        assert_eq!(
+            stats.total_tokens,
+            turns.iter().map(turn_tokens).sum::<usize>()
+        );
+
+        let tight = stats.total_tokens - 20;
+        let (turns, _) = assemble_turns("役割", &[file], &history, tight);
+        let user = turns.iter().find(|turn| turn.role == "user").unwrap();
+        assert!(!user.content.contains("P2: （空）"), "{}", user.content);
+        assert!(user.content.contains("抽出した本文"), "{}", user.content);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

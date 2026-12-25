@@ -144,6 +144,61 @@ pub fn group_nodes(nodes: &[TextNode]) -> Vec<ParaGroup> {
     grouped
 }
 
+/// Byte span of every `<local>` element in document order, self-closing ones
+/// included. Only for elements that do not nest, such as `si` and `is`.
+pub(crate) fn element_spans(xml: &str, local: &str) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut pos = 0usize;
+    while let Some(tag) = next_tag(xml, pos) {
+        if tag.local == local {
+            if tag.is_end {
+                if let Some(index) = open.take() {
+                    spans[index].1 = tag.end;
+                }
+            } else if tag.is_self {
+                spans.push((tag.start, tag.end));
+            } else {
+                open = Some(spans.len());
+                spans.push((tag.start, xml.len()));
+            }
+        }
+        pos = tag.end;
+    }
+    spans
+}
+
+/// For each `<element>`, the indexes of the `local` groups that start inside it.
+///
+/// [`group_nodes`] sees text nodes only, so `<si><t/></si>` or `<si/>` has no
+/// group. A group's ordinal is therefore not its element's ordinal, and a cell's
+/// shared-string index must be resolved through this list.
+pub(crate) fn groups_by_element(
+    xml: &str,
+    nodes: &[TextNode],
+    groups: &[ParaGroup],
+    element: &str,
+    local: &str,
+) -> Vec<Vec<usize>> {
+    let starts: Vec<(usize, usize)> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| group.local == local)
+        .map(|(index, group)| (nodes[group.first].open_start, index))
+        .collect();
+    element_spans(xml, element)
+        .into_iter()
+        .map(|(start, end)| {
+            let from = starts.partition_point(|(at, _)| *at < start);
+            starts[from..]
+                .iter()
+                .take_while(|(at, _)| *at < end)
+                .map(|(_, index)| *index)
+                .collect()
+        })
+        .collect()
+}
+
 fn new_group(node: &TextNode, first: usize) -> ParaGroup {
     ParaGroup {
         local: node.para_local.clone(),

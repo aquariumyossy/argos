@@ -77,6 +77,12 @@ describe("editOfficeFileLink", () => {
       sourceName: "手数料.html",
       leftovers: [],
     });
+    expect(
+      editOfficeFileLink(
+        "edit_office",
+        `${report}\n残存: あり\n「甲」が残っています。\n【構造: ${name}】\nP1: 甲`,
+      )?.leftovers,
+    ).toEqual(["「甲」が残っています。"]);
     const scanName = "証拠_編集済み（2026-11-13 02-50-00）.pdf";
     const scanReport = [
       `出力ファイル: ${scanName}`,

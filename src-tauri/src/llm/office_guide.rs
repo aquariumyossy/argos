@@ -7,7 +7,12 @@ pub fn edit_office_policy() -> &'static str {
 指定しなかった書式は残す。番号は legal_level。本文外。階層は飛ばさない。編集は1回の呼び出しにすべて入れる。.doc と .xls は対象外。検索フォルダは編集できない。\
 文書プロパティの作成者（dc:creator）と最終更新者（cp:lastModifiedBy）は creator、clear_creator、last_modified_by、clear_last_modified_by のときだけ変える。本文の置換が同じ名前に当たっても、この2項目は変えない。\
 作成者と最終更新者を変えるか、何を書くかが利用者の指示から明らかでないときは、名前を推測して入れたり消したりせず、チャットで利用者に聞いてください。\
-Excel は数値のセルも置換できる。計算式の入ったセルは変えない。filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。"
+Excel は数値のセルも置換できる。計算式の入ったセルは変えない（頼まれたときだけ下の replace_formula）。\
+位置指定は、添付や編集結果の【構造】の番号を使う。targets は Word が {index: P番号, text} か {table, row, column, text}（セル内の1段落だけは line も）、Excel が {sheet, cell, value}（sheet 省略は開くシート）。\
+Excel の数式は {cell, formula}。計算式のセルを値か別の数式にするときは、その要素に replace_formula: true。\
+Word の行・段落を増やすのは operations の {op: \"clone\", table, row, texts: [左の列から。null は元のまま]} か {op: \"clone\", index, text}、削除は op: \"delete\"。番号は操作前の構造。結合セル・行をまたぐフィールド・変更履歴のある所はできない。\
+Word の数式フィールドを文字にする freeze_formulas: true は頼まれたときだけ。表示値だけの置換は数式の更新で元に戻る。\
+filename があるときは同名の添付や別の cite_no より優先する。候補が複数なら呼ばず、名前・種類・更新日時を挙げて利用者に聞く。保存したファイル名を答えに書く。"
 }
 
 /// Stable text. Do not interpolate per request; prompt caching depends on it.
@@ -54,6 +59,15 @@ mod tests {
         let policy = edit_office_policy();
         assert!(policy.contains("overwrite は利用者が同意したときだけ"));
         assert!(policy.contains("dc:creator"));
+        for needle in [
+            "targets",
+            "replace_formula: true",
+            "operations",
+            "freeze_formulas: true",
+            "texts",
+        ] {
+            assert!(policy.contains(needle), "{needle}");
+        }
     }
 
     #[test]

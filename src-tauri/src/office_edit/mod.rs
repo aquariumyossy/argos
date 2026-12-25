@@ -3,12 +3,23 @@
 //! `edit_office` already saved replaces that output in place. Search-folder files stay closed.
 
 mod authors;
+mod cells;
 pub(crate) mod docx;
 mod docx_format;
+mod excel_edit;
+pub(crate) mod outline;
 mod revise;
+mod targets;
 mod text;
+mod tree;
+mod word;
+mod word_edit;
+mod word_freeze;
+mod word_ops;
 mod xlsx;
 mod xmlscan;
+
+pub(crate) use xlsx::rewrite_sheet_refs;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -54,6 +65,8 @@ const MAX_PARAGRAPHS: usize = 20;
 const MAX_FIND_CHARS: usize = 500;
 const MAX_REPLACE_CHARS: usize = 2_000;
 const MAX_PARAGRAPH_CHARS: usize = 8_000;
+const NOTHING_REQUESTED: &str =
+    "replacements、paragraphs、targets、operations、書式のいずれかを指定してください。";
 pub(crate) const MAX_LEFTOVERS: usize = 30;
 
 #[derive(Debug, Clone)]
@@ -89,6 +102,12 @@ pub struct EditRequest {
     pub word_format: crate::docx_fmt::DocumentFormat,
     /// Excel formatting. Ignored for Word.
     pub excel: crate::xlsx_fmt::ExcelEdit,
+    /// Edits addressed by paragraph, table cell, or cell address.
+    pub(crate) targets: Vec<targets::Target>,
+    /// Turn Word `=` fields into their shown text.
+    pub(crate) freeze_formulas: bool,
+    /// Paragraph and table-row clones and deletions (Word).
+    pub(crate) operations: Vec<word_ops::Operation>,
 }
 
 /// Blank settings use the Windows account name. `Argos` is only the last resort.
@@ -162,6 +181,12 @@ pub(crate) struct ChangeStats {
     pub core_authors: bool,
     /// Word formatting (font, page, paragraph look) changed the package.
     pub formatting: bool,
+    /// Positions written by `targets`.
+    pub positions: usize,
+    /// Formula fields turned into fixed text.
+    pub frozen: usize,
+    pub cloned: usize,
+    pub deleted: usize,
 }
 
 impl ChangeStats {
@@ -169,6 +194,10 @@ impl ChangeStats {
         self.core_authors
             || self.formatting
             || self.paragraphs > 0
+            || self.positions > 0
+            || self.frozen > 0
+            || self.cloned > 0
+            || self.deleted > 0
             || self.hits.iter().any(|(_, _, count)| *count > 0)
     }
 
@@ -188,6 +217,10 @@ impl ChangeStats {
             near_misses: vec![Vec::new(); count],
             core_authors: false,
             formatting: false,
+            positions: 0,
+            frozen: 0,
+            cloned: 0,
+            deleted: 0,
         }
     }
 }
@@ -254,9 +287,21 @@ fn edit_from_tool_mode(
         args,
         inplace_output,
     ) {
-        Ok(outcome) => outcome.report,
+        Ok(outcome) => with_outline(outcome.report, &outcome.path),
         Err(message) => message,
     }
+}
+
+/// The saved file's structure after the report, so a next edit can name a
+/// paragraph or cell without reading the file again.
+pub(crate) fn with_outline(mut text: String, path: &Path) -> String {
+    if let Some(outline) = outline::outline_for_path(path, outline::OUTLINE_CHARS) {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&outline);
+    }
+    text
 }
 
 /// Edit one office file for a chat and remember the file that was written.
@@ -408,8 +453,11 @@ pub(crate) fn edit_path_mode_as(
         && !request.core_authors.requested()
         && !request.word_format.requested()
         && !request.excel.requested()
+        && request.targets.is_empty()
+        && !request.freeze_formulas
+        && request.operations.is_empty()
     {
-        return Err("replacements、paragraphs、書式のいずれかを指定してください。".into());
+        return Err(NOTHING_REQUESTED.into());
     }
     let mut request = request.clone();
     if request.revision_author.trim().is_empty() {
@@ -435,6 +483,15 @@ pub(crate) fn edit_path_mode_as(
     if request.has_word_formatting() && ext != "docx" {
         return Err("フォント、ページ、段落の書式を変えられるのは Word だけです。".into());
     }
+    if request.freeze_formulas && ext != "docx" {
+        return Err(
+            "freeze_formulas は Word の指定です。Excel は targets に formula か value と replace_formula: true を指定してください。"
+                .into(),
+        );
+    }
+    if !request.operations.is_empty() && ext != "docx" {
+        return Err("operations（行・段落の複製と削除）は Word だけです。".into());
+    }
     if request.excel.requested() && ext != "xlsx" {
         return Err("列幅、セルの書式、印刷設定を変えられるのは Excel だけです。".into());
     }
@@ -452,6 +509,18 @@ pub(crate) fn edit_path_mode_as(
         _ => return Err("編集できるのは .docx と .xlsx だけです。".into()),
     };
     if !stats.changed() {
+        if request.freeze_formulas
+            && request.replacements.is_empty()
+            && request.paragraphs.is_empty()
+        {
+            let mut message =
+                String::from("固定できる数式フィールドがありません。ファイルは保存していません。");
+            for note in &stats.notes {
+                message.push('\n');
+                message.push_str(note.trim_end());
+            }
+            return Err(message);
+        }
         if request.core_authors.requested()
             && request.replacements.is_empty()
             && request.paragraphs.is_empty()
@@ -717,6 +786,9 @@ impl EditRequest {
         (self.has_word_formatting() || self.excel.requested())
             && self.replacements.is_empty()
             && self.paragraphs.iter().all(|item| item.keep_text)
+            && self.targets.is_empty()
+            && !self.freeze_formulas
+            && self.operations.is_empty()
             && !self.core_authors.requested()
     }
 
@@ -764,6 +836,8 @@ impl EditRequest {
             }
             push_paragraph(&mut paragraphs, match_text, text, keep_text, patch)?;
         }
+        let targets = targets::parse(args)?;
+        let operations = word_ops::parse(args)?;
         let core_authors = authors::core_authors_from_args(args)?;
         let excel = crate::xlsx_fmt::parse_excel_edit(args)?;
         if replacements.is_empty()
@@ -771,8 +845,23 @@ impl EditRequest {
             && !core_authors.requested()
             && !word_format.requested()
             && !excel.requested()
+            && targets.is_empty()
+            && !arg_bool(args.get("freeze_formulas"))
+            && operations.is_empty()
         {
-            return Err("replacements、paragraphs、書式のいずれかを指定してください。".into());
+            return Err(NOTHING_REQUESTED.into());
+        }
+        let track_changes = arg_bool(args.get("tracked"));
+        if track_changes && !targets.is_empty() {
+            return Err(
+                "targets は変更履歴にできません。tracked を外すか、replacements で指定してください。"
+                    .into(),
+            );
+        }
+        if track_changes && !operations.is_empty() {
+            return Err(
+                "operations は変更履歴にできません。tracked を外して呼び直してください。".into(),
+            );
         }
         if replacements.len() > MAX_REPLACEMENTS {
             return Err(format!(
@@ -787,12 +876,15 @@ impl EditRequest {
         Ok(Self {
             replacements,
             paragraphs,
-            track_changes: arg_bool(args.get("tracked")),
+            track_changes,
             revision_author: office_revision_author(""),
             revision_date: String::new(),
             core_authors,
             word_format,
             excel,
+            targets,
+            freeze_formulas: arg_bool(args.get("freeze_formulas")),
+            operations,
         })
     }
 }
@@ -1154,6 +1246,21 @@ fn format_report(
     out.push_str(&format_replacement_lines(stats));
     if stats.paragraphs > 0 {
         out.push_str(&format!("段落の書き換え: {} 件\n", stats.paragraphs));
+    }
+    if stats.frozen > 0 {
+        out.push_str(&format!(
+            "数式を固定値にした: {} 個（変更履歴には記録しません）\n",
+            stats.frozen
+        ));
+    }
+    if stats.cloned > 0 || stats.deleted > 0 {
+        out.push_str(&format!(
+            "行・段落の複製: {}、削除: {}\n",
+            stats.cloned, stats.deleted
+        ));
+    }
+    if stats.positions > 0 {
+        out.push_str(&format!("位置指定の書き換え: {} か所\n", stats.positions));
     }
     for note in &stats.notes {
         // check() already lists the same unreachable hit in 残存.
