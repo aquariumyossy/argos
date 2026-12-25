@@ -766,6 +766,18 @@ pub fn apply_endpoint(settings: &mut Settings, endpoint: &LlmEndpoint) {
     PinnedEndpoint::from_endpoint(endpoint).apply(settings);
 }
 
+/// Model name shown beside the chat input. Nothing is contacted. With automatic
+/// switching and no reply in this thread yet, the priority row is shown.
+pub fn displayed_model(settings: &Settings, thread_id: &str) -> String {
+    let mut view = settings.clone();
+    if view.llm_auto_switch && remembered_thread_endpoint(thread_id).is_none() {
+        apply_priority_if_set(&mut view);
+    } else {
+        apply_remembered_thread(&mut view, thread_id);
+    }
+    view.llm_model.trim().to_string()
+}
+
 fn apply_priority_if_set(settings: &mut Settings) {
     crate::db::normalize_endpoint_priority(&mut settings.llm_endpoints);
     if let Some(endpoint) = resolved_endpoints(settings)
@@ -1723,5 +1735,25 @@ llamacpp:requests_processing{slot=\"1\"} 1
         apply_remembered_thread(&mut settings, &thread);
         assert_eq!(settings.llm_base_url, "http://127.0.0.1:1/v1");
         assert_eq!(settings.llm_model, "first");
+    }
+
+    #[test]
+    fn displayed_model_follows_the_endpoint_the_thread_used() {
+        let mut settings = Settings::default();
+        settings.llm_endpoints = vec![
+            endpoint("http://127.0.0.1:1/v1", "first"),
+            priority_endpoint("http://127.0.0.1:2/v1", "preferred"),
+        ];
+        sync_settings_endpoints(&mut settings);
+        assert_eq!(displayed_model(&settings, "model-a"), "preferred");
+        settings.llm_auto_switch = true;
+        assert_eq!(displayed_model(&settings, "model-a"), "preferred");
+        remember_thread_endpoint("model-a", "http://127.0.0.1:1/v1");
+        assert_eq!(displayed_model(&settings, "model-a"), "first");
+        settings.llm_auto_switch = false;
+        assert_eq!(displayed_model(&settings, "model-a"), "preferred");
+        let mut unset = Settings::default();
+        unset.llm_model = "  ".into();
+        assert_eq!(displayed_model(&unset, ""), "");
     }
 }

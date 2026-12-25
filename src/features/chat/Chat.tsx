@@ -798,6 +798,7 @@ export default function Chat() {
   const [thinkingBudget, setThinkingBudget] = useState<ThinkingBudgetStatus>({
     state: "unknown",
   });
+  const [activeModel, setActiveModel] = useState("");
   const [searxngUrl, setSearxngUrl] = useState("");
   const [searchMode, setSearchMode] = useState("local");
   const [webSearch, setWebSearch] = useState(false);
@@ -1053,6 +1054,19 @@ export default function Chat() {
       });
   }, []);
 
+  const refreshActiveModel = useCallback((threadId?: string | null) => {
+    const id = (threadId ?? activeIdRef.current ?? "").trim();
+    void invoke<string>("llm_active_model", id ? { threadId: id } : {})
+      .then((name) => {
+        const current = (activeIdRef.current ?? "").trim();
+        if (id && current && current !== id) return;
+        setActiveModel(typeof name === "string" ? name.trim() : "");
+      })
+      .catch(() => {
+        /* keep the last name */
+      });
+  }, []);
+
   const refreshIndexedFolders = useCallback(async () => {
     try {
       const rows = await invoke<unknown[]>("list_folders");
@@ -1079,6 +1093,7 @@ export default function Chat() {
       }
       const openedThread = await loadThreads();
       refreshThinkingBudget(openedThread);
+      refreshActiveModel(openedThread);
       await refreshIndexedFolders();
       setError("");
       try {
@@ -1092,7 +1107,14 @@ export default function Chat() {
     } finally {
       bootstrappingRef.current = false;
     }
-  }, [applySettings, focusComposer, loadThreads, refreshIndexedFolders, refreshThinkingBudget]);
+  }, [
+    applySettings,
+    focusComposer,
+    loadThreads,
+    refreshActiveModel,
+    refreshIndexedFolders,
+    refreshThinkingBudget,
+  ]);
 
   useEffect(() => {
     void bootstrap();
@@ -1148,9 +1170,17 @@ export default function Chat() {
           /* keep current */
         });
       refreshThinkingBudget();
+      refreshActiveModel();
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenSettings = fn;
+    });
+    let unlistenModel: (() => void) | undefined;
+    void listen<string>("llm-model-pinned", (event) => {
+      if (event.payload === activeIdRef.current) refreshActiveModel(event.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenModel = fn;
     });
     let unlistenFolders: (() => void) | undefined;
     void listen("folders-updated", () => {
@@ -1165,9 +1195,18 @@ export default function Chat() {
       unlistenClose?.();
       unlistenReady?.();
       unlistenSettings?.();
+      unlistenModel?.();
       unlistenFolders?.();
     };
-  }, [applySettings, bootstrap, focusComposer, refreshIndexedFolders, refreshThinkingBudget, syncChatViewport]);
+  }, [
+    applySettings,
+    bootstrap,
+    focusComposer,
+    refreshActiveModel,
+    refreshIndexedFolders,
+    refreshThinkingBudget,
+    syncChatViewport,
+  ]);
 
   useEffect(() => {
     void syncChatViewport();
@@ -1738,6 +1777,7 @@ export default function Chat() {
       setActive(t);
       pendingThreadId.current = null;
       refreshThinkingBudget(id);
+      refreshActiveModel(id);
       const applied = await loadThreadContent(t);
       if (activeIdRef.current !== id) return;
       const held = heldBanners.current.get(id) ?? null;
@@ -2392,6 +2432,7 @@ export default function Chat() {
         reuse,
       });
       const finishedId = result.thread.id;
+      refreshActiveModel(finishedId);
       setThreads((prev) => prev.map((x) => (x.id === finishedId ? result.thread : x)));
       if (result.thinkingBudgetState) {
         setThinkingBudget({
@@ -3666,6 +3707,15 @@ export default function Chat() {
               <span className="chat-thinking-budget" title={thinkingBudgetLabel(thinkingBudget)}>
                 {thinkingBudgetLabel(thinkingBudget)}
               </span>
+              {activeModel ? (
+                <span
+                  className="chat-model-name"
+                  title={activeModel}
+                  aria-label={`使用中のモデル: ${activeModel}`}
+                >
+                  {activeModel}
+                </span>
+              ) : null}
             </span>
           </div>
           <div className="chat-composer-row">

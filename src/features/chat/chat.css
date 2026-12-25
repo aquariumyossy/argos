@@ -1962,6 +1962,19 @@ body.md-col-resizing {
   font-size: 0.8em;
 }
 
+.chat-model-name {
+  display: block;
+  max-width: min(18em, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 0.75em;
+}
+
 .chat-prompt-wrap {
   position: relative;
 }

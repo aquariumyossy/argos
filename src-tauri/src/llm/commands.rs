@@ -1289,6 +1289,11 @@ pub async fn llm_list_models(
     let mut models = llm::list_models(&settings).await?;
     if let Some(tokens) = remember_model_context(&app, state.inner(), &settings, &models).await {
         if let Some(model) = models
+#[tauri::command]
+pub fn llm_active_model(state: State<'_, Arc<AppState>>, thread_id: Option<String>) -> String {
+    llm::endpoints::displayed_model(&state.settings.read(), thread_id.as_deref().unwrap_or(""))
+}
+
             .iter_mut()
             .find(|model| model.id == settings.llm_model)
         {
@@ -2329,6 +2334,7 @@ async fn llm_send_inner<R: Runtime>(
                 "llm-chat-error",
                 LlmChatError {
                     request_id: request_id.clone(),
+            let _ = app.emit("llm-model-pinned", thread.id.clone());
                     thread_id: thread.id.clone(),
                     message: message.clone(),
                 },
