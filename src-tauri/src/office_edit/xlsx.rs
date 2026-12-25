@@ -6,9 +6,9 @@ use std::collections::HashMap;
 
 use super::text::{replace_pieces_flex, ReplaceHit};
 use super::xmlscan::{
-    attr_local_value, decode_xml_bytes, group_nodes, joined, leaf_texts, map_element_attr,
-    map_leaf_local, next_tag, render_nodes, replace_in_group, rewrite_group, scan_text_nodes,
-    ParaGroup, ScanOpt, TextNode,
+    attr_local_value, decode_xml_bytes, group_nodes, groups_by_element, joined, leaf_texts,
+    map_element_attr, map_leaf_local, next_tag, render_nodes, replace_in_group, rewrite_group,
+    scan_text_nodes, ParaGroup, ScanOpt, TextNode,
 };
 use super::{push_leftover, ChangeStats, EditRequest, Leftover, Probe, MAX_LEFTOVERS};
 
@@ -531,16 +531,17 @@ fn sheet_name_ok(name: &str) -> bool {
 fn cell_targets(shared: Option<&Story>, sheets: &[SheetPart]) -> Vec<CellTarget> {
     let mut targets = Vec::new();
     let si_groups = shared
-        .map(|story| si_group_indexes(&story.groups))
+        .map(|story| first_group_by_element(&story.xml, &story.nodes, &story.groups, "si"))
         .unwrap_or_default();
     for (sheet_index, sheet) in sheets.iter().enumerate() {
-        let inline_groups = group_indexes(&sheet.story.groups, "is");
-        for cell in worksheet_cells(&sheet.story.xml) {
+        let story = &sheet.story;
+        let inline_groups = first_group_by_element(&story.xml, &story.nodes, &story.groups, "is");
+        for cell in worksheet_cells(&story.xml) {
             if cell.typ == "s" {
                 let Ok(index) = cell.value.trim().parse::<usize>() else {
                     continue;
                 };
-                let Some(&group) = si_groups.get(index) else {
+                let Some(&Some(group)) = si_groups.get(index) else {
                     continue;
                 };
                 let text = shared
@@ -555,7 +556,7 @@ fn cell_targets(shared: Option<&Story>, sheets: &[SheetPart]) -> Vec<CellTarget>
                 let Some(at) = cell.inline_at else {
                     continue;
                 };
-                let Some(&group) = inline_groups.get(at) else {
+                let Some(&Some(group)) = inline_groups.get(at) else {
                     continue;
                 };
                 let text = joined(&sheet.story.nodes, &sheet.story.groups[group].visible);
@@ -614,19 +615,32 @@ pub fn check(entries: &[(String, Vec<u8>)], probes: &[Probe]) -> (Vec<Leftover>,
         let groups = group_nodes(&nodes);
         (nodes, groups)
     });
-    let si_text = shared_story.as_ref().map(|(nodes, groups)| {
-        group_indexes(groups, "si")
-            .into_iter()
-            .map(|index| joined(nodes, &groups[index].visible))
-            .collect::<Vec<_>>()
-    });
-    let phonetics = shared_story.as_ref().map(|(nodes, groups)| {
-        phonetic_by_si(
-            nodes,
-            groups,
-            si_text.as_ref().map(|items| items.len()).unwrap_or(0),
-        )
-    });
+    let si_text = shared_xml
+        .as_ref()
+        .zip(shared_story.as_ref())
+        .map(|(xml, (nodes, groups))| {
+            first_group_by_element(xml, nodes, groups, "si")
+                .into_iter()
+                .map(|slot| {
+                    slot.map(|index| joined(nodes, &groups[index].visible))
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        });
+    let phonetics = shared_xml
+        .as_ref()
+        .zip(shared_story.as_ref())
+        .map(|(xml, (nodes, groups))| {
+            groups_by_element(xml, nodes, groups, "si", "rPh")
+                .into_iter()
+                .map(|reads| {
+                    reads
+                        .into_iter()
+                        .map(|index| joined(nodes, &groups[index].visible))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
     let workbook = entries.iter().find_map(|(name, bytes)| {
         (file_name(name) == "workbook.xml")
             .then(|| decode_xml_bytes(bytes))
@@ -658,7 +672,7 @@ pub fn check(entries: &[(String, Vec<u8>)], probes: &[Probe]) -> (Vec<Leftover>,
                 .unwrap_or_else(|| file_name(name));
             let nodes = scan_text_nodes(&xml, &sheet_scan());
             let groups = group_nodes(&nodes);
-            let inline_groups = group_indexes(&groups, "is");
+            let inline_groups = first_group_by_element(&xml, &nodes, &groups, "is");
             for cell in worksheet_cells(&xml) {
                 let location = cell_location(&sheet_name, &cell.coord);
                 if cell.typ == "s" {
@@ -696,8 +710,8 @@ pub fn check(entries: &[(String, Vec<u8>)], probes: &[Probe]) -> (Vec<Leftover>,
                 } else if cell.typ == "inlineStr" {
                     if let Some(text) = cell
                         .inline_at
-                        .and_then(|at| inline_groups.get(at))
-                        .map(|&group| joined(&nodes, &groups[group].visible))
+                        .and_then(|at| inline_groups.get(at).copied().flatten())
+                        .map(|group| joined(&nodes, &groups[group].visible))
                     {
                         for probe in probes {
                             push_leftover(
@@ -863,23 +877,6 @@ pub fn check(entries: &[(String, Vec<u8>)], probes: &[Probe]) -> (Vec<Leftover>,
     (leftovers, truncated)
 }
 
-fn phonetic_by_si(nodes: &[TextNode], groups: &[ParaGroup], count: usize) -> Vec<Vec<String>> {
-    let mut out = vec![Vec::new(); count];
-    let mut current = None;
-    for group in groups {
-        if group.local == "si" {
-            current = Some(current.map(|index: usize| index + 1).unwrap_or(0));
-        } else if group.local == "rPh" {
-            if let Some(index) = current {
-                if let Some(slot) = out.get_mut(index) {
-                    slot.push(joined(nodes, &group.visible));
-                }
-            }
-        }
-    }
-    out
-}
-
 fn formula_texts(xml: &str) -> Vec<(String, String)> {
     leaf_texts(xml)
         .into_iter()
@@ -914,7 +911,7 @@ fn worksheet_cells(xml: &str) -> Vec<Cell> {
             if let Some(cell) = open.as_mut() {
                 cell.formula = true;
             }
-        } else if !tag.is_end && tag.local == "is" && !tag.is_self {
+        } else if !tag.is_end && tag.local == "is" {
             if let Some(cell) = open.as_mut() {
                 cell.inline_at = Some(inline_count);
             }
@@ -1208,16 +1205,17 @@ fn sheet_scan() -> ScanOpt {
     }
 }
 
-fn si_group_indexes(groups: &[ParaGroup]) -> Vec<usize> {
-    group_indexes(groups, "si")
-}
-
-fn group_indexes(groups: &[ParaGroup], local: &str) -> Vec<usize> {
-    groups
-        .iter()
-        .enumerate()
-        .filter(|(_, group)| group.local == local)
-        .map(|(index, _)| index)
+/// The text group of each `<si>` or `<is>`, in element order. `None` when the
+/// element holds no text.
+fn first_group_by_element(
+    xml: &str,
+    nodes: &[TextNode],
+    groups: &[ParaGroup],
+    local: &str,
+) -> Vec<Option<usize>> {
+    groups_by_element(xml, nodes, groups, local, local)
+        .into_iter()
+        .map(|found| found.first().copied())
         .collect()
 }
 

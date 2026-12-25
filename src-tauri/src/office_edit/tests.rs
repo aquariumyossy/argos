@@ -4846,3 +4846,138 @@ fn paragraph_with<'a>(document: &'a str, text: &str) -> &'a str {
     let end = document[at..].find("</w:p>").expect("paragraph end") + at;
     &document[start..end]
 }
+
+const SHEET_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+/// One sheet named `S`. `items` is the body of `<sst>`, `rows` of `<sheetData>`.
+fn write_one_sheet_xlsx(path: &Path, items: &str, rows: &str) {
+    let workbook = format!(
+        r#"<workbook xmlns="{SHEET_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let shared = format!(r#"<sst xmlns="{SHEET_NS}">{items}</sst>"#);
+    let sheet = format!(r#"<worksheet xmlns="{SHEET_NS}"><sheetData>{rows}</sheetData></worksheet>"#);
+    write_zip(
+        path,
+        &[
+            ("xl/workbook.xml", workbook.as_str()),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/sharedStrings.xml", shared.as_str()),
+            ("xl/worksheets/sheet1.xml", sheet.as_str()),
+        ],
+    );
+}
+
+#[test]
+fn an_empty_shared_string_does_not_make_one_cell_look_like_several() {
+    for empty in ["<si><t/></si>", "<si/>", "<si><t></t></si>"] {
+        let dir = temp_dir("sst-empty-single");
+        let src = dir.join("表.xlsx");
+        write_one_sheet_xlsx(
+            &src,
+            &format!("{empty}<si><t>甲</t></si>{empty}<si><t>乙</t></si>"),
+            r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>3</v></c></row><row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2" t="s"><v>2</v></c><c r="C2" t="s"><v>0</v></c></row>"#,
+        );
+        let edited = edit_path(
+            &src,
+            &dir.join("out"),
+            "2026-12-25 00-00-00",
+            &request(&[], &[("甲", "丙")]),
+        )
+        .unwrap_or_else(|err| panic!("{empty}: {err}"));
+        let shared = read_entry(&edited.path, "xl/sharedStrings.xml");
+        assert!(
+            shared.contains(&format!("{empty}<si><t>丙</t></si>{empty}<si><t>乙</t></si>")),
+            "{shared}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn an_empty_shared_string_does_not_hide_a_second_use() {
+    for empty in ["<si><t/></si>", "<si/>"] {
+        let dir = temp_dir("sst-empty-double");
+        let src = dir.join("表.xlsx");
+        write_one_sheet_xlsx(
+            &src,
+            &format!("<si><t>見出し</t></si>{empty}<si><t>甲</t></si>"),
+            r#"<row r="1"><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c></row><row r="3"><c r="A3" t="s"><v>2</v></c></row>"#,
+        );
+        let err = edit_path(
+            &src,
+            &dir.join("out"),
+            "2026-12-25 00-00-00",
+            &request(&[], &[("甲", "丙")]),
+        )
+        .unwrap_err();
+        assert!(err.contains("2 件のセル"), "{empty}: {err}");
+        assert!(err.contains("セル A2") && err.contains("セル A3"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn an_empty_inline_string_does_not_shift_later_inline_cells() {
+    for empty in ["<is><t/></is>", "<is/>"] {
+        let dir = temp_dir("inline-empty");
+        let src = dir.join("表.xlsx");
+        write_one_sheet_xlsx(
+            &src,
+            "",
+            &format!(
+                r#"<row r="1"><c r="A1" t="inlineStr">{empty}</c><c r="B1" t="inlineStr"><is><t>甲</t></is></c><c r="C1" t="inlineStr"><is><t>乙</t></is></c></row>"#
+            ),
+        );
+        let edited = edit_path(
+            &src,
+            &dir.join("out"),
+            "2026-12-25 00-00-00",
+            &request(&[], &[("乙", "丁")]),
+        )
+        .unwrap_or_else(|err| panic!("{empty}: {err}"));
+        let sheet = read_entry(&edited.path, "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains("<is><t>甲</t></is>"), "{sheet}");
+        assert!(sheet.contains("<is><t>丁</t></is>"), "{sheet}");
+
+        let entries = vec![("xl/worksheets/sheet1.xml".to_string(), sheet.into_bytes())];
+        let probe = super::Probe {
+            find: "丁".into(),
+            explain: String::new(),
+        };
+        let (leftovers, _) = super::xlsx::check(&entries, &[probe]);
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(leftovers[0].location, "シート「sheet1.xml」セル C1", "{empty}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn leftovers_after_an_empty_shared_string_name_the_right_cell() {
+    let shared = format!(
+        r#"<sst xmlns="{SHEET_NS}"><si><t/></si><si><t>甲</t><rPh sb="0" eb="1"><t>コウ</t></rPh></si></sst>"#
+    );
+    let sheet = format!(
+        r#"<worksheet xmlns="{SHEET_NS}"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row></sheetData></worksheet>"#
+    );
+    let entries = vec![
+        ("xl/sharedStrings.xml".to_string(), shared.into_bytes()),
+        ("xl/worksheets/sheet1.xml".to_string(), sheet.into_bytes()),
+    ];
+    let probes = ["甲", "コウ"]
+        .iter()
+        .map(|find| super::Probe {
+            find: find.to_string(),
+            explain: String::new(),
+        })
+        .collect::<Vec<_>>();
+    let (leftovers, _) = super::xlsx::check(&entries, &probes);
+    let places = leftovers
+        .iter()
+        .map(|item| item.location.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        places,
+        ["シート「sheet1.xml」セル B1", "シート「sheet1.xml」セル B1のふりがな"]
+    );
+}
