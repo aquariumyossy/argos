@@ -1748,32 +1748,42 @@ fn follow_written_sheet_names(sheets: &mut [Sheet], requested: &[String]) {
         renamed.map_or_else(|| name.clone(), |(_, new)| new.clone())
     };
     let names = requested.iter().filter(|name| !name.is_empty());
-    let spans: Vec<(String, String)> = names
+    let spans: Vec<(String, [String; 2])> = names
         .clone()
         .flat_map(|first| names.clone().map(move |last| (first, last)))
         .map(|(first, last)| {
-            let new = format!("{}:{}", written(first), written(last));
+            let new = [written(first), written(last)];
             (format!("{first}:{last}"), new)
         })
-        .filter(|(old, new)| old != new)
+        .filter(|(old, new)| *old != new.join(":"))
         .collect();
-    let all = [spans.as_slice(), renames.as_slice()].concat();
+    let mut all = renames.clone();
+    all.extend(spans.iter().map(|(old, new)| (old.clone(), new.join(":"))));
     for cell in sheets
         .iter_mut()
         .flat_map(|sheet| sheet.rows.iter_mut().flatten())
     {
         if let XCell::Formula { expr, .. } = cell {
-            for (old, _) in &spans {
-                *expr = quote_bare_span(expr, old);
+            for (old, new) in &spans {
+                *expr = rename_bare_span(expr, old, new);
             }
             *expr = crate::office_edit::rewrite_sheet_refs(expr, &all);
         }
     }
 }
 
-/// Quotes an unquoted `first:last!` so it is renamed as one reference.
-fn quote_bare_span(expr: &str, span: &str) -> String {
-    let needle = format!("{span}!");
+/// Renames an unquoted `first:last!`, quoting it only when a name needs that.
+fn rename_bare_span(expr: &str, old: &str, new: &[String; 2]) -> String {
+    let plain = new.iter().all(|name| {
+        !looks_like_cell(name) && is_plain_sheet_name(&name.chars().collect::<Vec<_>>())
+    });
+    let span = new.join(":");
+    let replacement = if plain {
+        format!("{span}!")
+    } else {
+        format!("'{}'!", span.replace('\'', "''"))
+    };
+    let needle = format!("{old}!");
     let mut out = String::new();
     let mut from = 0usize;
     for (at, _) in expr.match_indices(&needle) {
@@ -1784,7 +1794,7 @@ fn quote_bare_span(expr: &str, span: &str) -> String {
             .is_some_and(|c| is_name_char(c) || "!$.'".contains(c));
         if !inside {
             out.push_str(&expr[from..at]);
-            out.push_str(&format!("'{span}'!"));
+            out.push_str(&replacement);
             from = at + needle.len();
         }
     }
@@ -3781,7 +3791,7 @@ mod tests {
         let formulas = [
             ("=SUM(１月:３月!A1)", "SUM('1月:3月'!A1)"),
             ("=SUM('１月:３月'!$A$1:$B$2)", "SUM('1月:3月'!$A$1:$B$2)"),
-            ("=SUM(第１期:第３期!A1)", "SUM('第1期:第3期'!A1)"),
+            ("=SUM(第１期:第３期!A1)", "SUM(第1期:第3期!A1)"),
             ("=SUM(集計:３月!A1)", "SUM('集計:3月'!A1)"),
             ("=第１期!A1:第３期!B2", "第1期!A1:第3期!B2"),
         ];
