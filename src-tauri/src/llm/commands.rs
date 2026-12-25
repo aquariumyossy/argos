@@ -127,6 +127,19 @@ enum ToolRun {
     Cancelled,
 }
 
+fn with_ignored_note(run: ToolRun, note: Option<String>) -> ToolRun {
+    let Some(note) = note else {
+        return run;
+    };
+    match run {
+        ToolRun::Done(mut exec) => {
+            exec.content = format!("{}\n{note}", exec.content);
+            ToolRun::Done(exec)
+        }
+        other => other,
+    }
+}
+
 async fn run_look_image(
     state: Arc<AppState>,
     thread_id: String,
@@ -134,8 +147,10 @@ async fn run_look_image(
     cancel: Arc<AtomicBool>,
     settings: crate::db::Settings,
 ) -> ToolRun {
-    let args: serde_json::Value =
-        serde_json::from_str(&arguments).unwrap_or_else(|_| serde_json::json!({}));
+    let args = match llm::tool_args::parse_tool_arguments(tools::TOOL_LOOK_IMAGE, &arguments) {
+        Ok(args) => args,
+        Err(message) => return ToolRun::Done(ToolExec::text(message)),
+    };
     let sources = state.db.list_llm_sources(&thread_id).unwrap_or_default();
     let target = match tools::resolve_look_image(&sources, &args) {
         Ok(target) => target,
@@ -193,8 +208,7 @@ fn prepare_indexed_scan(
     thread_id: &str,
     arguments: &str,
 ) -> Result<PreparedScan, String> {
-    let args: serde_json::Value =
-        serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::json!({}));
+    let args = llm::tool_args::parse_tool_arguments(tools::TOOL_LOOK_IMAGE, arguments)?;
     let sources = state
         .db
         .list_llm_sources(thread_id)
@@ -1276,6 +1290,11 @@ pub async fn llm_thinking_budget(
 }
 
 #[tauri::command]
+pub fn llm_active_model(state: State<'_, Arc<AppState>>, thread_id: Option<String>) -> String {
+    llm::endpoints::displayed_model(&state.settings.read(), thread_id.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
 pub async fn llm_list_models(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1289,11 +1308,6 @@ pub async fn llm_list_models(
     let mut models = llm::list_models(&settings).await?;
     if let Some(tokens) = remember_model_context(&app, state.inner(), &settings, &models).await {
         if let Some(model) = models
-#[tauri::command]
-pub fn llm_active_model(state: State<'_, Arc<AppState>>, thread_id: Option<String>) -> String {
-    llm::endpoints::displayed_model(&state.settings.read(), thread_id.as_deref().unwrap_or(""))
-}
-
             .iter_mut()
             .find(|model| model.id == settings.llm_model)
         {
@@ -2320,6 +2334,7 @@ async fn llm_send_inner<R: Runtime>(
     match llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await {
         Ok(()) => {
             llm::endpoints::remember_thread_endpoint(&thread.id, &settings.llm_base_url);
+            let _ = app.emit("llm-model-pinned", thread.id.clone());
         }
         Err(message) if llm::is_cancelled_error(&message) => {
             return Ok(send_cancelled(
@@ -2334,7 +2349,6 @@ async fn llm_send_inner<R: Runtime>(
                 "llm-chat-error",
                 LlmChatError {
                     request_id: request_id.clone(),
-            let _ = app.emit("llm-model-pinned", thread.id.clone());
                     thread_id: thread.id.clone(),
                     message: message.clone(),
                 },
@@ -2588,6 +2602,7 @@ async fn llm_send_inner<R: Runtime>(
     let mut note_write_after_read = false;
     let mut retried_without_tools = false;
     let mut phantom_retried = false;
+    let mut unclosed_call_retried = false;
     let mut rounds = 0usize;
     let mut model_rounds = 0usize;
     // A tool round, a saved file, or a note write. A short report is then a finished answer.
@@ -3123,6 +3138,20 @@ async fn llm_send_inner<R: Runtime>(
                 {
                     let _ = llm::refresh_thinking_budget(&settings, Some(&out.request_id)).await;
                 }
+                if out.unclosed_tool_call
+                    && tools_sent
+                    && use_tools
+                    && out.tool_calls.is_empty()
+                    && !unclosed_call_retried
+                {
+                    unclosed_call_retried = true;
+                    current_turns.extend(llm::unclosed_tool_call_retry_turns(&out.content));
+                    if offer_note_write {
+                        note_write_after_read = true;
+                    }
+                    emit_chat_reset(&app, &request_id, &thread.id);
+                    continue;
+                }
                 if use_tools && !out.tool_calls.is_empty() {
                     produced_work = true;
                     let names: Vec<&str> = out
@@ -3144,7 +3173,10 @@ async fn llm_send_inner<R: Runtime>(
                             "id": c.id,
                             "type": "function",
                             "index": i,
-                            "function": { "name": c.name, "arguments": c.arguments }
+                            "function": {
+                                "name": c.name,
+                                "arguments": llm::tool_args::history_arguments(&c.arguments)
+                            }
                         }))
                         .collect::<Vec<_>>());
                     let reasoning = {
@@ -3304,29 +3336,40 @@ async fn llm_send_inner<R: Runtime>(
                         let run = if let Some(ref execs) = parallel_prefetch {
                             ToolRun::Done(execs[parallel_index].clone())
                         } else if tc.name == tools::TOOL_LOOK_IMAGE {
-                            let args: serde_json::Value = serde_json::from_str(&tc.arguments)
-                                .unwrap_or_else(|_| serde_json::json!({}));
-                            let sources = state.db.list_llm_sources(&thread.id).unwrap_or_default();
-                            match tools::resolve_indexed_scan_look(&sources, &args) {
-                                Ok(None) => {
-                                    run_look_image(
-                                        state_arc.clone(),
-                                        thread.id.clone(),
-                                        tc.arguments.clone(),
-                                        cancel.clone(),
-                                        settings.clone(),
-                                    )
-                                    .await
-                                }
-                                _ => {
-                                    run_indexed_scan_look(
-                                        state_arc.clone(),
-                                        thread.id.clone(),
-                                        tc.arguments.clone(),
-                                        cancel.clone(),
-                                        settings.clone(),
-                                    )
-                                    .await
+                            let parsed =
+                                llm::tool_args::parse_tool_arguments(&tc.name, &tc.arguments);
+                            match parsed {
+                                Err(message) => ToolRun::Done(ToolExec::text(message)),
+                                Ok(mut args) => {
+                                    let ignored = llm::tool_args::check_keys(&tc.name, &mut args)
+                                        .ok()
+                                        .flatten();
+                                    let sources =
+                                        state.db.list_llm_sources(&thread.id).unwrap_or_default();
+                                    let run =
+                                        match tools::resolve_indexed_scan_look(&sources, &args) {
+                                            Ok(None) => {
+                                                run_look_image(
+                                                    state_arc.clone(),
+                                                    thread.id.clone(),
+                                                    tc.arguments.clone(),
+                                                    cancel.clone(),
+                                                    settings.clone(),
+                                                )
+                                                .await
+                                            }
+                                            _ => {
+                                                run_indexed_scan_look(
+                                                    state_arc.clone(),
+                                                    thread.id.clone(),
+                                                    tc.arguments.clone(),
+                                                    cancel.clone(),
+                                                    settings.clone(),
+                                                )
+                                                .await
+                                            }
+                                        };
+                                    with_ignored_note(run, ignored)
                                 }
                             }
                         } else {
@@ -3422,24 +3465,7 @@ async fn llm_send_inner<R: Runtime>(
                                             &mut page_turns,
                                             &plan,
                                         );
-                                    },
-                                )
-                                .await;
-                                if plan.later != crate::llm::office_check::LaterImageSkip::None {
-                                    later_image_skip = plan.later;
-                                }
-                                if plan.cancelled {
-                                    halt_after_this = true;
-                                } else {
-                                    page_note = plan.tool_note.clone();
-                                    if plan.confirm.is_some() {
-                                        page_attachments = page_attachments.saturating_add(1);
-                                        awaiting_check = plan.confirm.clone();
                                     }
-                                    crate::llm::office_check::queue_page_turn(
-                                        &mut page_turns,
-                                        &plan,
-                                    );
                                 }
                             }
                         }
@@ -3842,13 +3868,25 @@ async fn llm_send_inner<R: Runtime>(
                             empty_reply = true;
                             final_reasoning = out.reasoning;
                             final_finish_reason = out.finish_reason.clone();
-                            result_text = silent_end_notice(&out.finish_reason);
+                            result_text = if out.unclosed_tool_call && tools_sent {
+                                llm::UNCLOSED_TOOL_CALL_NOTICE.into()
+                            } else {
+                                silent_end_notice(&out.finish_reason)
+                            };
                         }
                     }
                     PhantomRetryAnswer::Retry => {
                         final_reasoning = out.reasoning;
                         final_finish_reason = out.finish_reason.clone();
-                        result_text = out.content;
+                        result_text = if out.unclosed_tool_call && tools_sent {
+                            format!(
+                                "{}\n\n{}",
+                                out.content.trim_end(),
+                                llm::UNCLOSED_TOOL_CALL_NOTICE
+                            )
+                        } else {
+                            out.content
+                        };
                     }
                 }
                 if apply_steers(
@@ -9140,6 +9178,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const CUT_TOOL_CALL: &str =
+        "<tool_call>\n<function=search_index>\n<parameter=query>\nOrionContract";
+
+    #[tokio::test]
+    async fn unclosed_tool_call_is_retried_once_and_not_executed() {
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-call",
+            8,
+            vec![content_stop(CUT_TOOL_CALL), content_stop("調べました。")],
+            false,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[1].contains(llm::UNCLOSED_TOOL_CALL_HINT),
+            "{}",
+            requests[1]
+        );
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().all(|message| message.role != "tool"));
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("<tool_call>")));
+        assert!(final_answer(&messages).content.contains("調べました"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_second_unclosed_tool_call_ends_with_a_notice() {
+        let (dir, db, thread, _result, requests) = send_question(
+            "cut-call-twice",
+            8,
+            vec![content_stop(CUT_TOOL_CALL), content_stop(CUT_TOOL_CALL)],
+            false,
+            "調べて",
+        )
+        .await;
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().all(|message| message.role != "tool"));
+        assert!(
+            messages.iter().any(|message| message.role == "assistant"
+                && message.content.contains(llm::UNCLOSED_TOOL_CALL_NOTICE)),
+            "{:?}",
+            messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+        );
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("<tool_call>")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn office_edits_continue_through_the_chat_tool_loop() {
         let _pages = lock_page_render();
@@ -10357,7 +10449,7 @@ mod tests {
             state,
             thread_id,
             tools::TOOL_WRITE_NOTE,
-            &serde_json::json!({ "heading": "3-5", "memo": memo }).to_string(),
+            &serde_json::json!({ "memo": memo }).to_string(),
             None,
             false,
             "req",

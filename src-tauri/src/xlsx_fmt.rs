@@ -15,7 +15,7 @@ const MAX_AREAS: usize = 40;
 const MAX_MERGES: usize = 50;
 const MAX_COL_SPECS: usize = 40;
 
-const WORD_KEYS: &[&str] = &[
+pub(crate) const WORD_KEYS: &[&str] = &[
     "east_asia_font",
     "eastAsiaFont",
     "east_asia",
@@ -56,7 +56,7 @@ const WORD_KEYS: &[&str] = &[
     "header",
 ];
 
-const EXCEL_KEYS: &[&str] = &[
+pub(crate) const EXCEL_KEYS: &[&str] = &[
     "xlsx",
     "columns",
     "heights",
