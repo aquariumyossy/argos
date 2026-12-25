@@ -29,6 +29,8 @@ export function editOfficeFileLink(
   let inLeftovers = false;
   for (const raw of lines) {
     const line = raw.trim();
+    // The saved file's structure follows the report and is not part of it.
+    if (line.startsWith("【構造:")) break;
     if (line.startsWith(`${OFFICE_MARKER}\t`)) {
       if (name) return null;
       const parts = line.split("\t");
