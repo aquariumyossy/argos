@@ -66,11 +66,7 @@ pub fn summary_call(transcript: &str) -> SummaryCall {
 
 /// Tokens of the summary request, system prompt included, with the meter tokenizer.
 pub fn summary_request_tokens(transcript: &str) -> usize {
-    summary_call(transcript)
-        .turns
-        .iter()
-        .map(turn_tokens)
-        .sum()
+    summary_call(transcript).turns.iter().map(turn_tokens).sum()
 }
 
 pub fn finalize_summary(raw: &str) -> Result<String, String> {
@@ -92,7 +88,11 @@ fn clip_summary_body(body: &str, max_tokens: usize) -> String {
         return body.to_string();
     }
     let max_chars = tokens_to_chars(max_tokens).max(1);
-    body.chars().take(max_chars).collect::<String>().trim_end().to_string()
+    body.chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 /// Shorten a summary turn by clipping its body. The prefix and the disclaimer stay.
@@ -282,6 +282,10 @@ pub fn summary_job(
     )
 }
 
+fn is_steer_kind(kind: &str) -> bool {
+    kind == crate::db::LLM_MESSAGE_STEER || kind == crate::db::LLM_MESSAGE_UNAPPLIED
+}
+
 fn fresh_messages<'a>(
     history: &'a [LlmMessageRow],
     previous_summary: &str,
@@ -290,7 +294,9 @@ fn fresh_messages<'a>(
     let user_indexes: Vec<usize> = history
         .iter()
         .enumerate()
-        .filter(|(_, message)| message.role == "user" && message_is_replayed(message))
+        .filter(|(_, message)| {
+            message.role == "user" && message_is_replayed(message) && !is_steer_kind(&message.kind)
+        })
         .map(|(index, _)| index)
         .collect();
     if user_indexes.len() < 2 {
@@ -351,7 +357,11 @@ fn join_transcript(previous_summary: &str, parts: &[String]) -> String {
     transcript.trim().to_string()
 }
 
-fn clip_message_into_budget(previous_summary: &str, rendered: &str, budget_tokens: usize) -> String {
+fn clip_message_into_budget(
+    previous_summary: &str,
+    rendered: &str,
+    budget_tokens: usize,
+) -> String {
     let fits = |head_chars: usize| {
         let head: String = rendered.chars().take(head_chars).collect();
         let body = if head.is_empty() {
@@ -686,6 +696,51 @@ mod tests {
         assert!(summary_job(&only_two, &[], "", "").is_none());
     }
 
+    fn steer_msg(id: &str, kind: &str, content: &str) -> LlmMessageRow {
+        let mut row = msg(id, "user", content);
+        row.kind = kind.into();
+        row
+    }
+
+    #[test]
+    fn a_steer_inside_the_first_turn_does_not_start_a_summary() {
+        for kind in [
+            crate::db::LLM_MESSAGE_STEER,
+            crate::db::LLM_MESSAGE_UNAPPLIED,
+        ] {
+            let history = vec![
+                msg("u1", "user", "最初の質問"),
+                msg("t1", "tool", "大きなツール結果"),
+                steer_msg("s1", kind, "結論を先に書いて"),
+                msg("a1", "assistant", "最初の答え"),
+                msg("u2", "user", "次の質問"),
+            ];
+            assert!(
+                summary_job(&history, &[], "", "").is_none(),
+                "{kind} must not count as its own user turn"
+            );
+        }
+    }
+
+    #[test]
+    fn a_steer_inside_the_second_turn_cuts_before_that_turn() {
+        let history = vec![
+            msg("u1", "user", "最初の質問本文"),
+            msg("a1", "assistant", "最初の答え"),
+            msg("u2", "user", "次の質問"),
+            steer_msg("s2", crate::db::LLM_MESSAGE_STEER, "短くして"),
+            msg("a2", "assistant", "次の答え"),
+            msg("u3", "user", "直前の質問"),
+        ];
+        let job = summary_job(&history, &[], "", "").unwrap();
+        assert_eq!(job.through_id, "a1");
+        assert!(job.transcript.contains("最初の質問本文"));
+        assert!(job.transcript.contains("最初の答え"));
+        assert!(!job.transcript.contains("次の質問"));
+        assert!(!job.transcript.contains("短くして"));
+        assert!(!job.transcript.contains("直前の質問"));
+    }
+
     #[test]
     fn new_summary_takes_the_previous_summary_and_skips_what_it_covered() {
         let history = three_turns();
@@ -757,9 +812,10 @@ mod tests {
         assert_eq!(folded.through_id, "a1");
         assert!(folded.messages[0].content.contains("OLD_SUMMARY_TOKEN"));
         assert!(folded.messages[0].content.contains("次の質問"));
-        assert!(folded.messages.windows(2).all(|pair| {
-            !(pair[0].role == "user" && pair[1].role == "user")
-        }));
+        assert!(folded
+            .messages
+            .windows(2)
+            .all(|pair| { !(pair[0].role == "user" && pair[1].role == "user") }));
         assert!(folded
             .messages
             .iter()
@@ -939,7 +995,9 @@ mod tests {
             through = chunk.through_id;
         }
         assert_eq!(seen.len(), SUMMARY_CHUNKS_PER_SEND);
-        assert!(seen.iter().all(|id| id != "recent-user" && id != "latest-user"));
+        assert!(seen
+            .iter()
+            .all(|id| id != "recent-user" && id != "latest-user"));
         let last_covered = "a7";
         assert_ne!(through, last_covered);
         let again = next_summary_chunk(&history, &[], &summary, &through, budget).unwrap();
@@ -984,8 +1042,14 @@ mod tests {
         let persisted = stored_text_from_turn(&clipped);
         assert!(persisted.ends_with(SUMMARY_DISCLAIMER));
         assert_eq!(persisted.matches(SUMMARY_DISCLAIMER).count(), 1);
-        assert_eq!(stored_text_from_turn(&summary_turn_content(&persisted)), persisted);
-        assert!(estimate_tokens(persisted.trim_end_matches(SUMMARY_DISCLAIMER).trim()) < estimate_tokens(body));
+        assert_eq!(
+            stored_text_from_turn(&summary_turn_content(&persisted)),
+            persisted
+        );
+        assert!(
+            estimate_tokens(persisted.trim_end_matches(SUMMARY_DISCLAIMER).trim())
+                < estimate_tokens(body)
+        );
     }
 
     #[test]
@@ -1037,9 +1101,9 @@ mod tests {
         assert!(merged[0].content.contains("要点です"));
         assert!(merged[0].content.contains("次の質問"));
         assert_eq!(merged[1].role, "assistant");
-        assert!(merged.windows(2).all(|pair| {
-            !(pair[0].role == "user" && pair[1].role == "user")
-        }));
+        assert!(merged
+            .windows(2)
+            .all(|pair| { !(pair[0].role == "user" && pair[1].role == "user") }));
         let (turns, _) = assemble_turns("役割", &[], &merged, 80_000);
         let roles: Vec<&str> = turns
             .iter()
@@ -1047,7 +1111,9 @@ mod tests {
             .map(|turn| turn.role.as_str())
             .collect();
         assert!(
-            roles.windows(2).all(|pair| pair[0] != pair[1] || pair[0] == "tool"),
+            roles
+                .windows(2)
+                .all(|pair| pair[0] != pair[1] || pair[0] == "tool"),
             "{roles:?}"
         );
 
@@ -1055,15 +1121,17 @@ mod tests {
         assert_eq!(own[0].id, SUMMARY_TURN_ID);
         assert_eq!(own[0].role, "user");
         assert_eq!(own[1].role, "assistant");
-        assert!(own.windows(2).all(|pair| {
-            !(pair[0].role == "user" && pair[1].role == "user")
-        }));
+        assert!(own
+            .windows(2)
+            .all(|pair| { !(pair[0].role == "user" && pair[1].role == "user") }));
     }
 
     #[test]
     fn read_note_stop_advances_past_the_tool_and_leaves_no_orphan() {
         let mut call = msg("a-call", "assistant", "ノートを読みます");
-        call.tool_calls = r#"[{"id":"c1","type":"function","function":{"name":"read_note","arguments":"{}"}}]"#.into();
+        call.tool_calls =
+            r#"[{"id":"c1","type":"function","function":{"name":"read_note","arguments":"{}"}}]"#
+                .into();
         let mut note = msg("t-note", "tool", "ノート本文SECRET");
         note.tool_call_id = "c1".into();
         note.tool_name = TOOL_READ_NOTE.into();
@@ -1079,9 +1147,21 @@ mod tests {
         let budget = summary_request_tokens(head) + 30;
         let chunk = next_summary_chunk(&history, &[], "", "", budget).unwrap();
         assert_eq!(chunk.through_id, "t-note");
-        assert!(chunk.transcript.contains("ノートを読みます"), "{}", chunk.transcript);
-        assert!(!chunk.transcript.contains("ノート本文SECRET"), "{}", chunk.transcript);
-        assert!(!chunk.transcript.contains(&"あ".repeat(80)), "{}", chunk.transcript);
+        assert!(
+            chunk.transcript.contains("ノートを読みます"),
+            "{}",
+            chunk.transcript
+        );
+        assert!(
+            !chunk.transcript.contains("ノート本文SECRET"),
+            "{}",
+            chunk.transcript
+        );
+        assert!(
+            !chunk.transcript.contains(&"あ".repeat(80)),
+            "{}",
+            chunk.transcript
+        );
         assert!(summary_request_tokens(&chunk.transcript) <= budget);
 
         let summary = finalize_summary("要点だけ").unwrap();
@@ -1129,7 +1209,11 @@ mod tests {
         assert!(prepared[0].content.contains("残す質問"));
         let (turns, stats) = assemble_turns(system, &[], &prepared, split.messages);
         assert!(!stats.question_exceeds);
-        assert!(stats.total_tokens <= split.messages, "{}", stats.total_tokens);
+        assert!(
+            stats.total_tokens <= split.messages,
+            "{}",
+            stats.total_tokens
+        );
         let blob = turns
             .iter()
             .map(|turn| turn.content.as_str())
@@ -1143,7 +1227,10 @@ mod tests {
             .iter()
             .find(|turn| turn.content.starts_with(SUMMARY_PREFIX))
             .expect("summary stays on the kept user");
-        assert_eq!(summary_saved_after_request(&stored, &request.content), stored.trim());
+        assert_eq!(
+            summary_saved_after_request(&stored, &request.content),
+            stored.trim()
+        );
         let roles: Vec<&str> = turns
             .iter()
             .filter(|turn| turn.role != "system")
@@ -1192,12 +1279,15 @@ mod tests {
         ];
         let summary = format!("要点です。\n{SUMMARY_DISCLAIMER}");
         let prepared = prepare_model_history(&history, &summary, "a1");
-        let replayed: Vec<&LlmMessageRow> = prepared.iter().filter(|message| message_is_replayed(message)).collect();
+        let replayed: Vec<&LlmMessageRow> = prepared
+            .iter()
+            .filter(|message| message_is_replayed(message))
+            .collect();
         assert!(replayed[0].content.starts_with(SUMMARY_PREFIX));
         assert!(replayed[0].content.contains("次の質問"));
-        assert!(replayed.windows(2).all(|pair| {
-            !(pair[0].role == "user" && pair[1].role == "user")
-        }));
+        assert!(replayed
+            .windows(2)
+            .all(|pair| { !(pair[0].role == "user" && pair[1].role == "user") }));
         let (turns, _) = assemble_turns("役割", &[], &prepared, 80_000);
         let roles: Vec<&str> = turns
             .iter()
@@ -1227,9 +1317,21 @@ mod tests {
         let chunk = next_summary_chunk(&covered, &[], "", "", budget).unwrap();
         assert_eq!(chunk.through_id, "n-limit");
         assert!(chunk.transcript.contains("最初"), "{}", chunk.transcript);
-        assert!(!chunk.transcript.contains("終わりました"), "{}", chunk.transcript);
-        assert!(!chunk.transcript.contains("ツール往復"), "{}", chunk.transcript);
-        assert!(!chunk.transcript.contains(&"あ".repeat(80)), "{}", chunk.transcript);
+        assert!(
+            !chunk.transcript.contains("終わりました"),
+            "{}",
+            chunk.transcript
+        );
+        assert!(
+            !chunk.transcript.contains("ツール往復"),
+            "{}",
+            chunk.transcript
+        );
+        assert!(
+            !chunk.transcript.contains(&"あ".repeat(80)),
+            "{}",
+            chunk.transcript
+        );
         let next = next_summary_chunk(&covered, &[], "要点", &chunk.through_id, budget);
         assert!(next.is_none() || next.unwrap().through_id != "n-empty");
     }
@@ -1261,7 +1363,9 @@ mod tests {
         let last = turns.last().unwrap();
         assert!(last.content.contains("未回答"), "{}", last.content);
         assert!(last.content.contains("続き"), "{}", last.content);
-        assert!(turns.iter().all(|turn| !turn.content.contains("終わりました")));
+        assert!(turns
+            .iter()
+            .all(|turn| !turn.content.contains("終わりました")));
     }
 
     #[test]
@@ -1284,7 +1388,11 @@ mod tests {
             let prepared = prepare_model_history(&history, &stored, "a1");
             let (turns, stats) = assemble_turns(system, &[], &prepared, split.messages);
             assert!(!stats.question_exceeds, "{limit}");
-            assert!(stats.total_tokens <= split.messages, "{limit} {}", stats.total_tokens);
+            assert!(
+                stats.total_tokens <= split.messages,
+                "{limit} {}",
+                stats.total_tokens
+            );
             let roles: Vec<&str> = turns
                 .iter()
                 .filter(|turn| turn.role != "system")
@@ -1305,7 +1413,8 @@ mod tests {
             assert_eq!(summary_saved_after_request(&stored, &blob), stored.trim());
 
             let folded = fold_summary(&history, &stored, "a1", SummaryAttempt::Failed);
-            let (again, again_stats) = assemble_turns(system, &[], &folded.messages, split.messages);
+            let (again, again_stats) =
+                assemble_turns(system, &[], &folded.messages, split.messages);
             assert!(again_stats.total_tokens <= split.messages, "{limit}");
             let again_roles: Vec<&str> = again
                 .iter()
@@ -1316,7 +1425,9 @@ mod tests {
                 again_roles.windows(2).all(|pair| pair[0] != pair[1]),
                 "failure {limit} {again_roles:?}"
             );
-            assert!(again.iter().any(|turn| turn.content.contains(SUMMARY_PREFIX)));
+            assert!(again
+                .iter()
+                .any(|turn| turn.content.contains(SUMMARY_PREFIX)));
         }
     }
 
@@ -1340,7 +1451,11 @@ mod tests {
         let prepared = prepare_model_history(&history, &stored, "a1");
         let (turns, stats) = assemble_turns(system, &[], &prepared, split.messages);
         assert!(!stats.question_exceeds);
-        assert!(stats.total_tokens <= split.messages, "{}", stats.total_tokens);
+        assert!(
+            stats.total_tokens <= split.messages,
+            "{}",
+            stats.total_tokens
+        );
         let chars: usize = turns.iter().map(|turn| turn.content.chars().count()).sum();
         let blob = turns
             .iter()
@@ -1388,7 +1503,10 @@ mod tests {
         assert!(!wide_blob.contains("既読 ["), "{wide_blob}");
         assert!(!wide_blob.contains("出典本文SECRET"), "{wide_blob}");
         assert!(wide_blob.contains(&"問".repeat(40)), "{wide_blob}");
-        assert_eq!(summary_saved_after_request(&stored, &wide_blob), stored.trim());
+        assert_eq!(
+            summary_saved_after_request(&stored, &wide_blob),
+            stored.trim()
+        );
     }
 
     #[test]
@@ -1410,7 +1528,11 @@ mod tests {
         let split = context_budget(32_768, 0, required).unwrap();
         let prepared = prepare_model_history(&history, &stored, "a1");
         let (turns, stats) = assemble_turns(system, &sources, &prepared, split.messages);
-        assert!(stats.total_tokens <= split.messages, "{}", stats.total_tokens);
+        assert!(
+            stats.total_tokens <= split.messages,
+            "{}",
+            stats.total_tokens
+        );
         let blob = turns
             .iter()
             .map(|turn| turn.content.as_str())
@@ -1443,9 +1565,18 @@ mod tests {
             + turn_tokens(&ChatTurn::text("user", &"問".repeat(12_000)));
         let split = context_budget(16_384, 0, required).expect("question fits");
         let prepared = prepare_model_history(&history, &stored, "a0");
-        let (turns, stats) = assemble_turns(system, std::slice::from_ref(&file), &prepared, split.messages);
+        let (turns, stats) = assemble_turns(
+            system,
+            std::slice::from_ref(&file),
+            &prepared,
+            split.messages,
+        );
         assert!(!stats.question_exceeds);
-        assert!(stats.total_tokens <= split.messages, "{}", stats.total_tokens);
+        assert!(
+            stats.total_tokens <= split.messages,
+            "{}",
+            stats.total_tokens
+        );
         let blob = turns
             .iter()
             .map(|turn| turn.content.as_str())
@@ -1460,7 +1591,11 @@ mod tests {
             .iter()
             .find(|turn| turn.content.contains(SUMMARY_DISCLAIMER))
             .expect("summary stays");
-        let after = summary_turn.content.split(SUMMARY_DISCLAIMER).nth(1).unwrap();
+        let after = summary_turn
+            .content
+            .split(SUMMARY_DISCLAIMER)
+            .nth(1)
+            .unwrap();
         assert!(after.contains("既読 [1] 契約書.docx"), "{after}");
     }
 
@@ -1488,7 +1623,9 @@ mod tests {
         for limit in [16_384usize, 32_768] {
             let required = turn_tokens(&ChatTurn::text("system", system))
                 + turn_tokens(&ChatTurn::text("user", question));
-            let budget = context_budget(limit, 0, required).expect("question fits").messages;
+            let budget = context_budget(limit, 0, required)
+                .expect("question fits")
+                .messages;
             let (turns, _) = assemble_turns(system, &sources, &prepared, budget);
             let blob = turns
                 .iter()
@@ -1543,9 +1680,18 @@ mod tests {
             + turn_tokens(&ChatTurn::text("user", &question));
         let split = context_budget(16_384, 0, required).expect("question fits");
         let prepared = prepare_model_history(&history, &stored, "a0");
-        let (turns, stats) = assemble_turns(system, std::slice::from_ref(&file), &prepared, split.messages);
+        let (turns, stats) = assemble_turns(
+            system,
+            std::slice::from_ref(&file),
+            &prepared,
+            split.messages,
+        );
         assert!(!stats.question_exceeds);
-        assert!(stats.total_tokens <= split.messages, "{}", stats.total_tokens);
+        assert!(
+            stats.total_tokens <= split.messages,
+            "{}",
+            stats.total_tokens
+        );
         let summary_turn = turns
             .iter()
             .find(|turn| turn.content.contains(SUMMARY_PREFIX))
@@ -1572,14 +1718,23 @@ mod tests {
     fn message_budget(limit: usize, question: &str) -> usize {
         let required = turn_tokens(&ChatTurn::text("system", "役割"))
             + turn_tokens(&ChatTurn::text("user", question));
-        context_budget(limit, 0, required).expect("question fits").messages
+        context_budget(limit, 0, required)
+            .expect("question fits")
+            .messages
     }
 
     #[test]
     fn summary_does_not_stub_a_recent_attachment_that_almost_fits() {
-        let summary = format!("{}\n{SUMMARY_DISCLAIMER}", "要".repeat(tokens_to_chars(1_000)));
+        let summary = format!(
+            "{}\n{SUMMARY_DISCLAIMER}",
+            "要".repeat(tokens_to_chars(1_000))
+        );
         let question = "短い質問";
-        for (limit, chars) in [(16_384usize, 15_500usize), (32_768, 33_000), (131_072, 136_000)] {
+        for (limit, chars) in [
+            (16_384usize, 15_500usize),
+            (32_768, 33_000),
+            (131_072, 136_000),
+        ] {
             let body = "添".repeat(chars);
             let mut host = source("host", "u1", 2, &body);
             host.grain = "file".into();
@@ -1593,17 +1748,31 @@ mod tests {
                 msg("u2", "user", question),
             ];
             let budget = message_budget(limit, question);
-            let (without, _) = assemble_turns("役割", std::slice::from_ref(&host), &history, budget);
-            let without_blob = without.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+            let (without, _) =
+                assemble_turns("役割", std::slice::from_ref(&host), &history, budget);
+            let without_blob = without
+                .iter()
+                .map(|t| t.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             let without_chars = repeated(&without_blob, '添');
             assert!(
                 without_chars >= chars && without_chars < chars + 80,
                 "limit {limit} without {without_chars}"
             );
             let prepared = prepare_model_history(&history, &summary, "a0");
-            let (with, stats) = assemble_turns("役割", std::slice::from_ref(&host), &prepared, budget);
-            assert!(stats.total_tokens <= budget, "{limit} {}", stats.total_tokens);
-            let with_blob = with.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+            let (with, stats) =
+                assemble_turns("役割", std::slice::from_ref(&host), &prepared, budget);
+            assert!(
+                stats.total_tokens <= budget,
+                "{limit} {}",
+                stats.total_tokens
+            );
+            let with_blob = with
+                .iter()
+                .map(|t| t.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             let with_chars = repeated(&with_blob, '添');
             assert!(
                 with_chars + 2_500 > without_chars && with_chars > without_chars / 2,
@@ -1629,19 +1798,20 @@ mod tests {
             msg("u1", "user", "ホストの質問"),
             msg("u2", "user", question),
         ];
-        let summary = format!("{}\n{SUMMARY_DISCLAIMER}", "要".repeat(tokens_to_chars(1_000)));
-        for (label, row, ch) in [
-            ("paragraph", paragraph, '段'),
-            ("url", url, '頁'),
-        ] {
+        let summary = format!(
+            "{}\n{SUMMARY_DISCLAIMER}",
+            "要".repeat(tokens_to_chars(1_000))
+        );
+        for (label, row, ch) in [("paragraph", paragraph, '段'), ("url", url, '頁')] {
             let prepared = prepare_model_history(&history, &summary, "a0");
             let (with, _) = assemble_turns("役割", std::slice::from_ref(&row), &prepared, budget);
-            let blob = with.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+            let blob = with
+                .iter()
+                .map(|t| t.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             let sent = repeated(&blob, ch);
-            assert!(
-                sent > 15_500 / 2,
-                "{label} collapsed to {sent} chars"
-            );
+            assert!(sent > 15_500 / 2, "{label} collapsed to {sent} chars");
         }
     }
 
@@ -1661,16 +1831,30 @@ mod tests {
                 msg("u1", "user", question),
             ];
             let budget = message_budget(limit, question);
-            let (without, _) = assemble_turns("役割", std::slice::from_ref(&file), &history, budget);
+            let (without, _) =
+                assemble_turns("役割", std::slice::from_ref(&file), &history, budget);
             let without_chars = repeated(
-                &without.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n"),
+                &without
+                    .iter()
+                    .map(|t| t.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 '添',
             );
             let prepared = prepare_model_history(&history, &summary, "a0");
-            let (with, stats) = assemble_turns("役割", std::slice::from_ref(&file), &prepared, budget);
-            assert!(stats.total_tokens <= budget, "{limit} {}", stats.total_tokens);
+            let (with, stats) =
+                assemble_turns("役割", std::slice::from_ref(&file), &prepared, budget);
+            assert!(
+                stats.total_tokens <= budget,
+                "{limit} {}",
+                stats.total_tokens
+            );
             let with_chars = repeated(
-                &with.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n"),
+                &with
+                    .iter()
+                    .map(|t| t.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 '添',
             );
             let summary_chars = summary.chars().count() + 80;
@@ -1683,7 +1867,10 @@ mod tests {
 
     #[test]
     fn minimum_summary_is_reserved_before_a_large_attachment() {
-        let summary = format!("{}\n{SUMMARY_DISCLAIMER}", "要".repeat(tokens_to_chars(400)));
+        let summary = format!(
+            "{}\n{SUMMARY_DISCLAIMER}",
+            "要".repeat(tokens_to_chars(400))
+        );
         let question = "今回の質問";
         for limit in [16_384usize, 32_768, 131_072] {
             let body = "添".repeat(200_000);
@@ -1702,9 +1889,18 @@ mod tests {
             ];
             let budget = message_budget(limit, question);
             let prepared = prepare_model_history(&history, &summary, "a0");
-            let (turns, stats) = assemble_turns("役割", std::slice::from_ref(&file), &prepared, budget);
-            assert!(stats.total_tokens <= budget, "{limit} {}", stats.total_tokens);
-            let blob = turns.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+            let (turns, stats) =
+                assemble_turns("役割", std::slice::from_ref(&file), &prepared, budget);
+            assert!(
+                stats.total_tokens <= budget,
+                "{limit} {}",
+                stats.total_tokens
+            );
+            let blob = turns
+                .iter()
+                .map(|t| t.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             assert!(blob.contains(SUMMARY_PREFIX), "{limit} {blob}");
             assert!(blob.contains(SUMMARY_DISCLAIMER), "{limit} {blob}");
         }
@@ -1713,7 +1909,10 @@ mod tests {
     #[test]
     fn quoting_the_summary_heading_is_not_wiped_when_the_summary_is_dropped() {
         let quote = "上の【ここまでの要約】にあるとおり、期限は3月末です。";
-        let summary = format!("{}\n{SUMMARY_DISCLAIMER}", "要".repeat(tokens_to_chars(800)));
+        let summary = format!(
+            "{}\n{SUMMARY_DISCLAIMER}",
+            "要".repeat(tokens_to_chars(800))
+        );
         let question = "問".repeat(8_000);
         let history = vec![
             msg("u0", "user", "古い"),
@@ -1750,19 +1949,34 @@ mod tests {
             msg("u-head", "user", user),
         ];
         let (turns, _) = assemble_turns("役割", &[], &history, 16_384);
-        let blob = turns.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+        let blob = turns
+            .iter()
+            .map(|t| t.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(blob.contains(assistant), "{blob}");
         assert!(blob.contains(user), "{blob}");
         assert_eq!(
-            turns.iter().find(|t| t.role == "assistant" && t.content.contains("3月末")).unwrap().content,
+            turns
+                .iter()
+                .find(|t| t.role == "assistant" && t.content.contains("3月末"))
+                .unwrap()
+                .content,
             assistant
         );
         assert_eq!(
-            turns.iter().find(|t| t.role == "user" && t.content.contains("確認します")).unwrap().content,
+            turns
+                .iter()
+                .find(|t| t.role == "user" && t.content.contains("確認します"))
+                .unwrap()
+                .content,
             user
         );
 
-        let summary = format!("{}\n{SUMMARY_DISCLAIMER}", "要".repeat(tokens_to_chars(200)));
+        let summary = format!(
+            "{}\n{SUMMARY_DISCLAIMER}",
+            "要".repeat(tokens_to_chars(200))
+        );
         let question = "今回の質問";
         for limit in [16_384usize, 32_768, 131_072] {
             let mut file = source("big", "", 1, &"添".repeat(200_000));
@@ -1779,14 +1993,27 @@ mod tests {
             ];
             let budget = message_budget(limit, question);
             let prepared = prepare_model_history(&history, &summary, "a0");
-            let (turns, stats) = assemble_turns("役割", std::slice::from_ref(&file), &prepared, budget);
-            assert!(stats.total_tokens <= budget, "{limit} {}", stats.total_tokens);
-            let blob = turns.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+            let (turns, stats) =
+                assemble_turns("役割", std::slice::from_ref(&file), &prepared, budget);
+            assert!(
+                stats.total_tokens <= budget,
+                "{limit} {}",
+                stats.total_tokens
+            );
+            let blob = turns
+                .iter()
+                .map(|t| t.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             assert!(blob.contains(SUMMARY_DISCLAIMER), "{limit} {blob}");
             assert!(blob.contains(user), "{limit} {blob}");
             assert!(blob.contains(assistant), "{limit} {blob}");
             assert_eq!(
-                turns.iter().find(|t| t.content.contains("3月末")).unwrap().content,
+                turns
+                    .iter()
+                    .find(|t| t.content.contains("3月末"))
+                    .unwrap()
+                    .content,
                 assistant,
                 "{limit}"
             );
@@ -1799,7 +2026,12 @@ mod tests {
         let question = "今の質問";
         let mut sources = Vec::new();
         for i in 0..60 {
-            let mut row = source(&format!("t{i}"), "u2", i + 1, &format!("SRC{i:02}{}", "x".repeat(500)));
+            let mut row = source(
+                &format!("t{i}"),
+                "u2",
+                i + 1,
+                &format!("SRC{i:02}{}", "x".repeat(500)),
+            );
             row.origin = "tool".into();
             row.grain = "unit".into();
             row.sort_order = i;
@@ -1817,10 +2049,17 @@ mod tests {
         let prepared = prepare_model_history(&history, &summary, "a0");
         let (turns, stats) = assemble_turns("役割", &sources, &prepared, budget);
         assert!(stats.total_tokens <= budget, "{}", stats.total_tokens);
-        let blob = turns.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+        let blob = turns
+            .iter()
+            .map(|t| t.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(blob.contains("SRC59"), "{blob}");
         assert!(!blob.contains("SRC00"), "{blob}");
-        assert!(blob.contains(&"x".repeat(100)), "kept tool sources lost their bodies");
+        assert!(
+            blob.contains(&"x".repeat(100)),
+            "kept tool sources lost their bodies"
+        );
         let lines: Vec<&str> = blob.lines().collect();
         for (i, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
@@ -1843,7 +2082,8 @@ mod tests {
             if turn.role == "tool" {
                 assert!(open, "orphan tool turn");
             }
-            open = (turn.role == "assistant" && turn.tool_calls.is_some()) || (turn.role == "tool" && open);
+            open = (turn.role == "assistant" && turn.tool_calls.is_some())
+                || (turn.role == "tool" && open);
         }
     }
 }
