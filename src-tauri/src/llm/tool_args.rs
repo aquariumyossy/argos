@@ -191,6 +191,7 @@ fn accepted_outside_schema(name: &str, key: &str) -> bool {
             listed(FONT) || listed(&["font", "fontName"]) || listed(crate::xlsx_fmt::WORD_KEYS)
         }
         tools::TOOL_CREATE_HTML | tools::TOOL_EDIT_HTML => key == "name",
+        tools::TOOL_COPY_INDEXED_OFFICE => listed(&["paragraph_id", "id"]),
         tools::TOOL_SEARCH | tools::TOOL_SEARCH_WEB => key == "ext",
         crate::llm::output_files::TOOL_OUTPUT_FILE => key == "name",
         crate::llm::created_files::TOOL_DELETE_OUTPUT => key == "name",

@@ -7537,6 +7537,33 @@ mod tests {
     }
 
     #[test]
+    fn copy_indexed_office_accepts_paragraph_id_and_id() {
+        let dir = test_dir("copy-by-id");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let src = root.join("ひな型.docx");
+        std::fs::write(&src, b"template").unwrap();
+        let stored = crate::pathutil::to_indexed_path(
+            &src.to_string_lossy(),
+            &folder.path,
+            &folder.public_path,
+        );
+        state
+            .db
+            .upsert_file(folder.id, &stored, "docx", 8, 1, "hash")
+            .unwrap();
+        let thread = state.db.create_llm_thread("ひな型", true).unwrap();
+        for key in ["paragraph_id", "id"] {
+            let args = serde_json::json!({ key: format!("{stored}#1") }).to_string();
+            let out = run_named_tool(&state, &thread.id, "copy_indexed_office", &args);
+            assert!(out.contains("作業コピー『"), "{key}: {out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn later_search_hits_are_shortened_and_read_unit_returns_the_whole_paragraph() {
         let dir = test_dir("slim-hits");
         let state = search_test_state(&dir);
