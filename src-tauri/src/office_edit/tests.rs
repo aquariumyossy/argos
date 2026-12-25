@@ -5423,12 +5423,24 @@ fn excel_formulas_change_only_when_asked() {
     write_formula_xlsx(&src);
     for (args, wanted) in [
         (json!({"cell": "C1", "value": 7}), "replace_formula: true"),
-        (json!({"cell": "C1", "formula": "A1+B1"}), "replace_formula: true"),
+        (
+            json!({"cell": "C1", "formula": "A1+B1"}),
+            "replace_formula: true",
+        ),
         (json!({"cell": "C3", "value": 7}), "=A2+B2 の共有数式"),
-        (json!({"cell": "C2", "value": 7, "replace_formula": true}), "共有数式（C2:C3）の元"),
+        (
+            json!({"cell": "C2", "value": 7, "replace_formula": true}),
+            "共有数式（C2:C3）の元",
+        ),
         (json!({"cell": "E1", "value": "=A1"}), "formula に指定"),
-        (json!({"cell": "E1", "value": 1, "formula": "A1"}), "どちらか一方"),
-        (json!({"cell": "E1", "formula": "HYPERLINK(\"x\")"}), "この数式は使えません"),
+        (
+            json!({"cell": "E1", "value": 1, "formula": "A1"}),
+            "どちらか一方",
+        ),
+        (
+            json!({"cell": "E1", "formula": "HYPERLINK(\"x\")"}),
+            "この数式は使えません",
+        ),
         (json!({"cell": "E1", "formula": ""}), "value がありません"),
     ] {
         let err = edit_args(&src, &dir, json!({"targets": [args.clone()]})).unwrap_err();
@@ -5453,7 +5465,11 @@ fn excel_formulas_change_only_when_asked() {
         sheet.contains(r#"<c r="E1"><f>IF(A1&lt;B1,"小","大")</f></c>"#),
         "{sheet}"
     );
-    assert!(rewritten.report.contains("=A1*B1 を =SUM(A1:B1)"), "{}", rewritten.report);
+    assert!(
+        rewritten.report.contains("=A1*B1 を =SUM(A1:B1)"),
+        "{}",
+        rewritten.report
+    );
     assert!(read_entry(&rewritten.path, "xl/calcChain.xml").contains("C1"));
     assert!(read_entry(&rewritten.path, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
 
@@ -5471,7 +5487,11 @@ fn excel_formulas_change_only_when_asked() {
     assert!(sheet.contains(r#"<c r="C1" s="1"><v>6</v></c>"#), "{sheet}");
     assert!(sheet.contains(r#"<c r="C2"><v>1</v></c>"#), "{sheet}");
     assert!(sheet.contains(r#"<c r="C3"/>"#), "{sheet}");
-    assert!(fixed.report.contains("値に置き換えました"), "{}", fixed.report);
+    assert!(
+        fixed.report.contains("値に置き換えました"),
+        "{}",
+        fixed.report
+    );
     assert!(zip_entry_names(&fixed.path)
         .iter()
         .all(|name| !name.ends_with("calcChain.xml")));
@@ -5495,7 +5515,9 @@ fn excel_replacement_over_a_formula_result_is_reported() {
     )
     .unwrap();
     assert!(
-        edited.report.contains("セル D1 は計算式の結果の表示だけが変わりました"),
+        edited
+            .report
+            .contains("セル D1 は計算式の結果の表示だけが変わりました"),
         "{}",
         edited.report
     );
@@ -5525,7 +5547,9 @@ fn word_formulas_freeze_only_when_asked() {
     )
     .unwrap();
     assert!(
-        warned.report.contains("置換した「1,500」は数式フィールドの表示値を含みます"),
+        warned
+            .report
+            .contains("置換した「1,500」は数式フィールドの表示値を含みます"),
         "{}",
         warned.report
     );
@@ -5546,11 +5570,17 @@ fn word_formulas_freeze_only_when_asked() {
         "{}",
         frozen.report
     );
-    assert!(frozen.report.contains("表示値のない数式 1 個"), "{}", frozen.report);
+    assert!(
+        frozen.report.contains("表示値のない数式 1 個"),
+        "{}",
+        frozen.report
+    );
     assert_docx_xml_well_formed(&frozen.path);
     let document = read_entry(&frozen.path, "word/document.xml");
     assert!(
-        document.contains(r#"<w:t>小計</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>1,500</w:t></w:r></w:p>"#),
+        document.contains(
+            r#"<w:t>小計</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>1,500</w:t></w:r></w:p>"#
+        ),
         "{document}"
     );
     assert!(
@@ -5577,7 +5607,8 @@ fn word_formulas_freeze_only_when_asked() {
         "{}",
         read_entry(&then_written.path, "word/document.xml")
     );
-    let refused = edit_args(&src, &dir, json!({"targets": [{"index": 2, "text": "x"}]})).unwrap_err();
+    let refused =
+        edit_args(&src, &dir, json!({"targets": [{"index": 2, "text": "x"}]})).unwrap_err();
     assert!(refused.contains("freeze_formulas"), "{refused}");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -5588,9 +5619,16 @@ fn freezing_needs_a_formula_field_in_a_word_file() {
     let src = dir.join("文書.docx");
     word_file(&src, &format!("<w:p>{}</w:p>", complex_field("PAGE", "1")));
     let err = edit_args(&src, &dir, json!({"freeze_formulas": true})).unwrap_err();
-    assert!(err.contains("固定できる数式フィールドがありません"), "{err}");
+    assert!(
+        err.contains("固定できる数式フィールドがありません"),
+        "{err}"
+    );
     let sheet = dir.join("表.xlsx");
-    write_one_sheet_xlsx(&sheet, "<si><t>a</t></si>", r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#);
+    write_one_sheet_xlsx(
+        &sheet,
+        "<si><t>a</t></si>",
+        r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#,
+    );
     let err = edit_args(&sheet, &dir, json!({"freeze_formulas": true})).unwrap_err();
     assert!(err.contains("Word の指定です"), "{err}");
     let _ = fs::remove_dir_all(&dir);
@@ -5600,7 +5638,12 @@ fn invoice_body() -> String {
     let row = |name: &str, qty: &str, extra: &str| {
         format!(
             r#"<w:tr w14:paraId="1A2B3C4D" w14:textId="77777777">{}{}</w:tr>"#,
-            wtc("", &format!(r#"<w:p w14:paraId="0000000{qty}"><w:bookmarkStart w:id="{qty}" w:name="b{qty}"/><w:r><w:rPr><w:b/></w:rPr><w:t>{name}</w:t></w:r><w:bookmarkEnd w:id="{qty}"/></w:p>"#)),
+            wtc(
+                "",
+                &format!(
+                    r#"<w:p w14:paraId="0000000{qty}"><w:bookmarkStart w:id="{qty}" w:name="b{qty}"/><w:r><w:rPr><w:b/></w:rPr><w:t>{name}</w:t></w:r><w:bookmarkEnd w:id="{qty}"/></w:p>"#
+                )
+            ),
             wtc("", &format!("{}{extra}", wp(qty))),
         )
     };
@@ -5641,7 +5684,11 @@ fn word_rows_and_paragraphs_clone_and_delete() {
     let document = read_entry(&edited.path, "word/document.xml");
     let order: Vec<usize> = ["りんご", "ぶどう", "もも", "備考", "備考の追記"]
         .iter()
-        .map(|text| document.find(&format!(">{text}<")).unwrap_or_else(|| panic!("{text} {document}")))
+        .map(|text| {
+            document
+                .find(&format!(">{text}<"))
+                .unwrap_or_else(|| panic!("{text} {document}"))
+        })
         .collect();
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{document}");
     assert!(!document.contains("みかん"), "{document}");
@@ -5649,7 +5696,8 @@ fn word_rows_and_paragraphs_clone_and_delete() {
     assert_eq!(document.matches("w14:paraId").count(), 2 + 2, "{document}");
     assert_eq!(document.matches("w:bookmarkStart").count(), 2, "{document}");
     assert!(
-        document.contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">ぶどう</w:t></w:r>"#),
+        document
+            .contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">ぶどう</w:t></w:r>"#),
         "{document}"
     );
     let outline = outline_of(&edited.path, 4_000);
@@ -5674,8 +5722,14 @@ fn word_operations_refuse_merges_fields_and_tracked_changes() {
     );
     let across = format!(
         r#"<w:tbl><w:tr>{}</w:tr><w:tr>{}</w:tr></w:tbl>"#,
-        wtc("", r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> =1 </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r></w:p>"#),
-        wtc("", r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#),
+        wtc(
+            "",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> =1 </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r></w:p>"#
+        ),
+        wtc(
+            "",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+        ),
     );
     let tracked_row = format!(
         r#"<w:tbl><w:tr><w:trPr><w:ins w:id="9" w:author="a"/></w:trPr>{}</w:tr><w:tr>{}</w:tr></w:tbl>"#,
@@ -5693,15 +5747,29 @@ fn word_operations_refuse_merges_fields_and_tracked_changes() {
     .concat();
     word_file(
         &src,
-        &format!("{tracked}{merged}{}{across}{}{tracked_row}{}", wp("間"), wp("x"), wp("末")),
+        &format!(
+            "{tracked}{merged}{}{across}{}{tracked_row}{}",
+            wp("間"),
+            wp("x"),
+            wp("末")
+        ),
     );
     for (operation, wanted) in [
         (json!({"op": "clone", "table": 1, "row": 1}), "結合セル"),
         (json!({"op": "delete", "table": 1, "row": 2}), "結合セル"),
         (json!({"op": "delete", "table": 1, "row": 3}), "結合セル"),
-        (json!({"op": "clone", "table": 2, "row": 1}), "またがるフィールド"),
-        (json!({"op": "delete", "table": 2, "row": 2}), "またがるフィールド"),
-        (json!({"op": "clone", "table": 3, "row": 1}), "変更履歴がある"),
+        (
+            json!({"op": "clone", "table": 2, "row": 1}),
+            "またがるフィールド",
+        ),
+        (
+            json!({"op": "delete", "table": 2, "row": 2}),
+            "またがるフィールド",
+        ),
+        (
+            json!({"op": "clone", "table": 3, "row": 1}),
+            "変更履歴がある",
+        ),
         (json!({"op": "delete", "index": 1}), "変更履歴がある"),
         (json!({"op": "delete", "index": 2}), "変更履歴がある"),
         (json!({"op": "clone", "index": 3}), "変更履歴がある"),
@@ -5712,9 +5780,18 @@ fn word_operations_refuse_merges_fields_and_tracked_changes() {
         (json!({"op": "delete", "index": 9}), "表の直後"),
         (json!({"op": "delete", "table": 1, "row": 5}), "行は 4 行"),
         (json!({"op": "insert", "index": 1}), "clone か delete"),
-        (json!({"op": "delete", "index": 1, "text": "x"}), "text を指定できません"),
-        (json!({"op": "clone", "table": 1, "row": 4, "text": "x"}), "texts（左の列からの配列）"),
-        (json!({"op": "clone", "table": 1, "row": 4, "texts": ["1", "2", "3"]}), "セルは 2 個"),
+        (
+            json!({"op": "delete", "index": 1, "text": "x"}),
+            "text を指定できません",
+        ),
+        (
+            json!({"op": "clone", "table": 1, "row": 4, "text": "x"}),
+            "texts（左の列からの配列）",
+        ),
+        (
+            json!({"op": "clone", "table": 1, "row": 4, "texts": ["1", "2", "3"]}),
+            "セルは 2 個",
+        ),
     ] {
         let err = edit_args(&src, &dir, json!({"operations": [operation.clone()]})).unwrap_err();
         assert!(err.contains(wanted), "{operation}: {err}");
@@ -5745,9 +5822,17 @@ fn word_operations_refuse_merges_fields_and_tracked_changes() {
     .unwrap();
     assert!(!read_entry(&all_rows.path, "word/document.xml").contains("残り"));
     let sheet = dir.join("表.xlsx");
-    write_one_sheet_xlsx(&sheet, "<si><t>a</t></si>", r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#);
-    let err = edit_args(&sheet, &dir, json!({"operations": [{"op": "delete", "index": 1}]}))
-        .unwrap_err();
+    write_one_sheet_xlsx(
+        &sheet,
+        "<si><t>a</t></si>",
+        r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#,
+    );
+    let err = edit_args(
+        &sheet,
+        &dir,
+        json!({"operations": [{"op": "delete", "index": 1}]}),
+    )
+    .unwrap_err();
     assert!(err.contains("Word だけ"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -5763,13 +5848,84 @@ fn word_operations_keep_one_row_and_unpaired_bookmarks() {
             wtc("", &wp("唯一")),
         ),
     );
-    let err = edit_args(&src, &dir, json!({"operations": [{"op": "delete", "table": 1, "row": 1}]}))
-        .unwrap_err();
+    let err = edit_args(
+        &src,
+        &dir,
+        json!({"operations": [{"op": "delete", "table": 1, "row": 1}]}),
+    )
+    .unwrap_err();
     assert!(err.contains("すべての行は削除できません"), "{err}");
-    let edited = edit_args(&src, &dir, json!({"operations": [{"op": "delete", "index": 1}]})).unwrap();
+    let edited = edit_args(
+        &src,
+        &dir,
+        json!({"operations": [{"op": "delete", "index": 1}]}),
+    )
+    .unwrap();
     let document = read_entry(&edited.path, "word/document.xml");
     assert!(
-        document.contains(r#"<w:bookmarkStart w:id="1" w:name="s"/><w:p><w:bookmarkEnd w:id="1"/>"#),
+        document
+            .contains(r#"<w:bookmarkStart w:id="1" w:name="s"/><w:p><w:bookmarkEnd w:id="1"/>"#),
+        "{document}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn ruby(base: &str, reading: &str) -> String {
+    format!(
+        r#"<w:r><w:ruby><w:rubyPr><w:rubyAlign w:val="distributeSpace"/></w:rubyPr><w:rt><w:r><w:rPr><w:sz w:val="10"/></w:rPr><w:t>{reading}</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>{base}</w:t></w:r></w:rubyBase></w:ruby></w:r>"#
+    )
+}
+
+#[test]
+fn ruby_is_read_as_base_text_and_never_overwritten() {
+    let dir = temp_dir("ruby");
+    let src = dir.join("名簿.docx");
+    let named = format!(
+        "<w:p>{}{}</w:p>",
+        ruby("山田", "やまだ"),
+        ruby("太郎", "たろう")
+    );
+    let table = format!(
+        "<w:tbl><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>",
+        wtc("", &wp("氏名")),
+        wtc("", &named),
+        wtc("", &wp("住所")),
+        wtc("", &format!("{}{named}", wp("担当"))),
+    );
+    word_file(&src, &format!("{named}{table}{}", wp("以上")));
+    let outline = outline_of(&src, 4_000);
+    assert!(outline.contains("P1: 山田太郎"), "{outline}");
+    assert!(outline.contains("C2「山田太郎」"), "{outline}");
+    assert!(
+        !outline.contains("やまだ") && !outline.contains("たろう"),
+        "{outline}"
+    );
+    for args in [
+        json!({"targets": [{"index": 1, "text": "佐藤花子"}]}),
+        json!({"targets": [{"index": 1, "text": ""}]}),
+        json!({"targets": [{"table": 1, "row": 1, "column": 2, "text": "佐藤花子"}]}),
+        json!({"targets": [{"table": 1, "row": 2, "column": 2, "text": "佐藤花子"}]}),
+        json!({"operations": [{"op": "clone", "index": 1, "text": "佐藤花子"}]}),
+        json!({"operations": [{"op": "clone", "table": 1, "row": 1, "texts": [null, "佐藤花子"]}]}),
+    ] {
+        let err = edit_args(&src, &dir, args.clone()).unwrap_err();
+        assert!(err.contains("ふりがな（ルビ）"), "{args}: {err}");
+    }
+    let edited = edit_args(
+        &src,
+        &dir,
+        json!({
+            "targets": [{"index": 2, "text": "以下余白"}],
+            "operations": [{"op": "clone", "table": 1, "row": 1, "texts": ["氏名（控え）", null]}]
+        }),
+    )
+    .unwrap();
+    assert_docx_xml_well_formed(&edited.path);
+    let document = read_entry(&edited.path, "word/document.xml");
+    assert_eq!(document.matches("<w:ruby>").count(), 8, "{document}");
+    assert_eq!(document.matches("やまだ").count(), 4, "{document}");
+    assert!(
+        document.contains("氏名（控え）") && document.contains("以下余白"),
         "{document}"
     );
     let _ = fs::remove_dir_all(&dir);

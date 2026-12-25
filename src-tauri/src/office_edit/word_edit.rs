@@ -200,6 +200,11 @@ pub(crate) fn write_paragraph(
             "{place} には数式フィールドがあるため、位置指定では書き換えません。固定値にしてから書き換えるなら、同じ呼び出しで freeze_formulas: true も指定してください。"
         ));
     }
+    if found.has_ruby {
+        return Err(format!(
+            "{place} にはふりがな（ルビ）があるため、位置指定では書き換えません。本文とふりがながずれないように、Word で直してください。"
+        ));
+    }
     if found.has_field {
         return Err(format!(
             "{place} にはフィールド（ページ番号や参照など）があるため、位置指定では書き換えません。replacements で文字を置き換えてください。"

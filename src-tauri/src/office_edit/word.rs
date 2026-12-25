@@ -301,6 +301,8 @@ pub(crate) struct Paragraph {
     pub has_formula: bool,
     /// Any other field, which a position write would break.
     pub has_field: bool,
+    /// Furigana (`w:ruby`). Only the base text is in `items`.
+    pub has_ruby: bool,
 }
 
 pub(crate) fn paragraph(tree: &Tree, fields: &Fields, element: usize) -> Paragraph {
@@ -325,7 +327,11 @@ fn walk_inline(tree: &Tree, fields: &Fields, element: usize, out: &mut Paragraph
         match tree.local(child) {
             "oMath" | "oMathPara" => out.items.push(Inline::Math(child)),
             _ if !is_word(tree, child) => {}
-            "pPr" | "rPr" | "del" | "moveFrom" | "delText" | "instrText" => {}
+            "pPr" | "rPr" | "del" | "moveFrom" | "delText" | "instrText" | "rubyPr" | "rt" => {}
+            "ruby" => {
+                out.has_ruby = true;
+                walk_inline(tree, fields, child, out);
+            }
             "t" => match fields.roles.get(&child) {
                 Some(TextRole::Instruction) => {}
                 Some(TextRole::Result(field)) if fields.list[*field].is_formula() => {}
