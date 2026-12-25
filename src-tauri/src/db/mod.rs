@@ -611,8 +611,11 @@ pub const LLM_MESSAGE_QUICK: &str = "quick";
 pub const LLM_MESSAGE_ROUTINE: &str = "routine";
 
 /// A steer the running generation never took in. Shown with 「未反映」.
-/// Still a user turn, so a later send sees the same words as before this mark existed.
+/// Replayed on a later send, but not counted as its own completed user turn.
 pub const LLM_MESSAGE_UNAPPLIED: &str = "unapplied";
+/// A mid-loop steer the model already received. Shown as a normal user row.
+/// Replayed on a later send, but not counted as its own completed user turn.
+pub const LLM_MESSAGE_STEER: &str = "steer";
 
 /// A file `edit_office` wrote in one chat. Not sent to the model.
 #[derive(Debug, Clone)]

@@ -282,6 +282,10 @@ pub fn summary_job(
     )
 }
 
+fn is_steer_kind(kind: &str) -> bool {
+    kind == crate::db::LLM_MESSAGE_STEER || kind == crate::db::LLM_MESSAGE_UNAPPLIED
+}
+
 fn fresh_messages<'a>(
     history: &'a [LlmMessageRow],
     previous_summary: &str,
@@ -290,7 +294,11 @@ fn fresh_messages<'a>(
     let user_indexes: Vec<usize> = history
         .iter()
         .enumerate()
-        .filter(|(_, message)| message.role == "user" && message_is_replayed(message))
+        .filter(|(_, message)| {
+            message.role == "user"
+                && message_is_replayed(message)
+                && !is_steer_kind(&message.kind)
+        })
         .map(|(index, _)| index)
         .collect();
     if user_indexes.len() < 2 {
@@ -684,6 +692,51 @@ mod tests {
             msg("u2", "user", "二"),
         ];
         assert!(summary_job(&only_two, &[], "", "").is_none());
+    }
+
+    fn steer_msg(id: &str, kind: &str, content: &str) -> LlmMessageRow {
+        let mut row = msg(id, "user", content);
+        row.kind = kind.into();
+        row
+    }
+
+    #[test]
+    fn a_steer_inside_the_first_turn_does_not_start_a_summary() {
+        for kind in [
+            crate::db::LLM_MESSAGE_STEER,
+            crate::db::LLM_MESSAGE_UNAPPLIED,
+        ] {
+            let history = vec![
+                msg("u1", "user", "最初の質問"),
+                msg("t1", "tool", "大きなツール結果"),
+                steer_msg("s1", kind, "結論を先に書いて"),
+                msg("a1", "assistant", "最初の答え"),
+                msg("u2", "user", "次の質問"),
+            ];
+            assert!(
+                summary_job(&history, &[], "", "").is_none(),
+                "{kind} must not count as its own user turn"
+            );
+        }
+    }
+
+    #[test]
+    fn a_steer_inside_the_second_turn_cuts_before_that_turn() {
+        let history = vec![
+            msg("u1", "user", "最初の質問本文"),
+            msg("a1", "assistant", "最初の答え"),
+            msg("u2", "user", "次の質問"),
+            steer_msg("s2", crate::db::LLM_MESSAGE_STEER, "短くして"),
+            msg("a2", "assistant", "次の答え"),
+            msg("u3", "user", "直前の質問"),
+        ];
+        let job = summary_job(&history, &[], "", "").unwrap();
+        assert_eq!(job.through_id, "a1");
+        assert!(job.transcript.contains("最初の質問本文"));
+        assert!(job.transcript.contains("最初の答え"));
+        assert!(!job.transcript.contains("次の質問"));
+        assert!(!job.transcript.contains("短くして"));
+        assert!(!job.transcript.contains("直前の質問"));
     }
 
     #[test]
