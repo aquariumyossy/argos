@@ -115,6 +115,12 @@ pub fn page_limit_note() -> String {
     )
 }
 
+/// Page images are made only for files built from scratch. `edit_office` keeps
+/// the template's layout, so the saved setting does not apply to it.
+pub fn self_check_applies(tool: &str) -> bool {
+    matches!(tool, "create_docx" | "create_xlsx")
+}
+
 pub fn output_target(
     tool: &str,
     saved: Option<&SavedOfficeFile>,
@@ -1549,6 +1555,14 @@ mod tests {
         assert_eq!(LATER_EDGE_PX, 512);
         assert_eq!(MAX_JPEG_BYTES, 96 * 1024);
         assert_eq!(MAX_TOTAL_JPEG_BYTES, 10 * 96 * 1024);
+    }
+
+    #[test]
+    fn self_check_runs_for_new_files_and_not_for_template_edits() {
+        assert!(self_check_applies("create_docx"));
+        assert!(self_check_applies("create_xlsx"));
+        assert!(!self_check_applies("edit_office"));
+        assert!(!self_check_applies("create_html"));
     }
 
     #[test]

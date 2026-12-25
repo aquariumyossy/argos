@@ -579,7 +579,9 @@ pub fn resolve_office_path(sources: &[LlmSourceRow], args: &Value) -> Result<Str
         if cited.iter().any(|row| !is_attached(row)) {
             return Err(not_attached_message());
         }
-        return Err("この会話に添付された .docx / .xlsx がありません。".into());
+        return Err(format!(
+            "この会話に添付された .docx / .xlsx がありません。{COPY_FIRST_GUIDANCE}"
+        ));
     }
     let wanted = first_text(args, &["path", "filename", "file"]);
     if wanted.is_empty() {
@@ -614,10 +616,9 @@ pub fn resolve_office_path(sources: &[LlmSourceRow], args: &Value) -> Result<Str
         if !name_hits.is_empty() {
             return Err(not_attached_message());
         }
-        return Err(
-            "指定されたファイルはこの会話の添付ではありません。.docx / .xlsx の出典を指定してください。"
-                .into(),
-        );
+        return Err(format!(
+            "指定されたファイルはこの会話の添付ではありません。.docx / .xlsx の出典を指定してください。{COPY_FIRST_GUIDANCE}"
+        ));
     }
     if matched.len() > 1
         && !matched.iter().all(|row| {
@@ -663,7 +664,9 @@ pub fn resolve_edit_source(
         Ok(path) => Ok(PathBuf::from(path)),
         Err(attach_err) => match output_file_path(data_dir, &wanted) {
             Ok(path) => Ok(path),
-            Err(output_err) => Err(prefer_attachment_or_output_error(attach_err, output_err)),
+            Err(output_err) => Err(with_copy_guidance(prefer_attachment_or_output_error(
+                attach_err, output_err,
+            ))),
         },
     }
 }
@@ -684,7 +687,8 @@ fn one_line_name(text: &str) -> String {
 
 fn prefer_attachment_or_output_error(attach_err: String, output_err: String) -> String {
     if attach_err.contains("検索で見つかった")
-        && (output_err.contains("見つかりません")
+        && (output_err.contains("ファイル名だけ")
+            || output_err.contains("見つかりません")
             || output_err.contains("出力フォルダがありません"))
     {
         return attach_err;
@@ -995,9 +999,22 @@ fn is_attached(row: &LlmSourceRow) -> bool {
     row.origin.eq_ignore_ascii_case("attach")
 }
 
+const COPY_FIRST_GUIDANCE: &str = "索引にある過去の文書をひな型にするときは、先に copy_indexed_office で作業コピーを取り、その出力ファイル名を filename に指定してください。";
+
 fn not_attached_message() -> String {
-    "検索で見つかったファイルは編集できません。この会話に添付した .docx / .xlsx を指定してください。"
-        .into()
+    format!(
+        "検索で見つかったファイルは、そのままでは編集できません。{COPY_FIRST_GUIDANCE}利用者が添付した .docx / .xlsx はそのまま編集できます。"
+    )
+}
+
+fn with_copy_guidance(err: String) -> String {
+    let missing =
+        err.contains("ファイルが見つかりません") || err.contains("出力フォルダがありません");
+    if missing && !err.contains("copy_indexed_office") {
+        format!("{err}{COPY_FIRST_GUIDANCE}")
+    } else {
+        err
+    }
 }
 
 /// Resolve a bare `.docx` or `.xlsx` name inside `data_dir/output`.

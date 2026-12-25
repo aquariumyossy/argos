@@ -3826,7 +3826,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">
                   仕上がりの画像セルフチェック（Word/Excel）
-                  <HelpTip text="オンのとき、作成または編集のあとページ画像を見て書式を確かめます。オフでは Office も画像も使いません。" />
+                  <HelpTip text="オンのとき、Word・Excel を新しく作ったあと（create_docx / create_xlsx）にページ画像を見て書式を確かめます。edit_office での編集やひな型の再利用では確認しません。オフでは Office も画像も使いません。" />
                 </span>
                 <span className="field-leader" aria-hidden="true" />
                 <select

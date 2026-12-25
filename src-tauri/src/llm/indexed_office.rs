@@ -26,7 +26,7 @@ const ACTIVE_STATUS: &[&str] = &["ok", "skipped"];
 /// One sentence for the system prompt while index search is on.
 pub fn format_system_line() -> String {
     format!(
-        "\n{LLM_INDEXED_COPY_SENTINEL}、先に {TOOL_COPY_INDEXED_OFFICE} で原本を取り、その作業コピーを edit_office で編集し、置き換える値は search_index で集めてください。"
+        "\n{LLM_INDEXED_COPY_SENTINEL}、list_notes を経ずに search_index で原本を探し、{TOOL_COPY_INDEXED_OFFICE} で取った作業コピーを edit_office で編集してください（置き換える値も search_index で集めます）。"
     )
 }
 

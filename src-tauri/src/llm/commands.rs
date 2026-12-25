@@ -3377,30 +3377,50 @@ async fn llm_send_inner<R: Runtime>(
                                 &exec.content,
                             ) {
                                 office_saved = true;
-                                let self_check = state.settings.read().office_self_check;
-                                let app_status = app.clone();
-                                let status_req = request_id.clone();
-                                let status_thread = thread.id.clone();
-                                let plan = crate::llm::office_check::pages_for_saved(
-                                    &state_arc,
-                                    &target,
-                                    self_check,
-                                    &settings.llm_base_url,
-                                    &settings.llm_model,
-                                    vision_blocked,
-                                    later_image_skip,
-                                    &later_image_reason,
-                                    page_attachments,
-                                    cancel.as_ref(),
-                                    move |text| {
-                                        let _ = app_status.emit(
-                                            "llm-chat-delta",
-                                            LlmChatDelta {
-                                                request_id: status_req.clone(),
-                                                thread_id: status_thread.clone(),
-                                                text: text.to_string(),
-                                                kind: "tool".into(),
-                                            },
+                                if crate::llm::office_check::self_check_applies(&tc.name) {
+                                    let self_check = state.settings.read().office_self_check;
+                                    let app_status = app.clone();
+                                    let status_req = request_id.clone();
+                                    let status_thread = thread.id.clone();
+                                    let plan = crate::llm::office_check::pages_for_saved(
+                                        &state_arc,
+                                        &target,
+                                        self_check,
+                                        &settings.llm_base_url,
+                                        &settings.llm_model,
+                                        vision_blocked,
+                                        later_image_skip,
+                                        &later_image_reason,
+                                        page_attachments,
+                                        cancel.as_ref(),
+                                        move |text| {
+                                            let _ = app_status.emit(
+                                                "llm-chat-delta",
+                                                LlmChatDelta {
+                                                    request_id: status_req.clone(),
+                                                    thread_id: status_thread.clone(),
+                                                    text: text.to_string(),
+                                                    kind: "tool".into(),
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .await;
+                                    if plan.later != crate::llm::office_check::LaterImageSkip::None
+                                    {
+                                        later_image_skip = plan.later;
+                                    }
+                                    if plan.cancelled {
+                                        halt_after_this = true;
+                                    } else {
+                                        page_note = plan.tool_note.clone();
+                                        if plan.confirm.is_some() {
+                                            page_attachments = page_attachments.saturating_add(1);
+                                            awaiting_check = plan.confirm.clone();
+                                        }
+                                        crate::llm::office_check::queue_page_turn(
+                                            &mut page_turns,
+                                            &plan,
                                         );
                                     },
                                 )
@@ -3546,7 +3566,6 @@ async fn llm_send_inner<R: Runtime>(
                             &user_text,
                             web_search_requested,
                             vision_blocked,
-                            saved_file.is_some(),
                             send_started.elapsed(),
                             &settings.llm_base_url,
                             &settings.llm_model,
