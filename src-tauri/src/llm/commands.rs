@@ -2603,6 +2603,7 @@ async fn llm_send_inner<R: Runtime>(
     let mut retried_without_tools = false;
     let mut phantom_retried = false;
     let mut unclosed_call_retried = false;
+    let mut unclosed_tool_notice = false;
     let mut rounds = 0usize;
     let mut model_rounds = 0usize;
     // A tool round, a saved file, or a note write. A short report is then a finished answer.
@@ -3058,14 +3059,19 @@ async fn llm_send_inner<R: Runtime>(
                 // Reasoning-only calls on a request that sent no tools are not a tool turn.
                 let acts_as_tool_call = !out.tool_calls.is_empty()
                     && (tools_sent || out.tool_calls_from_content_or_structured);
-                remember_recovered_cut(
-                    &mut recovered_cut,
-                    cut_hold.thinking_off,
-                    &out.content,
-                    &out.reasoning,
-                    acts_as_tool_call,
-                    source_ids,
-                );
+                let cut_call = out.unclosed_tool_call && tools_sent && out.tool_calls.is_empty();
+                // The one retry was already used. The reply is saved with the notice as is.
+                let cut_again = cut_call && unclosed_call_retried;
+                if !cut_again {
+                    remember_recovered_cut(
+                        &mut recovered_cut,
+                        cut_hold.thinking_off,
+                        &out.content,
+                        &out.reasoning,
+                        acts_as_tool_call,
+                        source_ids,
+                    );
+                }
                 let stripped_without_tools = acts_as_tool_call && !tools_sent;
                 let answer_body = if stripped_without_tools {
                     ""
@@ -3138,12 +3144,7 @@ async fn llm_send_inner<R: Runtime>(
                 {
                     let _ = llm::refresh_thinking_budget(&settings, Some(&out.request_id)).await;
                 }
-                if out.unclosed_tool_call
-                    && tools_sent
-                    && use_tools
-                    && out.tool_calls.is_empty()
-                    && !unclosed_call_retried
-                {
+                if cut_call && !unclosed_call_retried {
                     unclosed_call_retried = true;
                     current_turns.extend(llm::unclosed_tool_call_retry_turns(&out.content));
                     if offer_note_write {
@@ -3151,6 +3152,40 @@ async fn llm_send_inner<R: Runtime>(
                     }
                     emit_chat_reset(&app, &request_id, &thread.id);
                     continue;
+                }
+                // Leave before the citation retries, which would replace the notice.
+                if cut_again {
+                    final_reasoning = out.reasoning;
+                    final_finish_reason = out.finish_reason.clone();
+                    let mut said = out.content.trim_end().to_string();
+                    if said.is_empty() {
+                        if let Some(kept) =
+                            take_kept_answer(&mut phantom_fallback, &mut recovered_cut)
+                        {
+                            said = kept.content;
+                            final_reasoning = kept.reasoning;
+                            kept_source_ids = Some(kept.source_ids);
+                        }
+                    }
+                    let notice_only = said.is_empty();
+                    result_text = if notice_only {
+                        llm::UNCLOSED_TOOL_CALL_NOTICE.into()
+                    } else {
+                        format!("{said}\n\n{}", llm::UNCLOSED_TOOL_CALL_NOTICE)
+                    };
+                    if apply_steers(
+                        app,
+                        state,
+                        &thread.id,
+                        &mut current_turns,
+                        Some(result_text.as_str()),
+                        Some(final_reasoning.as_str()),
+                    )? {
+                        continue;
+                    }
+                    empty_reply = notice_only;
+                    unclosed_tool_notice = true;
+                    break;
                 }
                 if use_tools && !out.tool_calls.is_empty() {
                     produced_work = true;
@@ -3868,25 +3903,13 @@ async fn llm_send_inner<R: Runtime>(
                             empty_reply = true;
                             final_reasoning = out.reasoning;
                             final_finish_reason = out.finish_reason.clone();
-                            result_text = if out.unclosed_tool_call && tools_sent {
-                                llm::UNCLOSED_TOOL_CALL_NOTICE.into()
-                            } else {
-                                silent_end_notice(&out.finish_reason)
-                            };
+                            result_text = silent_end_notice(&out.finish_reason);
                         }
                     }
                     PhantomRetryAnswer::Retry => {
                         final_reasoning = out.reasoning;
                         final_finish_reason = out.finish_reason.clone();
-                        result_text = if out.unclosed_tool_call && tools_sent {
-                            format!(
-                                "{}\n\n{}",
-                                out.content.trim_end(),
-                                llm::UNCLOSED_TOOL_CALL_NOTICE
-                            )
-                        } else {
-                            out.content
-                        };
+                        result_text = out.content;
                     }
                 }
                 if apply_steers(
@@ -3905,25 +3928,36 @@ async fn llm_send_inner<R: Runtime>(
     }
 
     let app_notice = (round_limit_final && round_limit_aside.is_none()) || empty_reply;
-    let rewritten = rewrite_incomplete_answer(
-        app,
-        state,
-        &settings,
-        &mut current_turns,
-        inject_budget,
-        cancel.clone(),
-        &request_id,
-        &thread.id,
-        &content,
-        result_text,
-        final_reasoning,
-        final_finish_reason,
-        app_notice,
-        empty_reply,
-        produced_work,
-        &mut answer_tokens,
-    )
-    .await;
+    let rewritten = if unclosed_tool_notice {
+        Rewrite::Done(RewrittenAnswer {
+            content: result_text,
+            reasoning: final_reasoning,
+            empty_reply,
+            flag: "",
+            cancelled: false,
+            cited_body: String::new(),
+        })
+    } else {
+        rewrite_incomplete_answer(
+            app,
+            state,
+            &settings,
+            &mut current_turns,
+            inject_budget,
+            cancel.clone(),
+            &request_id,
+            &thread.id,
+            &content,
+            result_text,
+            final_reasoning,
+            final_finish_reason,
+            app_notice,
+            empty_reply,
+            produced_work,
+            &mut answer_tokens,
+        )
+        .await
+    };
     let answer_flag;
     let send_cancelled;
     let mut cited_body;
@@ -9229,6 +9263,85 @@ mod tests {
         assert!(messages
             .iter()
             .all(|message| !message.content.contains("<tool_call>")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_cut_notice_saved(db: &crate::db::Db, thread_id: &str, said: &str) {
+        let messages = db.list_llm_messages(thread_id).unwrap();
+        let answer = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .expect("assistant answer");
+        let expected = if said.is_empty() {
+            llm::UNCLOSED_TOOL_CALL_NOTICE.to_string()
+        } else {
+            format!("{said}\n\n{}", llm::UNCLOSED_TOOL_CALL_NOTICE)
+        };
+        assert_eq!(answer.content, expected);
+    }
+
+    #[tokio::test]
+    async fn second_cut_call_after_a_length_stop_is_not_continued() {
+        let said = "契約の期間を確認するため、資料を検索して内容を確かめます";
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-length",
+            8,
+            vec![
+                content_stop(CUT_TOOL_CALL),
+                content_finish(&format!("{said}\n{CUT_TOOL_CALL}"), "length"),
+                content_stop("続きの本文です。"),
+            ],
+            false,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_cut_notice_saved(&db, &thread.id, said);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn second_cut_call_after_long_reasoning_is_not_rewritten() {
+        let reasoning = "資料を確認する。".repeat(300);
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-reasoning",
+            8,
+            vec![
+                content_stop(CUT_TOOL_CALL),
+                content_with_reasoning(CUT_TOOL_CALL, &reasoning),
+                content_stop("書き直した本文です。"),
+            ],
+            false,
+            "契約の期間と更新の条件を教えてください",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_cut_notice_saved(&db, &thread.id, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn second_cut_call_after_a_tool_round_skips_the_citation_retry() {
+        let said = "検索結果を踏まえて、続けて本文を確認します。";
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-rounds",
+            8,
+            vec![
+                note_tool_call("search-1", "search_index", r#"{"query":"OrionContract"}"#),
+                content_stop(CUT_TOOL_CALL),
+                content_stop(&format!("{said}\n{CUT_TOOL_CALL}")),
+                content_stop("出典を付けた本文です。[1]"),
+            ],
+            true,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_cut_notice_saved(&db, &thread.id, said);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
