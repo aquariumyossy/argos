@@ -2968,6 +2968,7 @@ fn fold_formula(raw: &str, sheet_names: &[&str]) -> Result<(Vec<char>, Vec<bool>
             }
         }
     }
+    let mut to_quote = Vec::new();
     for bang in 0..raw.len() {
         if kept[bang] || chars[bang] != '!' {
             continue;
@@ -2975,25 +2976,49 @@ fn fold_formula(raw: &str, sheet_names: &[&str]) -> Result<(Vec<char>, Vec<bool>
         let mut end = bang;
         loop {
             let start = sheet_name_start(&raw, end, sheet_names);
-            // `#REF!` is an error value, not a sheet.
-            if start == end || chars[start] == '#' {
+            // `#REF!` and `#DIV/0!` are error values, not sheets.
+            if start == end
+                || chars[start] == '#'
+                || (chars[start..end] == ['0'] && chars[..start].ends_with(&['/']))
+            {
                 break;
             }
             chars[start..end].copy_from_slice(&raw[start..end]);
             kept[start..end].fill(true);
             // `first:last!A1` names two sheets; `S!A1:S!B2` has a cell before `:`.
-            if start == 0 || chars[start - 1] != ':' {
+            let three_d = start > 0 && chars[start - 1] == ':' && {
+                let before = sheet_name_start(&raw, start - 1, sheet_names);
+                let name: String = raw[before..start - 1]
+                    .iter()
+                    .copied()
+                    .map(fold_char)
+                    .collect();
+                !looks_like_cell(&name)
+            };
+            if !three_d {
+                if end == bang && !is_plain_sheet_name(&raw[start..end]) {
+                    to_quote.push((start, end));
+                }
                 break;
             }
             end = start - 1;
-            let before = sheet_name_start(&raw, end, sheet_names);
-            let name: String = raw[before..end].iter().copied().map(fold_char).collect();
-            if looks_like_cell(&name) {
-                break;
-            }
+        }
+    }
+    for (start, end) in to_quote.into_iter().rev() {
+        for at in [end, start] {
+            chars.insert(at, '\'');
+            kept.insert(at, true);
         }
     }
     Ok((chars, kept))
+}
+
+/// Excel always accepts a quoted sheet name, and may need the quotes around
+/// punctuation (full-width included) or a leading digit.
+fn is_plain_sheet_name(name: &[char]) -> bool {
+    name.iter()
+        .enumerate()
+        .all(|(at, &c)| c == '_' || c.is_alphabetic() || (at > 0 && c.is_numeric()))
 }
 
 /// Where the unquoted sheet name that ends before `end` begins.
@@ -3641,11 +3666,11 @@ mod tests {
             ),
             ("＝＂「Ａ」＂＂　！＂＆ｂ１", "\"「Ａ」\"\"　！\"&B1"),
             ("='O''Brien（２）'!a1＋１", "'O''Brien（２）'!A1+1"),
-            ("=第１期!A1+見積（１）!b2", "第１期!A1+見積（１）!B2"),
+            ("=第１期!A1+見積（１）!b2", "第１期!A1+'見積（１）'!B2"),
             ("＝ＳＵＭ（第１期！Ａ１：Ａ３）", "SUM(第１期!A1:A3)"),
             (
                 "=IF（A1＞０，第１期！ａ１，１月（案）!A1）",
-                "IF(A1>0,第１期!A1,１月（案）!A1)",
+                "IF(A1>0,第１期!A1,'１月（案）'!A1)",
             ),
             (
                 "=SUM（第１期！Ａ１：第１期！Ａ３）",
@@ -3653,12 +3678,13 @@ mod tests {
             ),
             ("=SUM(第１期:第３期!A1)", "SUM(第１期:第３期!A1)"),
             ("＝＃ＲＥＦ！＋１", "#REF!+1"),
+            ("=＃ＤＩＶ／０！", "#DIV/0!"),
         ] {
             assert_eq!(normalize_formula(raw).unwrap(), want, "{raw}");
         }
         assert_eq!(
             normalize_formula_for("=売上－原価!B2－１", &["売上－原価"]).unwrap(),
-            "売上－原価!B2-1"
+            "'売上－原価'!B2-1"
         );
         for raw in ["=A1｜B1", "='[x.xlsx]S'!A1", "=\"a|b\""] {
             assert!(normalize_formula(raw).is_err(), "{raw}");

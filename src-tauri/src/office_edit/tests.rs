@@ -5962,8 +5962,8 @@ fn excel_target_formulas_keep_sheet_names_and_strings() {
     let written = read_entry(&edited.path, "xl/worksheets/sheet1.xml");
     for formula in [
         "<f>\"（税込）　\"&amp;'見積（１）'!A2</f>",
-        "<f>SUM(見積（１）!B2:B3)</f>",
-        "<f>売上－原価!B2-1</f>",
+        "<f>SUM('見積（１）'!B2:B3)</f>",
+        "<f>'売上－原価'!B2-1</f>",
     ] {
         assert!(written.contains(formula), "{formula}: {written}");
     }
