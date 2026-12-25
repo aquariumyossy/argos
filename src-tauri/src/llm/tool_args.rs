@@ -319,6 +319,19 @@ mod tests {
     }
 
     #[test]
+    fn edit_office_takes_position_and_formula_arguments() {
+        let mut args = json!({
+            "filename": "a.docx",
+            "targets": [{"index": 1, "text": "甲"}],
+            "operations": [{"op": "clone", "table": 1, "row": 2}],
+            "freeze_formulas": true
+        });
+        assert_eq!(check_keys(tools::TOOL_EDIT_OFFICE, &mut args), Ok(None));
+        let mut unknown = json!({"filename": "a.docx", "rows": []});
+        assert!(check_keys(tools::TOOL_EDIT_OFFICE, &mut unknown).is_err());
+    }
+
+    #[test]
     fn spellings_the_tools_already_read_are_not_unknown() {
         for (name, mut args) in [
             (

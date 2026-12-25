@@ -642,10 +642,29 @@ pub fn tools_schema_with(
                                 "text": { "type": "string" },
                                 "sheet": { "type": "string" },
                                 "cell": { "type": "string" },
-                                "value": {}
+                                "value": {},
+                                "formula": { "type": "string" },
+                                "replace_formula": { "type": "boolean" }
                             }
                         }
-                    }
+                    },
+                    "operations": {
+                        "type": "array",
+                        "description": "Word の行・段落の複製と削除。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string", "enum": ["clone", "delete"] },
+                                "index": { "type": "integer" },
+                                "table": { "type": "integer" },
+                                "row": { "type": "integer" },
+                                "text": { "type": "string" },
+                                "texts": { "type": "array" }
+                            },
+                            "required": ["op"]
+                        }
+                    },
+                    "freeze_formulas": { "type": "boolean", "description": "Word の数式を表示値の文字にする（頼まれたときだけ）。" }
                 }
             }
         }

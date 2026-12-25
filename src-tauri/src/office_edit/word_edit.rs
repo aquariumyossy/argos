@@ -60,46 +60,64 @@ fn resolve(
         } => {
             let cell = table_cell(tree, body, table, row, column)?;
             let place = format!("表{table} の R{row} C{column}");
-            let paragraphs: Vec<usize> = word::blocks(tree, cell)
-                .into_iter()
-                .filter_map(|block| match block {
-                    Block::Paragraph(element) => Some(element),
-                    Block::Table(_) => None,
-                })
-                .collect();
-            if paragraphs.is_empty() {
-                return Err(format!("{place} に書き込める段落がありません。"));
+            if line.is_none() {
+                let writes = cell_writes(tree, fields, cell, text, &place)?;
+                if writes.len() > 1 {
+                    notes.push(format!(
+                        "{place} は複数の段落があったため、まとめて書き換えました（1段落だけなら line を指定）。"
+                    ));
+                }
+                return Ok(writes);
             }
-            if let Some(line) = line {
-                let element = paragraphs
-                    .get(line - 1)
-                    .copied()
-                    .ok_or_else(|| format!("{place} の段落は {} 個です。", paragraphs.len()))?;
-                return Ok(vec![(element, text.to_string(), place)]);
-            }
-            let filled: Vec<usize> = paragraphs
-                .iter()
-                .copied()
-                .filter(|&element| {
-                    !word::paragraph(tree, fields, element)
-                        .marked(tree, fields)
-                        .trim()
-                        .is_empty()
-                })
-                .collect();
-            let first = filled.first().copied().unwrap_or(paragraphs[0]);
-            let mut writes = vec![(first, text.to_string(), place.clone())];
-            for &other in filled.iter().skip(1) {
-                writes.push((other, String::new(), place.clone()));
-            }
-            if writes.len() > 1 {
-                notes.push(format!(
-                    "{place} は複数の段落があったため、まとめて書き換えました（1段落だけなら line を指定）。"
-                ));
-            }
-            Ok(writes)
+            let paragraphs = cell_paragraphs(tree, cell, &place)?;
+            let element = line
+                .and_then(|line| paragraphs.get(line - 1).copied())
+                .ok_or_else(|| format!("{place} の段落は {} 個です。", paragraphs.len()))?;
+            Ok(vec![(element, text.to_string(), place)])
         }
     }
+}
+
+fn cell_paragraphs(tree: &Tree, cell: usize, place: &str) -> Result<Vec<usize>, String> {
+    let paragraphs: Vec<usize> = word::blocks(tree, cell)
+        .into_iter()
+        .filter_map(|block| match block {
+            Block::Paragraph(element) => Some(element),
+            Block::Table(_) => None,
+        })
+        .collect();
+    if paragraphs.is_empty() {
+        return Err(format!("{place} に書き込める段落がありません。"));
+    }
+    Ok(paragraphs)
+}
+
+/// The whole cell's new text: the first filled paragraph gets it and the other
+/// filled paragraphs are emptied.
+pub(crate) fn cell_writes(
+    tree: &Tree,
+    fields: &Fields,
+    cell: usize,
+    text: &str,
+    place: &str,
+) -> Result<Vec<(usize, String, String)>, String> {
+    let paragraphs = cell_paragraphs(tree, cell, place)?;
+    let filled: Vec<usize> = paragraphs
+        .iter()
+        .copied()
+        .filter(|&element| {
+            !word::paragraph(tree, fields, element)
+                .marked(tree, fields)
+                .trim()
+                .is_empty()
+        })
+        .collect();
+    let first = filled.first().copied().unwrap_or(paragraphs[0]);
+    let mut writes = vec![(first, text.to_string(), place.to_string())];
+    for &other in filled.iter().skip(1) {
+        writes.push((other, String::new(), place.to_string()));
+    }
+    Ok(writes)
 }
 
 pub(crate) fn body_paragraph(body: &Body, index: usize) -> Result<usize, String> {

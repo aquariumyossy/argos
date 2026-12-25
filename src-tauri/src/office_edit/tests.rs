@@ -5595,3 +5595,182 @@ fn freezing_needs_a_formula_field_in_a_word_file() {
     assert!(err.contains("Word の指定です"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn invoice_body() -> String {
+    let row = |name: &str, qty: &str, extra: &str| {
+        format!(
+            r#"<w:tr w14:paraId="1A2B3C4D" w14:textId="77777777">{}{}</w:tr>"#,
+            wtc("", &format!(r#"<w:p w14:paraId="0000000{qty}"><w:bookmarkStart w:id="{qty}" w:name="b{qty}"/><w:r><w:rPr><w:b/></w:rPr><w:t>{name}</w:t></w:r><w:bookmarkEnd w:id="{qty}"/></w:p>"#)),
+            wtc("", &format!("{}{extra}", wp(qty))),
+        )
+    };
+    format!(
+        "{}<w:tbl>{}{}{}</w:tbl>{}{}",
+        wp("請求書"),
+        row("品名", "0", ""),
+        row("りんご", "2", ""),
+        row("みかん", "3", ""),
+        wp("備考"),
+        wp("以上"),
+    )
+}
+
+#[test]
+fn word_rows_and_paragraphs_clone_and_delete() {
+    let dir = temp_dir("ops");
+    let src = dir.join("請求書.docx");
+    word_file(&src, &invoice_body());
+    let edited = edit_args(
+        &src,
+        &dir,
+        json!({"operations": [
+            {"op": "clone", "table": 1, "row": 2, "texts": ["ぶどう", 5]},
+            {"op": "clone", "table": 1, "row": 2, "texts": ["もも", null]},
+            {"op": "delete", "table": 1, "row": 3},
+            {"op": "clone", "index": 2, "text": "備考の追記"},
+            {"op": "delete", "index": 3}
+        ]}),
+    )
+    .unwrap();
+    assert!(
+        edited.report.contains("行・段落の複製: 3、削除: 2"),
+        "{}",
+        edited.report
+    );
+    assert_docx_xml_well_formed(&edited.path);
+    let document = read_entry(&edited.path, "word/document.xml");
+    let order: Vec<usize> = ["りんご", "ぶどう", "もも", "備考", "備考の追記"]
+        .iter()
+        .map(|text| document.find(&format!(">{text}<")).unwrap_or_else(|| panic!("{text} {document}")))
+        .collect();
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{document}");
+    assert!(!document.contains("みかん"), "{document}");
+    assert!(!document.contains("以上"), "{document}");
+    assert_eq!(document.matches("w14:paraId").count(), 2 + 2, "{document}");
+    assert_eq!(document.matches("w:bookmarkStart").count(), 2, "{document}");
+    assert!(
+        document.contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">ぶどう</w:t></w:r>"#),
+        "{document}"
+    );
+    let outline = outline_of(&edited.path, 4_000);
+    assert!(outline.contains("R3: C1「ぶどう」 | C2「5」"), "{outline}");
+    assert!(outline.contains("R4: C1「もも」 | C2「2」"), "{outline}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_operations_refuse_merges_fields_and_tracked_changes() {
+    let dir = temp_dir("ops-refuse");
+    let src = dir.join("帳票.docx");
+    let merged = format!(
+        "<w:tbl><w:tr>{}</w:tr><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>",
+        wtc(r#"<w:gridSpan w:val="2"/>"#, &wp("横")),
+        wtc(r#"<w:vMerge w:val="restart"/>"#, &wp("縦")),
+        wtc("", &wp("a")),
+        wtc("<w:vMerge/>", "<w:p/>"),
+        wtc("", &wp("b")),
+        wtc("", &wp("c")),
+        wtc("", &wp("d")),
+    );
+    let across = format!(
+        r#"<w:tbl><w:tr>{}</w:tr><w:tr>{}</w:tr></w:tbl>"#,
+        wtc("", r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> =1 </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r></w:p>"#),
+        wtc("", r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#),
+    );
+    let tracked_row = format!(
+        r#"<w:tbl><w:tr><w:trPr><w:ins w:id="9" w:author="a"/></w:trPr>{}</w:tr><w:tr>{}</w:tr></w:tbl>"#,
+        wtc("", &wp("追加行")),
+        wtc("", &wp("残り")),
+    );
+    let tracked = [
+        r#"<w:p><w:del w:id="1" w:author="a"><w:r><w:delText>旧</w:delText></w:r></w:del></w:p>"#,
+        r#"<w:p><w:moveFrom w:id="2" w:author="a"><w:r><w:t>移動元</w:t></w:r></w:moveFrom></w:p>"#,
+        r#"<w:p><w:moveTo w:id="3" w:author="a"><w:r><w:t>移動先</w:t></w:r></w:moveTo></w:p>"#,
+        r#"<w:p><w:ins w:id="4" w:author="a"><w:r><w:t>挿入</w:t></w:r></w:ins></w:p>"#,
+        r#"<w:p><w:pPr><w:sectPr/></w:pPr></w:p>"#,
+        r#"<w:p><w:r><w:drawing/></w:r></w:p>"#,
+    ]
+    .concat();
+    word_file(
+        &src,
+        &format!("{tracked}{merged}{}{across}{}{tracked_row}{}", wp("間"), wp("x"), wp("末")),
+    );
+    for (operation, wanted) in [
+        (json!({"op": "clone", "table": 1, "row": 1}), "結合セル"),
+        (json!({"op": "delete", "table": 1, "row": 2}), "結合セル"),
+        (json!({"op": "delete", "table": 1, "row": 3}), "結合セル"),
+        (json!({"op": "clone", "table": 2, "row": 1}), "またがるフィールド"),
+        (json!({"op": "delete", "table": 2, "row": 2}), "またがるフィールド"),
+        (json!({"op": "clone", "table": 3, "row": 1}), "変更履歴がある"),
+        (json!({"op": "delete", "index": 1}), "変更履歴がある"),
+        (json!({"op": "delete", "index": 2}), "変更履歴がある"),
+        (json!({"op": "clone", "index": 3}), "変更履歴がある"),
+        (json!({"op": "delete", "index": 4}), "変更履歴がある"),
+        (json!({"op": "delete", "index": 5}), "セクション区切り"),
+        (json!({"op": "clone", "index": 6}), "図や図形"),
+        (json!({"op": "delete", "index": 7}), "表がつながる"),
+        (json!({"op": "delete", "index": 9}), "表の直後"),
+        (json!({"op": "delete", "table": 1, "row": 5}), "行は 4 行"),
+        (json!({"op": "insert", "index": 1}), "clone か delete"),
+        (json!({"op": "delete", "index": 1, "text": "x"}), "text を指定できません"),
+        (json!({"op": "clone", "table": 1, "row": 4, "text": "x"}), "texts（左の列からの配列）"),
+        (json!({"op": "clone", "table": 1, "row": 4, "texts": ["1", "2", "3"]}), "セルは 2 個"),
+    ] {
+        let err = edit_args(&src, &dir, json!({"operations": [operation.clone()]})).unwrap_err();
+        assert!(err.contains(wanted), "{operation}: {err}");
+    }
+    let conflicts = [
+        (
+            json!({"operations": [{"op": "delete", "table": 1, "row": 4}, {"op": "clone", "table": 1, "row": 4}]}),
+            "重なっています",
+        ),
+        (
+            json!({"targets": [{"table": 1, "row": 4, "column": 1, "text": "z"}], "operations": [{"op": "delete", "table": 1, "row": 4}]}),
+            "書き換えながら削除できません",
+        ),
+        (
+            json!({"tracked": true, "operations": [{"op": "delete", "table": 1, "row": 4}]}),
+            "変更履歴にできません",
+        ),
+    ];
+    for (args, wanted) in conflicts {
+        let err = edit_args(&src, &dir, args.clone()).unwrap_err();
+        assert!(err.contains(wanted), "{args}: {err}");
+    }
+    let all_rows = edit_args(
+        &src,
+        &dir,
+        json!({"operations": [{"op": "delete", "table": 3, "row": 2}]}),
+    )
+    .unwrap();
+    assert!(!read_entry(&all_rows.path, "word/document.xml").contains("残り"));
+    let sheet = dir.join("表.xlsx");
+    write_one_sheet_xlsx(&sheet, "<si><t>a</t></si>", r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#);
+    let err = edit_args(&sheet, &dir, json!({"operations": [{"op": "delete", "index": 1}]}))
+        .unwrap_err();
+    assert!(err.contains("Word だけ"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_operations_keep_one_row_and_unpaired_bookmarks() {
+    let dir = temp_dir("ops-keep");
+    let src = dir.join("一行.docx");
+    word_file(
+        &src,
+        &format!(
+            r#"<w:tbl><w:tr>{}</w:tr></w:tbl><w:p><w:bookmarkStart w:id="1" w:name="s"/><w:r><w:t>始まり</w:t></w:r></w:p><w:p><w:bookmarkEnd w:id="1"/><w:r><w:t>終わり</w:t></w:r></w:p><w:p/>"#,
+            wtc("", &wp("唯一")),
+        ),
+    );
+    let err = edit_args(&src, &dir, json!({"operations": [{"op": "delete", "table": 1, "row": 1}]}))
+        .unwrap_err();
+    assert!(err.contains("すべての行は削除できません"), "{err}");
+    let edited = edit_args(&src, &dir, json!({"operations": [{"op": "delete", "index": 1}]})).unwrap();
+    let document = read_entry(&edited.path, "word/document.xml");
+    assert!(
+        document.contains(r#"<w:bookmarkStart w:id="1" w:name="s"/><w:p><w:bookmarkEnd w:id="1"/>"#),
+        "{document}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

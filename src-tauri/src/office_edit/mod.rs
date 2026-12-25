@@ -15,6 +15,7 @@ mod tree;
 mod word;
 mod word_edit;
 mod word_freeze;
+mod word_ops;
 mod xlsx;
 mod xmlscan;
 
@@ -62,7 +63,8 @@ const MAX_PARAGRAPHS: usize = 20;
 const MAX_FIND_CHARS: usize = 500;
 const MAX_REPLACE_CHARS: usize = 2_000;
 const MAX_PARAGRAPH_CHARS: usize = 8_000;
-const NOTHING_REQUESTED: &str = "replacements、paragraphs、targets、書式のいずれかを指定してください。";
+const NOTHING_REQUESTED: &str =
+    "replacements、paragraphs、targets、operations、書式のいずれかを指定してください。";
 pub(crate) const MAX_LEFTOVERS: usize = 30;
 
 #[derive(Debug, Clone)]
@@ -102,6 +104,8 @@ pub struct EditRequest {
     pub(crate) targets: Vec<targets::Target>,
     /// Turn Word `=` fields into their shown text.
     pub(crate) freeze_formulas: bool,
+    /// Paragraph and table-row clones and deletions (Word).
+    pub(crate) operations: Vec<word_ops::Operation>,
 }
 
 /// Blank settings use the Windows account name. `Argos` is only the last resort.
@@ -179,6 +183,8 @@ pub(crate) struct ChangeStats {
     pub positions: usize,
     /// Formula fields turned into fixed text.
     pub frozen: usize,
+    pub cloned: usize,
+    pub deleted: usize,
 }
 
 impl ChangeStats {
@@ -188,6 +194,8 @@ impl ChangeStats {
             || self.paragraphs > 0
             || self.positions > 0
             || self.frozen > 0
+            || self.cloned > 0
+            || self.deleted > 0
             || self.hits.iter().any(|(_, _, count)| *count > 0)
     }
 
@@ -209,6 +217,8 @@ impl ChangeStats {
             formatting: false,
             positions: 0,
             frozen: 0,
+            cloned: 0,
+            deleted: 0,
         }
     }
 }
@@ -443,6 +453,7 @@ pub(crate) fn edit_path_mode_as(
         && !request.excel.requested()
         && request.targets.is_empty()
         && !request.freeze_formulas
+        && request.operations.is_empty()
     {
         return Err(NOTHING_REQUESTED.into());
     }
@@ -475,6 +486,9 @@ pub(crate) fn edit_path_mode_as(
             "freeze_formulas は Word の指定です。Excel は targets に formula か value と replace_formula: true を指定してください。"
                 .into(),
         );
+    }
+    if !request.operations.is_empty() && ext != "docx" {
+        return Err("operations（行・段落の複製と削除）は Word だけです。".into());
     }
     if request.excel.requested() && ext != "xlsx" {
         return Err("列幅、セルの書式、印刷設定を変えられるのは Excel だけです。".into());
@@ -772,6 +786,7 @@ impl EditRequest {
             && self.paragraphs.iter().all(|item| item.keep_text)
             && self.targets.is_empty()
             && !self.freeze_formulas
+            && self.operations.is_empty()
             && !self.core_authors.requested()
     }
 
@@ -820,6 +835,7 @@ impl EditRequest {
             push_paragraph(&mut paragraphs, match_text, text, keep_text, patch)?;
         }
         let targets = targets::parse(args)?;
+        let operations = word_ops::parse(args)?;
         let core_authors = authors::core_authors_from_args(args)?;
         let excel = crate::xlsx_fmt::parse_excel_edit(args)?;
         if replacements.is_empty()
@@ -829,6 +845,7 @@ impl EditRequest {
             && !excel.requested()
             && targets.is_empty()
             && !arg_bool(args.get("freeze_formulas"))
+            && operations.is_empty()
         {
             return Err(NOTHING_REQUESTED.into());
         }
@@ -837,6 +854,11 @@ impl EditRequest {
             return Err(
                 "targets は変更履歴にできません。tracked を外すか、replacements で指定してください。"
                     .into(),
+            );
+        }
+        if track_changes && !operations.is_empty() {
+            return Err(
+                "operations は変更履歴にできません。tracked を外して呼び直してください。".into(),
             );
         }
         if replacements.len() > MAX_REPLACEMENTS {
@@ -860,6 +882,7 @@ impl EditRequest {
             excel,
             targets,
             freeze_formulas: arg_bool(args.get("freeze_formulas")),
+            operations,
         })
     }
 }
@@ -1226,6 +1249,12 @@ fn format_report(
         out.push_str(&format!(
             "数式を固定値にした: {} 個（変更履歴には記録しません）\n",
             stats.frozen
+        ));
+    }
+    if stats.cloned > 0 || stats.deleted > 0 {
+        out.push_str(&format!(
+            "行・段落の複製: {}、削除: {}\n",
+            stats.cloned, stats.deleted
         ));
     }
     if stats.positions > 0 {

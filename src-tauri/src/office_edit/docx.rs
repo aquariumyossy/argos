@@ -72,6 +72,7 @@ pub fn edit(
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
+    super::word_ops::check_targets(&req.operations, &word_targets)?;
 
     let mut hits = Vec::new();
     for edit in &req.paragraphs {
@@ -258,11 +259,7 @@ pub fn edit(
         );
     }
     if !word_targets.is_empty() {
-        let entry = entries
-            .iter()
-            .position(|(name, _)| name.replace('\\', "/") == "word/document.xml")
-            .ok_or("本文のない .docx です。")?;
-        let xml = decode_xml_bytes(&entries[entry].1).ok_or("本文を文字列として読めません。")?;
+        let (entry, xml) = document_xml(entries)?;
         let written = super::word_edit::apply_targets(&xml, &word_targets)?;
         entries[entry].1 = written.xml.into_bytes();
         stats.positions += written.count;
@@ -271,12 +268,29 @@ pub fn edit(
     if req.word_format.requested() || req.paragraphs.iter().any(|item| item.patch.requested()) {
         stats.formatting = super::docx_format::apply(entries, req, &mut stats.notes)?;
     }
+    if !req.operations.is_empty() {
+        let (entry, xml) = document_xml(entries)?;
+        let (next, written) = super::word_ops::apply(&xml, &req.operations)?;
+        entries[entry].1 = next.into_bytes();
+        stats.cloned = written.cloned;
+        stats.deleted = written.deleted;
+        stats.notes.extend(written.notes);
+    }
     super::edit_doc_props(entries, req, &mut stats);
     super::authors::apply(entries, &req.core_authors, &mut stats)?;
     fill_near_misses(entries, &mut stats);
     super::note_unreachable_misses(entries, &mut stats);
     super::note_remaining_authors(entries, req, &mut stats, false);
     Ok(stats)
+}
+
+fn document_xml(entries: &[(String, Vec<u8>)]) -> Result<(usize, String), String> {
+    let entry = entries
+        .iter()
+        .position(|(name, _)| name.replace('\\', "/") == "word/document.xml")
+        .ok_or("本文のない .docx です。")?;
+    let xml = decode_xml_bytes(&entries[entry].1).ok_or("本文を文字列として読めません。")?;
+    Ok((entry, xml))
 }
 
 fn fill_near_misses(entries: &[(String, Vec<u8>)], stats: &mut ChangeStats) {
