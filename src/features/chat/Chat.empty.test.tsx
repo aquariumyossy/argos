@@ -170,18 +170,20 @@ describe("empty chat", () => {
     ).toBeNull();
   });
 
-  it("shows the model in use beside the input and nothing when none is set", async () => {
+  it("puts the model switcher right after the prompt button", async () => {
     const name = "example-org/very-long-model-name-instruct-32b-q4_k_m";
     mockChat([], name);
     render(<Chat />);
-    const label = await screen.findByTitle(name);
-    expect(label.textContent).toBe(name);
-    expect(label.getAttribute("aria-label")).toBe(`使用中のモデル: ${name}`);
+    const trigger = await screen.findByRole("button", { name: `モデルの切り替え（使用中: ${name}）` });
+    expect(trigger.title).toBe(name);
+    const prompt = screen.getByRole("button", { name: "プロンプトの保存と呼出" });
+    expect(prompt.parentElement?.nextElementSibling).toBe(trigger.parentElement);
 
     cleanup();
     mockChat([]);
     render(<Chat />);
-    await screen.findByRole("button", { name: "できることを聞く" });
-    expect(screen.queryByLabelText(/使用中のモデル/)).toBeNull();
+    expect(
+      await screen.findByRole("button", { name: "モデルの切り替え（使用中: 未設定）" }),
+    ).toBeTruthy();
   });
 });

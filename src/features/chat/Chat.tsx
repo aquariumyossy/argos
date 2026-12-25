@@ -21,6 +21,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import ChatScopePicker from "./ChatScopePicker";
 import ChatNotePicker from "./ChatNotePicker";
+import ModelSwitcher from "./ModelSwitcher";
 import PromptLibrary from "./PromptLibrary";
 import { applyComposerHeight } from "./composerSize";
 import { isImeEnter } from "./imeEnter";
@@ -3691,7 +3692,16 @@ export default function Chat() {
             >
               {indexSearch ? "インデックス検索オン" : "インデックス検索オフ"}
             </button>
-            <PromptLibrary text={draft} disabled={busy} onRecall={applyTemplate} />
+            <div className="chat-prompt-model">
+              <PromptLibrary text={draft} disabled={busy} onRecall={applyTemplate} />
+              <ModelSwitcher
+                model={activeModel}
+                threadId={active?.id ?? null}
+                disabled={busy}
+                onSelected={() => refreshActiveModel()}
+                onError={setError}
+              />
+            </div>
             <span className="chat-context-meter">
               <span
                 className={nearBudget ? "chat-char-meter warn" : "chat-char-meter"}
@@ -3707,15 +3717,6 @@ export default function Chat() {
               <span className="chat-thinking-budget" title={thinkingBudgetLabel(thinkingBudget)}>
                 {thinkingBudgetLabel(thinkingBudget)}
               </span>
-              {activeModel ? (
-                <span
-                  className="chat-model-name"
-                  title={activeModel}
-                  aria-label={`使用中のモデル: ${activeModel}`}
-                >
-                  {activeModel}
-                </span>
-              ) : null}
             </span>
           </div>
           <div className="chat-composer-row">

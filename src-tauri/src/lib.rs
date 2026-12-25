@@ -624,6 +624,8 @@ pub fn run() {
             llm::commands::llm_test_connection,
             llm::commands::llm_thinking_budget,
             llm::commands::llm_active_model,
+            llm::commands::llm_model_choices,
+            llm::commands::llm_select_model,
             llm::commands::llm_list_models,
             notices::read_bundled_notice,
             routines::commands::show_routines_window,

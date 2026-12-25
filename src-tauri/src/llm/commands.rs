@@ -1294,6 +1294,139 @@ pub fn llm_active_model(state: State<'_, Arc<AppState>>, thread_id: Option<Strin
     llm::endpoints::displayed_model(&state.settings.read(), thread_id.as_deref().unwrap_or(""))
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoiceGroup {
+    /// Row in the saved endpoint list.
+    endpoint: usize,
+    url: String,
+    models: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoices {
+    active_endpoint: Option<usize>,
+    active_model: String,
+    groups: Vec<ModelChoiceGroup>,
+}
+
+const MODEL_LIST_TIMEOUT_MS: u32 = 4_000;
+
+/// Each registered server's saved model, plus what the server lists when `fetch`.
+async fn model_choices(
+    mut settings: crate::db::Settings,
+    thread_id: &str,
+    fetch: bool,
+) -> ModelChoices {
+    llm::endpoints::sync_settings_endpoints(&mut settings);
+    let rows: Vec<(usize, crate::db::LlmEndpoint)> = settings
+        .llm_endpoints
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !row.url.trim().is_empty())
+        .map(|(index, row)| (index, row.clone()))
+        .collect();
+    let lists = futures_util::future::join_all(rows.iter().map(|(_, row)| {
+        let mut probe = settings.clone();
+        llm::endpoints::apply_endpoint(&mut probe, row);
+        probe.llm_timeout_ms = MODEL_LIST_TIMEOUT_MS;
+        async move {
+            if !fetch {
+                return Vec::new();
+            }
+            let limit = std::time::Duration::from_millis(u64::from(MODEL_LIST_TIMEOUT_MS));
+            match tokio::time::timeout(limit, llm::list_models(&probe)).await {
+                Ok(Ok(models)) => models.into_iter().map(|model| model.id).collect(),
+                _ => Vec::new(),
+            }
+        }
+    }))
+    .await;
+    let (active_url, active_model) = llm::endpoints::displayed_target(&settings, thread_id);
+    let same_url = |row: &crate::db::LlmEndpoint| llm::normalize_base_url(&row.url) == active_url;
+    let active_endpoint = rows
+        .iter()
+        .find(|(_, row)| same_url(row) && row.model.trim() == active_model)
+        .or_else(|| rows.iter().find(|(_, row)| same_url(row)))
+        .map(|(index, _)| *index);
+    let groups = rows
+        .iter()
+        .zip(lists)
+        .map(|((index, row), listed)| {
+            let mut models: Vec<String> = Vec::new();
+            for model in std::iter::once(row.model.trim().to_string()).chain(listed) {
+                if !model.is_empty() && !models.contains(&model) {
+                    models.push(model);
+                }
+            }
+            ModelChoiceGroup {
+                endpoint: *index,
+                url: row.url.clone(),
+                models,
+            }
+        })
+        .collect();
+    ModelChoices {
+        active_endpoint,
+        active_model,
+        groups,
+    }
+}
+
+/// Save the chosen model the same way the settings screen would.
+fn store_model_choice(
+    state: &AppState,
+    endpoint: usize,
+    url: &str,
+    model: &str,
+) -> Result<crate::db::Settings, String> {
+    let mut live = state.settings.write();
+    let mut next = live.clone();
+    llm::endpoints::select_model(&mut next, endpoint, url, model)?;
+    crate::db::retain_endpoint_contexts(&mut next);
+    let (context_url, context_model) = llm::endpoints::saved_job_target(&next);
+    next.llm_context_from_server =
+        crate::db::reported_context(&next, &context_url, &context_model).is_some();
+    crate::db::apply_runtime_llm_limits(&mut next);
+    crate::commands::commit_settings(state, &next)?;
+    *live = next.clone();
+    llm::endpoints::forget_thread_endpoints(&next);
+    Ok(next)
+}
+
+#[tauri::command]
+pub async fn llm_model_choices(
+    state: State<'_, Arc<AppState>>,
+    thread_id: Option<String>,
+    fetch: bool,
+) -> Result<ModelChoices, String> {
+    let settings = state.settings.read().clone();
+    Ok(model_choices(settings, thread_id.as_deref().unwrap_or(""), fetch).await)
+}
+
+#[tauri::command]
+pub async fn llm_select_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    endpoint: usize,
+    url: String,
+    model: String,
+) -> Result<(), String> {
+    let saved = store_model_choice(state.inner(), endpoint, &url, &model)?;
+    if let Some(row) = saved.llm_endpoints.get(endpoint) {
+        start_context_probe(
+            &app,
+            state.inner(),
+            row.url.clone(),
+            row.api_key.clone(),
+            row.model.clone(),
+        );
+    }
+    let _ = app.emit("settings-updated", ());
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn llm_list_models(
     app: AppHandle,
@@ -9263,6 +9396,33 @@ mod tests {
         assert!(messages
             .iter()
             .all(|message| !message.content.contains("<tool_call>")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn model_choices_list_the_saved_and_served_models_and_a_pick_is_saved() {
+        let dir = std::env::temp_dir().join(format!("argos-models-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = r#"{"data":[{"id":"test-model"},{"id":"served-model"}]}"#;
+        let (port, _seen) = serve_script(vec![http_status(200, "OK", body)]);
+        let state = test_state(&dir, port, 8);
+        let url = format!("http://127.0.0.1:{port}/v1");
+
+        let saved_only = model_choices(state.settings.read().clone(), "", false).await;
+        assert_eq!(saved_only.groups[0].models, ["test-model"]);
+        let listed = model_choices(state.settings.read().clone(), "", true).await;
+        assert_eq!(listed.groups[0].models, ["test-model", "served-model"]);
+        assert_eq!(listed.active_endpoint, Some(0));
+        assert_eq!(listed.active_model, "test-model");
+
+        store_model_choice(&state, 0, &url, "served-model").unwrap();
+        assert_eq!(state.settings.read().llm_model, "served-model");
+        let stored = crate::db::Db::open(&dir.join("argos.db"))
+            .unwrap()
+            .load_settings();
+        assert_eq!(stored.llm_model, "served-model");
+        assert_eq!(stored.llm_endpoints[0].model, "served-model");
+        drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
