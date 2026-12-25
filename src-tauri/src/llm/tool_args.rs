@@ -192,6 +192,7 @@ fn accepted_outside_schema(name: &str, key: &str) -> bool {
         }
         tools::TOOL_CREATE_HTML | tools::TOOL_EDIT_HTML => key == "name",
         tools::TOOL_COPY_INDEXED_OFFICE => listed(&["paragraph_id", "id"]),
+        tools::TOOL_LAW => listed(&["law", "article"]),
         tools::TOOL_SEARCH | tools::TOOL_SEARCH_WEB => key == "ext",
         crate::llm::output_files::TOOL_OUTPUT_FILE => key == "name",
         crate::llm::created_files::TOOL_DELETE_OUTPUT => key == "name",
@@ -297,6 +298,12 @@ mod tests {
         }
         let mut unknown_tool = json!({"limit": 3});
         assert_eq!(check_keys("no_such_tool", &mut unknown_tool), Ok(None));
+    }
+
+    #[test]
+    fn law_article_top_level_law_and_article_are_not_noted_as_ignored() {
+        let mut args = json!({"law": "民法", "article": "555"});
+        assert_eq!(check_keys(tools::TOOL_LAW, &mut args), Ok(None));
     }
 
     #[test]
