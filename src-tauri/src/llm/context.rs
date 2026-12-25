@@ -32,6 +32,17 @@ pub const TRIM_EXCHANGE_BATCH: usize = 4;
 pub const TOOL_STUB_USER_BATCH: usize = 2;
 /// Old tool output that is not itself a cited source.
 pub const OLD_TOOL_STUB: &str = "既読 （ツール結果の本文は省略しました）";
+/// A single tool result longer than this may be compressed once it is two or
+/// more completed user turns old and still waiting for [`tool_stub_cutoff_index`].
+/// About 2,000 tokens at [`CHARS_PER_TOKEN`]. The trigger is turn age plus this
+/// size. Context-usage ratio and remaining token budget are not consulted.
+pub const EARLY_TOOL_COMPRESS_CHARS: usize = 3_200;
+/// Head kept from a long non-source tool result. Shorter than the trigger so a
+/// result just over the line still shrinks, and long enough that an office
+/// outline or file read still shows its start.
+pub const EARLY_OLD_TOOL_HEAD_CHARS: usize = 1_600;
+/// Appended after the kept head of a compressed non-source tool result.
+pub const EARLY_OLD_TOOL_OMITTED: &str = "…（前のターンのツール結果。長いので後半を省略）";
 
 pub fn estimate_tokens(text: &str) -> usize {
     let chars = char_len(text);
@@ -1498,6 +1509,10 @@ pub fn assemble_turns_with_suffix(
     apply_age_stubs(&mut built, pool);
     let full = full_sources_on_recent_turns(&built);
     dedupe_tool_bodies(&mut built, &full);
+    // Large results from two or more completed turns ago, still waiting for the
+    // batch stub cutoff, shrink now. Search/read uses the same 既読 stub the
+    // cutoff will write later, so the prefix stays byte-stable.
+    apply_early_large_tool_compression(&mut built, pool);
 
     let covered = covered_sources(&kept, &hist);
     let carried_summary = carried_summary(&built, &covered);
@@ -2279,11 +2294,126 @@ fn apply_age_stubs(built: &mut [BuiltTurn], pool: &[LlmSourceRow]) {
     }
 }
 
+/// Index of the most recent completed prior user turn. Tools before this index
+/// belong to turns two or more completed user turns ago. `None` when fewer than
+/// three real user turns exist, so the current turn and the previous one stay
+/// untouched.
+fn early_compress_before_index(built: &[BuiltTurn]) -> Option<usize> {
+    let users: Vec<usize> = built
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| is_real_user(row))
+        .map(|(index, _)| index)
+        .collect();
+    if users.len() < 3 {
+        return None;
+    }
+    Some(users[users.len() - 2])
+}
+
+fn is_raw_html_tool_payload(content: &str) -> bool {
+    if crate::llm::output_files::is_html_source_payload(content) {
+        return true;
+    }
+    let trimmed = content.trim_start();
+    let head: String = trimmed
+        .chars()
+        .take(15)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    head.starts_with("<!doctype html") || head.starts_with("<html")
+}
+
+/// Head excerpt for a long non-source tool result. `None` when the result is
+/// short, raw HTML, or the excerpt would not shrink it.
+fn early_other_tool_excerpt(content: &str) -> Option<String> {
+    if is_raw_html_tool_payload(content) {
+        return None;
+    }
+    if char_len(content) <= EARLY_TOOL_COMPRESS_CHARS {
+        return None;
+    }
+    let mut out: String = content.chars().take(EARLY_OLD_TOOL_HEAD_CHARS).collect();
+    out.push_str(EARLY_OLD_TOOL_OMITTED);
+    if char_len(&out) >= char_len(content) {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_read_note_name(tool_name: Option<&str>) -> bool {
+    tool_name.map(str::trim) == Some(crate::llm::tools::TOOL_READ_NOTE)
+}
+
+/// Compress one still-full tool result that is old enough and large enough.
+/// Search/read and notes reuse [`stub_old_tool`] so a later cutoff rewrite is a
+/// no-op. Other tools keep a head excerpt. Raw HTML is left intact.
+fn compress_early_tool(
+    content: &str,
+    sources: &[LlmSourceRow],
+    tool_name: Option<&str>,
+) -> Option<String> {
+    if char_len(content) <= EARLY_TOOL_COMPRESS_CHARS {
+        return None;
+    }
+    if is_raw_html_tool_payload(content) {
+        return None;
+    }
+    if tool_result_lists_sources(tool_name) || is_read_note_name(tool_name) {
+        return Some(stub_old_tool(content, sources, tool_name));
+    }
+    early_other_tool_excerpt(content)
+}
+
+/// Shrink large tool results from completed turns older than the previous user
+/// turn, when those results are still past [`tool_stub_cutoff_index`]. The
+/// current in-flight turn and the most recent completed turn stay full text.
+/// Stored history is not rewritten: only the assembled request changes.
+fn apply_early_large_tool_compression(built: &mut [BuiltTurn], pool: &[LlmSourceRow]) {
+    let Some(compress_before) = early_compress_before_index(built) else {
+        return;
+    };
+    let tool_cutoff = tool_stub_cutoff_index(built);
+    let current_from = built.iter().rposition(is_real_user).unwrap_or(built.len());
+    for (index, row) in built.iter_mut().enumerate() {
+        if row.summary || row.turn.role != "tool" {
+            continue;
+        }
+        if index < tool_cutoff || index >= compress_before || index >= current_from {
+            continue;
+        }
+        // Size is the text that would otherwise be sent. Search/read stubs are
+        // built from the stored body so a later cutoff writes the same bytes.
+        if char_len(&row.turn.content) <= EARLY_TOOL_COMPRESS_CHARS {
+            continue;
+        }
+        let name = row.turn.name.clone();
+        let source = if tool_result_lists_sources(name.as_deref()) {
+            row.tool_backup
+                .clone()
+                .unwrap_or_else(|| row.turn.content.clone())
+        } else {
+            row.turn.content.clone()
+        };
+        if let Some(compressed) = compress_early_tool(&source, pool, name.as_deref()) {
+            row.turn.content = compressed;
+        }
+    }
+}
+
 /// Replace an old search/read result with one stub line per cite that result
-/// actually emitted and that is still in the ledger. Notes and other tools are
-/// not split. Cites removed from the ledger are left out.
+/// actually emitted and that is still in the ledger. Notes stay the omitted
+/// stub. Other long non-HTML tools keep the same head excerpt early compression
+/// already wrote, so the cutoff does not rewrite those bytes. Cites removed
+/// from the ledger are left out.
 fn stub_old_tool(content: &str, sources: &[LlmSourceRow], tool_name: Option<&str>) -> String {
     if !tool_result_lists_sources(tool_name) {
+        if is_read_note_name(tool_name) || is_raw_html_tool_payload(content) {
+            return OLD_TOOL_STUB.to_string();
+        }
+        if let Some(excerpt) = early_other_tool_excerpt(content) {
+            return excerpt;
+        }
         return OLD_TOOL_STUB.to_string();
     }
     let spans = emitted_header_spans(content, sources);
@@ -4031,7 +4161,6 @@ mod tests {
             "a full batch restores the usual cutoff"
         );
     }
-
 
     #[test]
     fn pdf_page_stub_uses_the_page_and_keeps_the_cite_number() {
@@ -5904,7 +6033,7 @@ mod tests {
         );
         let assistant_turn = turns.iter().find(|turn| turn.role == "assistant").unwrap();
         assert!(turn_tokens(assistant_turn) < estimate_tokens(calls) + 4);
-        assert_eq!(before, 47_554);
+        assert_eq!(before, 2_515);
         assert_eq!(used, 2_586);
         assert_eq!(naive, 92_578);
         assert_eq!(used, assembled);
@@ -6022,7 +6151,7 @@ mod tests {
         let next = history_with_question(&history, "");
         let (turns, _) = assemble_turns("役割", std::slice::from_ref(&hit), &next, 200_000);
         assert!(turns.iter().all(|turn| !turn.content.contains(&body)));
-        assert_eq!(before, 27_514);
+        assert_eq!(before, 2_492);
         assert_eq!(used, 2_563);
     }
 
@@ -6052,7 +6181,7 @@ mod tests {
         assert!(turns
             .iter()
             .any(|turn| turn.content.contains(OLD_TOOL_STUB)));
-        assert_eq!(before, 9_956);
+        assert_eq!(before, 2_469);
         assert_eq!(used, 2_495);
     }
 
@@ -6342,5 +6471,292 @@ mod tests {
         let (again, _) = assemble_turns("役割", &[], &history, 80_000);
         assert_eq!(again[1].content, turns[1].content);
         assert_eq!(again[2].content, turns[2].content);
+    }
+
+    fn tool_row(id: &str, name: &str, call_id: &str, content: &str) -> LlmMessageRow {
+        let mut tool = msg(id, "tool", content);
+        tool.tool_name = name.into();
+        tool.tool_call_id = call_id.into();
+        tool
+    }
+
+    fn assistant_call(id: &str, call_id: &str, name: &str) -> LlmMessageRow {
+        let mut assistant = msg(id, "assistant", "");
+        assistant.tool_calls = format!(
+            r#"[{{"id":"{call_id}","type":"function","function":{{"name":"{name}","arguments":"{{}}"}}}}]"#
+        );
+        assistant
+    }
+
+    fn tool_content<'a>(turns: &'a [ChatTurn], call_id: &str) -> &'a str {
+        turns
+            .iter()
+            .find(|turn| turn.role == "tool" && turn.tool_call_id.as_deref() == Some(call_id))
+            .map(|turn| turn.content.as_str())
+            .unwrap_or("")
+    }
+
+    #[test]
+    fn current_turn_and_one_turn_ago_keep_large_tool_outputs() {
+        let large = "現".repeat(EARLY_TOOL_COMPRESS_CHARS + 80);
+        let prior = "前".repeat(EARLY_TOOL_COMPRESS_CHARS + 80);
+        let history = vec![
+            msg("u1", "user", "先の質問"),
+            assistant_call("a1", "c1", "edit_office"),
+            tool_row("t1", "edit_office", "c1", &prior),
+            msg("a1b", "assistant", "直しました"),
+            msg("u2", "user", "今の質問"),
+            assistant_call("a2", "c2", "edit_office"),
+            tool_row("t2", "edit_office", "c2", &large),
+        ];
+        let stored: Vec<String> = history.iter().map(|row| row.content.clone()).collect();
+        let (turns, _) = assemble_turns("役割", &[], &history, 80_000);
+        assert_eq!(tool_content(&turns, "c1"), prior);
+        assert_eq!(tool_content(&turns, "c2"), large);
+        assert_eq!(
+            history
+                .iter()
+                .map(|row| row.content.clone())
+                .collect::<Vec<_>>(),
+            stored,
+            "assembly must not rewrite stored messages"
+        );
+        let current = turns
+            .iter()
+            .find(|turn| turn.tool_call_id.as_deref() == Some("c2"))
+            .unwrap();
+        assert_eq!(current.role, "tool");
+        assert_eq!(current.tool_call_id.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn two_turns_ago_compresses_only_outputs_over_the_char_threshold() {
+        let over = "超".repeat(EARLY_TOOL_COMPRESS_CHARS + 1);
+        let exact = "境".repeat(EARLY_TOOL_COMPRESS_CHARS);
+        let history = vec![
+            msg("u1", "user", "最初"),
+            assistant_call("a1", "c-over", "edit_office"),
+            tool_row("t-over", "edit_office", "c-over", &over),
+            assistant_call("a1b", "c-exact", "output_file"),
+            tool_row("t-exact", "output_file", "c-exact", &exact),
+            msg("a1c", "assistant", "確認しました"),
+            msg("u2", "user", "途中"),
+            msg("a2", "assistant", "続き"),
+            msg("u3", "user", "最新"),
+        ];
+        let (turns, _) = assemble_turns("役割", &[], &history, 80_000);
+        let compressed = tool_content(&turns, "c-over");
+        assert!(
+            compressed.starts_with(&"超".repeat(EARLY_OLD_TOOL_HEAD_CHARS)),
+            "{compressed}"
+        );
+        assert!(compressed.ends_with(EARLY_OLD_TOOL_OMITTED), "{compressed}");
+        assert!(!compressed.contains(&over), "{compressed}");
+        assert_eq!(tool_content(&turns, "c-exact"), exact);
+        assert_eq!(
+            turns
+                .iter()
+                .find(|turn| turn.tool_call_id.as_deref() == Some("c-over"))
+                .unwrap()
+                .role,
+            "tool"
+        );
+    }
+
+    #[test]
+    fn batch_waiting_turn_compresses_a_large_tool_and_keeps_the_previous_turn() {
+        let old = "古".repeat(EARLY_TOOL_COMPRESS_CHARS + 40);
+        let waiting = "待".repeat(EARLY_TOOL_COMPRESS_CHARS + 40);
+        let recent = "近".repeat(EARLY_TOOL_COMPRESS_CHARS + 40);
+        let history = vec![
+            msg("u1", "user", "一"),
+            assistant_call("a1", "c1", "edit_office"),
+            tool_row("t1", "edit_office", "c1", &old),
+            msg("a1b", "assistant", "済"),
+            msg("u2", "user", "二"),
+            msg("a2", "assistant", "二答"),
+            msg("u3", "user", "三"),
+            assistant_call("a3", "c3", "edit_office"),
+            tool_row("t3", "edit_office", "c3", &waiting),
+            msg("a3b", "assistant", "三答"),
+            msg("u4", "user", "四"),
+            assistant_call("a4", "c4", "edit_office"),
+            tool_row("t4", "edit_office", "c4", &recent),
+            msg("a4b", "assistant", "四答"),
+            msg("u5", "user", "五"),
+        ];
+        let (turns, _) = assemble_turns("役割", &[], &history, 200_000);
+        assert!(
+            !tool_content(&turns, "c1").contains(&old),
+            "the batch cutoff already stubs the oldest turn: {}",
+            tool_content(&turns, "c1")
+        );
+        let waiting_sent = tool_content(&turns, "c3");
+        assert!(
+            waiting_sent.ends_with(EARLY_OLD_TOOL_OMITTED),
+            "{waiting_sent}"
+        );
+        assert!(!waiting_sent.contains(&waiting), "{waiting_sent}");
+        assert_eq!(tool_content(&turns, "c4"), recent);
+    }
+
+    #[test]
+    fn early_search_stub_matches_the_later_cutoff_bytes() {
+        let body = "検索本文".repeat(900);
+        let mut hit = consumed("a", "tool", 0, &body, "u1", 12);
+        hit.path = r"C:\law\民法.txt".into();
+        hit.title = "民法.txt".into();
+        hit.paragraph_id = r"C:\law\民法.txt#4".into();
+        let tool_body = format_sources(std::slice::from_ref(&hit));
+        assert!(tool_body.chars().count() > EARLY_TOOL_COMPRESS_CHARS);
+        let history_three = vec![
+            msg("u1", "user", "調べて"),
+            assistant_call("a1", "c1", "search_index"),
+            tool_row("t1", "search_index", "c1", &tool_body),
+            msg("a1b", "assistant", "答え [12]"),
+            msg("u2", "user", "途中"),
+            msg("a2", "assistant", "続き"),
+            msg("u3", "user", "三つ目"),
+        ];
+        let (early, _) = assemble_turns("役割", std::slice::from_ref(&hit), &history_three, 80_000);
+        let early_tool = tool_content(&early, "c1").to_string();
+        let expected = stub_old_tool(&tool_body, std::slice::from_ref(&hit), Some("search_index"));
+        assert_eq!(early_tool, expected);
+        assert!(early_tool.contains("既読 [12]"), "{early_tool}");
+        assert!(!early_tool.contains(&body), "{early_tool}");
+        assert_eq!(
+            early
+                .iter()
+                .find(|turn| turn.tool_call_id.as_deref() == Some("c1"))
+                .unwrap()
+                .tool_call_id
+                .as_deref(),
+            Some("c1")
+        );
+
+        let mut history_four = history_three.clone();
+        history_four.push(msg("a3", "assistant", "了解"));
+        history_four.push(msg("u4", "user", "四つ目"));
+        let (later, _) = assemble_turns("役割", std::slice::from_ref(&hit), &history_four, 80_000);
+        assert_eq!(
+            tool_content(&later, "c1"),
+            early_tool,
+            "cutoff must not rewrite an early 既読 stub"
+        );
+        assert_eq!(history_three[2].content, tool_body);
+    }
+
+    #[test]
+    fn early_other_tool_excerpt_stays_when_the_cutoff_advances() {
+        let body = format!("見出し\n{}", "構".repeat(EARLY_TOOL_COMPRESS_CHARS + 50));
+        let history_three = vec![
+            msg("u1", "user", "直して"),
+            assistant_call("a1", "c1", "edit_office"),
+            tool_row("t1", "edit_office", "c1", &body),
+            msg("a1b", "assistant", "直しました"),
+            msg("u2", "user", "途中"),
+            msg("a2", "assistant", "続き"),
+            msg("u3", "user", "三つ目"),
+        ];
+        let (early, _) = assemble_turns("役割", &[], &history_three, 80_000);
+        let early_tool = tool_content(&early, "c1").to_string();
+        assert!(early_tool.ends_with(EARLY_OLD_TOOL_OMITTED), "{early_tool}");
+        assert!(early_tool.starts_with("見出し\n"), "{early_tool}");
+
+        let mut history_four = history_three.clone();
+        history_four.push(msg("a3", "assistant", "了解"));
+        history_four.push(msg("u4", "user", "四つ目"));
+        let (later, _) = assemble_turns("役割", &[], &history_four, 80_000);
+        assert_eq!(
+            tool_content(&later, "c1"),
+            early_tool,
+            "cutoff must keep the early excerpt bytes"
+        );
+        assert_eq!(history_three[2].content, body);
+    }
+
+    #[test]
+    fn early_read_note_uses_the_omitted_stub_and_stays_put() {
+        let note = "め".repeat(EARLY_TOOL_COMPRESS_CHARS + 20);
+        let history_three = vec![
+            msg("u1", "user", "ノート"),
+            assistant_call("a1", "c1", "read_note"),
+            tool_row("t1", "read_note", "c1", &note),
+            msg("a1b", "assistant", "読みました"),
+            msg("u2", "user", "途中"),
+            msg("a2", "assistant", "続き"),
+            msg("u3", "user", "三つ目"),
+        ];
+        let (early, _) = assemble_turns("役割", &[], &history_three, 80_000);
+        assert_eq!(tool_content(&early, "c1"), OLD_TOOL_STUB);
+        assert!(!tool_content(&early, "c1").contains('め'));
+
+        let mut history_four = history_three.clone();
+        history_four.push(msg("a3", "assistant", "了解"));
+        history_four.push(msg("u4", "user", "四つ目"));
+        let (later, _) = assemble_turns("役割", &[], &history_four, 80_000);
+        assert_eq!(tool_content(&later, "c1"), OLD_TOOL_STUB);
+        assert_eq!(history_three[2].content, note);
+    }
+
+    #[test]
+    fn early_compression_keeps_japanese_char_boundaries_and_skips_raw_html() {
+        let japanese = "漢字あいうえお".repeat(600);
+        assert!(japanese.chars().count() > EARLY_TOOL_COMPRESS_CHARS);
+        let html = format!(
+            "{}\n<!DOCTYPE html><html><body>{}</body></html>",
+            crate::llm::output_files::HTML_SOURCE_NOTE,
+            "頁".repeat(EARLY_TOOL_COMPRESS_CHARS)
+        );
+        let raw_html = format!(
+            "<html><body>{}</body></html>",
+            "素".repeat(EARLY_TOOL_COMPRESS_CHARS)
+        );
+        let history = vec![
+            msg("u1", "user", "最初"),
+            assistant_call("a1", "c-jp", "edit_office"),
+            tool_row("t-jp", "edit_office", "c-jp", &japanese),
+            assistant_call("a1b", "c-html", "output_file"),
+            tool_row("t-html", "output_file", "c-html", &html),
+            assistant_call("a1c", "c-raw", "output_file"),
+            tool_row("t-raw", "output_file", "c-raw", &raw_html),
+            msg("a1d", "assistant", "確認"),
+            msg("u2", "user", "途中"),
+            msg("a2", "assistant", "続き"),
+            msg("u3", "user", "最新"),
+        ];
+        let stored: Vec<String> = history.iter().map(|row| row.content.clone()).collect();
+        let (turns, _) = assemble_turns("役割", &[], &history, 80_000);
+        let excerpt = tool_content(&turns, "c-jp");
+        let head: String = japanese.chars().take(EARLY_OLD_TOOL_HEAD_CHARS).collect();
+        assert_eq!(excerpt, format!("{head}{EARLY_OLD_TOOL_OMITTED}"));
+        assert!(excerpt.is_char_boundary(head.len()));
+        assert_eq!(tool_content(&turns, "c-html"), html);
+        assert_eq!(tool_content(&turns, "c-raw"), raw_html);
+        assert_eq!(
+            history
+                .iter()
+                .map(|row| row.content.clone())
+                .collect::<Vec<_>>(),
+            stored
+        );
+    }
+
+    #[test]
+    fn early_compression_ignores_a_tight_budget_for_the_previous_turn() {
+        let recent = "近".repeat(EARLY_TOOL_COMPRESS_CHARS + 10);
+        let history = vec![
+            msg("u1", "user", "先"),
+            assistant_call("a1", "c1", "edit_office"),
+            tool_row("t1", "edit_office", "c1", &recent),
+            msg("a1b", "assistant", "済"),
+            msg("u2", "user", "今"),
+        ];
+        let (turns, _) = assemble_turns("役割", &[], &history, 80_000);
+        assert_eq!(
+            tool_content(&turns, "c1"),
+            recent,
+            "one completed turn ago stays full even when the result is large"
+        );
     }
 }
