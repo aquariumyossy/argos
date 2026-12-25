@@ -1088,7 +1088,11 @@ export default function Settings() {
               settingsRef.current = fresh;
               return fresh;
             }
-            const next = mergeUntouchedChatFields(current, fresh, dirtyChatFields.current);
+            let next = mergeUntouchedChatFields(current, fresh, dirtyChatFields.current);
+            if (!dirtyChatFields.current.has("llmEndpoints")) {
+              // The single fields mirror the first row.
+              next = withEndpoints(next, next.llmEndpoints);
+            }
             next.mailLastSyncAt = fresh.mailLastSyncAt;
             next.calendarLastSyncAt = fresh.calendarLastSyncAt;
             next.calendarTruncated = fresh.calendarTruncated;
@@ -2000,6 +2004,7 @@ export default function Settings() {
     const endpoints = settings.llmEndpoints.map((ep, i) =>
       i === index ? { ...ep, ...patch } : ep,
     );
+    dirtyChatFields.current.add("llmEndpoints");
     setSettings(withEndpoints(settings, endpoints));
   }
 
@@ -2038,6 +2043,7 @@ export default function Settings() {
       { url: "", apiKey: "", model: "", priority: false },
     ];
     replaceLlmEndpointIds([...llmEndpointIdsRef.current, allocLlmEndpointId()]);
+    dirtyChatFields.current.add("llmEndpoints");
     setSettings(withEndpoints(settings, endpoints));
   }
 
@@ -2047,6 +2053,7 @@ export default function Settings() {
       ...ep,
       priority: priority && i === index,
     }));
+    dirtyChatFields.current.add("llmEndpoints");
     setSettings(withEndpoints(settings, endpoints));
   }
 
@@ -2056,6 +2063,7 @@ export default function Settings() {
     const removedId = llmEndpointIdsRef.current[index];
     replaceLlmEndpointIds(llmEndpointIdsRef.current.filter((_, i) => i !== index));
     dropLlmEndpointClientState(removedId);
+    dirtyChatFields.current.add("llmEndpoints");
     setSettings(withEndpoints(settings, endpoints));
     setLlmModelsByRow((prev) => remapIndexedRecord(prev, index));
   }
@@ -2063,6 +2071,7 @@ export default function Settings() {
   function applySavedLlmSettings(saved: SettingsData) {
     const before = settingsRef.current?.llmEndpoints ?? [];
     syncLlmEndpointIds(before, saved.llmEndpoints);
+    dirtyChatFields.current.delete("llmEndpoints");
     setSettings(saved);
     settingsRef.current = saved;
     setLlmModelsByRow((prev) => remapIndexedRecordByEndpoints(prev, before, saved.llmEndpoints));
@@ -2265,6 +2274,7 @@ export default function Settings() {
             !autoPickedModel.current.has(pickKey)
           ) {
             autoPickedModel.current.add(pickKey);
+            dirtyChatFields.current.add("llmEndpoints");
             next = withEndpoints(
               next,
               next.llmEndpoints.map((item, itemIndex) =>
@@ -3826,7 +3836,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">
                   仕上がりの画像セルフチェック（Word/Excel）
-                  <HelpTip text="オンのとき、作成または編集のあとページ画像を見て書式を確かめます。オフでは Office も画像も使いません。" />
+                  <HelpTip text="オンのとき、Word・Excel を新しく作ったあと（create_docx / create_xlsx）にページ画像を見て書式を確かめます。edit_office での編集やひな型の再利用では確認しません。オフでは Office も画像も使いません。" />
                 </span>
                 <span className="field-leader" aria-hidden="true" />
                 <select

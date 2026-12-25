@@ -35,7 +35,7 @@ fn show_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_SHOW_OUTPUT,
-            "description": "この送信で保存したファイルのうち、ユーザーにカードで見せるファイル名を names に入れる。パスは渡さない。指定しない、または空のときは、この送信でできたファイルをすべてカードにする。カードに出さないファイルの名前は結果に残る。",
+            "description": "この送信で保存したファイルのうち、ユーザーにカードで見せるファイル名を names に入れる。指定しない、または空のときは、この送信でできたファイルをすべてカードにする。カードに出さないファイルの名前は結果に残る。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -59,11 +59,11 @@ fn delete_schema() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": { "type": "string", "description": "削除するファイル名。パスは渡さない。" },
+                    "filename": { "type": "string", "description": "削除するファイル名。" },
                     "names": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "削除するファイル名。パスは渡さない。"
+                        "description": "削除するファイル名。"
                     }
                 }
             }

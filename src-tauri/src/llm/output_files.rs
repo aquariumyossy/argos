@@ -443,7 +443,7 @@ fn schema() -> Value {
                 "properties": {
                     "action": { "type": "string", "description": "list、read、rename のいずれか。" },
                     "name": { "type": "string", "description": "list のとき、ファイル名の一部。空なら新しい順に最大200件。" },
-                    "filename": { "type": "string", "description": "read と rename の対象ファイル名。パスは渡さない。" },
+                    "filename": { "type": "string", "description": "read と rename の対象ファイル名。" },
                     "new_filename": { "type": "string", "description": "rename の新しいファイル名。拡張子は filename と同じ。" },
                     "overwrite": { "type": "boolean", "description": "rename で同名があるとき、true なら置き換える。省略時は何も書かない。" }
                 },

@@ -32,6 +32,7 @@ pub mod server_context;
 pub mod status;
 pub mod summary;
 pub mod thinking;
+pub mod tool_args;
 pub mod tools;
 pub mod transcript;
 pub mod usage;
@@ -521,7 +522,7 @@ fn turn_to_message(t: &ChatTurn) -> Option<Value> {
     }
     let mut m = serde_json::json!({ "role": role });
     if let Some(tcs) = &t.tool_calls {
-        m["tool_calls"] = tcs.clone();
+        m["tool_calls"] = tool_args::normalize_history_calls(tcs);
         if t.content.is_empty() {
             m["content"] = Value::Null;
         } else {
@@ -617,6 +618,8 @@ pub struct StreamOutcome {
     /// Structured `tool_calls` or a `<tool_call>` removed from the body.
     /// A call found only in reasoning leaves this false.
     pub tool_calls_from_content_or_structured: bool,
+    /// The body held a `<tool_call>` that was never closed. It was removed and not run.
+    pub unclosed_tool_call: bool,
     /// Server `usage.completion_tokens` when the response included it.
     pub completion_tokens: Option<u32>,
     /// llama.cpp `timings.predicted_ms` when the server reported decode time.
@@ -626,19 +629,23 @@ pub struct StreamOutcome {
 }
 
 impl StreamParse {
-    fn into_outcome(self) -> StreamOutcome {
+    fn into_outcome(self, offered: Option<&Value>) -> StreamOutcome {
         let mut calls = self.tool_calls;
         let mut content = self.content;
         let mut tool_calls_from_content_or_structured = !calls.is_empty();
+        let mut unclosed_tool_call = false;
         if calls.is_empty() {
-            let (stripped, embedded) = pull_embedded_tool_calls(&content);
-            if !embedded.is_empty() {
-                content = stripped;
-                calls.extend(embedded);
+            let found = pull_embedded_tool_calls(&content, offered);
+            unclosed_tool_call = found.unclosed;
+            if !found.calls.is_empty() {
+                content = found.text;
+                calls.extend(found.calls);
                 tool_calls_from_content_or_structured = true;
+            } else if found.unclosed {
+                // A draft call in the reasoning must not run in place of the cut one.
+                content = found.text;
             } else {
-                let (_, from_think) = pull_embedded_tool_calls(&self.reasoning);
-                calls.extend(from_think);
+                calls.extend(pull_embedded_tool_calls(&self.reasoning, offered).calls);
             }
         }
         calls.sort_by_key(|c| c.index);
@@ -656,6 +663,7 @@ impl StreamParse {
             predicted_ms: self.predicted_ms,
             decode_ms,
             tool_calls_from_content_or_structured,
+            unclosed_tool_call,
             tool_calls: calls
                 .into_iter()
                 .filter(|c| !c.name.is_empty() || !c.arguments.is_empty())
@@ -701,35 +709,195 @@ fn tool_call_from_value(v: &Value, index: i64) -> Option<ToolCallAcc> {
     })
 }
 
-/// Qwen / Hermes sometimes write `<tool_call>{...}</tool_call>` in content instead of `tool_calls`.
-fn pull_embedded_tool_calls(text: &str) -> (String, Vec<ToolCallAcc>) {
-    let mut calls = Vec::new();
-    let mut stripped = String::new();
+/// Sent once, in the request only, after a reply whose `<tool_call>` was never closed.
+pub(crate) const UNCLOSED_TOOL_CALL_HINT: &str = "直前のツール呼び出しは <tool_call> が閉じていなかったため実行していません。必要なら、途中で切らずに完全で正しいツール呼び出しをもう一度出してください。";
+pub(crate) const UNCLOSED_TOOL_CALL_PLACEHOLDER: &str = "（未完了のツール呼び出し）";
+pub(crate) const UNCLOSED_TOOL_CALL_NOTICE: &str =
+    "ツール呼び出しが途中で切れたため実行できませんでした。もう一度送ってください。";
+
+const TOOL_CALL_OPEN: &str = "<tool_call>";
+const TOOL_CALL_CLOSE: &str = "</tool_call>";
+const PARAMETER_CLOSE: &str = "</parameter>";
+
+#[derive(Debug, Default)]
+struct EmbeddedCalls {
+    text: String,
+    calls: Vec<ToolCallAcc>,
+    unclosed: bool,
+}
+
+/// The request-only turns that ask for the cut call again.
+pub(crate) fn unclosed_tool_call_retry_turns(content: &str) -> [ChatTurn; 2] {
+    let said = content.trim();
+    let said = if said.is_empty() {
+        UNCLOSED_TOOL_CALL_PLACEHOLDER
+    } else {
+        said
+    };
+    [
+        ChatTurn::text("assistant", said),
+        ChatTurn::text("user", UNCLOSED_TOOL_CALL_HINT),
+    ]
+}
+
+/// Qwen / Hermes sometimes write the call in content instead of `tool_calls`,
+/// as JSON or as `<function=…><parameter=…>` XML. `offered` is the request's tool
+/// list; a call naming anything else stays as text. `None` (no tools sent) accepts
+/// any name so the markup is still removed from the answer.
+fn pull_embedded_tool_calls(text: &str, offered: Option<&Value>) -> EmbeddedCalls {
+    let mut out = EmbeddedCalls::default();
     let mut rest = text;
-    let open = "<tool_call>";
-    let close = "</tool_call>";
-    while let Some(start) = rest.find(open) {
-        stripped.push_str(&rest[..start]);
-        let after = &rest[start + open.len()..];
-        let Some(end) = after.find(close) else {
-            stripped.push_str(&rest[start..]);
-            rest = "";
-            break;
-        };
-        let inner = after[..end].trim();
-        rest = &after[end + close.len()..];
-        if let Ok(v) = serde_json::from_str::<Value>(inner) {
-            if let Some(call) = tool_call_from_value(&v, calls.len() as i64) {
-                calls.push(call);
+    while let Some(start) = rest.find(TOOL_CALL_OPEN) {
+        out.text.push_str(&rest[..start]);
+        let after = &rest[start + TOOL_CALL_OPEN.len()..];
+        let next_open = after.find(TOOL_CALL_OPEN);
+        // A closing tag past the next opening tag belongs to that later block.
+        let close = after
+            .find(TOOL_CALL_CLOSE)
+            .filter(|end| next_open.map_or(true, |next| *end < next));
+        if let Some(end) = close {
+            let index = out.calls.len() as i64;
+            if let Some(call) = parse_embedded_call(after[..end].trim(), offered, index) {
+                out.calls.push(call);
+                rest = &after[end + TOOL_CALL_CLOSE.len()..];
                 continue;
             }
+            let stop = end + TOOL_CALL_CLOSE.len();
+            out.text.push_str(TOOL_CALL_OPEN);
+            out.text.push_str(&after[..stop]);
+            rest = &after[stop..];
+            continue;
         }
-        stripped.push_str(open);
-        stripped.push_str(inner);
-        stripped.push_str(close);
+        let segment = &after[..next_open.unwrap_or(after.len())];
+        let body = segment.trim_start();
+        // Prose that merely names the tag is left alone.
+        if body.starts_with('{') || body.starts_with("<function") || "<function".starts_with(body) {
+            out.unclosed = true;
+        } else {
+            out.text.push_str(TOOL_CALL_OPEN);
+            out.text.push_str(segment);
+        }
+        rest = &after[segment.len()..];
     }
-    stripped.push_str(rest);
-    (stripped, calls)
+    out.text.push_str(rest);
+    if out.unclosed {
+        out.text.truncate(out.text.trim_end().len());
+    }
+    out
+}
+
+fn parse_embedded_call(inner: &str, offered: Option<&Value>, index: i64) -> Option<ToolCallAcc> {
+    let call = if inner.starts_with("<function=") {
+        parse_xml_tool_call(inner, offered, index)?
+    } else {
+        tool_call_from_value(&serde_json::from_str::<Value>(inner).ok()?, index)?
+    };
+    match offered {
+        Some(tools) if offered_function(tools, &call.name).is_none() => None,
+        _ => Some(call),
+    }
+}
+
+fn offered_function<'a>(tools: &'a Value, name: &str) -> Option<&'a Value> {
+    tools.as_array()?.iter().find_map(|tool| {
+        let function = tool.get("function")?;
+        (function.get("name")?.as_str()? == name).then_some(function)
+    })
+}
+
+fn parse_xml_tool_call(inner: &str, offered: Option<&Value>, index: i64) -> Option<ToolCallAcc> {
+    let (name, rest) = inner.strip_prefix("<function=")?.split_once('>')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut body = rest.trim_end().strip_suffix("</function>")?.trim_start();
+    let properties = offered
+        .and_then(|tools| offered_function(tools, name))
+        .and_then(|function| function.pointer("/parameters/properties"));
+    let mut arguments = serde_json::Map::new();
+    while !body.is_empty() {
+        let (key, rest) = body.strip_prefix("<parameter=")?.split_once('>')?;
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let end = parameter_end(rest)?;
+        let raw = &rest[..end];
+        let raw = raw
+            .strip_prefix("\r\n")
+            .or_else(|| raw.strip_prefix('\n'))
+            .unwrap_or(raw);
+        let raw = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(raw);
+        let declared = properties
+            .and_then(|properties| properties.get(key))
+            .and_then(|property| property.get("type"));
+        // These spellings are not in the schema, and a number or null there
+        // would delete the matched text.
+        let value = if name == tools::TOOL_EDIT_OFFICE
+            && matches!(key, "find" | "from" | "old" | "replace" | "to" | "new")
+        {
+            Value::String(raw.to_string())
+        } else {
+            xml_parameter_value(raw, declared)
+        };
+        arguments.insert(key.to_string(), value);
+        body = rest[end + PARAMETER_CLOSE.len()..].trim_start();
+    }
+    Some(ToolCallAcc {
+        index,
+        id: format!("embed-{index}"),
+        name: name.to_string(),
+        arguments: Value::Object(arguments).to_string(),
+    })
+}
+
+/// The first closing tag followed by another parameter or nothing, so a value
+/// may itself contain `</parameter>`.
+fn parameter_end(text: &str) -> Option<usize> {
+    text.match_indices(PARAMETER_CLOSE)
+        .map(|(at, _)| at)
+        .find(|at| {
+            let tail = text[at + PARAMETER_CLOSE.len()..].trim_start();
+            tail.is_empty() || tail.starts_with("<parameter=")
+        })
+}
+
+/// XML carries no types, so the tool schema decides. A declared string stays
+/// verbatim even when it looks like a number or JSON.
+fn xml_parameter_value(raw: &str, declared: Option<&Value>) -> Value {
+    let types: Vec<&str> = match declared {
+        Some(Value::String(one)) => vec![one.as_str()],
+        Some(Value::Array(many)) => many.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let trimmed = raw.trim();
+    let json = || serde_json::from_str::<Value>(trimmed).ok();
+    let typed = types.iter().find_map(|kind| match *kind {
+        "integer" => json().filter(|value| value.is_i64() || value.is_u64()),
+        "number" => json().filter(Value::is_number),
+        "boolean" => match trimmed {
+            "true" | "True" => Some(Value::Bool(true)),
+            "false" | "False" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        "array" => json().filter(Value::is_array),
+        "object" => json().filter(Value::is_object),
+        "null" => matches!(trimmed, "null" | "None").then_some(Value::Null),
+        _ => None,
+    });
+    typed
+        .or_else(|| {
+            if types.contains(&"string") {
+                None
+            } else {
+                json()
+            }
+        })
+        .unwrap_or_else(|| Value::String(raw.to_string()))
 }
 
 fn requested_thinking(settings: &Settings, thinking: Option<bool>) -> bool {
@@ -1321,7 +1489,7 @@ async fn stream_chat_once(
         }
         // The body arrived in one piece, so first-chunk timing is not decode time.
         parse.first_output_at = None;
-        return Ok(parse.into_outcome());
+        return Ok(parse.into_outcome(tools));
     }
 
     let mut stream = resp.bytes_stream();
@@ -1378,7 +1546,7 @@ async fn stream_chat_once(
             }
         }
     }
-    Ok(parse.into_outcome())
+    Ok(parse.into_outcome(tools))
 }
 
 fn drain_sse_lines(
@@ -2419,7 +2587,7 @@ mod tests {
         drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
         assert_eq!(parse.content, "答え");
         assert_eq!(parse.completion_tokens, Some(21));
-        assert_eq!(parse.into_outcome().completion_tokens, Some(21));
+        assert_eq!(parse.into_outcome(None).completion_tokens, Some(21));
     }
 
     #[test]
@@ -2431,7 +2599,7 @@ mod tests {
         .to_string();
         let mut parse = StreamParse::default();
         drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
-        let out = parse.into_outcome();
+        let out = parse.into_outcome(None);
         assert_eq!(out.predicted_ms, Some(250.5));
         assert!(out.decode_ms.unwrap_or(0) > 0);
     }
@@ -2528,7 +2696,7 @@ mod tests {
         .to_string();
         let mut parse = StreamParse::default();
         drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
-        let out = parse.into_outcome();
+        let out = parse.into_outcome(None);
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].name, "search_index");
         assert!(out.tool_calls[0].arguments.contains("民法"));
@@ -4503,7 +4671,7 @@ mod tests {
             predicted_ms: None,
             first_output_at: None,
         };
-        let out = parse.into_outcome();
+        let out = parse.into_outcome(None);
         assert_eq!(out.reasoning, "検討");
         assert_eq!(out.content, "答え");
     }
@@ -4524,7 +4692,7 @@ mod tests {
             predicted_ms: None,
             first_output_at: None,
         };
-        let out = parse.into_outcome();
+        let out = parse.into_outcome(None);
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].name, "search_index");
         assert!(out.tool_calls[0].arguments.contains("民法555条"));
@@ -4546,7 +4714,7 @@ mod tests {
             predicted_ms: None,
             first_output_at: None,
         };
-        let out = parse.into_outcome();
+        let out = parse.into_outcome(None);
         assert!(!out.tool_calls_from_content_or_structured);
         assert_eq!(out.content, "結論は三か月です。");
         assert_eq!(out.tool_calls.len(), 1);
@@ -4567,7 +4735,7 @@ mod tests {
             predicted_ms: None,
             first_output_at: None,
         };
-        let out = structured.into_outcome();
+        let out = structured.into_outcome(None);
         assert!(out.tool_calls_from_content_or_structured);
         assert_eq!(out.content, "まだ調べます。");
         assert_eq!(out.tool_calls.len(), 1);
@@ -4581,9 +4749,176 @@ mod tests {
                 + "\n";
         let mut parse = StreamParse::default();
         drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
-        let out = parse.into_outcome();
+        let out = parse.into_outcome(None);
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].name, "read_unit");
         assert!(out.tool_calls[0].arguments.contains("u1"));
+    }
+
+    fn offered_tools() -> Value {
+        json!([
+            {"type": "function", "function": {"name": "search_index", "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "k": {"type": "integer"},
+                    "restrict": {"type": "boolean"},
+                    "path_prefixes": {"type": "array"},
+                    "xlsx": {"type": "object"},
+                    "size": {"type": "number"}
+                }
+            }}},
+            {"type": "function", "function": {"name": "create_note", "parameters": {
+                "type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}}
+            }}}
+        ])
+    }
+
+    fn content_outcome(content: &str, offered: Option<&Value>) -> StreamOutcome {
+        StreamParse {
+            content: content.to_string(),
+            ..StreamParse::default()
+        }
+        .into_outcome(offered)
+    }
+
+    #[test]
+    fn xml_tool_call_takes_parameter_types_from_the_offered_schema() {
+        let text = "調べます。\n<tool_call>\n<function=search_index>\n\
+<parameter=query>\n2024\n</parameter>\n\
+<parameter=k>\n8\n</parameter>\n\
+<parameter=restrict>\nTrue\n</parameter>\n\
+<parameter=path_prefixes>\n[\"C:\\\\docs\"]\n</parameter>\n\
+<parameter=xlsx>\n{\"font\": \"游ゴシック\"}\n</parameter>\n\
+<parameter=size>\n10.5\n</parameter>\n\
+</function>\n</tool_call>";
+        let tools = offered_tools();
+        let out = content_outcome(text, Some(&tools));
+        assert_eq!(out.content.trim(), "調べます。");
+        assert!(out.tool_calls_from_content_or_structured);
+        assert!(!out.unclosed_tool_call);
+        assert_eq!(out.tool_calls[0].name, "search_index");
+        let args: Value = serde_json::from_str(&out.tool_calls[0].arguments).unwrap();
+        assert_eq!(
+            args,
+            json!({
+                "query": "2024",
+                "k": 8,
+                "restrict": true,
+                "path_prefixes": ["C:\\docs"],
+                "xlsx": {"font": "游ゴシック"},
+                "size": 10.5
+            })
+        );
+    }
+
+    #[test]
+    fn xml_string_values_keep_newlines_and_closing_tags() {
+        let text = "<tool_call><function=create_note><parameter=title>\n[1, 2]\n</parameter>\
+<parameter=body>\n一行目\n</parameter> は文中の文字\n\n二行目\n</parameter></function></tool_call>";
+        let tools = offered_tools();
+        let out = content_outcome(text, Some(&tools));
+        let args: Value = serde_json::from_str(&out.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["title"], "[1, 2]");
+        assert_eq!(args["body"], "一行目\n</parameter> は文中の文字\n\n二行目");
+    }
+
+    #[test]
+    fn xml_edit_office_alias_values_stay_strings() {
+        let tools = json!([{"type": "function", "function": {"name": "edit_office", "parameters": {
+            "type": "object", "properties": {"filename": {"type": "string"}}
+        }}}]);
+        let text = "<tool_call><function=edit_office><parameter=filename>a.docx</parameter>\
+<parameter=find>令和6年</parameter><parameter=replace>2025</parameter></function></tool_call>";
+        let out = content_outcome(text, Some(&tools));
+        let args: Value = serde_json::from_str(&out.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["replace"], "2025");
+        let request = crate::office_edit::EditRequest::from_args(&args).unwrap();
+        assert_eq!(request.replacements[0].replace, "2025");
+
+        for (find, replace) in [("find", "replace"), ("from", "to"), ("old", "new")] {
+            let text = format!(
+                "<tool_call><function=edit_office><parameter={find}>2024</parameter>\
+<parameter={replace}>null</parameter></function></tool_call>"
+            );
+            let out = content_outcome(&text, Some(&tools));
+            let args: Value = serde_json::from_str(&out.tool_calls[0].arguments).unwrap();
+            assert_eq!(args[find], "2024", "{find}");
+            assert_eq!(args[replace], "null", "{replace}");
+        }
+    }
+
+    #[test]
+    fn embedded_calls_must_name_an_offered_tool_when_tools_were_sent() {
+        let xml = "<tool_call><function=delete_everything></function></tool_call>";
+        let json_call = r#"<tool_call>{"name":"delete_everything","arguments":{}}</tool_call>"#;
+        let tools = offered_tools();
+        for text in [xml, json_call] {
+            let out = content_outcome(text, Some(&tools));
+            assert!(out.tool_calls.is_empty(), "{text}");
+            assert_eq!(out.content, text);
+            assert!(!out.unclosed_tool_call);
+            let unsent = content_outcome(text, None);
+            assert_eq!(unsent.tool_calls.len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn unclosed_tool_call_is_removed_and_flagged_without_running() {
+        let tools = offered_tools();
+        for text in [
+            "作成します。\n<tool_call>\n<function=create_note>\n<parameter=title>\nメモ",
+            "作成します。\n<tool_call>\n{\"name\":\"create_note\",\"arguments\":{\"title\":\"メ",
+            "作成します。\n<tool_call>\n<function=create_note></function>",
+            "作成します。\n<tool_call>",
+        ] {
+            let out = StreamParse {
+                content: text.to_string(),
+                reasoning: r#"<tool_call>{"name":"create_note","arguments":{}}</tool_call>"#.into(),
+                ..StreamParse::default()
+            }
+            .into_outcome(Some(&tools));
+            assert!(out.unclosed_tool_call, "{text}");
+            assert!(out.tool_calls.is_empty(), "{text}");
+            assert_eq!(out.content, "作成します。", "{text}");
+        }
+        let nested = "<tool_call>\n<function=create_note>\n\
+<tool_call><function=search_index><parameter=query>a</parameter></function></tool_call>";
+        let out = content_outcome(nested, Some(&tools));
+        assert!(out.unclosed_tool_call);
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].name, "search_index");
+    }
+
+    #[test]
+    fn unclosed_call_does_not_borrow_the_next_blocks_closing_tag() {
+        let tools = offered_tools();
+        let text = "<tool_call><function=create_note><parameter=memo>下書き\n\
+<tool_call><function=search_index><parameter=query>期限</parameter></function></tool_call>";
+        let out = content_outcome(text, Some(&tools));
+        assert!(out.unclosed_tool_call);
+        let names: Vec<&str> = out
+            .tool_calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect();
+        assert_eq!(names, ["search_index"]);
+        assert_eq!(out.tool_calls[0].arguments, r#"{"query":"期限"}"#);
+    }
+
+    #[test]
+    fn prose_that_names_the_tag_is_not_an_unclosed_call() {
+        let tools = offered_tools();
+        let text = "`<tool_call>` というタグで呼び出します。";
+        let out = content_outcome(text, Some(&tools));
+        assert!(!out.unclosed_tool_call);
+        assert!(out.tool_calls.is_empty());
+        assert_eq!(out.content, text);
+        let then_call = format!(
+            "{text}<tool_call>{{\"name\":\"search_index\",\"arguments\":{{}}}}</tool_call>"
+        );
+        let out = content_outcome(&then_call, Some(&tools));
+        assert!(!out.unclosed_tool_call);
+        assert_eq!(out.tool_calls.len(), 1);
     }
 }

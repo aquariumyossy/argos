@@ -766,6 +766,76 @@ pub fn apply_endpoint(settings: &mut Settings, endpoint: &LlmEndpoint) {
     PinnedEndpoint::from_endpoint(endpoint).apply(settings);
 }
 
+/// Model name shown beside the chat input.
+pub fn displayed_model(settings: &Settings, thread_id: &str) -> String {
+    displayed_target(settings, thread_id).1
+}
+
+/// URL and model shown beside the chat input. Nothing is contacted. With
+/// automatic switching and no reply in this thread yet, the priority row is shown.
+pub fn displayed_target(settings: &Settings, thread_id: &str) -> (String, String) {
+    let mut view = settings.clone();
+    if view.llm_auto_switch && remembered_thread_endpoint(thread_id).is_none() {
+        apply_priority_if_set(&mut view);
+    } else {
+        apply_remembered_thread(&mut view, thread_id);
+    }
+    (
+        normalize_base_url(&view.llm_base_url),
+        view.llm_model.trim().to_string(),
+    )
+}
+
+/// Make `model` on the row at `index` the one the next job uses. With several
+/// servers the row is marked 優先 when it would not otherwise be picked.
+/// `url` guards against the list having changed since it was shown.
+pub fn select_model(
+    settings: &mut Settings,
+    index: usize,
+    url: &str,
+    model: &str,
+) -> Result<(), String> {
+    let url = normalize_base_url(url);
+    let model = model.trim();
+    // Settings that only set the single fields get their row, as the list showed it.
+    sync_settings_endpoints(settings);
+    let same_row = !url.is_empty()
+        && settings
+            .llm_endpoints
+            .get(index)
+            .is_some_and(|row| normalize_base_url(&row.url) == url);
+    if !same_row || model.is_empty() {
+        return Err("接続先の設定が変わりました。一覧を開き直して選んでください。".into());
+    }
+    let usable = |row: &LlmEndpoint| !row.url.trim().is_empty();
+    let rows = &mut settings.llm_endpoints;
+    let used = rows
+        .iter()
+        .position(|row| row.priority && usable(row))
+        .or_else(|| rows.iter().position(usable));
+    let several = rows.iter().filter(|row| usable(row)).count() > 1;
+    if several && (settings.llm_auto_switch || used != Some(index)) {
+        for (at, row) in rows.iter_mut().enumerate() {
+            row.priority = at == index;
+        }
+    }
+    rows[index].model = model.to_string();
+    sync_settings_endpoints(settings);
+    Ok(())
+}
+
+/// Drop what threads remember about these servers, so every thread follows the
+/// selection that was just saved.
+pub fn forget_thread_endpoints(settings: &Settings) {
+    let urls: Vec<String> = resolved_endpoints(settings)
+        .into_iter()
+        .map(|endpoint| endpoint.url)
+        .collect();
+    if let Ok(mut map) = thread_endpoints().lock() {
+        map.retain(|_, base| !urls.contains(base));
+    }
+}
+
 fn apply_priority_if_set(settings: &mut Settings) {
     crate::db::normalize_endpoint_priority(&mut settings.llm_endpoints);
     if let Some(endpoint) = resolved_endpoints(settings)
@@ -1723,5 +1793,81 @@ llamacpp:requests_processing{slot=\"1\"} 1
         apply_remembered_thread(&mut settings, &thread);
         assert_eq!(settings.llm_base_url, "http://127.0.0.1:1/v1");
         assert_eq!(settings.llm_model, "first");
+    }
+
+    #[test]
+    fn displayed_model_follows_the_endpoint_the_thread_used() {
+        let mut settings = Settings::default();
+        settings.llm_endpoints = vec![
+            endpoint("http://127.0.0.1:1/v1", "first"),
+            priority_endpoint("http://127.0.0.1:2/v1", "preferred"),
+        ];
+        sync_settings_endpoints(&mut settings);
+        assert_eq!(displayed_model(&settings, "model-a"), "preferred");
+        settings.llm_auto_switch = true;
+        assert_eq!(displayed_model(&settings, "model-a"), "preferred");
+        remember_thread_endpoint("model-a", "http://127.0.0.1:1/v1");
+        assert_eq!(displayed_model(&settings, "model-a"), "first");
+        settings.llm_auto_switch = false;
+        assert_eq!(displayed_model(&settings, "model-a"), "preferred");
+        let mut unset = Settings::default();
+        unset.llm_model = "  ".into();
+        assert_eq!(displayed_model(&unset, ""), "");
+    }
+
+    fn two_servers(auto_switch: bool) -> Settings {
+        let mut settings = Settings::default();
+        settings.llm_endpoints = vec![
+            endpoint("http://127.0.0.1:41001/v1", "first"),
+            endpoint("http://127.0.0.1:41002/v1", "second"),
+        ];
+        settings.llm_auto_switch = auto_switch;
+        sync_settings_endpoints(&mut settings);
+        settings
+    }
+
+    fn priorities(settings: &Settings) -> Vec<bool> {
+        settings
+            .llm_endpoints
+            .iter()
+            .map(|row| row.priority)
+            .collect()
+    }
+
+    #[test]
+    fn selecting_a_model_marks_a_row_only_when_it_would_not_be_used() {
+        let mut settings = two_servers(false);
+        select_model(&mut settings, 0, "http://127.0.0.1:41001/v1", "other").unwrap();
+        assert_eq!(priorities(&settings), [false, false]);
+        assert_eq!(settings.llm_model, "other");
+
+        select_model(&mut settings, 1, "http://127.0.0.1:41002/v1", "picked").unwrap();
+        assert_eq!(priorities(&settings), [false, true]);
+        assert_eq!(displayed_model(&settings, ""), "picked");
+
+        let mut auto = two_servers(true);
+        select_model(&mut auto, 0, "http://127.0.0.1:41001/v1", "first").unwrap();
+        assert_eq!(priorities(&auto), [true, false]);
+
+        let mut one = Settings::default();
+        one.llm_endpoints = vec![endpoint("http://127.0.0.1:41001/v1", "first")];
+        one.llm_auto_switch = true;
+        select_model(&mut one, 0, "http://127.0.0.1:41001/v1", "next").unwrap();
+        assert_eq!(priorities(&one), [false]);
+        assert_eq!(one.llm_model, "next");
+    }
+
+    #[test]
+    fn a_selection_for_a_changed_row_is_refused() {
+        let mut settings = two_servers(false);
+        let before = settings.llm_endpoints.clone();
+        for (index, url, model) in [
+            (1, "http://127.0.0.1:41001/v1", "x"),
+            (2, "http://127.0.0.1:41002/v1", "x"),
+            (1, "http://127.0.0.1:41002/v1", " "),
+        ] {
+            assert!(select_model(&mut settings, index, url, model).is_err());
+        }
+        assert_eq!(settings.llm_endpoints, before);
     }
 }

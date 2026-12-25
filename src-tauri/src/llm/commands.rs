@@ -127,6 +127,19 @@ enum ToolRun {
     Cancelled,
 }
 
+fn with_ignored_note(run: ToolRun, note: Option<String>) -> ToolRun {
+    let Some(note) = note else {
+        return run;
+    };
+    match run {
+        ToolRun::Done(mut exec) => {
+            exec.content = format!("{}\n{note}", exec.content);
+            ToolRun::Done(exec)
+        }
+        other => other,
+    }
+}
+
 async fn run_look_image(
     state: Arc<AppState>,
     thread_id: String,
@@ -134,8 +147,10 @@ async fn run_look_image(
     cancel: Arc<AtomicBool>,
     settings: crate::db::Settings,
 ) -> ToolRun {
-    let args: serde_json::Value =
-        serde_json::from_str(&arguments).unwrap_or_else(|_| serde_json::json!({}));
+    let args = match llm::tool_args::parse_tool_arguments(tools::TOOL_LOOK_IMAGE, &arguments) {
+        Ok(args) => args,
+        Err(message) => return ToolRun::Done(ToolExec::text(message)),
+    };
     let sources = state.db.list_llm_sources(&thread_id).unwrap_or_default();
     let target = match tools::resolve_look_image(&sources, &args) {
         Ok(target) => target,
@@ -193,8 +208,7 @@ fn prepare_indexed_scan(
     thread_id: &str,
     arguments: &str,
 ) -> Result<PreparedScan, String> {
-    let args: serde_json::Value =
-        serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::json!({}));
+    let args = llm::tool_args::parse_tool_arguments(tools::TOOL_LOOK_IMAGE, arguments)?;
     let sources = state
         .db
         .list_llm_sources(thread_id)
@@ -1276,6 +1290,144 @@ pub async fn llm_thinking_budget(
 }
 
 #[tauri::command]
+pub fn llm_active_model(state: State<'_, Arc<AppState>>, thread_id: Option<String>) -> String {
+    llm::endpoints::displayed_model(&state.settings.read(), thread_id.as_deref().unwrap_or(""))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoiceGroup {
+    /// Row in the saved endpoint list.
+    endpoint: usize,
+    url: String,
+    models: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoices {
+    active_endpoint: Option<usize>,
+    active_model: String,
+    groups: Vec<ModelChoiceGroup>,
+}
+
+const MODEL_LIST_TIMEOUT_MS: u32 = 4_000;
+
+/// Each registered server's saved model, plus what the server lists when `fetch`.
+async fn model_choices(
+    mut settings: crate::db::Settings,
+    thread_id: &str,
+    fetch: bool,
+) -> ModelChoices {
+    llm::endpoints::sync_settings_endpoints(&mut settings);
+    let rows: Vec<(usize, crate::db::LlmEndpoint)> = settings
+        .llm_endpoints
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !row.url.trim().is_empty())
+        .map(|(index, row)| (index, row.clone()))
+        .collect();
+    let lists = futures_util::future::join_all(rows.iter().map(|(_, row)| {
+        let mut probe = settings.clone();
+        llm::endpoints::apply_endpoint(&mut probe, row);
+        probe.llm_timeout_ms = MODEL_LIST_TIMEOUT_MS;
+        async move {
+            if !fetch {
+                return Vec::new();
+            }
+            let limit = std::time::Duration::from_millis(u64::from(MODEL_LIST_TIMEOUT_MS));
+            match tokio::time::timeout(limit, llm::list_models(&probe)).await {
+                Ok(Ok(models)) => models.into_iter().map(|model| model.id).collect(),
+                _ => Vec::new(),
+            }
+        }
+    }))
+    .await;
+    let (active_url, active_model) = llm::endpoints::displayed_target(&settings, thread_id);
+    let same_url = |row: &crate::db::LlmEndpoint| llm::normalize_base_url(&row.url) == active_url;
+    let active_endpoint = rows
+        .iter()
+        .find(|(_, row)| same_url(row) && row.model.trim() == active_model)
+        .or_else(|| rows.iter().find(|(_, row)| same_url(row)))
+        .map(|(index, _)| *index);
+    let groups = rows
+        .iter()
+        .zip(lists)
+        .map(|((index, row), listed)| {
+            let mut models: Vec<String> = Vec::new();
+            for model in std::iter::once(row.model.trim().to_string()).chain(listed) {
+                if !model.is_empty() && !models.contains(&model) {
+                    models.push(model);
+                }
+            }
+            ModelChoiceGroup {
+                endpoint: *index,
+                url: row.url.clone(),
+                models,
+            }
+        })
+        .collect();
+    ModelChoices {
+        active_endpoint,
+        active_model,
+        groups,
+    }
+}
+
+/// Save the chosen model the same way the settings screen would.
+fn store_model_choice(
+    state: &AppState,
+    endpoint: usize,
+    url: &str,
+    model: &str,
+) -> Result<crate::db::Settings, String> {
+    let mut live = state.settings.write();
+    let mut next = live.clone();
+    llm::endpoints::select_model(&mut next, endpoint, url, model)?;
+    crate::db::retain_endpoint_contexts(&mut next);
+    let (context_url, context_model) = llm::endpoints::saved_job_target(&next);
+    next.llm_context_from_server =
+        crate::db::reported_context(&next, &context_url, &context_model).is_some();
+    crate::db::apply_runtime_llm_limits(&mut next);
+    crate::commands::commit_settings(state, &next)?;
+    *live = next.clone();
+    llm::endpoints::forget_thread_endpoints(&next);
+    Ok(next)
+}
+
+#[tauri::command]
+pub async fn llm_model_choices(
+    state: State<'_, Arc<AppState>>,
+    thread_id: Option<String>,
+    fetch: bool,
+) -> Result<ModelChoices, String> {
+    let settings = state.settings.read().clone();
+    Ok(model_choices(settings, thread_id.as_deref().unwrap_or(""), fetch).await)
+}
+
+#[tauri::command]
+pub async fn llm_select_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    endpoint: usize,
+    url: String,
+    model: String,
+) -> Result<(), String> {
+    let saved = store_model_choice(state.inner(), endpoint, &url, &model)?;
+    if let Some(row) = saved.llm_endpoints.get(endpoint) {
+        start_context_probe(
+            &app,
+            state.inner(),
+            row.url.clone(),
+            row.api_key.clone(),
+            row.model.clone(),
+        );
+    }
+    let _ = app.emit("settings-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn llm_list_models(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -2315,6 +2467,7 @@ async fn llm_send_inner<R: Runtime>(
     match llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await {
         Ok(()) => {
             llm::endpoints::remember_thread_endpoint(&thread.id, &settings.llm_base_url);
+            let _ = app.emit("llm-model-pinned", thread.id.clone());
         }
         Err(message) if llm::is_cancelled_error(&message) => {
             return Ok(send_cancelled(
@@ -2582,6 +2735,8 @@ async fn llm_send_inner<R: Runtime>(
     let mut note_write_after_read = false;
     let mut retried_without_tools = false;
     let mut phantom_retried = false;
+    let mut unclosed_call_retried = false;
+    let mut unclosed_tool_notice = false;
     let mut rounds = 0usize;
     let mut model_rounds = 0usize;
     // A tool round, a saved file, or a note write. A short report is then a finished answer.
@@ -3037,14 +3192,19 @@ async fn llm_send_inner<R: Runtime>(
                 // Reasoning-only calls on a request that sent no tools are not a tool turn.
                 let acts_as_tool_call = !out.tool_calls.is_empty()
                     && (tools_sent || out.tool_calls_from_content_or_structured);
-                remember_recovered_cut(
-                    &mut recovered_cut,
-                    cut_hold.thinking_off,
-                    &out.content,
-                    &out.reasoning,
-                    acts_as_tool_call,
-                    source_ids,
-                );
+                let cut_call = out.unclosed_tool_call && tools_sent && out.tool_calls.is_empty();
+                // The one retry was already used. The reply is saved with the notice as is.
+                let cut_again = cut_call && unclosed_call_retried;
+                if !cut_again {
+                    remember_recovered_cut(
+                        &mut recovered_cut,
+                        cut_hold.thinking_off,
+                        &out.content,
+                        &out.reasoning,
+                        acts_as_tool_call,
+                        source_ids,
+                    );
+                }
                 let stripped_without_tools = acts_as_tool_call && !tools_sent;
                 let answer_body = if stripped_without_tools {
                     ""
@@ -3117,6 +3277,49 @@ async fn llm_send_inner<R: Runtime>(
                 {
                     let _ = llm::refresh_thinking_budget(&settings, Some(&out.request_id)).await;
                 }
+                if cut_call && !unclosed_call_retried {
+                    unclosed_call_retried = true;
+                    current_turns.extend(llm::unclosed_tool_call_retry_turns(&out.content));
+                    if offer_note_write {
+                        note_write_after_read = true;
+                    }
+                    emit_chat_reset(&app, &request_id, &thread.id);
+                    continue;
+                }
+                // Leave before the citation retries, which would replace the notice.
+                if cut_again {
+                    final_reasoning = out.reasoning;
+                    final_finish_reason = out.finish_reason.clone();
+                    let mut said = out.content.trim_end().to_string();
+                    if said.is_empty() {
+                        if let Some(kept) =
+                            take_kept_answer(&mut phantom_fallback, &mut recovered_cut)
+                        {
+                            said = kept.content;
+                            final_reasoning = kept.reasoning;
+                            kept_source_ids = Some(kept.source_ids);
+                        }
+                    }
+                    let notice_only = said.is_empty();
+                    result_text = if notice_only {
+                        llm::UNCLOSED_TOOL_CALL_NOTICE.into()
+                    } else {
+                        format!("{said}\n\n{}", llm::UNCLOSED_TOOL_CALL_NOTICE)
+                    };
+                    if apply_steers(
+                        app,
+                        state,
+                        &thread.id,
+                        &mut current_turns,
+                        Some(result_text.as_str()),
+                        Some(final_reasoning.as_str()),
+                    )? {
+                        continue;
+                    }
+                    empty_reply = notice_only;
+                    unclosed_tool_notice = true;
+                    break;
+                }
                 if use_tools && !out.tool_calls.is_empty() {
                     produced_work = true;
                     let names: Vec<&str> = out
@@ -3138,7 +3341,10 @@ async fn llm_send_inner<R: Runtime>(
                             "id": c.id,
                             "type": "function",
                             "index": i,
-                            "function": { "name": c.name, "arguments": c.arguments }
+                            "function": {
+                                "name": c.name,
+                                "arguments": llm::tool_args::history_arguments(&c.arguments)
+                            }
                         }))
                         .collect::<Vec<_>>());
                     let reasoning = {
@@ -3298,29 +3504,40 @@ async fn llm_send_inner<R: Runtime>(
                         let run = if let Some(ref execs) = parallel_prefetch {
                             ToolRun::Done(execs[parallel_index].clone())
                         } else if tc.name == tools::TOOL_LOOK_IMAGE {
-                            let args: serde_json::Value = serde_json::from_str(&tc.arguments)
-                                .unwrap_or_else(|_| serde_json::json!({}));
-                            let sources = state.db.list_llm_sources(&thread.id).unwrap_or_default();
-                            match tools::resolve_indexed_scan_look(&sources, &args) {
-                                Ok(None) => {
-                                    run_look_image(
-                                        state_arc.clone(),
-                                        thread.id.clone(),
-                                        tc.arguments.clone(),
-                                        cancel.clone(),
-                                        settings.clone(),
-                                    )
-                                    .await
-                                }
-                                _ => {
-                                    run_indexed_scan_look(
-                                        state_arc.clone(),
-                                        thread.id.clone(),
-                                        tc.arguments.clone(),
-                                        cancel.clone(),
-                                        settings.clone(),
-                                    )
-                                    .await
+                            let parsed =
+                                llm::tool_args::parse_tool_arguments(&tc.name, &tc.arguments);
+                            match parsed {
+                                Err(message) => ToolRun::Done(ToolExec::text(message)),
+                                Ok(mut args) => {
+                                    let ignored = llm::tool_args::check_keys(&tc.name, &mut args)
+                                        .ok()
+                                        .flatten();
+                                    let sources =
+                                        state.db.list_llm_sources(&thread.id).unwrap_or_default();
+                                    let run =
+                                        match tools::resolve_indexed_scan_look(&sources, &args) {
+                                            Ok(None) => {
+                                                run_look_image(
+                                                    state_arc.clone(),
+                                                    thread.id.clone(),
+                                                    tc.arguments.clone(),
+                                                    cancel.clone(),
+                                                    settings.clone(),
+                                                )
+                                                .await
+                                            }
+                                            _ => {
+                                                run_indexed_scan_look(
+                                                    state_arc.clone(),
+                                                    thread.id.clone(),
+                                                    tc.arguments.clone(),
+                                                    cancel.clone(),
+                                                    settings.clone(),
+                                                )
+                                                .await
+                                            }
+                                        };
+                                    with_ignored_note(run, ignored)
                                 }
                             }
                         } else {
@@ -3371,49 +3588,52 @@ async fn llm_send_inner<R: Runtime>(
                                 &exec.content,
                             ) {
                                 office_saved = true;
-                                let self_check = state.settings.read().office_self_check;
-                                let app_status = app.clone();
-                                let status_req = request_id.clone();
-                                let status_thread = thread.id.clone();
-                                let plan = crate::llm::office_check::pages_for_saved(
-                                    &state_arc,
-                                    &target,
-                                    self_check,
-                                    &settings.llm_base_url,
-                                    &settings.llm_model,
-                                    vision_blocked,
-                                    later_image_skip,
-                                    &later_image_reason,
-                                    page_attachments,
-                                    cancel.as_ref(),
-                                    move |text| {
-                                        let _ = app_status.emit(
-                                            "llm-chat-delta",
-                                            LlmChatDelta {
-                                                request_id: status_req.clone(),
-                                                thread_id: status_thread.clone(),
-                                                text: text.to_string(),
-                                                kind: "tool".into(),
-                                            },
-                                        );
-                                    },
-                                )
-                                .await;
-                                if plan.later != crate::llm::office_check::LaterImageSkip::None {
-                                    later_image_skip = plan.later;
-                                }
-                                if plan.cancelled {
-                                    halt_after_this = true;
-                                } else {
-                                    page_note = plan.tool_note.clone();
-                                    if plan.confirm.is_some() {
-                                        page_attachments = page_attachments.saturating_add(1);
-                                        awaiting_check = plan.confirm.clone();
+                                if crate::llm::office_check::self_check_applies(&tc.name) {
+                                    let self_check = state.settings.read().office_self_check;
+                                    let app_status = app.clone();
+                                    let status_req = request_id.clone();
+                                    let status_thread = thread.id.clone();
+                                    let plan = crate::llm::office_check::pages_for_saved(
+                                        &state_arc,
+                                        &target,
+                                        self_check,
+                                        &settings.llm_base_url,
+                                        &settings.llm_model,
+                                        vision_blocked,
+                                        later_image_skip,
+                                        &later_image_reason,
+                                        page_attachments,
+                                        cancel.as_ref(),
+                                        move |text| {
+                                            let _ = app_status.emit(
+                                                "llm-chat-delta",
+                                                LlmChatDelta {
+                                                    request_id: status_req.clone(),
+                                                    thread_id: status_thread.clone(),
+                                                    text: text.to_string(),
+                                                    kind: "tool".into(),
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .await;
+                                    if plan.later != crate::llm::office_check::LaterImageSkip::None
+                                    {
+                                        later_image_skip = plan.later;
                                     }
-                                    crate::llm::office_check::queue_page_turn(
-                                        &mut page_turns,
-                                        &plan,
-                                    );
+                                    if plan.cancelled {
+                                        halt_after_this = true;
+                                    } else {
+                                        page_note = plan.tool_note.clone();
+                                        if plan.confirm.is_some() {
+                                            page_attachments = page_attachments.saturating_add(1);
+                                            awaiting_check = plan.confirm.clone();
+                                        }
+                                        crate::llm::office_check::queue_page_turn(
+                                            &mut page_turns,
+                                            &plan,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3540,7 +3760,6 @@ async fn llm_send_inner<R: Runtime>(
                             &user_text,
                             web_search_requested,
                             vision_blocked,
-                            saved_file.is_some(),
                             send_started.elapsed(),
                             &settings.llm_base_url,
                             &settings.llm_model,
@@ -3842,25 +4061,36 @@ async fn llm_send_inner<R: Runtime>(
     }
 
     let app_notice = (round_limit_final && round_limit_aside.is_none()) || empty_reply;
-    let rewritten = rewrite_incomplete_answer(
-        app,
-        state,
-        &settings,
-        &mut current_turns,
-        inject_budget,
-        cancel.clone(),
-        &request_id,
-        &thread.id,
-        &content,
-        result_text,
-        final_reasoning,
-        final_finish_reason,
-        app_notice,
-        empty_reply,
-        produced_work,
-        &mut answer_tokens,
-    )
-    .await;
+    let rewritten = if unclosed_tool_notice {
+        Rewrite::Done(RewrittenAnswer {
+            content: result_text,
+            reasoning: final_reasoning,
+            empty_reply,
+            flag: "",
+            cancelled: false,
+            cited_body: String::new(),
+        })
+    } else {
+        rewrite_incomplete_answer(
+            app,
+            state,
+            &settings,
+            &mut current_turns,
+            inject_budget,
+            cancel.clone(),
+            &request_id,
+            &thread.id,
+            &content,
+            result_text,
+            final_reasoning,
+            final_finish_reason,
+            app_notice,
+            empty_reply,
+            produced_work,
+            &mut answer_tokens,
+        )
+        .await
+    };
     let answer_flag;
     let send_cancelled;
     let mut cited_body;
@@ -9115,6 +9345,166 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const CUT_TOOL_CALL: &str =
+        "<tool_call>\n<function=search_index>\n<parameter=query>\nOrionContract";
+
+    #[tokio::test]
+    async fn unclosed_tool_call_is_retried_once_and_not_executed() {
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-call",
+            8,
+            vec![content_stop(CUT_TOOL_CALL), content_stop("調べました。")],
+            false,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[1].contains(llm::UNCLOSED_TOOL_CALL_HINT),
+            "{}",
+            requests[1]
+        );
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().all(|message| message.role != "tool"));
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("<tool_call>")));
+        assert!(final_answer(&messages).content.contains("調べました"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_second_unclosed_tool_call_ends_with_a_notice() {
+        let (dir, db, thread, _result, requests) = send_question(
+            "cut-call-twice",
+            8,
+            vec![content_stop(CUT_TOOL_CALL), content_stop(CUT_TOOL_CALL)],
+            false,
+            "調べて",
+        )
+        .await;
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().all(|message| message.role != "tool"));
+        assert!(
+            messages.iter().any(|message| message.role == "assistant"
+                && message.content.contains(llm::UNCLOSED_TOOL_CALL_NOTICE)),
+            "{:?}",
+            messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+        );
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("<tool_call>")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn model_choices_list_the_saved_and_served_models_and_a_pick_is_saved() {
+        let dir = std::env::temp_dir().join(format!("argos-models-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = r#"{"data":[{"id":"test-model"},{"id":"served-model"}]}"#;
+        let (port, _seen) = serve_script(vec![http_status(200, "OK", body)]);
+        let state = test_state(&dir, port, 8);
+        let url = format!("http://127.0.0.1:{port}/v1");
+
+        let saved_only = model_choices(state.settings.read().clone(), "", false).await;
+        assert_eq!(saved_only.groups[0].models, ["test-model"]);
+        let listed = model_choices(state.settings.read().clone(), "", true).await;
+        assert_eq!(listed.groups[0].models, ["test-model", "served-model"]);
+        assert_eq!(listed.active_endpoint, Some(0));
+        assert_eq!(listed.active_model, "test-model");
+
+        store_model_choice(&state, 0, &url, "served-model").unwrap();
+        assert_eq!(state.settings.read().llm_model, "served-model");
+        let stored = crate::db::Db::open(&dir.join("argos.db"))
+            .unwrap()
+            .load_settings();
+        assert_eq!(stored.llm_model, "served-model");
+        assert_eq!(stored.llm_endpoints[0].model, "served-model");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_cut_notice_saved(db: &crate::db::Db, thread_id: &str, said: &str) {
+        let messages = db.list_llm_messages(thread_id).unwrap();
+        let answer = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .expect("assistant answer");
+        let expected = if said.is_empty() {
+            llm::UNCLOSED_TOOL_CALL_NOTICE.to_string()
+        } else {
+            format!("{said}\n\n{}", llm::UNCLOSED_TOOL_CALL_NOTICE)
+        };
+        assert_eq!(answer.content, expected);
+    }
+
+    #[tokio::test]
+    async fn second_cut_call_after_a_length_stop_is_not_continued() {
+        let said = "契約の期間を確認するため、資料を検索して内容を確かめます";
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-length",
+            8,
+            vec![
+                content_stop(CUT_TOOL_CALL),
+                content_finish(&format!("{said}\n{CUT_TOOL_CALL}"), "length"),
+                content_stop("続きの本文です。"),
+            ],
+            false,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_cut_notice_saved(&db, &thread.id, said);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn second_cut_call_after_long_reasoning_is_not_rewritten() {
+        let reasoning = "資料を確認する。".repeat(300);
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-reasoning",
+            8,
+            vec![
+                content_stop(CUT_TOOL_CALL),
+                content_with_reasoning(CUT_TOOL_CALL, &reasoning),
+                content_stop("書き直した本文です。"),
+            ],
+            false,
+            "契約の期間と更新の条件を教えてください",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_cut_notice_saved(&db, &thread.id, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn second_cut_call_after_a_tool_round_skips_the_citation_retry() {
+        let said = "検索結果を踏まえて、続けて本文を確認します。";
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-rounds",
+            8,
+            vec![
+                note_tool_call("search-1", "search_index", r#"{"query":"OrionContract"}"#),
+                content_stop(CUT_TOOL_CALL),
+                content_stop(&format!("{said}\n{CUT_TOOL_CALL}")),
+                content_stop("出典を付けた本文です。[1]"),
+            ],
+            true,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_cut_notice_saved(&db, &thread.id, said);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn office_edits_continue_through_the_chat_tool_loop() {
         let _pages = lock_page_render();
@@ -10332,7 +10722,7 @@ mod tests {
             state,
             thread_id,
             tools::TOOL_WRITE_NOTE,
-            &serde_json::json!({ "heading": "3-5", "memo": memo }).to_string(),
+            &serde_json::json!({ "memo": memo }).to_string(),
             None,
             false,
             "req",

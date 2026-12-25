@@ -52,7 +52,7 @@ const created = {
   updatedAt: 1,
 };
 
-function mockChat(folders: Array<{ id: number; path: string }>) {
+function mockChat(folders: Array<{ id: number; path: string }>, model = "") {
   let messages: Array<{
     id: string;
     threadId: string;
@@ -73,6 +73,8 @@ function mockChat(folders: Array<{ id: number; path: string }>) {
         };
       case "llm_thinking_budget":
         return { state: "unset" };
+      case "llm_active_model":
+        return model;
       case "llm_list_threads":
         return [];
       case "llm_get_active_thread":
@@ -166,5 +168,22 @@ describe("empty chat", () => {
         "まずは話しかけてみてください。初期設定や使い方も、このままチャットで一緒に進められます。",
       ),
     ).toBeNull();
+  });
+
+  it("puts the model switcher right after the prompt button", async () => {
+    const name = "example-org/very-long-model-name-instruct-32b-q4_k_m";
+    mockChat([], name);
+    render(<Chat />);
+    const trigger = await screen.findByRole("button", { name: `モデルの切り替え（使用中: ${name}）` });
+    expect(trigger.title).toBe(name);
+    const prompt = screen.getByRole("button", { name: "プロンプトの保存と呼出" });
+    expect(prompt.parentElement?.nextElementSibling).toBe(trigger.parentElement);
+
+    cleanup();
+    mockChat([]);
+    render(<Chat />);
+    expect(
+      await screen.findByRole("button", { name: "モデルの切り替え（使用中: 未設定）" }),
+    ).toBeTruthy();
   });
 });

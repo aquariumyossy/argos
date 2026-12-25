@@ -155,7 +155,7 @@ describe("settings numeric fields", () => {
     ).toBeNull();
     expect(
       screen.getByText(
-        "オンのとき、作成または編集のあとページ画像を見て書式を確かめます。オフでは Office も画像も使いません。",
+        "オンのとき、Word・Excel を新しく作ったあと（create_docx / create_xlsx）にページ画像を見て書式を確かめます。edit_office での編集やひな型の再利用では確認しません。オフでは Office も画像も使いません。",
       ),
     ).toBeTruthy();
 

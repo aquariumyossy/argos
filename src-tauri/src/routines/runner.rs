@@ -280,6 +280,7 @@ async fn execute_prompt<R: tauri::Runtime>(
     let mut rounds = 0usize;
     let mut use_tools = true;
     let mut stop_hint_sent = false;
+    let mut unclosed_call_retried = false;
     let mut this_send_reads: Vec<ThisSendRead> = Vec::new();
     let runaway = crate::llm::runaway_chars_for(&settings.llm_base_url);
     let inject_budget = routine_inject_budget(&settings, &schema, &turns);
@@ -311,8 +312,24 @@ async fn execute_prompt<R: tauri::Runtime>(
         )
         .await?;
 
+        if out.unclosed_tool_call
+            && use_tools
+            && out.tool_calls.is_empty()
+            && !unclosed_call_retried
+        {
+            unclosed_call_retried = true;
+            turns.extend(crate::llm::unclosed_tool_call_retry_turns(&out.content));
+            continue;
+        }
+
         if out.tool_calls.is_empty() || !use_tools {
-            let text = out.content.trim().to_string();
+            let mut text = out.content.trim().to_string();
+            if out.unclosed_tool_call && use_tools {
+                if text.is_empty() {
+                    return Err(crate::llm::UNCLOSED_TOOL_CALL_NOTICE.into());
+                }
+                text = format!("{text}\n\n{}", crate::llm::UNCLOSED_TOOL_CALL_NOTICE);
+            }
             if text.is_empty() {
                 return Err("回答が空でした。".into());
             }
@@ -338,7 +355,10 @@ async fn execute_prompt<R: tauri::Runtime>(
                 "id": c.id,
                 "type": "function",
                 "index": i,
-                "function": { "name": c.name, "arguments": c.arguments }
+                "function": {
+                    "name": c.name,
+                    "arguments": crate::llm::tool_args::history_arguments(&c.arguments)
+                }
             }))
             .collect::<Vec<_>>());
         turns.push(ChatTurn {

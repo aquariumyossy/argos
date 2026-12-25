@@ -25,7 +25,6 @@ pub struct HintInput {
     pub image_attached: bool,
     pub vision_ok: bool,
     pub self_check: bool,
-    pub saved_office: bool,
     pub endpoint_count: usize,
     pub waited: Duration,
     /// The user asked about their own schedule. Tool arguments are not scanned.
@@ -115,7 +114,7 @@ fn candidates(input: &HintInput) -> Vec<(&'static str, &'static str)> {
             "【案内】このモデルは画像を読めません。回答の最後に、画像を読むモデルに変える必要があると一行で書いてください。",
         ));
     }
-    if created_office(&input.tool_name, input.saved_office) && !input.self_check {
+    if crate::llm::office_check::self_check_applies(&input.tool_name) && !input.self_check {
         out.push((
             "self_check",
             "【案内】仕上がりの画像セルフチェックはオフです。回答の最後に、設定のローカルLLMかチャットでオンにすると書式を画像で確かめられると一行で書いてください。",
@@ -128,12 +127,6 @@ fn candidates(input: &HintInput) -> Vec<(&'static str, &'static str)> {
         ));
     }
     out
-}
-
-fn created_office(tool_name: &str, saved: bool) -> bool {
-    tool_name == crate::llm::tools::TOOL_CREATE_DOCX
-        || tool_name == crate::llm::tools::TOOL_CREATE_XLSX
-        || (tool_name == crate::llm::tools::TOOL_EDIT_OFFICE && saved)
 }
 
 fn looks_like_mail(text: &str) -> bool {
@@ -171,7 +164,6 @@ pub fn decorate_tool_result(
     user_text: &str,
     web_search_requested: bool,
     vision_failed: bool,
-    saved_office: bool,
     waited: Duration,
     endpoint_url: &str,
     endpoint_model: &str,
@@ -216,7 +208,6 @@ pub fn decorate_tool_result(
         vision_ok: !vision_failed
             && !crate::llm::office_check::vision_blocked_for(endpoint_url, endpoint_model),
         self_check: settings.office_self_check,
-        saved_office,
         endpoint_count: endpoint_count(&settings),
         waited,
         own_schedule: tool_name == crate::llm::tools::TOOL_SEARCH && asks_own_schedule(user_text),
@@ -269,7 +260,6 @@ mod tests {
             image_attached: false,
             vision_ok: true,
             self_check: true,
-            saved_office: false,
             endpoint_count: 2,
             waited: Duration::from_secs(1),
             own_schedule: false,

@@ -21,6 +21,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import ChatScopePicker from "./ChatScopePicker";
 import ChatNotePicker from "./ChatNotePicker";
+import ModelSwitcher from "./ModelSwitcher";
 import PromptLibrary from "./PromptLibrary";
 import { applyComposerHeight } from "./composerSize";
 import { isImeEnter } from "./imeEnter";
@@ -798,6 +799,7 @@ export default function Chat() {
   const [thinkingBudget, setThinkingBudget] = useState<ThinkingBudgetStatus>({
     state: "unknown",
   });
+  const [activeModel, setActiveModel] = useState("");
   const [searxngUrl, setSearxngUrl] = useState("");
   const [searchMode, setSearchMode] = useState("local");
   const [webSearch, setWebSearch] = useState(false);
@@ -975,6 +977,19 @@ export default function Chat() {
     return true;
   }, []);
 
+  const refreshActiveModel = useCallback((threadId?: string | null) => {
+    const id = (threadId ?? activeIdRef.current ?? "").trim();
+    void invoke<string>("llm_active_model", id ? { threadId: id } : {})
+      .then((name) => {
+        const current = (activeIdRef.current ?? "").trim();
+        if (current !== id) return;
+        setActiveModel(typeof name === "string" ? name.trim() : "");
+      })
+      .catch(() => {
+        /* keep the last name */
+      });
+  }, []);
+
   const loadThreads = useCallback(async () => {
     const list = await invoke<LlmThreadRow[]>("llm_list_threads");
     setThreads(list);
@@ -988,10 +1003,11 @@ export default function Chat() {
     const openedId = current?.id ?? null;
     if (pendingThreadId.current == null || pendingThreadId.current === openedId) {
       activeIdRef.current = openedId;
+      refreshActiveModel(openedId);
     }
     await loadThreadContent(current);
     return current?.id ?? null;
-  }, [loadThreadContent]);
+  }, [loadThreadContent, refreshActiveModel]);
 
   useEffect(() => {
     const q = listQuery.trim();
@@ -1092,7 +1108,13 @@ export default function Chat() {
     } finally {
       bootstrappingRef.current = false;
     }
-  }, [applySettings, focusComposer, loadThreads, refreshIndexedFolders, refreshThinkingBudget]);
+  }, [
+    applySettings,
+    focusComposer,
+    loadThreads,
+    refreshIndexedFolders,
+    refreshThinkingBudget,
+  ]);
 
   useEffect(() => {
     void bootstrap();
@@ -1148,9 +1170,17 @@ export default function Chat() {
           /* keep current */
         });
       refreshThinkingBudget();
+      refreshActiveModel();
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenSettings = fn;
+    });
+    let unlistenModel: (() => void) | undefined;
+    void listen<string>("llm-model-pinned", (event) => {
+      if (event.payload === activeIdRef.current) refreshActiveModel(event.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenModel = fn;
     });
     let unlistenFolders: (() => void) | undefined;
     void listen("folders-updated", () => {
@@ -1165,9 +1195,18 @@ export default function Chat() {
       unlistenClose?.();
       unlistenReady?.();
       unlistenSettings?.();
+      unlistenModel?.();
       unlistenFolders?.();
     };
-  }, [applySettings, bootstrap, focusComposer, refreshIndexedFolders, refreshThinkingBudget, syncChatViewport]);
+  }, [
+    applySettings,
+    bootstrap,
+    focusComposer,
+    refreshActiveModel,
+    refreshIndexedFolders,
+    refreshThinkingBudget,
+    syncChatViewport,
+  ]);
 
   useEffect(() => {
     void syncChatViewport();
@@ -1738,6 +1777,7 @@ export default function Chat() {
       setActive(t);
       pendingThreadId.current = null;
       refreshThinkingBudget(id);
+      refreshActiveModel(id);
       const applied = await loadThreadContent(t);
       if (activeIdRef.current !== id) return;
       const held = heldBanners.current.get(id) ?? null;
@@ -1772,6 +1812,7 @@ export default function Chat() {
       contentEpoch.current += 1;
       setActive(t);
       activeIdRef.current = t.id;
+      refreshActiveModel(t.id);
       setMessages([]);
       setSources([]);
       liveBatcherRef.current?.flush();
@@ -2392,6 +2433,7 @@ export default function Chat() {
         reuse,
       });
       const finishedId = result.thread.id;
+      refreshActiveModel(finishedId);
       setThreads((prev) => prev.map((x) => (x.id === finishedId ? result.thread : x)));
       if (result.thinkingBudgetState) {
         setThinkingBudget({
@@ -3650,7 +3692,16 @@ export default function Chat() {
             >
               {indexSearch ? "インデックス検索オン" : "インデックス検索オフ"}
             </button>
-            <PromptLibrary text={draft} disabled={busy} onRecall={applyTemplate} />
+            <div className="chat-prompt-model">
+              <PromptLibrary text={draft} disabled={busy} onRecall={applyTemplate} />
+              <ModelSwitcher
+                model={activeModel}
+                threadId={active?.id ?? null}
+                disabled={busy}
+                onSelected={() => refreshActiveModel()}
+                onError={setError}
+              />
+            </div>
             <span className="chat-context-meter">
               <span
                 className={nearBudget ? "chat-char-meter warn" : "chat-char-meter"}

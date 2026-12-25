@@ -7,6 +7,7 @@ describe("mergeUntouchedChatFields", () => {
       officeRevisionAuthor: "古い名前",
       officeSelfCheck: true,
       llmAutoSwitch: false,
+      llmEndpoints: ["saved"],
       searxngUrl: "",
       mailEnabled: false,
       calendarEnabled: false,
@@ -16,6 +17,7 @@ describe("mergeUntouchedChatFields", () => {
       officeRevisionAuthor: "利用者",
       officeSelfCheck: false,
       llmAutoSwitch: true,
+      llmEndpoints: ["picked in chat"],
       searxngUrl: "http://127.0.0.1:8080",
       mailEnabled: true,
       calendarEnabled: true,
@@ -26,6 +28,7 @@ describe("mergeUntouchedChatFields", () => {
       officeRevisionAuthor: "古い名前",
       officeSelfCheck: false,
       llmAutoSwitch: true,
+      llmEndpoints: ["picked in chat"],
       searxngUrl: "http://127.0.0.1:8080",
       mailEnabled: true,
       calendarEnabled: true,
@@ -38,6 +41,7 @@ describe("mergeUntouchedChatFields", () => {
       officeRevisionAuthor: "",
       officeSelfCheck: true,
       llmAutoSwitch: false,
+      llmEndpoints: ["saved"],
       searxngUrl: "",
       mailEnabled: false,
       calendarEnabled: false,
@@ -54,5 +58,24 @@ describe("mergeUntouchedChatFields", () => {
       ...current,
       calendarEnabled: true,
     });
+  });
+
+  it("keeps endpoint rows the user is editing", () => {
+    const current = {
+      officeRevisionAuthor: "",
+      officeSelfCheck: true,
+      llmAutoSwitch: false,
+      llmEndpoints: ["typing"],
+      searxngUrl: "",
+      mailEnabled: false,
+      calendarEnabled: false,
+      ocrEngine: "windows",
+    };
+    const fresh = { ...current, llmEndpoints: ["picked in chat"] };
+    const dirty = new Set<ChatEditableField>(["llmEndpoints"]);
+    expect(mergeUntouchedChatFields(current, fresh, dirty).llmEndpoints).toEqual(["typing"]);
+    expect(mergeUntouchedChatFields(current, fresh, new Set()).llmEndpoints).toEqual([
+      "picked in chat",
+    ]);
   });
 });

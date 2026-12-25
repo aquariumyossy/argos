@@ -423,7 +423,7 @@ fn docx_schema() -> Value {
                     "size": { "type": "number", "description": "本文のポイント。例: 12" },
                     "page": {
                         "type": "object",
-                        "description": "用紙・余白・字数×行数。詳細は read_usage の topic=office。",
+                        "description": "用紙・余白・字数×行数。",
                         "properties": {
                             "paper": { "type": "string", "description": "A4, A3, B5, Letter" },
                             "orientation": { "type": "string", "description": "portrait または landscape" },
@@ -441,12 +441,12 @@ fn docx_schema() -> Value {
                     },
                     "heading_numbers": {
                         "type": "array",
-                        "description": "見出し番号。階層ごとに {level, format, prefix, suffix, space}。詳細は read_usage の topic=office。",
+                        "description": "見出し番号。階層ごとに {level, format, prefix, suffix, space}。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "level": { "type": "integer", "description": "1〜5。legal_level と同じ階層。" },
-                                "format": { "type": "string", "description": "番号の種類。一覧は read_usage の topic=office。" },
+                                "format": { "type": "string", "description": "番号の種類。" },
                                 "prefix": { "type": "string", "description": "番号の前。例: 第" },
                                 "suffix": { "type": "string", "description": "番号の後。例: 条" },
                                 "space": { "type": "boolean", "description": "false なら番号の後の全角スペースを付けない。" }

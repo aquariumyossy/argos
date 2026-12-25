@@ -1073,7 +1073,7 @@ fn edit_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_EDIT_HTML,
-            "description": "出力フォルダの HTML を編集し、元は残して新しいファイルを保存する。filename は output_file の名前。パスは渡さない。html は完全な文書。data だけなら ARGOS_DATA_START/END の JSON だけ差し替える。html と data は同時不可。切れたソースは保存しない。候補が複数なら名前を挙げて聞く。結果のファイル名を回答に書く。",
+            "description": "出力フォルダの HTML を編集し、元は残して新しいファイルを保存する。filename は output_file の名前。html は完全な文書。data だけなら ARGOS_DATA_START/END の JSON だけ差し替える。html と data は同時不可。切れたソースは保存しない。候補が複数なら名前を挙げて聞く。結果のファイル名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {

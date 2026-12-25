@@ -146,6 +146,9 @@ pub const LLM_SEARCH_K_MAX: usize = 16;
 const TOOL_BODY_CAP: usize = 1_200;
 /// `read_unit` is a deliberate request for one specific paragraph, so it may be longer.
 const READ_BODY_CAP: usize = 6_000;
+/// `search_index` hits shown at [`TOOL_BODY_CAP`]. Later ones are shorter; `read_unit` has the rest.
+const SEARCH_FULL_HITS: usize = 5;
+const SEARCH_TAIL_BODY_CAP: usize = 300;
 /// Paragraphs of the same file returned per search round. A statute file holds hundreds
 /// of articles and a contract many clauses, so one unit per file loses the rest.
 const UNITS_PER_FILE: usize = 3;
@@ -154,17 +157,17 @@ pub const MAX_THREAD_SCOPES: usize = 8;
 
 fn calendar_tool_description(index_search: bool) -> &'static str {
     if index_search {
-        "このPCの予定表。予定・期日・会議はこちら（索引の期間はファイル用）。資料は search_index。詳細は read_usage。"
+        "このPCの予定表。予定・期日・会議はこちら（索引の期間はファイル用）。資料は search_index。"
     } else {
-        "このPCの予定表。予定・期日・会議・今日・今週・明日。詳細は read_usage。"
+        "このPCの予定表。予定・期日・会議・今日・今週・明日。"
     }
 }
 
 fn read_url_tool_description(index_search: bool) -> &'static str {
     if index_search {
-        "公開ウェブの URL 本文。検索スニペットで足りないときだけ。貼付 URL は呼ばない。最大2件。詳細は read_usage。"
+        "公開ウェブの URL 本文。検索スニペットで足りないときだけ。貼付 URL は呼ばない。最大2件。"
     } else {
-        "公開ウェブの URL 本文。search_web のスニペットで足りないときだけ。詳細は read_usage。"
+        "公開ウェブの URL 本文。search_web のスニペットで足りないときだけ。"
     }
 }
 
@@ -267,12 +270,12 @@ pub fn tools_schema_with(
                         "query": { "type": "string", "description": "検索語（単語を空白区切り。\"...\" で完全一致、-語 で除外）" },
                         "path_prefix": {
                             "type": "string",
-                            "description": "優先フォルダのフルパス。フォルダ内だけに限定するには restrict: true。詳細は read_usage。"
+                            "description": "優先フォルダのフルパス。フォルダ内だけに限定するには restrict: true。"
                         },
                         "path_prefixes": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "優先フォルダ（複数）。restrict: true で限定。詳細は read_usage。"
+                            "description": "優先フォルダ（複数）。restrict: true で限定。"
                         },
                         "restrict": {
                             "type": "boolean",
@@ -391,7 +394,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_LOOK_IMAGE,
-                "description": "必要なときだけ。画素はこの呼び出しだけ。スキャンは索引のOCRを見返す。詳細は read_usage。",
+                "description": "必要なときだけ。画素はこの呼び出しだけ。スキャンは索引のOCRを見返す。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -428,7 +431,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_LIST_NOTES,
-            "description": "ノートの題名とメモ本文を検索する。query に調べたい語を渡すと、一致したノートの id・題名・更新日時と短い抜粋を返す。query が空なら一覧だけ（本文なし）。調査の質問では、索引やウェブを検索するより先に、質問の語でこれを呼ぶ。使ったノートは返った出典番号 [n] を答えに付ける。",
+            "description": "ノートの題名とメモ本文を検索する。query に調べたい語を渡すと、一致したノートの id・題名・更新日時と短い抜粋を返す。query が空なら一覧だけ（本文なし）。調査の質問では、索引やウェブを検索するより先に、質問の語でこれを呼ぶ（文書作成や過去文書のひな型再利用では不要）。使ったノートは返った出典番号 [n] を答えに付ける。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -454,7 +457,7 @@ pub fn tools_schema_with(
         "type": "function",
         "function": {
             "name": TOOL_CREATE_NOTE,
-            "description": "ノートを新規作成し、memo をその全文として書く。この会話の対象にする。keeps に索引の id、またはウェブの url と title を渡すと、その出典をキープのバッジとして足す。",
+            "description": "ノートを新規作成し、memo をその全文として書く。この会話の対象にする。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -462,13 +465,13 @@ pub fn tools_schema_with(
                     "memo": { "type": "string", "description": "メモ本文（Markdown）" },
                     "keeps": {
                         "type": "array",
-                        "description": "一緒にキープする出典。索引は id（paragraph_id）。ウェブは url と title。",
+                        "description": "キープのバッジに足す出典。索引は id（paragraph_id）、ウェブは url と title。",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": { "type": "string", "description": "索引ヒットの id（paragraph_id）" },
-                                "url": { "type": "string", "description": "ウェブページの URL" },
-                                "title": { "type": "string", "description": "ウェブページの題名" }
+                                "id": { "type": "string" },
+                                "url": { "type": "string" },
+                                "title": { "type": "string" }
                             }
                         }
                     }
@@ -490,13 +493,13 @@ pub fn tools_schema_with(
                     "memo": { "type": "string", "description": "新しいメモ全文（Markdown）。ここに無い箇所は消える。" },
                     "keeps": {
                         "type": "array",
-                        "description": "一緒にキープする出典。索引は id（paragraph_id）。ウェブは url と title。",
+                        "description": "create_note の keeps と同じ形。",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": { "type": "string", "description": "索引ヒットの id（paragraph_id）" },
-                                "url": { "type": "string", "description": "ウェブページの URL" },
-                                "title": { "type": "string", "description": "ウェブページの題名" }
+                                "id": { "type": "string" },
+                                "url": { "type": "string" },
+                                "title": { "type": "string" }
                             }
                         }
                     },
@@ -528,16 +531,16 @@ pub fn tools_schema_with(
                     "fresh": { "type": "boolean", "description": "true なら元の版から新しいファイルを作る。続きは上書きしない。" },
                     "new_filename": { "type": "string", "description": "保存するファイル名。拡張子は変えない。同名があり overwrite でないときは何も書かない。" },
                     "overwrite": { "type": "boolean", "description": "new_filename が既にあるとき true なら置き換える。" },
-                    "creator": { "type": "string", "description": "Word の作成者（dc:creator）。渡したときだけ。" },
-                    "clear_creator": { "type": "boolean", "description": "true なら作成者（dc:creator）を空にする。" },
-                    "last_modified_by": { "type": "string", "description": "Word の最終更新者（cp:lastModifiedBy）。渡したときだけ。" },
-                    "clear_last_modified_by": { "type": "boolean", "description": "true なら最終更新者（cp:lastModifiedBy）を空にする。" },
+                    "creator": { "type": "string", "description": "Word の作成者。渡したときだけ。" },
+                    "clear_creator": { "type": "boolean", "description": "true なら作成者を空にする。" },
+                    "last_modified_by": { "type": "string", "description": "Word の最終更新者。渡したときだけ。" },
+                    "clear_last_modified_by": { "type": "boolean", "description": "true なら最終更新者を空にする。" },
                     "font": { "type": "string", "description": "Word だけ。文書と見出しスタイルの書体。例: 游明朝。記号フォント・コード用フォント・箇条書きの記号は変えない。" },
                     "east_asia_font": { "type": "string", "description": "Word だけ。日本語用の書体。省略時は font と同じ。" },
                     "size": { "type": "number", "description": "Word だけ。本文の文字サイズ（ポイント）。例: 12。見出し・タイトルと、本文より 4pt 以上大きい文字は変えない。" },
                     "page": {
                         "type": "object",
-                        "description": "Word だけ。用紙・余白・字数×行数。詳細は read_usage の topic=office。",
+                        "description": "Word だけ。用紙・余白・字数×行数。",
                         "properties": {
                             "paper": { "type": "string", "description": "A4, A3, B5（JIS）, Letter" },
                             "orientation": { "type": "string", "description": "portrait または landscape" },
@@ -555,7 +558,7 @@ pub fn tools_schema_with(
                     },
                     "heading_numbers": {
                         "type": "array",
-                        "description": "Word だけ。見出し番号。{level, format, prefix, suffix, space}。詳細は read_usage の topic=office。",
+                        "description": "Word だけ。見出し番号。{level, format, prefix, suffix, space}。",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -570,7 +573,7 @@ pub fn tools_schema_with(
                     },
                     "xlsx": {
                         "type": "object",
-                        "description": "Excel だけ。font、size、sheets。詳細は read_usage の topic=office。",
+                        "description": "Excel だけ。font、size、sheets。",
                         "properties": {
                             "font": { "type": "string", "description": "例: 游明朝" },
                             "size": { "type": "number", "description": "ポイント" },
@@ -917,6 +920,40 @@ fn persist_hit(
     consumed.push((row.id.clone(), row.cite_no));
     new_rows.push(row);
     Ok(())
+}
+
+/// `read_unit` always shows the paragraph, so a cited one keeps its number and
+/// is not reduced to the 既読 stub.
+fn persist_read(
+    state: &AppState,
+    thread_id: &str,
+    hit: &SearchHit,
+    new_rows: &mut Vec<LlmSourceRow>,
+    consumed: &mut Vec<(String, i64)>,
+) -> Result<(), String> {
+    if let Some(mut cited) = state
+        .db
+        .find_cited_llm_source(thread_id, &hit.path, &hit.id)
+        .map_err(|e| e.to_string())?
+    {
+        let body = hit_body_capped(&enrich_hit(state, hit), READ_BODY_CAP);
+        if !body.trim().is_empty() {
+            cited.body = body;
+        }
+        consumed.push((cited.id.clone(), cited.cite_no));
+        new_rows.push(cited);
+        return Ok(());
+    }
+    persist_hit(
+        state,
+        thread_id,
+        hit,
+        "",
+        READ_BODY_CAP,
+        new_rows,
+        &mut Vec::new(),
+        consumed,
+    )
 }
 
 const WEB_EMPTY_SNIPPET: &str = "（スニペットなし）";
@@ -4100,15 +4137,53 @@ fn execute_tool_inner(
     _request_id: &str,
     read_stamps: &HashMap<String, NoteReadGrant>,
 ) -> Result<ToolExec, String> {
-    // A cut-off create_html call must not become {} and save an empty chart.
-    let args: Value = if name == TOOL_CREATE_HTML {
-        match crate::llm::create_html::parse_create_html_arguments(arguments) {
-            Ok(value) => value,
-            Err(message) => return Ok(ToolExec::text(message)),
-        }
+    // A cut-off call must not become {} and, for create_html, save an empty chart.
+    let parsed = if name == TOOL_CREATE_HTML {
+        crate::llm::create_html::parse_create_html_arguments(arguments)
     } else {
-        serde_json::from_str(arguments).unwrap_or_else(|_| json!({}))
+        crate::llm::tool_args::parse_tool_arguments(name, arguments)
     };
+    let mut args = match parsed {
+        Ok(value) => value,
+        Err(message) => return Ok(ToolExec::text(message)),
+    };
+    let ignored = match crate::llm::tool_args::check_keys(name, &mut args) {
+        Ok(note) => note,
+        Err(message) => return Ok(ToolExec::text(message)),
+    };
+    let mut exec = dispatch_tool(
+        state,
+        thread_id,
+        name,
+        args,
+        thread_scope,
+        web_search,
+        read_stamps,
+    )?;
+    if let Some(note) = ignored {
+        exec.content = append_ignored_note(&exec.content, &note);
+    }
+    Ok(exec)
+}
+
+/// The note goes first for an HTML source so the model cannot copy it back into the file.
+fn append_ignored_note(content: &str, note: &str) -> String {
+    if crate::llm::output_files::is_html_source_payload(content) {
+        format!("{note}\n{content}")
+    } else {
+        format!("{content}\n{note}")
+    }
+}
+
+fn dispatch_tool(
+    state: &AppState,
+    thread_id: &str,
+    name: &str,
+    args: Value,
+    thread_scope: Option<&str>,
+    web_search: bool,
+    read_stamps: &HashMap<String, NoteReadGrant>,
+) -> Result<ToolExec, String> {
     if let Some(message) = crate::llm::japanese_han::foreign_char_tool_error(name, &args) {
         return Ok(ToolExec::text(format!("エラー: {message}")));
     }
@@ -4306,25 +4381,18 @@ fn execute_tool_inner(
             let mut new_rows = Vec::new();
             let mut already = Vec::new();
             let mut consumed = Vec::new();
-            for hit in &hits {
+            for (rank, hit) in hits.iter().chain(&remote_hits).enumerate() {
+                let body_cap = if rank < SEARCH_FULL_HITS {
+                    TOOL_BODY_CAP
+                } else {
+                    SEARCH_TAIL_BODY_CAP
+                };
                 persist_hit(
                     state,
                     thread_id,
                     hit,
                     &query,
-                    TOOL_BODY_CAP,
-                    &mut new_rows,
-                    &mut already,
-                    &mut consumed,
-                )?;
-            }
-            for hit in &remote_hits {
-                persist_hit(
-                    state,
-                    thread_id,
-                    hit,
-                    &query,
-                    TOOL_BODY_CAP,
+                    body_cap,
                     &mut new_rows,
                     &mut already,
                     &mut consumed,
@@ -4462,18 +4530,8 @@ fn execute_tool_inner(
                 });
             };
             let mut new_rows = Vec::new();
-            let mut already = Vec::new();
             let mut consumed = Vec::new();
-            persist_hit(
-                state,
-                thread_id,
-                &hit,
-                "",
-                READ_BODY_CAP,
-                &mut new_rows,
-                &mut already,
-                &mut consumed,
-            )?;
+            persist_read(state, thread_id, &hit, &mut new_rows, &mut consumed)?;
             // An article split across units, or a clause whose meaning sits in the
             // preceding sentence, needs the neighbours to be readable at all.
             let with_neighbors = args
@@ -4484,25 +4542,13 @@ fn execute_tool_inner(
             if with_neighbors && !crate::chatwork::uses_mail_index(&hit.path) {
                 for nid in neighbor_ids(&paragraph_id) {
                     if let Some(n) = preview_hit(state, &nid, also_remote)? {
-                        persist_hit(
-                            state,
-                            thread_id,
-                            &n,
-                            "",
-                            READ_BODY_CAP,
-                            &mut new_rows,
-                            &mut already,
-                            &mut consumed,
-                        )?;
+                        persist_read(state, thread_id, &n, &mut new_rows, &mut consumed)?;
                     }
                 }
             }
             let mut content = String::new();
             if !new_rows.is_empty() {
                 content.push_str(&format_sources(&new_rows));
-            }
-            if !already.is_empty() {
-                content.push_str(&already.join("\n"));
             }
             if content.trim().is_empty() {
                 content = "本文が空です。".into();
@@ -4916,11 +4962,11 @@ mod tests {
         let props = &search["function"]["parameters"]["properties"];
         assert_eq!(
             props["path_prefix"]["description"],
-            "優先フォルダのフルパス。フォルダ内だけに限定するには restrict: true。詳細は read_usage。"
+            "優先フォルダのフルパス。フォルダ内だけに限定するには restrict: true。"
         );
         assert_eq!(
             props["path_prefixes"]["description"],
-            "優先フォルダ（複数）。restrict: true で限定。詳細は read_usage。"
+            "優先フォルダ（複数）。restrict: true で限定。"
         );
     }
 
@@ -7408,6 +7454,154 @@ mod tests {
             &HashMap::new(),
         )
         .content
+    }
+
+    fn test_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-{label}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_named_tool(
+        state: &crate::state::AppState,
+        thread_id: &str,
+        name: &str,
+        args: &str,
+    ) -> String {
+        execute_tool(
+            state,
+            thread_id,
+            name,
+            args,
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        )
+        .content
+    }
+
+    #[test]
+    fn cut_off_arguments_are_refused_by_every_tool() {
+        let dir = test_dir("cut-args");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let mut names: Vec<String> = Vec::new();
+        for schema in [
+            tools_schema_with(true, true, true, true, false, true),
+            routine_tools_schema(true),
+        ] {
+            for item in schema.as_array().unwrap() {
+                let name = item["function"]["name"].as_str().unwrap().to_string();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        assert!(names.len() > 10, "{names:?}");
+        for name in names {
+            let out = run_named_tool(&state, &thread.id, &name, r#"{"memo":"途中で"#);
+            assert!(out.contains("JSON"), "{name}: {out}");
+        }
+        assert!(state.db.list_notes().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_argument_stops_a_write_and_is_noted_on_a_read() {
+        let dir = test_dir("unknown-args");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let refused = run_named_tool(
+            &state,
+            &thread.id,
+            "create_note",
+            r#"{"memo":"本文","memos":"x"}"#,
+        );
+        assert!(refused.contains("memos"), "{refused}");
+        assert!(state.db.list_notes().unwrap().is_empty());
+        let read = run_named_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"query":"ZephyrClause","limit_hits":3}"#,
+        );
+        assert!(read.contains("無視しました: limit_hits"), "{read}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_indexed_office_accepts_paragraph_id_and_id() {
+        let dir = test_dir("copy-by-id");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let src = root.join("ひな型.docx");
+        std::fs::write(&src, b"template").unwrap();
+        let stored = crate::pathutil::to_indexed_path(
+            &src.to_string_lossy(),
+            &folder.path,
+            &folder.public_path,
+        );
+        state
+            .db
+            .upsert_file(folder.id, &stored, "docx", 8, 1, "hash")
+            .unwrap();
+        let thread = state.db.create_llm_thread("ひな型", true).unwrap();
+        for key in ["paragraph_id", "id"] {
+            let args = serde_json::json!({ key: format!("{stored}#1") }).to_string();
+            let out = run_named_tool(&state, &thread.id, "copy_indexed_office", &args);
+            assert!(out.contains("作業コピー『"), "{key}: {out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn later_search_hits_are_shortened_and_read_unit_returns_the_whole_paragraph() {
+        let dir = test_dir("slim-hits");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..7 {
+            let path = root.join(format!("memo{n}.txt"));
+            let body = format!("ZephyrClause {}末尾{n}", "あ".repeat(900));
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        run_named_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"query":"ZephyrClause","k":16}"#,
+        );
+        let mut rows = state.db.list_llm_sources(&thread.id).unwrap();
+        rows.sort_by_key(|row| row.cite_no);
+        let lengths: Vec<usize> = rows.iter().map(|row| row.body.chars().count()).collect();
+        assert_eq!(lengths.len(), 7, "{lengths:?}");
+        assert!(lengths[..5].iter().all(|len| *len > 900), "{lengths:?}");
+        assert!(lengths[5..].iter().all(|len| *len <= 320), "{lengths:?}");
+
+        let last = &rows[6];
+        let full = run_named_tool(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            &serde_json::json!({ "paragraph_id": last.paragraph_id }).to_string(),
+        );
+        assert!(full.contains("末尾"), "{full}");
+        assert!(full.matches('あ').count() >= 900, "{full}");
+        assert!(!full.contains("既読"), "{full}");
+        assert_eq!(state.db.list_llm_sources(&thread.id).unwrap().len(), 7);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
