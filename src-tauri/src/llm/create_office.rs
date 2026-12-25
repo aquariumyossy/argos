@@ -2840,7 +2840,7 @@ fn round_excel(n: f64, digits: f64) -> Option<f64> {
     }
 }
 
-fn normalize_formula(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_formula(raw: &str) -> Result<String, String> {
     let folded = fold_width(raw);
     let body = folded
         .trim()

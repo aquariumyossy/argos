@@ -70,6 +70,11 @@ fn read_entry(path: &Path, name: &str) -> String {
     xml
 }
 
+fn zip_entry_names(path: &Path) -> Vec<String> {
+    let archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    archive.file_names().map(str::to_string).collect()
+}
+
 fn source(path: &str, cite: i64) -> LlmSourceRow {
     LlmSourceRow {
         id: format!("id{cite}"),
@@ -5362,7 +5367,7 @@ fn excel_targets_use_the_active_sheet_and_refuse_protected_cells() {
             "表紙、明細",
         ),
         (json!({"cell": "A0", "value": "x"}), "番地で指定"),
-        (json!({"cell": "A1", "value": "=1+1"}), "数式は value に"),
+        (json!({"cell": "A1", "value": "=1+1"}), "formula に指定"),
         (json!({"cell": "A1"}), "value がありません"),
         (json!({"index": 1, "text": "x"}), "Word の指定"),
     ] {
@@ -5385,6 +5390,114 @@ fn excel_targets_use_the_active_sheet_and_refuse_protected_cells() {
     assert!(
         cover.contains(r#"<sheetData><row r="2"><c r="B2" t="inlineStr">"#),
         "{cover}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn write_formula_xlsx(path: &Path) {
+    let workbook = format!(
+        r#"<workbook xmlns="{SHEET_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="集計" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/></Relationships>"#;
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>"#;
+    let chain = format!(r#"<calcChain xmlns="{SHEET_NS}"><c r="C1" i="1"/></calcChain>"#);
+    let sheet = format!(
+        r#"<worksheet xmlns="{SHEET_NS}"><sheetData><row r="1"><c r="A1"><v>2</v></c><c r="B1"><v>3</v></c><c r="C1" s="1"><f>A1*B1</f><v>6</v></c><c r="D1" t="str"><f>T("旧名")</f><v>旧名</v></c></row><row r="2"><c r="C2"><f t="shared" ref="C2:C3" si="0">A2+B2</f><v>0</v></c></row><row r="3"><c r="C3"><f t="shared" si="0"/><v>0</v></c></row></sheetData></worksheet>"#
+    );
+    write_zip(
+        path,
+        &[
+            ("[Content_Types].xml", types),
+            ("xl/workbook.xml", workbook.as_str()),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/calcChain.xml", chain.as_str()),
+            ("xl/worksheets/sheet1.xml", sheet.as_str()),
+        ],
+    );
+}
+
+#[test]
+fn excel_formulas_change_only_when_asked() {
+    let dir = temp_dir("targets-formula");
+    let src = dir.join("数式.xlsx");
+    write_formula_xlsx(&src);
+    for (args, wanted) in [
+        (json!({"cell": "C1", "value": 7}), "replace_formula: true"),
+        (json!({"cell": "C1", "formula": "A1+B1"}), "replace_formula: true"),
+        (json!({"cell": "C3", "value": 7}), "=A2+B2 の共有数式"),
+        (json!({"cell": "C2", "value": 7, "replace_formula": true}), "共有数式（C2:C3）の元"),
+        (json!({"cell": "E1", "value": "=A1"}), "formula に指定"),
+        (json!({"cell": "E1", "value": 1, "formula": "A1"}), "どちらか一方"),
+        (json!({"cell": "E1", "formula": "HYPERLINK(\"x\")"}), "この数式は使えません"),
+        (json!({"cell": "E1", "formula": ""}), "value がありません"),
+    ] {
+        let err = edit_args(&src, &dir, json!({"targets": [args.clone()]})).unwrap_err();
+        assert!(err.contains(wanted), "{args}: {err}");
+    }
+
+    let rewritten = edit_args(
+        &src,
+        &dir,
+        json!({"targets": [
+            {"cell": "C1", "formula": "=合計(A1:B1)", "replace_formula": true},
+            {"cell": "E1", "formula": "IF(A1<B1,\"小\",\"大\")"}
+        ]}),
+    )
+    .unwrap();
+    let sheet = read_entry(&rewritten.path, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains(r#"<c r="C1" s="1"><f>SUM(A1:B1)</f></c>"#),
+        "{sheet}"
+    );
+    assert!(
+        sheet.contains(r#"<c r="E1"><f>IF(A1&lt;B1,"小","大")</f></c>"#),
+        "{sheet}"
+    );
+    assert!(rewritten.report.contains("=A1*B1 を =SUM(A1:B1)"), "{}", rewritten.report);
+    assert!(read_entry(&rewritten.path, "xl/calcChain.xml").contains("C1"));
+    assert!(read_entry(&rewritten.path, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
+
+    let fixed = edit_args(
+        &src,
+        &dir,
+        json!({"targets": [
+            {"cell": "C1", "value": 6, "replace_formula": true},
+            {"cell": "C2", "value": 1, "replace_formula": true},
+            {"cell": "C3", "value": "", "replace_formula": "true"}
+        ]}),
+    )
+    .unwrap();
+    let sheet = read_entry(&fixed.path, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains(r#"<c r="C1" s="1"><v>6</v></c>"#), "{sheet}");
+    assert!(sheet.contains(r#"<c r="C2"><v>1</v></c>"#), "{sheet}");
+    assert!(sheet.contains(r#"<c r="C3"/>"#), "{sheet}");
+    assert!(fixed.report.contains("値に置き換えました"), "{}", fixed.report);
+    assert!(zip_entry_names(&fixed.path)
+        .iter()
+        .all(|name| !name.ends_with("calcChain.xml")));
+    for part in ["[Content_Types].xml", "xl/_rels/workbook.xml.rels"] {
+        let xml = read_entry(&fixed.path, part);
+        assert!(!xml.contains("calcChain"), "{part}: {xml}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn excel_replacement_over_a_formula_result_is_reported() {
+    let dir = temp_dir("formula-result");
+    let src = dir.join("数式.xlsx");
+    write_formula_xlsx(&src);
+    let edited = edit_path(
+        &src,
+        &dir.join("out"),
+        "2026-12-25 00-00-00",
+        &request(&[("旧名", "新名")], &[]),
+    )
+    .unwrap();
+    assert!(
+        edited.report.contains("セル D1 は計算式の結果の表示だけが変わりました"),
+        "{}",
+        edited.report
     );
     let _ = fs::remove_dir_all(&dir);
 }

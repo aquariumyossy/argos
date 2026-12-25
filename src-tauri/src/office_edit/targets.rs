@@ -27,6 +27,8 @@ pub(crate) enum CellValue {
     /// A JSON number, kept as written.
     Number(String),
     Bool(bool),
+    /// Formula body without the leading `=`, already checked.
+    Formula(String),
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,8 @@ pub(crate) struct CellTarget {
     pub column: u32,
     pub row: u32,
     pub value: CellValue,
+    /// The caller asked to overwrite a cell that holds a formula.
+    pub replace_formula: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -161,14 +165,33 @@ fn parse_cell(item: &Map<String, Value>) -> Result<Target, String> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_string);
-    let value = match ["value", "text"].iter().find_map(|key| item.get(*key)) {
-        Some(Value::String(text)) => CellValue::Text(text.clone()),
-        Some(Value::Number(number)) => CellValue::Number(number.to_string()),
-        Some(Value::Bool(flag)) => CellValue::Bool(*flag),
-        _ => {
+    let written = ["value", "text"]
+        .iter()
+        .find_map(|key| item.get(*key))
+        .filter(|value| !value.is_null());
+    let value = if let Some(formula) = present(item, "formula") {
+        if written.is_some_and(|value| !is_blank(value)) {
             return Err(format!(
-                "セル {raw} に入れる value がありません（消すときは \"\"）。"
-            ))
+                "セル {raw} は value と formula のどちらか一方にしてください。"
+            ));
+        }
+        let Some(formula) = formula.as_str() else {
+            return Err(format!("セル {raw} の formula は文字列にしてください。"));
+        };
+        CellValue::Formula(
+            crate::llm::create_office::normalize_formula(formula)
+                .map_err(|err| format!("セル {raw}: {err}"))?,
+        )
+    } else {
+        match written {
+            Some(Value::String(text)) => CellValue::Text(text.clone()),
+            Some(Value::Number(number)) => CellValue::Number(number.to_string()),
+            Some(Value::Bool(flag)) => CellValue::Bool(*flag),
+            _ => {
+                return Err(format!(
+                    "セル {raw} に入れる value がありません（消すときは \"\"）。"
+                ))
+            }
         }
     };
     if let CellValue::Text(text) = &value {
@@ -177,7 +200,7 @@ fn parse_cell(item: &Map<String, Value>) -> Result<Target, String> {
         }
         if text.trim_start().starts_with(['=', '＝']) {
             return Err(format!(
-                "セル {raw} の value が = で始まっています。数式は value に入れられません。"
+                "セル {raw} の value が = で始まっています。数式は value ではなく formula に指定してください。"
             ));
         }
     }
@@ -186,5 +209,6 @@ fn parse_cell(item: &Map<String, Value>) -> Result<Target, String> {
         column,
         row,
         value,
+        replace_formula: super::arg_bool(item.get("replace_formula")),
     }))
 }

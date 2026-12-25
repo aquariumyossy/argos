@@ -46,7 +46,7 @@ struct Cell {
     inline_at: Option<usize>,
 }
 
-pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<ChangeStats, String> {
+pub fn edit(entries: &mut Vec<(String, Vec<u8>)>, req: &EditRequest) -> Result<ChangeStats, String> {
     let shared_entry = find_entry(entries, |name| file_name(name) == "sharedstrings.xml");
     let workbook_entry = find_entry(entries, |name| file_name(name) == "workbook.xml");
     let rel_entry = find_entry(entries, |name| file_name(name) == "workbook.xml.rels");
@@ -183,13 +183,14 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
     }
     for sheet in sheets {
         let mut xml = render_nodes(&sheet.story.xml, &sheet.story.nodes);
+        note_literal_formula_results(&sheet.name, &sheet.story.xml, &xml, req, &mut stats);
         xml = rewrite_formula_parts(&xml, &renames);
         let (next, _) = replace_numeric_values(&xml, &sheet.name, req, &mut stats);
         xml = next;
         entries[sheet.entry].1 = xml.into_bytes();
     }
     if !placed.is_empty() {
-        let written = super::excel_edit::apply(entries, &placed)?;
+        let written = super::excel_edit::apply(entries, &placed, &renames)?;
         stats.positions += written.count;
         stats.notes.extend(written.notes);
     }
@@ -203,9 +204,7 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
         stats.notes.extend(report.notes);
     }
     // A string or numeric write can leave a cached formula result stale.
-    // fullCalcOnLoad asks Excel to recalculate on open. The calc chain is left
-    // as-is: dropping xl/calcChain.xml would also require its relationship and
-    // content type, and Excel rebuilds the chain when it recalculates.
+    // fullCalcOnLoad asks Excel to recalculate on open.
     if stats.changed() {
         if let Some(index) = workbook_entry {
             if let Some(xml) = decode_xml_bytes(&entries[index].1) {
@@ -415,7 +414,7 @@ fn rewrite_formula_parts(xml: &str, renames: &[(String, String)]) -> String {
     })
 }
 
-fn rewrite_sheet_refs(text: &str, renames: &[(String, String)]) -> String {
+pub(super) fn rewrite_sheet_refs(text: &str, renames: &[(String, String)]) -> String {
     if renames.is_empty() || !text.contains('!') {
         return text.to_string();
     }
@@ -948,6 +947,49 @@ fn worksheet_cells(xml: &str) -> Vec<Cell> {
         pos = tag.end;
     }
     cells
+}
+
+/// Replacements also rewrite a formula's cached text. When the old wording is
+/// written inside the formula, recalculation brings it back.
+fn note_literal_formula_results(
+    sheet: &str,
+    before: &str,
+    after: &str,
+    req: &EditRequest,
+    stats: &mut ChangeStats,
+) {
+    let results = |xml: &str| {
+        worksheet_cells(xml)
+            .into_iter()
+            .filter(|cell| cell.formula && cell.typ == "str")
+            .map(|cell| (cell.coord, cell.value))
+            .collect::<Vec<_>>()
+    };
+    let changed: Vec<String> = results(before)
+        .into_iter()
+        .zip(results(after))
+        .filter(|((_, old), (_, new))| old != new)
+        .map(|((coord, _), _)| coord)
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let grid = super::cells::Grid::parse(before);
+    for coord in changed {
+        let literal = super::cells::parse_coordinate(&coord)
+            .and_then(|(column, row)| grid.cell(column, row))
+            .and_then(|cell| grid.formula(cell))
+            .is_some_and(|formula| {
+                req.replacements
+                    .iter()
+                    .any(|item| super::text::contains_match(&formula.text, &item.find))
+            });
+        if literal {
+            stats.notes.push(format!(
+                "シート「{sheet}」セル {coord} は計算式の結果の表示だけが変わりました。数式の中に旧文字列があるので、再計算で元に戻ります。数式を変えるには targets の formula と replace_formula: true を使ってください。"
+            ));
+        }
+    }
 }
 
 /// Replace numeric `<v>` values in place. The first matching replacement wins.

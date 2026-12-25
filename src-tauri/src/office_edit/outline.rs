@@ -249,7 +249,7 @@ fn excel_outline(title: &str, entries: &[(String, Vec<u8>)], cap: usize) -> Opti
     let shared = cells::shared_strings(entries);
     let mut lines = Lines::new(cap);
     lines.note(&format!("【構造: {title}】"));
-    lines.note("位置指定: targets に {sheet, cell, value} か {sheet, cell, formula}。");
+    lines.note("位置指定: targets に {sheet, cell, value} か {sheet, cell, formula}。計算式のセルは replace_formula: true も付ける。");
     for (index, sheet) in sheets.iter().enumerate() {
         let left = lines.cap.saturating_sub(lines.used);
         let share = left / (sheets.len() - index);
