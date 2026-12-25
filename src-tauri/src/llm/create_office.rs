@@ -413,27 +413,27 @@ fn docx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_DOCX,
-            "description": "新しい Word (.docx) を作り、Argos の出力フォルダに保存する。blocks に heading、paragraph、bullets、numbered、table、page_break を上から入れる。番号は見出しの legal_level。書式の詳細は、先に read_usage の topic を office にして読む。既存ファイルは edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Word (.docx) を作り出力フォルダに保存する。blocks を上から並べる。番号は見出しの legal_level。書式は先に read_usage の topic=office。既存ファイルは edit_office。保存名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 打ち合わせメモ" },
-                    "font": { "type": "string", "description": "文書の書体。例: 游明朝" },
-                    "east_asia_font": { "type": "string", "description": "日本語の書体。省略時は font。" },
-                    "size": { "type": "number", "description": "本文のポイント。例: 12" },
+                    "filename": { "type": "string", "description": "拡張子なしのファイル名。" },
+                    "font": { "type": "string", "description": "書体。例: 游明朝" },
+                    "east_asia_font": { "type": "string", "description": "日本語の書体。" },
+                    "size": { "type": "number" },
                     "page": {
                         "type": "object",
-                        "description": "用紙・余白・字数×行数。",
+                        "description": "用紙・余白・字数×行数。詳細は read_usage。",
                         "properties": {
                             "paper": { "type": "string", "description": "A4, A3, B5, Letter" },
                             "orientation": { "type": "string", "description": "portrait または landscape" },
-                            "margin_mm": { "type": "number", "description": "上下左右の余白（mm）" },
+                            "margin_mm": { "type": "number" },
                             "margin_top_mm": { "type": "number" },
                             "margin_bottom_mm": { "type": "number" },
                             "margin_left_mm": { "type": "number" },
                             "margin_right_mm": { "type": "number" },
-                            "chars_per_line": { "type": "integer", "description": "1行の字数" },
-                            "lines_per_page": { "type": "integer", "description": "1ページの行数" }
+                            "chars_per_line": { "type": "integer" },
+                            "lines_per_page": { "type": "integer" }
                         }
                     },
                     "page_number": {
@@ -441,30 +441,30 @@ fn docx_schema() -> Value {
                     },
                     "heading_numbers": {
                         "type": "array",
-                        "description": "見出し番号。階層ごとに {level, format, prefix, suffix, space}。",
+                        "description": "見出し番号。詳細は read_usage。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "level": { "type": "integer", "description": "1〜5。legal_level と同じ階層。" },
-                                "format": { "type": "string", "description": "番号の種類。" },
-                                "prefix": { "type": "string", "description": "番号の前。例: 第" },
-                                "suffix": { "type": "string", "description": "番号の後。例: 条" },
-                                "space": { "type": "boolean", "description": "false なら番号の後の全角スペースを付けない。" }
+                                "format": { "type": "string" },
+                                "prefix": { "type": "string" },
+                                "suffix": { "type": "string" },
+                                "space": { "type": "boolean" }
                             },
                             "required": ["level", "format"]
                         }
                     },
                     "blocks": {
                         "type": "array",
-                        "description": "上から順のブロック。type は heading, paragraph, bullets, numbered, table, page_break。",
+                        "description": "上から順のブロック。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "type": { "type": "string", "description": "heading, paragraph, bullets, numbered, table, page_break" },
                                 "level": { "type": "integer", "description": "見出しの見た目 1〜3。" },
                                 "legal_level": { "type": "integer", "description": "見出し番号の階層 1〜5。本文には付けない。" },
-                                "text": { "type": "string", "description": "heading と paragraph の本文。" },
-                                "restart": { "type": "boolean", "description": "true なら番号を 1 に戻す。" },
+                                "text": { "type": "string" },
+                                "restart": { "type": "boolean" },
                                 "items": {
                                     "type": "array",
                                     "description": "bullets または numbered の項目。",
@@ -477,7 +477,7 @@ fn docx_schema() -> Value {
                                 },
                                 "rows": {
                                     "type": "array",
-                                    "description": "table の行。セルは文字列、または text / align / bold。",
+                                    "description": "table の行。セルは文字列か {text, align, bold}。",
                                     "items": {
                                         "type": "array",
                                         "items": {
@@ -488,35 +488,35 @@ fn docx_schema() -> Value {
                                         }
                                     }
                                 },
-                                "header": { "type": "boolean", "description": "table の先頭行を見出しにする。省略時は true。" },
-                                "borders": { "type": "string", "description": "table の罫線。single（省略時）、double、none。" },
+                                "header": { "type": "boolean" },
+                                "borders": { "type": "string", "description": "罫線。single、double、none。" },
                                 "widths_mm": {
                                     "type": "array",
                                     "items": { "type": "number" },
-                                    "description": "table の列幅（mm）。列数と一致させる。"
+                                    "description": "列幅（mm）。列数分。"
                                 },
                                 "runs": {
                                     "type": "array",
-                                    "description": "段落内の部分書式。text の代わり。各要素は {text, font, size, bold, italic, underline}。",
+                                    "description": "text の代わりの {text, font, size, bold, italic, underline}。",
                                     "items": { "type": "object" }
                                 },
-                                "font": { "type": "string", "description": "この段落の書体。省略時は文書の書体。" },
-                                "size": { "type": "number", "description": "この段落の文字サイズ（ポイント）。" },
+                                "font": { "type": "string", "description": "この段落の書体。" },
+                                "size": { "type": "number" },
                                 "bold": { "type": "boolean" },
                                 "italic": { "type": "boolean" },
                                 "underline": { "type": "boolean" },
-                                "align": { "type": "string", "description": "left, center, right, justify。表ではセルの配置。" },
-                                "line_spacing": { "type": "number", "description": "行間の倍率" },
-                                "line_spacing_pt": { "type": "number", "description": "固定行間（ポイント）" },
+                                "align": { "type": "string", "description": "left, center, right, justify" },
+                                "line_spacing": { "type": "number" },
+                                "line_spacing_pt": { "type": "number" },
                                 "indent_left_mm": { "type": "number" },
                                 "indent_right_mm": { "type": "number" },
-                                "first_line_mm": { "type": "number", "description": "最初の行の字下げ（mm）" },
-                                "hanging_mm": { "type": "number", "description": "ぶら下げ（mm）" },
-                                "indent_left_chars": { "type": "number", "description": "左インデント（文字数）" },
+                                "first_line_mm": { "type": "number" },
+                                "hanging_mm": { "type": "number" },
+                                "indent_left_chars": { "type": "number" },
                                 "indent_right_chars": { "type": "number" },
                                 "first_line_chars": { "type": "number" },
                                 "hanging_chars": { "type": "number" },
-                                "page_break_before": { "type": "boolean", "description": "この段落の前で改ページする。" }
+                                "page_break_before": { "type": "boolean" }
                             },
                             "required": ["type"]
                         }
@@ -533,23 +533,23 @@ fn xlsx_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_XLSX,
-            "description": "新しい Excel (.xlsx) を作り、Argos の出力フォルダに保存する。シート、値、数式（例: =SUM(A1:A3)）が使える。書式の詳細は、先に read_usage の topic を office にして読む。既存ファイルは edit_office。保存したファイル名を回答に書く。",
+            "description": "新しい Excel (.xlsx) を作り出力フォルダに保存する。数式は =SUM(A1:A3) の形。書式は先に read_usage の topic=office。既存ファイルは edit_office。保存名を回答に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": { "type": "string", "description": "拡張子なしのファイル名。例: 売上集計" },
-                    "font": { "type": "string", "description": "ブックの書体。例: 游ゴシック、游明朝" },
-                    "size": { "type": "number", "description": "ブックの文字サイズ（ポイント）。例: 11" },
+                    "filename": { "type": "string", "description": "拡張子なしのファイル名。" },
+                    "font": { "type": "string", "description": "書体。例: 游ゴシック" },
+                    "size": { "type": "number" },
                     "sheets": {
                         "type": "array",
-                        "description": "シート。name と rows。列幅・行高・固定・結合・印刷・セル書式も渡せる。",
+                        "description": "シート。列幅などの書式は read_usage。",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "name": { "type": "string", "description": "シート名。31文字以内。" },
+                                "name": { "type": "string", "description": "31文字以内。" },
                                 "rows": {
                                     "type": "array",
-                                    "description": "上から順の行。セルは値、= の数式、または {v, format, ...}。",
+                                    "description": "行の配列。セルは値、=数式、{v, format}。",
                                     "items": { "type": "array", "items": {} }
                                 },
                                 "columns": {
@@ -562,7 +562,7 @@ fn xlsx_schema() -> Value {
                                     "description": "行の高さ（ポイント）。{row, height}。",
                                     "items": { "type": "object" }
                                 },
-                                "freeze": { "type": "integer", "description": "固定する先頭行数。1 なら見出し行。" },
+                                "freeze": { "type": "integer" },
                                 "merges": {
                                     "type": "array",
                                     "items": { "type": "string" },

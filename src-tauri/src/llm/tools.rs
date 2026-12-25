@@ -524,91 +524,91 @@ pub fn tools_schema_with(
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "cite_no": { "type": "integer", "description": "添付の出典番号 [n]。1件なら省略できる。" },
-                    "filename": { "type": "string", "description": "添付または出力フォルダのファイル名。パスは渡さない。" },
-                    "path": { "type": "string", "description": "この会話の添付のフルパス。出力フォルダには使わない。" },
-                    "tracked": { "type": "boolean", "description": "true なら Word の置換を変更履歴にする。" },
-                    "fresh": { "type": "boolean", "description": "true なら元の版から新しいファイルを作る。続きは上書きしない。" },
-                    "new_filename": { "type": "string", "description": "保存するファイル名。拡張子は変えない。同名があり overwrite でないときは何も書かない。" },
-                    "overwrite": { "type": "boolean", "description": "new_filename が既にあるとき true なら置き換える。" },
-                    "creator": { "type": "string", "description": "Word の作成者。渡したときだけ。" },
-                    "clear_creator": { "type": "boolean", "description": "true なら作成者を空にする。" },
-                    "last_modified_by": { "type": "string", "description": "Word の最終更新者。渡したときだけ。" },
-                    "clear_last_modified_by": { "type": "boolean", "description": "true なら最終更新者を空にする。" },
-                    "font": { "type": "string", "description": "Word だけ。文書と見出しスタイルの書体。例: 游明朝。記号フォント・コード用フォント・箇条書きの記号は変えない。" },
-                    "east_asia_font": { "type": "string", "description": "Word だけ。日本語用の書体。省略時は font と同じ。" },
-                    "size": { "type": "number", "description": "Word だけ。本文の文字サイズ（ポイント）。例: 12。見出し・タイトルと、本文より 4pt 以上大きい文字は変えない。" },
+                    "cite_no": { "type": "integer", "description": "添付の出典番号 [n]。" },
+                    "filename": { "type": "string", "description": "添付か出力のファイル名。" },
+                    "path": { "type": "string", "description": "添付のフルパス。" },
+                    "tracked": { "type": "boolean", "description": "Word の置換を変更履歴にする。" },
+                    "fresh": { "type": "boolean", "description": "元の版から作り直す。" },
+                    "new_filename": { "type": "string", "description": "保存名。拡張子は変えない。" },
+                    "overwrite": { "type": "boolean", "description": "同名を置き換える。同意が必要。" },
+                    "creator": { "type": "string", "description": "Word の作成者。" },
+                    "clear_creator": { "type": "boolean" },
+                    "last_modified_by": { "type": "string", "description": "Word の最終更新者。" },
+                    "clear_last_modified_by": { "type": "boolean" },
+                    "font": { "type": "string", "description": "Word の書体。例: 游明朝" },
+                    "east_asia_font": { "type": "string", "description": "Word の日本語書体。" },
+                    "size": { "type": "number", "description": "Word の本文のポイント。" },
                     "page": {
                         "type": "object",
-                        "description": "Word だけ。用紙・余白・字数×行数。",
+                        "description": "Word の用紙・余白・字数×行数。",
                         "properties": {
-                            "paper": { "type": "string", "description": "A4, A3, B5（JIS）, Letter" },
+                            "paper": { "type": "string", "description": "A4, A3, B5, Letter" },
                             "orientation": { "type": "string", "description": "portrait または landscape" },
-                            "margin_mm": { "type": "number", "description": "上下左右を同じ余白（mm）" },
+                            "margin_mm": { "type": "number" },
                             "margin_top_mm": { "type": "number" },
                             "margin_bottom_mm": { "type": "number" },
                             "margin_left_mm": { "type": "number" },
                             "margin_right_mm": { "type": "number" },
-                            "chars_per_line": { "type": "integer", "description": "1行の字数。例: 37" },
-                            "lines_per_page": { "type": "integer", "description": "1ページの行数。例: 26" }
+                            "chars_per_line": { "type": "integer" },
+                            "lines_per_page": { "type": "integer" }
                         }
                     },
                     "page_number": {
-                        "description": "Word だけ。フッターのページ番号。center、right、または {position, format}。"
+                        "description": "Word のページ番号。center、right、{position, format}。"
                     },
                     "heading_numbers": {
                         "type": "array",
-                        "description": "Word だけ。見出し番号。{level, format, prefix, suffix, space}。",
+                        "description": "Word の見出し番号。詳細は read_usage。",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "level": { "type": "integer", "description": "1〜5。legal_level と同じ階層。" },
+                                "level": { "type": "integer" },
                                 "format": { "type": "string" },
-                                "prefix": { "type": "string", "description": "番号の前。例: 第" },
-                                "suffix": { "type": "string", "description": "番号の後。例: 条" },
-                                "space": { "type": "boolean", "description": "false なら番号の後の全角スペースを付けない。" }
+                                "prefix": { "type": "string" },
+                                "suffix": { "type": "string" },
+                                "space": { "type": "boolean" }
                             },
                             "required": ["level", "format"]
                         }
                     },
                     "xlsx": {
                         "type": "object",
-                        "description": "Excel だけ。font、size、sheets。",
+                        "description": "Excel の font、size、sheets。",
                         "properties": {
-                            "font": { "type": "string", "description": "例: 游明朝" },
-                            "size": { "type": "number", "description": "ポイント" },
+                            "font": { "type": "string" },
+                            "size": { "type": "number" },
                             "sheets": { "type": "array", "items": { "type": "object" } }
                         }
                     },
                     "replacements": {
                         "type": "array",
-                        "description": "find を replace にすべて置き換える。comment はその箇所のコメント。",
+                        "description": "find をすべて replace にする。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "find": { "type": "string" },
                                 "replace": { "type": "string" },
-                                "comment": { "type": "string", "description": "任意。Excel では使えない。" }
+                                "comment": { "type": "string", "description": "Word のコメント。" }
                             },
                             "required": ["find", "replace"]
                         }
                     },
                     "paragraphs": {
                         "type": "array",
-                        "description": "match を含む段落（Excel はセル）を text にする。Word では text を省略して書式だけ変えられる。",
+                        "description": "match を含む段落（Excel はセル）を text に。Word は text 省略で書式だけ。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "match": { "type": "string" },
-                                "text": { "type": "string", "description": "省略すると本文は残し、書式だけ変える。" },
+                                "text": { "type": "string" },
                                 "font": { "type": "string" },
-                                "size": { "type": "number", "description": "ポイント" },
+                                "size": { "type": "number" },
                                 "bold": { "type": "boolean" },
                                 "italic": { "type": "boolean" },
                                 "underline": { "type": "boolean" },
                                 "align": { "type": "string", "description": "left, center, right, justify" },
-                                "line_spacing": { "type": "number", "description": "倍率。例: 1.5" },
-                                "line_spacing_pt": { "type": "number", "description": "固定行間（ポイント）" },
+                                "line_spacing": { "type": "number" },
+                                "line_spacing_pt": { "type": "number" },
                                 "indent_left_mm": { "type": "number" },
                                 "indent_right_mm": { "type": "number" },
                                 "first_line_mm": { "type": "number" },
@@ -618,10 +618,10 @@ pub fn tools_schema_with(
                                 "first_line_chars": { "type": "number" },
                                 "hanging_chars": { "type": "number" },
                                 "page_break_before": { "type": "boolean" },
-                                "legal_level": { "type": "integer", "description": "見出し番号の階層 1〜5。本文には付けない。" },
+                                "legal_level": { "type": "integer" },
                                 "runs": {
                                     "type": "array",
-                                    "description": "text の代わりに、この段落の文字を run ごとに置き換える。図や欄がある段落では使わない。",
+                                    "description": "text の代わりの run 列。図や欄のある段落は不可。",
                                     "items": { "type": "object" }
                                 }
                             },
@@ -630,7 +630,7 @@ pub fn tools_schema_with(
                     },
                     "targets": {
                         "type": "array",
-                        "description": "位置で書き換える。Word は index か table/row/column と text、Excel は sheet/cell と value。",
+                        "description": "位置指定。Word は {index,text} か {table,row,column,text}、Excel は {cell,value か formula}。",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -650,7 +650,7 @@ pub fn tools_schema_with(
                     },
                     "operations": {
                         "type": "array",
-                        "description": "Word の行・段落の複製と削除。",
+                        "description": "Word の行・段落の複製・削除。texts は列順。",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -664,7 +664,7 @@ pub fn tools_schema_with(
                             "required": ["op"]
                         }
                     },
-                    "freeze_formulas": { "type": "boolean", "description": "Word の数式を表示値の文字にする（頼まれたときだけ）。" }
+                    "freeze_formulas": { "type": "boolean", "description": "Word の数式を表示値に固定（依頼時だけ）。" }
                 }
             }
         }
