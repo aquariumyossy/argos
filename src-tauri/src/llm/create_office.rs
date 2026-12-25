@@ -2974,6 +2974,7 @@ fn fold_formula(raw: &str, sheet_names: &[&str]) -> Result<(Vec<char>, Vec<bool>
             continue;
         }
         let mut end = bang;
+        let mut needs_quote = false;
         loop {
             let start = sheet_name_start(&raw, end, sheet_names);
             // `#REF!` and `#DIV/0!` are error values, not sheets.
@@ -2985,19 +2986,24 @@ fn fold_formula(raw: &str, sheet_names: &[&str]) -> Result<(Vec<char>, Vec<bool>
             }
             chars[start..end].copy_from_slice(&raw[start..end]);
             kept[start..end].fill(true);
-            // `first:last!A1` names two sheets; `S!A1:S!B2` has a cell before `:`.
+            needs_quote |= !is_plain_sheet_name(&raw[start..end]);
+            // `first:last!A1` names two sheets. In `S!A1:S!B2` or `S!A:S!B` the
+            // part before `:` is an address.
             let three_d = start > 0 && chars[start - 1] == ':' && {
                 let before = sheet_name_start(&raw, start - 1, sheet_names);
                 let name: String = raw[before..start - 1]
                     .iter()
                     .copied()
                     .map(fold_char)
+                    .filter(|&c| c != '$')
                     .collect();
-                !looks_like_cell(&name)
+                !name.is_empty()
+                    && !looks_like_cell(&name)
+                    && (before == 0 || chars[before - 1] != '!')
             };
             if !three_d {
-                if end == bang && !is_plain_sheet_name(&raw[start..end]) {
-                    to_quote.push((start, end));
+                if needs_quote {
+                    to_quote.push((start, bang));
                 }
                 break;
             }
@@ -3690,6 +3696,44 @@ mod tests {
             assert!(normalize_formula(raw).is_err(), "{raw}");
         }
         assert!(normalize_formula("=\"閉じない").is_err());
+    }
+
+    #[test]
+    fn absolute_and_three_d_references_keep_their_sheets() {
+        for (raw, want) in [
+            (
+                "=SUM(見積（１）!$A$1:見積（１）!$B$2)",
+                "SUM('見積（１）'!$A$1:'見積（１）'!$B$2)",
+            ),
+            (
+                "＝ＳＵＭ（第１期！＄Ａ＄１：第１期！＄Ａ＄３）",
+                "SUM(第１期!$A$1:第１期!$A$3)",
+            ),
+            (
+                "=SUM(見積（１）!$A1:見積（１）!B$2)",
+                "SUM('見積（１）'!$A1:'見積（１）'!B$2)",
+            ),
+            (
+                "=SUM(見積（１）!A:見積（１）!B)",
+                "SUM('見積（１）'!A:'見積（１）'!B)",
+            ),
+            ("=SUM(第１期!$1:第１期!$5)", "SUM(第１期!$1:第１期!$5)"),
+            (
+                "=SUM(見積（１）:見積（３）!A1)",
+                "SUM('見積（１）:見積（３）'!A1)",
+            ),
+            ("=SUM(１月:３月!A1)", "SUM('１月:３月'!A1)"),
+            (
+                "=SUM(見積（１）：第３期！Ａ１)",
+                "SUM('見積（１）:第３期'!A1)",
+            ),
+            (
+                "=SUM(INDEX(A1:A3,1):見積（１）!B2)",
+                "SUM(INDEX(A1:A3,1):'見積（１）'!B2)",
+            ),
+        ] {
+            assert_eq!(normalize_formula(raw).unwrap(), want, "{raw}");
+        }
     }
 
     #[test]
