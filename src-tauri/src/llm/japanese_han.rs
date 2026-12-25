@@ -197,6 +197,10 @@ fn edit_office_authored(args: &Value) -> Vec<String> {
         push_field(&mut out, &item, "text");
         push_runs(&mut out, item.get("runs"));
     }
+    for item in objects_of(args.get("targets")) {
+        push_field(&mut out, &item, "text");
+        push_field(&mut out, &item, "value");
+    }
     if let Some(xlsx) = args.get("xlsx") {
         push_field(&mut out, xlsx, "font");
         for sheet in objects_of(xlsx.get("sheets")) {

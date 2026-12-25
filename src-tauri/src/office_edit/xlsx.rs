@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use super::targets::Target;
 use super::text::{replace_pieces_flex, ReplaceHit};
 use super::xmlscan::{
     attr_local_value, decode_xml_bytes, group_nodes, groups_by_element, joined, leaf_texts,
@@ -89,6 +90,15 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
     if shared.is_none() && sheets.is_empty() {
         return Err("セルのない .xlsx です。".into());
     }
+    let cell_targets_wanted = req
+        .targets
+        .iter()
+        .map(|target| match target {
+            Target::Cell(cell) => Ok(cell),
+            Target::Word { .. } => Err("index と table は Word の指定です。Excel は cell を使います。"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let placed = super::excel_edit::resolve(entries, &cell_targets_wanted)?;
 
     let targets = cell_targets(shared.as_ref(), &sheets);
     let mut chosen: Vec<(CellTarget, String)> = Vec::new();
@@ -177,6 +187,11 @@ pub fn edit(entries: &mut [(String, Vec<u8>)], req: &EditRequest) -> Result<Chan
         let (next, _) = replace_numeric_values(&xml, &sheet.name, req, &mut stats);
         xml = next;
         entries[sheet.entry].1 = xml.into_bytes();
+    }
+    if !placed.is_empty() {
+        let written = super::excel_edit::apply(entries, &placed)?;
+        stats.positions += written.count;
+        stats.notes.extend(written.notes);
     }
     super::edit_doc_props(entries, req, &mut stats);
     if req.excel.requested() {
@@ -1023,7 +1038,7 @@ fn formula_value_matches(cell: &Cell, find: &str) -> bool {
 
 /// Drop thousands separators and yen signs, and fold full-width digits.
 /// Anything else (including 円) means this is not a pure number.
-fn normalize_number(raw: &str) -> Option<f64> {
+pub(super) fn normalize_number(raw: &str) -> Option<f64> {
     let mut out = String::new();
     for ch in raw.chars() {
         if ch.is_whitespace() || matches!(ch, ',' | '，' | '¥' | '￥') {

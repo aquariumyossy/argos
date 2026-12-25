@@ -627,6 +627,24 @@ pub fn tools_schema_with(
                             },
                             "required": ["match"]
                         }
+                    },
+                    "targets": {
+                        "type": "array",
+                        "description": "位置で書き換える。Word は index か table/row/column と text、Excel は sheet/cell と value。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "index": { "type": "integer" },
+                                "table": { "type": "integer" },
+                                "row": { "type": "integer" },
+                                "column": { "type": "integer" },
+                                "line": { "type": "integer" },
+                                "text": { "type": "string" },
+                                "sheet": { "type": "string" },
+                                "cell": { "type": "string" },
+                                "value": {}
+                            }
+                        }
                     }
                 }
             }

@@ -1,5 +1,6 @@
 //! Edit WordprocessingML text without touching paragraph or run properties.
 
+use super::targets::Target;
 use super::xmlscan::{
     apply_word_regions, attr_local_value, collect_attr_local, decode_xml_bytes,
     duplicate_fallback_ranges, group_nodes, joined, leaf_texts, lock_at, locked_story_ranges,
@@ -54,6 +55,17 @@ pub fn edit(
     if stories.is_empty() {
         return Err("本文のない .docx です。".into());
     }
+
+    let word_targets = req
+        .targets
+        .iter()
+        .map(|target| match target {
+            Target::Word { spot, text } => Ok((*spot, text.as_str())),
+            Target::Cell(_) => {
+                Err("cell は Excel の指定です。Word は index か table・row・column を使います。")
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut hits = Vec::new();
     for edit in &req.paragraphs {
@@ -230,6 +242,17 @@ pub fn edit(
             "ヘッダー、フッター、脚注、文末脚注にはコメントを付けられないため、その箇所のコメントは付けませんでした。"
                 .into(),
         );
+    }
+    if !word_targets.is_empty() {
+        let entry = entries
+            .iter()
+            .position(|(name, _)| name.replace('\\', "/") == "word/document.xml")
+            .ok_or("本文のない .docx です。")?;
+        let xml = decode_xml_bytes(&entries[entry].1).ok_or("本文を文字列として読めません。")?;
+        let written = super::word_edit::apply_targets(&xml, &word_targets)?;
+        entries[entry].1 = written.xml.into_bytes();
+        stats.positions += written.count;
+        stats.notes.extend(written.notes);
     }
     if req.word_format.requested() || req.paragraphs.iter().any(|item| item.patch.requested()) {
         stats.formatting = super::docx_format::apply(entries, req, &mut stats.notes)?;

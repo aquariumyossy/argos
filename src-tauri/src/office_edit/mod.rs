@@ -6,11 +6,14 @@ mod authors;
 mod cells;
 pub(crate) mod docx;
 mod docx_format;
+mod excel_edit;
 pub(crate) mod outline;
 mod revise;
+mod targets;
 mod text;
 mod tree;
 mod word;
+mod word_edit;
 mod xlsx;
 mod xmlscan;
 
@@ -58,6 +61,7 @@ const MAX_PARAGRAPHS: usize = 20;
 const MAX_FIND_CHARS: usize = 500;
 const MAX_REPLACE_CHARS: usize = 2_000;
 const MAX_PARAGRAPH_CHARS: usize = 8_000;
+const NOTHING_REQUESTED: &str = "replacements、paragraphs、targets、書式のいずれかを指定してください。";
 pub(crate) const MAX_LEFTOVERS: usize = 30;
 
 #[derive(Debug, Clone)]
@@ -93,6 +97,8 @@ pub struct EditRequest {
     pub word_format: crate::docx_fmt::DocumentFormat,
     /// Excel formatting. Ignored for Word.
     pub excel: crate::xlsx_fmt::ExcelEdit,
+    /// Edits addressed by paragraph, table cell, or cell address.
+    pub(crate) targets: Vec<targets::Target>,
 }
 
 /// Blank settings use the Windows account name. `Argos` is only the last resort.
@@ -166,6 +172,8 @@ pub(crate) struct ChangeStats {
     pub core_authors: bool,
     /// Word formatting (font, page, paragraph look) changed the package.
     pub formatting: bool,
+    /// Positions written by `targets`.
+    pub positions: usize,
 }
 
 impl ChangeStats {
@@ -173,6 +181,7 @@ impl ChangeStats {
         self.core_authors
             || self.formatting
             || self.paragraphs > 0
+            || self.positions > 0
             || self.hits.iter().any(|(_, _, count)| *count > 0)
     }
 
@@ -192,6 +201,7 @@ impl ChangeStats {
             near_misses: vec![Vec::new(); count],
             core_authors: false,
             formatting: false,
+            positions: 0,
         }
     }
 }
@@ -424,8 +434,9 @@ pub(crate) fn edit_path_mode_as(
         && !request.core_authors.requested()
         && !request.word_format.requested()
         && !request.excel.requested()
+        && request.targets.is_empty()
     {
-        return Err("replacements、paragraphs、書式のいずれかを指定してください。".into());
+        return Err(NOTHING_REQUESTED.into());
     }
     let mut request = request.clone();
     if request.revision_author.trim().is_empty() {
@@ -733,6 +744,7 @@ impl EditRequest {
         (self.has_word_formatting() || self.excel.requested())
             && self.replacements.is_empty()
             && self.paragraphs.iter().all(|item| item.keep_text)
+            && self.targets.is_empty()
             && !self.core_authors.requested()
     }
 
@@ -780,6 +792,7 @@ impl EditRequest {
             }
             push_paragraph(&mut paragraphs, match_text, text, keep_text, patch)?;
         }
+        let targets = targets::parse(args)?;
         let core_authors = authors::core_authors_from_args(args)?;
         let excel = crate::xlsx_fmt::parse_excel_edit(args)?;
         if replacements.is_empty()
@@ -787,8 +800,16 @@ impl EditRequest {
             && !core_authors.requested()
             && !word_format.requested()
             && !excel.requested()
+            && targets.is_empty()
         {
-            return Err("replacements、paragraphs、書式のいずれかを指定してください。".into());
+            return Err(NOTHING_REQUESTED.into());
+        }
+        let track_changes = arg_bool(args.get("tracked"));
+        if track_changes && !targets.is_empty() {
+            return Err(
+                "targets は変更履歴にできません。tracked を外すか、replacements で指定してください。"
+                    .into(),
+            );
         }
         if replacements.len() > MAX_REPLACEMENTS {
             return Err(format!(
@@ -803,12 +824,13 @@ impl EditRequest {
         Ok(Self {
             replacements,
             paragraphs,
-            track_changes: arg_bool(args.get("tracked")),
+            track_changes,
             revision_author: office_revision_author(""),
             revision_date: String::new(),
             core_authors,
             word_format,
             excel,
+            targets,
         })
     }
 }
@@ -1170,6 +1192,9 @@ fn format_report(
     out.push_str(&format_replacement_lines(stats));
     if stats.paragraphs > 0 {
         out.push_str(&format!("段落の書き換え: {} 件\n", stats.paragraphs));
+    }
+    if stats.positions > 0 {
+        out.push_str(&format!("位置指定の書き換え: {} か所\n", stats.positions));
     }
     for note in &stats.notes {
         // check() already lists the same unreachable hit in 残存.

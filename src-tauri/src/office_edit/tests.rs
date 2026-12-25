@@ -5142,3 +5142,249 @@ fn a_saved_edit_report_ends_with_the_new_structure() {
     assert_eq!(markers, 1, "{report}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn edit_args(
+    src: &Path,
+    dir: &Path,
+    args: serde_json::Value,
+) -> Result<super::EditOutcome, String> {
+    let request = EditRequest::from_args(&args)?;
+    edit_path(src, &dir.join("out"), "2026-12-25 00-00-00", &request)
+}
+
+#[test]
+fn word_targets_write_paragraphs_and_cells_keeping_run_formatting() {
+    let dir = temp_dir("targets-word");
+    let src = dir.join("帳票.docx");
+    let table = format!(
+        "<w:tbl><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>",
+        wtc("", &wp("品名")),
+        wtc("", &wp("数量")),
+        wtc(
+            "",
+            r#"<w:p><w:pPr><w:jc w:val="right"/><w:rPr><w:sz w:val="20"/></w:rPr></w:pPr></w:p>"#
+        ),
+        wtc("", "<w:p/>"),
+    );
+    let title = r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>件名</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>旧</w:t></w:r></w:p>"#;
+    word_file(
+        &src,
+        &format!("{title}<w:p><w:pPr><w:ind w:left=\"200\"/></w:pPr></w:p>{table}"),
+    );
+    let edited = edit_args(
+        &src,
+        &dir,
+        json!({"targets": [
+            {"index": 1, "text": "件名\t見積の件"},
+            {"index": "2", "text": "一行目\n二行目"},
+            {"table": 1, "row": 2, "column": 1, "text": "りんご"},
+            {"table": 1, "row": 2, "column": 2, "text": 3}
+        ]}),
+    )
+    .unwrap();
+    assert!(
+        edited.report.contains("位置指定の書き換え: 4 か所"),
+        "{}",
+        edited.report
+    );
+    assert_docx_xml_well_formed(&edited.path);
+    let document = read_entry(&edited.path, "word/document.xml");
+    assert!(
+        document.contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">件名</w:t><w:tab/><w:t xml:space="preserve">見積の件</w:t></w:r><w:r></w:r><w:r><w:t></w:t></w:r>"#),
+        "{document}"
+    );
+    assert!(
+        document.contains(r#"<w:p><w:pPr><w:ind w:left="200"/></w:pPr><w:r><w:t xml:space="preserve">一行目</w:t><w:br/><w:t xml:space="preserve">二行目</w:t></w:r></w:p>"#),
+        "{document}"
+    );
+    assert!(
+        document.contains(r#"<w:rPr><w:sz w:val="20"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t xml:space="preserve">りんご</w:t></w:r></w:p>"#),
+        "{document}"
+    );
+    assert!(
+        document.contains(r#"<w:p><w:r><w:t xml:space="preserve">3</w:t></w:r></w:p>"#),
+        "{document}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn word_targets_refuse_positions_that_cannot_be_written() {
+    let dir = temp_dir("targets-word-refuse");
+    let src = dir.join("帳票.docx");
+    let table = format!(
+        "<w:tbl><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>",
+        wtc(r#"<w:vMerge w:val="restart"/>"#, &wp("区分")),
+        wtc("", &format!("{}{}", wp("住所"), wp("電話"))),
+        wtc("<w:vMerge/>", "<w:p/>"),
+        wtc("", &wp("値")),
+    );
+    let field = format!("<w:p>{}</w:p>", simple_field("=1+1", "2"));
+    let page = format!("<w:p>{}</w:p>", complex_field("PAGE", "1"));
+    word_file(&src, &format!("{field}{page}{table}"));
+    for (args, wanted) in [
+        (json!({"index": 3, "text": "x"}), "段落は P1〜P2"),
+        (json!({"index": 1, "text": "x"}), "数式フィールド"),
+        (json!({"index": 2, "text": "x"}), "ページ番号や参照"),
+        (
+            json!({"table": 2, "row": 1, "column": 1, "text": "x"}),
+            "表は 1 個",
+        ),
+        (
+            json!({"table": 1, "row": 2, "column": 1, "text": "x"}),
+            "R1 を指定してください",
+        ),
+        (
+            json!({"table": 1, "row": 1, "column": 3, "text": "x"}),
+            "C3 はありません",
+        ),
+        (json!({"table": 1, "row": 1, "text": "x"}), "3つで指定"),
+        (json!({"index": 1}), "text が必要"),
+        (json!({"cell": "A1", "value": "x"}), "Excel の指定"),
+    ] {
+        let err = edit_args(&src, &dir, json!({"targets": [args.clone()]})).unwrap_err();
+        assert!(err.contains(wanted), "{args}: {err}");
+    }
+    let twice = edit_args(
+        &src,
+        &dir,
+        json!({"targets": [
+            {"table": 1, "row": 1, "column": 2, "line": 1, "text": "a"},
+            {"table": 1, "row": 1, "column": 2, "text": "b"}
+        ]}),
+    )
+    .unwrap_err();
+    assert!(twice.contains("同じ段落に重なっています"), "{twice}");
+    let tracked =
+        EditRequest::from_args(&json!({"tracked": true, "targets": [{"index": 1, "text": "x"}]}))
+            .unwrap_err();
+    assert!(tracked.contains("変更履歴にできません"), "{tracked}");
+
+    let edited = edit_args(
+        &src,
+        &dir,
+        json!({"targets": [{"table": 1, "row": 1, "column": 2, "text": "所在地"}]}),
+    )
+    .unwrap();
+    assert!(edited.report.contains("複数の段落"), "{}", edited.report);
+    let document = read_entry(&edited.path, "word/document.xml");
+    assert!(document.contains(">所在地<"), "{document}");
+    assert!(!document.contains(">電話<"), "{document}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn excel_targets_write_cells_by_address() {
+    let dir = temp_dir("targets-excel");
+    let src = dir.join("集計.xlsx");
+    write_one_sheet_xlsx(
+        &src,
+        "<si><t>旧品名</t></si><si><t>共有</t></si>",
+        r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>1</v></c></row><row r="2" s="4" customFormat="1"><c r="A2" s="2"><v>10</v></c><c r="C2" s="3"/></row><row r="4"/><row r="6"><c r="A6" t="inlineStr"><is><t>末尾</t></is></c></row>"#,
+    );
+    let edited = edit_args(
+        &src,
+        &dir,
+        json!({"targets": [
+            {"cell": "A1", "value": "新品名"},
+            {"sheet": "s", "cell": "B1", "value": "別"},
+            {"cell": "A2", "value": "1,200"},
+            {"cell": "B2", "value": "007"},
+            {"cell": "C2", "value": 5},
+            {"cell": "B4", "value": "42"},
+            {"cell": "A4", "value": true},
+            {"cell": "B3", "value": "新しい行 <&>"},
+            {"cell": "D6", "value": 2.5},
+            {"cell": "A9", "value": "末尾の後"}
+        ]}),
+    )
+    .unwrap();
+    assert!(
+        edited.report.contains("位置指定の書き換え: 10 か所"),
+        "{}",
+        edited.report
+    );
+    let sheet = read_entry(&edited.path, "xl/worksheets/sheet1.xml");
+    for want in [
+        r#"<c r="A1" t="inlineStr"><is><t xml:space="preserve">新品名</t></is></c>"#,
+        r#"<c r="C1" t="s"><v>1</v></c>"#,
+        r#"<c r="A2" s="2"><v>1200</v></c>"#,
+        r#"<c r="B2" s="4" t="inlineStr"><is><t xml:space="preserve">007</t></is></c>"#,
+        r#"<c r="C2" s="3"><v>5</v></c>"#,
+        r#"<row r="3"><c r="B3" t="inlineStr"><is><t xml:space="preserve">新しい行 &lt;&amp;&gt;</t></is></c></row>"#,
+        r#"<row r="4"><c r="A4" t="b"><v>1</v></c><c r="B4"><v>42</v></c></row>"#,
+        r#"</is></c><c r="D6"><v>2.5</v></c></row><row r="9">"#,
+    ] {
+        assert!(sheet.contains(want), "{want}\n{sheet}");
+    }
+    let shared = read_entry(&edited.path, "xl/sharedStrings.xml");
+    assert!(!shared.contains("旧品名"), "{shared}");
+    assert!(
+        shared.contains("<si><t/></si><si><t>共有</t></si>"),
+        "{shared}"
+    );
+    assert!(read_entry(&edited.path, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
+    let outline = outline_of(&edited.path, 4_000);
+    assert!(
+        outline.contains("A1「新品名」 | B1「別」 | C1「共有」"),
+        "{outline}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn excel_targets_use_the_active_sheet_and_refuse_protected_cells() {
+    let dir = temp_dir("targets-excel-refuse");
+    let src = dir.join("二枚.xlsx");
+    let workbook = format!(
+        r#"<workbook xmlns="{SHEET_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView activeTab="1"/></bookViews><sheets><sheet name="表紙" sheetId="1" r:id="rId1"/><sheet name="明細" sheetId="2" r:id="rId2"/></sheets></workbook>"#
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+    let cover = format!(r#"<worksheet xmlns="{SHEET_NS}"><sheetData/></worksheet>"#);
+    let detail = format!(
+        r#"<worksheet xmlns="{SHEET_NS}"><dimension ref="A1:B2"/><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><f>A1*2</f><v>2</v></c><c r="B2"><f t="array" ref="B2:B3">A1:A2</f><v>1</v></c></row></sheetData><mergeCells count="1"><mergeCell ref="C1:D1"/></mergeCells></worksheet>"#
+    );
+    write_zip(
+        &src,
+        &[
+            ("xl/workbook.xml", workbook.as_str()),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/sheet1.xml", cover.as_str()),
+            ("xl/worksheets/sheet2.xml", detail.as_str()),
+        ],
+    );
+    for (args, wanted) in [
+        (json!({"cell": "D1", "value": "x"}), "左上の C1"),
+        (json!({"cell": "A2", "value": "x"}), "計算式のセル"),
+        (json!({"cell": "B3", "value": "x"}), "配列数式"),
+        (
+            json!({"sheet": "無い", "cell": "A1", "value": "x"}),
+            "表紙、明細",
+        ),
+        (json!({"cell": "A0", "value": "x"}), "番地で指定"),
+        (json!({"cell": "A1", "value": "=1+1"}), "数式は value に"),
+        (json!({"cell": "A1"}), "value がありません"),
+        (json!({"index": 1, "text": "x"}), "Word の指定"),
+    ] {
+        let err = edit_args(&src, &dir, json!({"targets": [args.clone()]})).unwrap_err();
+        assert!(err.contains(wanted), "{args}: {err}");
+    }
+    let edited = edit_args(
+        &src,
+        &dir,
+        json!({"targets": [
+            {"cell": "C3", "value": "有効なシート"},
+            {"sheet": "表紙", "cell": "B2", "value": "表紙に書く"}
+        ]}),
+    )
+    .unwrap();
+    let detail = read_entry(&edited.path, "xl/worksheets/sheet2.xml");
+    assert!(detail.contains("有効なシート"), "{detail}");
+    assert!(detail.contains(r#"<dimension ref="A1:C3"/>"#), "{detail}");
+    let cover = read_entry(&edited.path, "xl/worksheets/sheet1.xml");
+    assert!(
+        cover.contains(r#"<sheetData><row r="2"><c r="B2" t="inlineStr">"#),
+        "{cover}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
