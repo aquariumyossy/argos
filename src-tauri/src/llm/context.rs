@@ -2347,16 +2347,15 @@ fn is_read_note_name(tool_name: Option<&str>) -> bool {
 
 /// Compress one still-full tool result that is old enough and large enough.
 /// Search/read and notes reuse [`stub_old_tool`] so a later cutoff rewrite is a
-/// no-op. Other tools keep a head excerpt. Raw HTML is left intact.
+/// no-op, even when the body contains raw HTML: those tools replace the whole
+/// result with a stub. Other tools keep a head excerpt, and
+/// [`early_other_tool_excerpt`] leaves raw HTML intact.
 fn compress_early_tool(
     content: &str,
     sources: &[LlmSourceRow],
     tool_name: Option<&str>,
 ) -> Option<String> {
     if char_len(content) <= EARLY_TOOL_COMPRESS_CHARS {
-        return None;
-    }
-    if is_raw_html_tool_payload(content) {
         return None;
     }
     if tool_result_lists_sources(tool_name) || is_read_note_name(tool_name) {
@@ -6740,6 +6739,95 @@ mod tests {
                 .collect::<Vec<_>>(),
             stored
         );
+    }
+
+    #[test]
+    fn early_html_search_and_note_stubs_match_the_later_cutoff_bytes() {
+        let html_note = crate::llm::output_files::HTML_SOURCE_NOTE;
+        let note_with_marker = format!(
+            "{html_note}\n{}",
+            "記".repeat(EARLY_TOOL_COMPRESS_CHARS + 40)
+        );
+        let note_raw_html = format!(
+            "<html><body>{}</body></html>",
+            "素".repeat(EARLY_TOOL_COMPRESS_CHARS)
+        );
+        assert!(note_with_marker.chars().count() > EARLY_TOOL_COMPRESS_CHARS);
+        assert!(note_raw_html.chars().count() > EARLY_TOOL_COMPRESS_CHARS);
+
+        let search_body = format!(
+            "{html_note}\n{}",
+            "索".repeat(EARLY_TOOL_COMPRESS_CHARS + 40)
+        );
+        let mut hit = consumed("html-hit", "tool", 0, &search_body, "u1", 7);
+        hit.path = r"C:\docs\頁.html".into();
+        hit.title = "頁.html".into();
+        hit.paragraph_id = r"C:\docs\頁.html#1".into();
+        let search_tool = format_sources(std::slice::from_ref(&hit));
+        assert!(search_tool.contains(html_note), "{search_tool}");
+        assert!(search_tool.chars().count() > EARLY_TOOL_COMPRESS_CHARS);
+
+        let other_html = format!(
+            "{html_note}\n<!DOCTYPE html><html><body>{}</body></html>",
+            "頁".repeat(EARLY_TOOL_COMPRESS_CHARS)
+        );
+
+        let history_three = vec![
+            msg("u1", "user", "最初"),
+            assistant_call("a1", "c-note", "read_note"),
+            tool_row("t-note", "read_note", "c-note", &note_with_marker),
+            assistant_call("a1b", "c-raw-note", "read_note"),
+            tool_row("t-raw-note", "read_note", "c-raw-note", &note_raw_html),
+            assistant_call("a1c", "c-search", "search_index"),
+            tool_row("t-search", "search_index", "c-search", &search_tool),
+            assistant_call("a1d", "c-other", "output_file"),
+            tool_row("t-other", "output_file", "c-other", &other_html),
+            msg("a1e", "assistant", "確認 [7]"),
+            msg("u2", "user", "途中"),
+            msg("a2", "assistant", "続き"),
+            msg("u3", "user", "三つ目"),
+        ];
+        let (early, _) = assemble_turns("役割", std::slice::from_ref(&hit), &history_three, 80_000);
+        assert_eq!(tool_content(&early, "c-note"), OLD_TOOL_STUB);
+        assert_eq!(tool_content(&early, "c-raw-note"), OLD_TOOL_STUB);
+        let early_search = tool_content(&early, "c-search").to_string();
+        let expected_search = stub_old_tool(
+            &search_tool,
+            std::slice::from_ref(&hit),
+            Some("search_index"),
+        );
+        assert_eq!(early_search, expected_search);
+        assert!(early_search.contains("既読 [7]"), "{early_search}");
+        assert!(!early_search.contains(&search_body), "{early_search}");
+        assert_eq!(
+            tool_content(&early, "c-other"),
+            other_html,
+            "raw HTML from a non-source tool stays full on turn 3"
+        );
+
+        let mut history_four = history_three.clone();
+        history_four.push(msg("a3", "assistant", "了解"));
+        history_four.push(msg("u4", "user", "四つ目"));
+        let (later, _) = assemble_turns("役割", std::slice::from_ref(&hit), &history_four, 80_000);
+        assert_eq!(
+            tool_content(&later, "c-note"),
+            OLD_TOOL_STUB,
+            "cutoff must not rewrite an early read_note HTML stub"
+        );
+        assert_eq!(
+            tool_content(&later, "c-raw-note"),
+            OLD_TOOL_STUB,
+            "cutoff must not rewrite an early raw-HTML read_note stub"
+        );
+        assert_eq!(
+            tool_content(&later, "c-search"),
+            early_search,
+            "cutoff must not rewrite an early search HTML stub"
+        );
+        assert_eq!(history_three[2].content, note_with_marker);
+        assert_eq!(history_three[4].content, note_raw_html);
+        assert_eq!(history_three[6].content, search_tool);
+        assert_eq!(history_three[8].content, other_html);
     }
 
     #[test]
