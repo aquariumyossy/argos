@@ -750,7 +750,11 @@ fn pull_embedded_tool_calls(text: &str, offered: Option<&Value>) -> EmbeddedCall
     while let Some(start) = rest.find(TOOL_CALL_OPEN) {
         out.text.push_str(&rest[..start]);
         let after = &rest[start + TOOL_CALL_OPEN.len()..];
-        let close = after.find(TOOL_CALL_CLOSE);
+        let next_open = after.find(TOOL_CALL_OPEN);
+        // A closing tag past the next opening tag belongs to that later block.
+        let close = after
+            .find(TOOL_CALL_CLOSE)
+            .filter(|end| next_open.map_or(true, |next| *end < next));
         if let Some(end) = close {
             let index = out.calls.len() as i64;
             if let Some(call) = parse_embedded_call(after[..end].trim(), offered, index) {
@@ -758,9 +762,6 @@ fn pull_embedded_tool_calls(text: &str, offered: Option<&Value>) -> EmbeddedCall
                 rest = &after[end + TOOL_CALL_CLOSE.len()..];
                 continue;
             }
-        }
-        let next_open = after.find(TOOL_CALL_OPEN);
-        if let Some(end) = close.filter(|end| next_open.map_or(true, |next| *end < next)) {
             let stop = end + TOOL_CALL_CLOSE.len();
             out.text.push_str(TOOL_CALL_OPEN);
             out.text.push_str(&after[..stop]);
@@ -4853,6 +4854,22 @@ mod tests {
         assert!(out.unclosed_tool_call);
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].name, "search_index");
+    }
+
+    #[test]
+    fn unclosed_call_does_not_borrow_the_next_blocks_closing_tag() {
+        let tools = offered_tools();
+        let text = "<tool_call><function=create_note><parameter=memo>下書き\n\
+<tool_call><function=search_index><parameter=query>期限</parameter></function></tool_call>";
+        let out = content_outcome(text, Some(&tools));
+        assert!(out.unclosed_tool_call);
+        let names: Vec<&str> = out
+            .tool_calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect();
+        assert_eq!(names, ["search_index"]);
+        assert_eq!(out.tool_calls[0].arguments, r#"{"query":"期限"}"#);
     }
 
     #[test]
