@@ -659,7 +659,7 @@ pub fn tools_schema_with(
                                 "table": { "type": "integer" },
                                 "row": { "type": "integer" },
                                 "text": { "type": "string" },
-                                "texts": { "type": "array" }
+                                "texts": { "type": "array", "items": {} }
                             },
                             "required": ["op"]
                         }
@@ -7181,6 +7181,51 @@ mod tests {
             fullest < 24_500,
             "tool definitions grew to {fullest} characters"
         );
+    }
+
+    /// Strict OpenAI-compatible APIs answer HTTP 400 to an array without `items`.
+    #[test]
+    fn every_array_in_every_tool_schema_has_items() {
+        fn missing(value: &Value, path: &str, found: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => {
+                    let is_array = map.get("type").is_some_and(|kind| {
+                        kind == "array"
+                            || kind
+                                .as_array()
+                                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "array"))
+                    });
+                    if is_array && !map.contains_key("items") {
+                        found.push(path.to_string());
+                    }
+                    for (key, child) in map {
+                        missing(child, &format!("{path}/{key}"), found);
+                    }
+                }
+                Value::Array(items) => {
+                    for (index, child) in items.iter().enumerate() {
+                        let name = child["function"]["name"]
+                            .as_str()
+                            .map_or_else(|| index.to_string(), str::to_string);
+                        missing(child, &format!("{path}/{name}"), found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for flags in 0..64u32 {
+            let on = |bit: u32| flags & (1 << bit) != 0;
+            let schema = tools_schema_with(on(0), on(1), on(2), on(3), on(4), on(5));
+            missing(&schema, "", &mut found);
+        }
+        for calendar in [false, true] {
+            missing(&routine_tools_schema(calendar), "routine", &mut found);
+        }
+        missing(&write_note_only_schema(), "write_note", &mut found);
+        found.sort();
+        found.dedup();
+        assert!(found.is_empty(), "array schema missing items: {found:?}");
     }
 
     fn tool_names(schema: &Value) -> Vec<String> {
