@@ -56,6 +56,97 @@ pub(crate) fn sheets(entries: &[(String, Vec<u8>)]) -> (Vec<SheetRef>, usize) {
     (found, active)
 }
 
+/// A header cell of an Excel table. Excel repairs the workbook, dropping the
+/// table, when the cell no longer matches the table's column name.
+pub(crate) struct TableHeader {
+    pub sheet: String,
+    pub cell: String,
+    pub table: String,
+    /// Whether the cell holds text, and its value.
+    pub value: (bool, String),
+}
+
+/// Every table header cell, in workbook order.
+pub(crate) fn table_headers(entries: &[(String, Vec<u8>)]) -> Vec<TableHeader> {
+    let find = |path: &str| {
+        entries
+            .iter()
+            .find(|(name, _)| norm_part(name).eq_ignore_ascii_case(path))
+            .and_then(|(_, bytes)| decode_xml_bytes(bytes))
+    };
+    let shared = shared_strings(entries);
+    let mut found = Vec::new();
+    for sheet in sheets(entries).0 {
+        let part = norm_part(&entries[sheet.entry].0);
+        let (folder, file) = part.rsplit_once('/').unwrap_or(("", &part));
+        let Some(rels) = find(&format!("{folder}/_rels/{file}.rels")) else {
+            continue;
+        };
+        let rels = Tree::parse(&rels);
+        let tables: Vec<(String, Area)> = (0..rels.nodes.len())
+            .filter(|&index| rels.local(index) == "Relationship")
+            .filter(|&index| {
+                rels.attr(index, "Type")
+                    .is_some_and(|kind| kind.ends_with("/table"))
+            })
+            .filter_map(|index| rels.attr(index, "Target"))
+            .filter_map(|target| find(&resolve_part(folder, &target)))
+            .filter_map(|xml| {
+                let tree = Tree::parse(&xml);
+                let table = tree.first("table")?;
+                if tree.attr(table, "headerRowCount").as_deref() == Some("0") {
+                    return None;
+                }
+                let area = Area::parse(&tree.attr(table, "ref")?)?;
+                let name = tree
+                    .attr(table, "displayName")
+                    .or_else(|| tree.attr(table, "name"));
+                Some((name.unwrap_or_default(), area))
+            })
+            .collect();
+        if tables.is_empty() {
+            continue;
+        }
+        let Some(xml) = decode_xml_bytes(&entries[sheet.entry].1) else {
+            continue;
+        };
+        let grid = Grid::parse(&xml);
+        for (table, area) in tables {
+            for column in area.left..=area.right {
+                let value = grid
+                    .cell(column, area.top)
+                    .map(|cell| (grid.is_text(cell), grid.value(cell, &shared)));
+                found.push(TableHeader {
+                    sheet: sheet.name.clone(),
+                    cell: coordinate(column, area.top),
+                    table: table.clone(),
+                    value: value.unwrap_or_default(),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// A relationship target as a package path.
+fn resolve_part(folder: &str, target: &str) -> String {
+    let target = target.replace('\\', "/");
+    if let Some(absolute) = target.strip_prefix('/') {
+        return absolute.to_string();
+    }
+    let mut parts: Vec<&str> = folder.split('/').collect();
+    for part in target.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
 /// Shared strings by index. Ruby (`rPh`) is not part of the value.
 pub(crate) fn shared_strings(entries: &[(String, Vec<u8>)]) -> Vec<String> {
     let Some(xml) = entries

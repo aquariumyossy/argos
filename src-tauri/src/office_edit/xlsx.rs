@@ -99,6 +99,7 @@ pub fn edit(entries: &mut Vec<(String, Vec<u8>)>, req: &EditRequest) -> Result<C
         })
         .collect::<Result<Vec<_>, _>>()?;
     let placed = super::excel_edit::resolve(entries, &cell_targets_wanted)?;
+    let headers = super::cells::table_headers(entries);
 
     let targets = cell_targets(shared.as_ref(), &sheets);
     let mut chosen: Vec<(CellTarget, String)> = Vec::new();
@@ -215,7 +216,23 @@ pub fn edit(entries: &mut Vec<(String, Vec<u8>)>, req: &EditRequest) -> Result<C
     fill_near_misses(entries, &mut stats);
     super::note_unreachable_misses(entries, &mut stats);
     super::note_remaining_authors(entries, req, &mut stats, true);
+    check_table_headers(entries, &headers)?;
     Ok(stats)
+}
+
+/// Targets and replacements alike must leave table headers as they were.
+fn check_table_headers(
+    entries: &[(String, Vec<u8>)],
+    before: &[super::cells::TableHeader],
+) -> Result<(), String> {
+    let after = super::cells::table_headers(entries);
+    match before.iter().zip(&after).find(|(a, b)| a.value != b.value) {
+        Some((header, _)) => Err(format!(
+            "シート「{}」の {} はテーブル「{}」の見出しのため、書き換えません。テーブルの列名と食い違うと Excel がファイルを壊れていると扱います。見出しは Excel で直してください。",
+            header.sheet, header.cell, header.table
+        )),
+        None => Ok(()),
+    }
 }
 
 fn fill_near_misses(entries: &[(String, Vec<u8>)], stats: &mut ChangeStats) {

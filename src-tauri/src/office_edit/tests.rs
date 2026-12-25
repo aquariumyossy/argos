@@ -5969,3 +5969,56 @@ fn excel_target_formulas_keep_sheet_names_and_strings() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn excel_table_headers_are_never_rewritten() {
+    let dir = temp_dir("table-header");
+    let src = dir.join("台帳.xlsx");
+    let workbook = format!(
+        r#"<workbook xmlns="{SHEET_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="台帳" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let shared =
+        format!(r#"<sst xmlns="{SHEET_NS}"><si><t>品目</t></si><si><t>金額</t></si></sst>"#);
+    let sheet = format!(
+        r#"<worksheet xmlns="{SHEET_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="2"><c r="B2" t="s"><v>0</v></c><c r="C2" t="s"><v>1</v></c></row><row r="3"><c r="B3" t="inlineStr"><is><t>用紙</t></is></c><c r="C3"><v>100</v></c></row></sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#
+    );
+    let sheet_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#;
+    let table = format!(
+        r#"<table xmlns="{SHEET_NS}" id="1" name="明細" displayName="明細" ref="B2:C3"><tableColumns count="2"><tableColumn id="1" name="品目"/><tableColumn id="2" name="金額"/></tableColumns></table>"#
+    );
+    write_zip(
+        &src,
+        &[
+            ("xl/workbook.xml", workbook.as_str()),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/sharedStrings.xml", shared.as_str()),
+            ("xl/worksheets/sheet1.xml", sheet.as_str()),
+            ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels),
+            ("xl/tables/table1.xml", table.as_str()),
+        ],
+    );
+    for args in [
+        json!({"targets": [{"cell": "B2", "value": "品名"}]}),
+        json!({"targets": [{"cell": "C2", "value": ""}]}),
+        json!({"targets": [{"cell": "B2", "formula": "A1"}]}),
+        json!({"targets": [{"cell": "B3", "value": "封筒"}, {"cell": "C2", "value": "価格"}]}),
+        json!({"replacements": [{"find": "金額", "replace": "価格"}]}),
+    ] {
+        let err = edit_args(&src, &dir, args.clone()).unwrap_err();
+        assert!(err.contains("テーブル「明細」の見出し"), "{args}: {err}");
+    }
+    let edited = edit_args(
+        &src,
+        &dir,
+        json!({"targets": [
+            {"cell": "B2", "value": "品目"},
+            {"cell": "B3", "value": "封筒"},
+            {"cell": "D2", "value": "備考"}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(read_entry(&edited.path, "xl/tables/table1.xml"), table);
+    assert!(read_entry(&edited.path, "xl/worksheets/sheet1.xml").contains("封筒"));
+    let _ = fs::remove_dir_all(&dir);
+}
