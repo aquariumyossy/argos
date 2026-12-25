@@ -1742,14 +1742,54 @@ fn follow_written_sheet_names(sheets: &mut [Sheet], requested: &[String]) {
         })
         .map(|(i, old)| (old.clone(), sheets[i].name.clone()))
         .collect();
+    // A 3-D reference (`first:last!A1`) names two sheets at once.
+    let written = |name: &String| {
+        let renamed = renames.iter().find(|(old, _)| old == name);
+        renamed.map_or_else(|| name.clone(), |(_, new)| new.clone())
+    };
+    let names = requested.iter().filter(|name| !name.is_empty());
+    let spans: Vec<(String, String)> = names
+        .clone()
+        .flat_map(|first| names.clone().map(move |last| (first, last)))
+        .map(|(first, last)| {
+            let new = format!("{}:{}", written(first), written(last));
+            (format!("{first}:{last}"), new)
+        })
+        .filter(|(old, new)| old != new)
+        .collect();
+    let all = [spans.as_slice(), renames.as_slice()].concat();
     for cell in sheets
         .iter_mut()
         .flat_map(|sheet| sheet.rows.iter_mut().flatten())
     {
         if let XCell::Formula { expr, .. } = cell {
-            *expr = crate::office_edit::rewrite_sheet_refs(expr, &renames);
+            for (old, _) in &spans {
+                *expr = quote_bare_span(expr, old);
+            }
+            *expr = crate::office_edit::rewrite_sheet_refs(expr, &all);
         }
     }
+}
+
+/// Quotes an unquoted `first:last!` so it is renamed as one reference.
+fn quote_bare_span(expr: &str, span: &str) -> String {
+    let needle = format!("{span}!");
+    let mut out = String::new();
+    let mut from = 0usize;
+    for (at, _) in expr.match_indices(&needle) {
+        // `S!A:S!B` is a range of two qualified addresses, not a span.
+        let inside = expr[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_name_char(c) || "!$.'".contains(c));
+        if !inside {
+            out.push_str(&expr[from..at]);
+            out.push_str(&format!("'{span}'!"));
+            from = at + needle.len();
+        }
+    }
+    out.push_str(&expr[from..]);
+    out
 }
 
 fn parse_xlsx_cell(cell: &Value) -> Result<(XCell, crate::xlsx_fmt::CellLook), String> {
@@ -3733,6 +3773,32 @@ mod tests {
             ),
         ] {
             assert_eq!(normalize_formula(raw).unwrap(), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn new_workbook_three_d_refs_follow_the_written_sheet_names() {
+        let formulas = [
+            ("=SUM(１月:３月!A1)", "SUM('1月:3月'!A1)"),
+            ("=SUM('１月:３月'!$A$1:$B$2)", "SUM('1月:3月'!$A$1:$B$2)"),
+            ("=SUM(第１期:第３期!A1)", "SUM('第1期:第3期'!A1)"),
+            ("=SUM(集計:３月!A1)", "SUM('集計:3月'!A1)"),
+            ("=第１期!A1:第３期!B2", "第1期!A1:第3期!B2"),
+        ];
+        let row: Vec<&str> = formulas.iter().map(|(raw, _)| *raw).collect();
+        let sheets = parse_sheets(&serde_json::json!({"sheets": [
+            {"name": "集計", "rows": [row]},
+            {"name": "１月", "rows": [[1]]},
+            {"name": "３月", "rows": [[2]]},
+            {"name": "第１期", "rows": [[3]]},
+            {"name": "第３期", "rows": [[4]]}
+        ]}))
+        .unwrap();
+        for (cell, (raw, want)) in sheets[0].rows[0].iter().zip(formulas) {
+            let XCell::Formula { expr, .. } = cell else {
+                panic!("{raw} is not a formula");
+            };
+            assert_eq!(expr, want, "{raw}");
         }
     }
 
