@@ -1049,14 +1049,14 @@ fn normalize_number(raw: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-fn format_plain_number(value: f64) -> String {
+pub(super) fn format_plain_number(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < (1i64 << 53) as f64 {
         return (value as i64).to_string();
     }
     value.to_string()
 }
 
-fn ensure_full_calc_on_load(xml: &str) -> String {
+pub(super) fn ensure_full_calc_on_load(xml: &str) -> String {
     let mut found = false;
     let mut out = String::new();
     let mut pos = 0usize;
@@ -1110,7 +1110,7 @@ fn with_full_calc(tag: &str) -> String {
     tag.to_string()
 }
 
-fn read_sheet_names(xml: &str) -> Vec<(String, String)> {
+pub(super) fn read_sheet_names(xml: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while let Some(tag) = next_tag(xml, pos) {
@@ -1127,7 +1127,7 @@ fn read_sheet_names(xml: &str) -> Vec<(String, String)> {
     out
 }
 
-fn read_sheet_rels(xml: &str) -> HashMap<String, String> {
+pub(super) fn read_sheet_rels(xml: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let mut pos = 0usize;
     while let Some(tag) = next_tag(xml, pos) {
@@ -1157,7 +1157,7 @@ fn raw_attr(tag: &str, key: &str) -> Option<String> {
     Some(super::xmlscan::unescape_text(value))
 }
 
-fn sheet_part_names(
+pub(super) fn sheet_part_names(
     sheets: &[(String, String)],
     rels: &HashMap<String, String>,
 ) -> HashMap<String, String> {
@@ -1223,16 +1223,16 @@ fn find_entry(entries: &[(String, Vec<u8>)], pred: impl Fn(&str) -> bool) -> Opt
     entries.iter().position(|(name, _)| pred(name))
 }
 
-fn is_worksheet(name: &str) -> bool {
+pub(super) fn is_worksheet(name: &str) -> bool {
     let path = norm_part(name);
     path.starts_with("xl/worksheets/") && path.ends_with(".xml")
 }
 
-fn norm_part(name: &str) -> String {
+pub(super) fn norm_part(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
-fn file_name(name: &str) -> String {
+pub(super) fn file_name(name: &str) -> String {
     norm_part(name)
         .rsplit('/')
         .next()

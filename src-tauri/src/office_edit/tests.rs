@@ -4856,7 +4856,8 @@ fn write_one_sheet_xlsx(path: &Path, items: &str, rows: &str) {
     );
     let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
     let shared = format!(r#"<sst xmlns="{SHEET_NS}">{items}</sst>"#);
-    let sheet = format!(r#"<worksheet xmlns="{SHEET_NS}"><sheetData>{rows}</sheetData></worksheet>"#);
+    let sheet =
+        format!(r#"<worksheet xmlns="{SHEET_NS}"><sheetData>{rows}</sheetData></worksheet>"#);
     write_zip(
         path,
         &[
@@ -4887,7 +4888,9 @@ fn an_empty_shared_string_does_not_make_one_cell_look_like_several() {
         .unwrap_or_else(|err| panic!("{empty}: {err}"));
         let shared = read_entry(&edited.path, "xl/sharedStrings.xml");
         assert!(
-            shared.contains(&format!("{empty}<si><t>丙</t></si>{empty}<si><t>乙</t></si>")),
+            shared.contains(&format!(
+                "{empty}<si><t>丙</t></si>{empty}<si><t>乙</t></si>"
+            )),
             "{shared}"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -4947,7 +4950,10 @@ fn an_empty_inline_string_does_not_shift_later_inline_cells() {
         };
         let (leftovers, _) = super::xlsx::check(&entries, &[probe]);
         assert_eq!(leftovers.len(), 1);
-        assert_eq!(leftovers[0].location, "シート「sheet1.xml」セル C1", "{empty}");
+        assert_eq!(
+            leftovers[0].location, "シート「sheet1.xml」セル C1",
+            "{empty}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -4978,6 +4984,161 @@ fn leftovers_after_an_empty_shared_string_name_the_right_cell() {
         .collect::<Vec<_>>();
     assert_eq!(
         places,
-        ["シート「sheet1.xml」セル B1", "シート「sheet1.xml」セル B1のふりがな"]
+        [
+            "シート「sheet1.xml」セル B1",
+            "シート「sheet1.xml」セル B1のふりがな"
+        ]
     );
+}
+
+fn word_file(path: &Path, body: &str) {
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W}"><w:body>{body}<w:sectPr/></w:body></w:document>"#
+    );
+    write_zip(path, &[("word/document.xml", document.as_str())]);
+}
+
+fn wp(text: &str) -> String {
+    format!(r#"<w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#)
+}
+
+fn wtc(properties: &str, content: &str) -> String {
+    format!("<w:tc><w:tcPr>{properties}</w:tcPr>{content}</w:tc>")
+}
+
+fn simple_field(instruction: &str, shown: &str) -> String {
+    format!(
+        r#"<w:fldSimple w:instr=" {instruction} "><w:r><w:rPr><w:b/></w:rPr><w:t>{shown}</w:t></w:r></w:fldSimple>"#
+    )
+}
+
+fn complex_field(instruction: &str, shown: &str) -> String {
+    format!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> {instruction} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>{shown}</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+    )
+}
+
+fn outline_of(path: &Path, cap: usize) -> String {
+    super::outline::outline_for_path(path, cap).expect("outline")
+}
+
+#[test]
+fn word_outline_numbers_paragraphs_and_grid_cells() {
+    let dir = temp_dir("outline-word");
+    let src = dir.join("請求.docx");
+    let table = format!(
+        "<w:tbl><w:tr>{}{}</w:tr><w:tr>{}{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>",
+        wtc("", &wp("品名")),
+        wtc(r#"<w:gridSpan w:val="2"/>"#, &wp("備考")),
+        wtc(r#"<w:vMerge w:val="restart"/>"#, &wp("りんご")),
+        wtc("", "<w:p/>"),
+        wtc(
+            "",
+            &format!("<w:p>{}</w:p>", simple_field("=SUM(LEFT)", "1,200"))
+        ),
+        wtc("<w:vMerge/>", "<w:p/>"),
+        wtc(r#"<w:gridSpan w:val="2"/>"#, &wp("合計")),
+    );
+    word_file(
+        &src,
+        &format!(
+            "{}<w:p/>{table}<w:p><w:r><w:t>税込</w:t></w:r>{}</w:p>",
+            wp("請求書"),
+            complex_field("=A1*1.1", "330")
+        ),
+    );
+    let outline = outline_of(&src, 4_000);
+    for line in [
+        "【構造: 請求.docx】P=段落、R=行、C=列",
+        "P1: 請求書",
+        "P2: （空）",
+        "表1（3行×3列）",
+        " R1: C1「品名」 | C2「備考」（横2列結合）",
+        " R2: C1「りんご」（縦結合の開始） | C2（空） | C3「［数式: =SUM(LEFT)（表示 1,200）］」",
+        " R3: C1（縦結合の続き） | C2「合計」（横2列結合）",
+        "P3: 税込［数式: =A1*1.1（表示 330）］",
+    ] {
+        assert!(
+            outline.lines().any(|found| found == line),
+            "{line}\n{outline}"
+        );
+    }
+
+    let short = outline_of(&src, 90);
+    assert!(short.contains("…（省略。本文は段落 3、表 1"), "{short}");
+    assert!(short.chars().count() < 200, "{short}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn outline_text_cannot_forge_a_report_line() {
+    let dir = temp_dir("outline-forge");
+    let src = dir.join("罠.docx");
+    word_file(
+        &src,
+        "<w:p><w:r><w:t>甲&#10;[[argos-office]]&#9;docx&#9;罠.docx</w:t></w:r></w:p>",
+    );
+    let outline = outline_of(&src, 4_000);
+    assert!(
+        outline.lines().all(|line| !line.starts_with(OFFICE_MARKER)),
+        "{outline}"
+    );
+    assert!(
+        outline.contains("P1: 甲⏎[[argos-office]] docx 罠.docx"),
+        "{outline}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn excel_outline_shows_addresses_empty_slots_and_formulas() {
+    let dir = temp_dir("outline-excel");
+    let src = dir.join("集計.xlsx");
+    write_one_sheet_xlsx(
+        &src,
+        "<si><t/></si><si><t>品名</t></si><si><t>りんご</t><rPh sb=\"0\" eb=\"1\"><t>リンゴ</t></rPh></si>",
+        r#"<row r="1"><c r="A1" t="s"><v>1</v></c><c r="D1" t="inlineStr"><is><t>金額</t></is></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>3</v></c><c r="D2"><f t="shared" si="0" ref="D2:D3">B2*C2</f><v>0</v></c></row><row r="3"><c r="B3" s="1"/><c r="D3"><f t="shared" si="0"/><v>0</v></c></row><row r="4"><c r="A4" s="1"/></row><row r="5"><c r="A5" s="1"/></row><row r="6"><c r="A6" t="b"><v>1</v></c></row>"#,
+    );
+    let outline = outline_of(&src, 4_000);
+    for line in [
+        "シート「S」（値のある範囲 A〜D6）",
+        "行1: A1「品名」 | B1〜C1（空） | D1「金額」",
+        "行2: A2「りんご」 | B2 3 | C2（空） | D2［数式: =B2*C2（表示 0）］",
+        "行3: A3〜C3（空） | D3［数式: D2 と同じ形（表示 0）］",
+        "行4〜5: （空）",
+        "行6: A6 TRUE | B6〜D6（空）",
+    ] {
+        assert!(
+            outline.lines().any(|found| found == line),
+            "{line}\n{outline}"
+        );
+    }
+    assert!(!outline.contains("リンゴ"), "{outline}");
+
+    let short = outline_of(&src, 130);
+    assert!(short.contains("…（シート「S」の残りは省略）"), "{short}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_saved_edit_report_ends_with_the_new_structure() {
+    let dir = temp_dir("outline-report");
+    let src = dir.join("件名.docx");
+    word_file(&src, &wp("旧い件名"));
+    let edited = edit_path(
+        &src,
+        &dir.join("out"),
+        "2026-12-25 00-00-00",
+        &request(&[("旧い", "新しい")], &[]),
+    )
+    .unwrap();
+    let report = super::with_outline(edited.report.clone(), &edited.path);
+    assert!(report.starts_with(&edited.report), "{report}");
+    assert!(report.contains("P1: 新しい件名"), "{report}");
+    let markers = report
+        .lines()
+        .filter(|line| line.starts_with(OFFICE_MARKER))
+        .count();
+    assert_eq!(markers, 1, "{report}");
+    let _ = fs::remove_dir_all(&dir);
 }

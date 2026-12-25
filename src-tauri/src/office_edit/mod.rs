@@ -3,10 +3,14 @@
 //! `edit_office` already saved replaces that output in place. Search-folder files stay closed.
 
 mod authors;
+mod cells;
 pub(crate) mod docx;
 mod docx_format;
+pub(crate) mod outline;
 mod revise;
 mod text;
+mod tree;
+mod word;
 mod xlsx;
 mod xmlscan;
 
@@ -254,9 +258,21 @@ fn edit_from_tool_mode(
         args,
         inplace_output,
     ) {
-        Ok(outcome) => outcome.report,
+        Ok(outcome) => with_outline(outcome.report, &outcome.path),
         Err(message) => message,
     }
+}
+
+/// The saved file's structure after the report, so a next edit can name a
+/// paragraph or cell without reading the file again.
+pub(crate) fn with_outline(mut text: String, path: &Path) -> String {
+    if let Some(outline) = outline::outline_for_path(path, outline::OUTLINE_CHARS) {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&outline);
+    }
+    text
 }
 
 /// Edit one office file for a chat and remember the file that was written.

@@ -65,7 +65,8 @@ pub fn notice_for_tool(tool_name: &str, saved: Option<&SavedOfficeFile>) -> Opti
 pub fn exec(db: &Db, data_dir: &Path, args: &Value) -> OfficeToolResult {
     match copy_indexed_office(db, data_dir, args) {
         Ok(file) => {
-            let message = tool_message(&file);
+            let message =
+                crate::office_edit::with_outline(tool_message(&file), Path::new(&file.path));
             OfficeToolResult {
                 message,
                 saved: Some(file),
