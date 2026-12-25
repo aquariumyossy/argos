@@ -835,7 +835,16 @@ fn parse_xml_tool_call(inner: &str, offered: Option<&Value>, index: i64) -> Opti
         let declared = properties
             .and_then(|properties| properties.get(key))
             .and_then(|property| property.get("type"));
-        arguments.insert(key.to_string(), xml_parameter_value(raw, declared));
+        // These spellings are not in the schema, and a number or null there
+        // would delete the matched text.
+        let value = if name == tools::TOOL_EDIT_OFFICE
+            && matches!(key, "find" | "from" | "old" | "replace" | "to" | "new")
+        {
+            Value::String(raw.to_string())
+        } else {
+            xml_parameter_value(raw, declared)
+        };
+        arguments.insert(key.to_string(), value);
         body = rest[end + PARAMETER_CLOSE.len()..].trim_start();
     }
     Some(ToolCallAcc {
@@ -4812,6 +4821,31 @@ mod tests {
         let args: Value = serde_json::from_str(&out.tool_calls[0].arguments).unwrap();
         assert_eq!(args["title"], "[1, 2]");
         assert_eq!(args["body"], "一行目\n</parameter> は文中の文字\n\n二行目");
+    }
+
+    #[test]
+    fn xml_edit_office_alias_values_stay_strings() {
+        let tools = json!([{"type": "function", "function": {"name": "edit_office", "parameters": {
+            "type": "object", "properties": {"filename": {"type": "string"}}
+        }}}]);
+        let text = "<tool_call><function=edit_office><parameter=filename>a.docx</parameter>\
+<parameter=find>令和6年</parameter><parameter=replace>2025</parameter></function></tool_call>";
+        let out = content_outcome(text, Some(&tools));
+        let args: Value = serde_json::from_str(&out.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["replace"], "2025");
+        let request = crate::office_edit::EditRequest::from_args(&args).unwrap();
+        assert_eq!(request.replacements[0].replace, "2025");
+
+        for (find, replace) in [("find", "replace"), ("from", "to"), ("old", "new")] {
+            let text = format!(
+                "<tool_call><function=edit_office><parameter={find}>2024</parameter>\
+<parameter={replace}>null</parameter></function></tool_call>"
+            );
+            let out = content_outcome(&text, Some(&tools));
+            let args: Value = serde_json::from_str(&out.tool_calls[0].arguments).unwrap();
+            assert_eq!(args[find], "2024", "{find}");
+            assert_eq!(args[replace], "null", "{replace}");
+        }
     }
 
     #[test]
