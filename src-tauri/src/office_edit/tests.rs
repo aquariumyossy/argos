@@ -6022,3 +6022,42 @@ fn excel_table_headers_are_never_rewritten() {
     assert!(read_entry(&edited.path, "xl/worksheets/sheet1.xml").contains("封筒"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dropping_calc_chain_does_not_shift_the_workbook_part() {
+    let workbook = format!(
+        r#"<workbook xmlns="{SHEET_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let chain = format!(r#"<calcChain xmlns="{SHEET_NS}"><c r="A1" i="1"/></calcChain>"#);
+    let sheet = format!(
+        r#"<worksheet xmlns="{SHEET_NS}"><sheetData><row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row></sheetData></worksheet>"#
+    );
+    let calc = ("xl/calcChain.xml", chain.as_str());
+    let book = ("xl/workbook.xml", workbook.as_str());
+    let links = ("xl/_rels/workbook.xml.rels", rels);
+    let page = ("xl/worksheets/sheet1.xml", sheet.as_str());
+    // workbook.xml last used to panic; followed by another part it overwrote that part.
+    for parts in [[calc, links, page, book], [calc, links, book, page]] {
+        let dir = temp_dir("calc-chain-order");
+        let src = dir.join("順序.xlsx");
+        write_zip(&src, &parts);
+        let edited = edit_args(
+            &src,
+            &dir,
+            json!({"targets": [{"cell": "A1", "value": 7, "replace_formula": true}]}),
+        )
+        .unwrap();
+        assert!(!zip_entry_names(&edited.path)
+            .iter()
+            .any(|name| name == "xl/calcChain.xml"));
+        let written = read_entry(&edited.path, "xl/workbook.xml");
+        assert!(written.contains("fullCalcOnLoad=\"1\""), "{written}");
+        assert!(written.contains("<sheet name=\"S\""), "{written}");
+        let cells = read_entry(&edited.path, "xl/worksheets/sheet1.xml");
+        assert!(cells.contains("<v>7</v>"), "{cells}");
+        assert!(!cells.contains("fullCalcOnLoad"), "{cells}");
+        assert_eq!(read_entry(&edited.path, "xl/_rels/workbook.xml.rels"), rels);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

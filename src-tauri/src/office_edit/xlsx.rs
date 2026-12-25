@@ -207,7 +207,8 @@ pub fn edit(entries: &mut Vec<(String, Vec<u8>)>, req: &EditRequest) -> Result<C
     // A string or numeric write can leave a cached formula result stale.
     // fullCalcOnLoad asks Excel to recalculate on open.
     if stats.changed() {
-        if let Some(index) = workbook_entry {
+        // Dropping calcChain.xml shifts the entries, so the earlier index is stale.
+        if let Some(index) = find_entry(entries, |name| file_name(name) == "workbook.xml") {
             if let Some(xml) = decode_xml_bytes(&entries[index].1) {
                 entries[index].1 = ensure_full_calc_on_load(&xml).into_bytes();
             }
