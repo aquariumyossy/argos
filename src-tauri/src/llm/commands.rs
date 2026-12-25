@@ -2024,11 +2024,22 @@ fn store_steer_line(
     if lines.is_empty() {
         return Ok(());
     }
-    let stored = ChatTurn::text("user", steer_texts(lines).join("\n"));
-    let id = store_turn(&state.db, thread_id, &stored)?;
+    let row = state
+        .db
+        .insert_llm_message_full(
+            thread_id,
+            "user",
+            &steer_texts(lines).join("\n"),
+            "",
+            "",
+            "",
+            "",
+            crate::db::LLM_MESSAGE_STEER,
+        )
+        .map_err(|e| e.to_string())?;
     state
         .db
-        .set_llm_message_created_at(&id, steer_created_at(lines))
+        .set_llm_message_created_at(&row.id, steer_created_at(lines))
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -2387,7 +2398,9 @@ async fn llm_send_inner<R: Runtime>(
         if let Some(row) = existing.iter().rev().find(|message| message.role == "user") {
             if row.content.trim() == content {
                 let mut cleared = row.clone();
-                if cleared.kind == crate::db::LLM_MESSAGE_UNAPPLIED {
+                if cleared.kind == crate::db::LLM_MESSAGE_UNAPPLIED
+                    || cleared.kind == crate::db::LLM_MESSAGE_STEER
+                {
                     state
                         .db
                         .set_llm_message_kind(&cleared.id, "")
@@ -8706,9 +8719,10 @@ mod tests {
             .iter()
             .find(|message| message.role == "user" && message.content == "結論を先に書いて")
             .expect("applied instruction");
-        assert!(
-            steer.kind.is_empty(),
-            "an instruction the model received is a normal user turn"
+        assert_eq!(
+            steer.kind,
+            crate::db::LLM_MESSAGE_STEER,
+            "an instruction the model received is marked so it is not its own user turn"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);

@@ -1175,6 +1175,8 @@ struct BuiltTurn {
     tool_backup: Option<String>,
     /// Stored conversation summary as its own turn. Not a real user turn.
     summary: bool,
+    /// Mid-loop or unapplied steer. Replayed, but not its own completed user turn.
+    steer: bool,
     /// This turn holds the injected summary block, either alone or merged into a user.
     carries_summary: bool,
 }
@@ -1404,6 +1406,7 @@ pub fn assemble_turns_with_suffix(
             message_id: String::new(),
             tool_backup: None,
             summary: false,
+            steer: false,
             carries_summary: false,
         });
     }
@@ -1499,6 +1502,7 @@ pub fn assemble_turns_with_suffix(
             message_id: m.id.clone(),
             tool_backup,
             summary,
+            steer: m.role == "user" && is_steer_kind(&m.kind),
             carries_summary,
         });
     }
@@ -2126,8 +2130,12 @@ fn dedupe_tool_bodies(built: &mut [BuiltTurn], rendered: &[LlmSourceRow]) {
     }
 }
 
+fn is_steer_kind(kind: &str) -> bool {
+    kind == crate::db::LLM_MESSAGE_STEER || kind == crate::db::LLM_MESSAGE_UNAPPLIED
+}
+
 fn is_real_user(row: &BuiltTurn) -> bool {
-    row.turn.role == "user" && !row.summary
+    row.turn.role == "user" && !row.summary && !row.steer
 }
 
 /// Sources whose user turn was replaced by the summary. Pending rows stay on the latest question.
@@ -3022,6 +3030,7 @@ fn placeholder_user_turn() -> BuiltTurn {
         message_id: String::new(),
         tool_backup: None,
         summary: false,
+        steer: false,
         carries_summary: false,
     }
 }
@@ -4128,6 +4137,7 @@ mod tests {
             message_id: String::new(),
             tool_backup: None,
             summary: false,
+            steer: false,
             carries_summary: false,
         };
         let mut built = vec![system.clone()];
@@ -4141,6 +4151,7 @@ mod tests {
                 message_id: format!("a-{id}"),
                 tool_backup: None,
                 summary: false,
+                steer: false,
                 carries_summary: false,
             });
         }
@@ -6221,6 +6232,7 @@ mod tests {
             message_id: id.into(),
             tool_backup: None,
             summary,
+            steer: false,
             carries_summary: summary,
         }
     }
@@ -6252,6 +6264,7 @@ mod tests {
             message_id: String::new(),
             tool_backup: None,
             summary: false,
+            steer: false,
             carries_summary: false,
         };
         let mut built = vec![system.clone(), summary.clone(), older, latest.clone()];
@@ -6845,6 +6858,88 @@ mod tests {
             tool_content(&turns, "c1"),
             recent,
             "one completed turn ago stays full even when the result is large"
+        );
+    }
+
+    fn steer_row(id: &str, kind: &str, content: &str) -> LlmMessageRow {
+        let mut row = msg(id, "user", content);
+        row.kind = kind.into();
+        row
+    }
+
+    fn history_with_steer(kind: &str, note: &str, office: &str) -> Vec<LlmMessageRow> {
+        vec![
+            msg("u1", "user", "最初"),
+            assistant_call("a1", "c-note", "read_note"),
+            tool_row("t-note", "read_note", "c-note", note),
+            assistant_call("a1b", "c-office", "edit_office"),
+            tool_row("t-office", "edit_office", "c-office", office),
+            steer_row("s1", kind, "結論を先に書いて"),
+            msg("a1c", "assistant", "反映しました"),
+            msg("u2", "user", "次の質問"),
+        ]
+    }
+
+    fn assert_previous_turn_tools_stay_full(kind: &str) {
+        let note = "記".repeat(EARLY_TOOL_COMPRESS_CHARS + 30);
+        let office = "構".repeat(EARLY_TOOL_COMPRESS_CHARS + 30);
+        let history = history_with_steer(kind, &note, &office);
+        let (turns, _) = assemble_turns("役割", &[], &history, 80_000);
+        assert_eq!(
+            tool_content(&turns, "c-note"),
+            note,
+            "a steer must not make the previous completed turn two turns ago"
+        );
+        assert_eq!(tool_content(&turns, "c-office"), office);
+        assert!(
+            turns
+                .iter()
+                .any(|turn| turn.role == "user" && turn.content.contains("結論を先に書いて")),
+            "the steer text is still replayed"
+        );
+        assert_eq!(history[5].content, "結論を先に書いて");
+        assert_eq!(history[2].content, note);
+        assert_eq!(history[4].content, office);
+    }
+
+    #[test]
+    fn applied_steer_does_not_compress_the_previous_turn_tools() {
+        assert_previous_turn_tools_stay_full(crate::db::LLM_MESSAGE_STEER);
+    }
+
+    #[test]
+    fn unapplied_steer_does_not_compress_the_previous_turn_tools() {
+        assert_previous_turn_tools_stay_full(crate::db::LLM_MESSAGE_UNAPPLIED);
+    }
+
+    #[test]
+    fn tools_two_real_turns_ago_still_compress_after_a_steer_and_stay_stable() {
+        let note = "記".repeat(EARLY_TOOL_COMPRESS_CHARS + 30);
+        let office = "構".repeat(EARLY_TOOL_COMPRESS_CHARS + 30);
+        let mut history = history_with_steer(crate::db::LLM_MESSAGE_STEER, &note, &office);
+        history.push(msg("a2", "assistant", "答え"));
+        history.push(msg("u3", "user", "三つ目"));
+        let (early, _) = assemble_turns("役割", &[], &history, 80_000);
+        assert_eq!(tool_content(&early, "c-note"), OLD_TOOL_STUB);
+        let early_office = tool_content(&early, "c-office").to_string();
+        assert!(
+            early_office.ends_with(EARLY_OLD_TOOL_OMITTED),
+            "{early_office}"
+        );
+        assert!(!early_office.contains(&office), "{early_office}");
+
+        history.push(msg("a3", "assistant", "了解"));
+        history.push(msg("u4", "user", "四つ目"));
+        let (later, _) = assemble_turns("役割", &[], &history, 80_000);
+        assert_eq!(
+            tool_content(&later, "c-note"),
+            OLD_TOOL_STUB,
+            "cutoff must not rewrite the early note stub"
+        );
+        assert_eq!(
+            tool_content(&later, "c-office"),
+            early_office,
+            "cutoff must keep the early office excerpt bytes"
         );
     }
 }
