@@ -160,6 +160,46 @@ fn host_is_loopback_name(host: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn authority_has_invalid_port(authority: &str) -> bool {
+    let port = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return true;
+        };
+        match rest[end + 1..].strip_prefix(':') {
+            Some(port) => Some(port),
+            None if rest[end + 1..].is_empty() => None,
+            None => return true,
+        }
+    } else {
+        authority.rsplit_once(':').map(|(_, port)| port)
+    };
+    match port {
+        Some(port) => port.parse::<u16>().is_err(),
+        None => false,
+    }
+}
+
+/// `http::Uri` reports `/` even when the input had no path, so require the raw
+/// value to be exactly `scheme://authority` with no path, query, or fragment.
+fn raw_is_scheme_authority(raw: &str, uri: &axum::http::Uri) -> bool {
+    if raw.contains('@') || raw.contains('?') || raw.contains('#') {
+        return false;
+    }
+    let Some(scheme) = uri.scheme_str() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    if authority.as_str().contains('@') || authority_has_invalid_port(authority.as_str()) {
+        return false;
+    }
+    let Some((raw_scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    raw_scheme.eq_ignore_ascii_case(scheme) && rest.eq_ignore_ascii_case(authority.as_str())
+}
+
 fn origin_is_trusted(origin: &HeaderValue) -> bool {
     let Ok(raw) = origin.to_str() else {
         return false;
@@ -170,20 +210,42 @@ fn origin_is_trusted(origin: &HeaderValue) -> bool {
     let Ok(uri) = raw.parse::<axum::http::Uri>() else {
         return false;
     };
-    match uri.host() {
-        Some(host) if host_is_loopback_name(host) => true,
-        Some(host) if host.eq_ignore_ascii_case("tauri.localhost") => true,
-        Some(h) => h.eq_ignore_ascii_case("localhost"),
-        None => false,
+    if !raw_is_scheme_authority(raw, &uri) {
+        return false;
+    }
+    let Some(scheme) = uri.scheme_str() else {
+        return false;
+    };
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    match scheme {
+        "http" | "https" if host_is_loopback_name(host) => true,
+        "http" | "https" if host.eq_ignore_ascii_case("tauri.localhost") => uri.port().is_none(),
+        "tauri" if host_is_loopback_name(host) && host.eq_ignore_ascii_case("localhost") => {
+            uri.port().is_none()
+        }
+        _ => false,
     }
 }
 
 fn parse_host_header(value: &HeaderValue) -> Option<String> {
-    let raw = value.to_str().ok()?.trim();
-    if raw.is_empty() || raw.contains('/') || raw.contains('@') || raw.contains(' ') {
+    let raw = value.to_str().ok()?;
+    if raw.is_empty()
+        || raw.contains('/')
+        || raw.contains('@')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.contains(' ')
+        || authority_has_invalid_port(raw)
+    {
         return None;
     }
     let uri: axum::http::Uri = format!("http://{raw}").parse().ok()?;
+    let authority = uri.authority()?.as_str();
+    if authority != raw || uri.query().is_some() {
+        return None;
+    }
     uri.host()
         .map(|host| host_without_brackets(host).to_ascii_lowercase())
 }
@@ -210,14 +272,18 @@ fn host_is_lan_name(host: &str) -> bool {
     is_hostname_label(host)
 }
 
-fn host_is_allowed(value: &HeaderValue, lan: bool) -> bool {
+fn host_is_allowed(value: &HeaderValue, lan: bool, loopback_conn: bool) -> bool {
     let Some(host) = parse_host_header(value) else {
         return false;
     };
-    if host_is_loopback_name(&host) {
-        return true;
+    if loopback_conn || !lan {
+        return host_is_loopback_name(&host);
     }
-    lan && host_is_lan_name(&host)
+    host_is_loopback_name(&host) || host_is_lan_name(&host)
+}
+
+fn header_count(headers: &HeaderMap, name: header::HeaderName) -> usize {
+    headers.get_all(name).iter().count()
 }
 
 async fn validate_origin_and_host(
@@ -225,13 +291,24 @@ async fn validate_origin_and_host(
     request: Request,
     next: Next,
 ) -> Response {
+    let Some(ConnectInfo(addr)) = request.extensions().get::<ConnectInfo<SocketAddr>>().copied()
+    else {
+        return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+    };
+    let loopback_conn = is_loopback_addr(addr);
+    if header_count(request.headers(), header::ORIGIN) > 1 {
+        return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
+    }
     if let Some(origin) = request.headers().get(header::ORIGIN) {
         if !origin_is_trusted(origin) {
             return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
         }
     }
+    if header_count(request.headers(), header::HOST) > 1 {
+        return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+    }
     if let Some(host) = request.headers().get(header::HOST) {
-        if !host_is_allowed(host, state.lan) {
+        if !host_is_allowed(host, state.lan, loopback_conn) {
             return (StatusCode::FORBIDDEN, "forbidden host").into_response();
         }
     }
@@ -781,11 +858,11 @@ fn router(state: ServerState) -> Router {
         .route("/preview", post(preview))
         .route("/preview_file", post(preview_file))
         .route("/calendar", get(calendar))
+        .layer(loopback_cors())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             validate_origin_and_host,
         ))
-        .layer(loopback_cors())
         .with_state(state)
 }
 
@@ -1615,6 +1692,200 @@ mod tests {
         )
         .await;
         assert_eq!(allowed.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_loopback_connection_rejects_non_loopback_host() {
+        let (dir, state) = lan_state("secret");
+        let app = router(state);
+        for host in [
+            "evil.example.com",
+            "argos-host.local",
+            "argos-host",
+            "192.168.1.10:17890",
+            "0.0.0.0:17890",
+        ] {
+            let resp = oneshot(
+                app.clone(),
+                Request::builder()
+                    .uri("/scopes")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+                loopback_info(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{host}");
+        }
+
+        let allowed = oneshot(
+            app.clone(),
+            Request::builder()
+                .uri("/scopes")
+                .header(header::HOST, "127.0.0.1:17890")
+                .body(Body::empty())
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+
+        let calendar = oneshot(
+            app,
+            Request::builder()
+                .uri("/calendar")
+                .header(header::HOST, "printer.local")
+                .body(Body::empty())
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert_eq!(calendar.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn untrusted_origin_shapes_are_403() {
+        let (dir, state) = test_state("secret");
+        let app = router(state);
+        for origin in [
+            "htmlpreview://localhost",
+            "evil://localhost",
+            "file://localhost",
+            "javascript://localhost",
+            "http://evil.example@localhost",
+            "http://localhost/evil?x=1",
+            "localhost",
+            "http://tauri.localhost:9999",
+            "tauri://localhost:80",
+            "http://localhost:99999",
+            "http://localhost:abc",
+        ] {
+            let resp = oneshot(
+                app.clone(),
+                Request::builder()
+                    .uri("/health")
+                    .header(header::ORIGIN, origin)
+                    .body(Body::empty())
+                    .unwrap(),
+                loopback_info(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{origin}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_origin_or_host_headers_are_403() {
+        let (dir, state) = test_state("secret");
+        let app = router(state);
+        let dup_origin = oneshot(
+            app.clone(),
+            Request::builder()
+                .uri("/health")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert_eq!(dup_origin.status(), StatusCode::FORBIDDEN);
+
+        let dup_host = oneshot(
+            app,
+            Request::builder()
+                .uri("/health")
+                .header(header::HOST, "localhost")
+                .header(header::HOST, "evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert_eq!(dup_host.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_host_headers_are_403() {
+        let (dir, state) = test_state("secret");
+        let app = router(state);
+        for host in [
+            "localhost?x=1",
+            "localhost#x",
+            "localhost:99999",
+            "localhost:abc",
+            "evil.example@localhost",
+        ] {
+            let resp = oneshot(
+                app.clone(),
+                Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+                loopback_info(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{host}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disallowed_preflight_is_403() {
+        let (dir, state) = test_state("secret");
+        let app = router(state);
+        let bad_origin = oneshot(
+            app.clone(),
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/search")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        let bad_host = oneshot(
+            app.clone(),
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/search")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::HOST, "evil.example.com")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        let allowed = oneshot(
+            app,
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/search")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::HOST, "localhost:17890")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert!(
+            allowed.status().is_success(),
+            "allowed preflight status {}",
+            allowed.status()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
