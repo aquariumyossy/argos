@@ -24,6 +24,7 @@ pub mod pathutil;
 pub mod remote_server;
 pub mod routines;
 pub mod search;
+pub mod secret;
 pub mod selection;
 pub mod state;
 pub mod statute;

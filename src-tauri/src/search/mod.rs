@@ -1445,6 +1445,14 @@ pub fn ensure_server_token(settings: &mut Settings) {
     }
 }
 
+/// Do not mint a replacement token when the stored value is still an unreadable sealed secret.
+pub fn ensure_server_token_for_db(db: &crate::db::Db, settings: &mut Settings) {
+    if db.stored_secret_unreadable("remote_server_token") {
+        return;
+    }
+    ensure_server_token(settings);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

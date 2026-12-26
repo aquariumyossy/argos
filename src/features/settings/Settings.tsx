@@ -3947,7 +3947,7 @@ export default function Settings() {
               <label>
                 <span className="field-label">
                   共有トークン
-                  <HelpTip text="初回有効化時に UUID 乱数が自動生成されます。任意の文字列への変更や「トークンを再生成」も可能です。トークンは %APPDATA%\Argos\argos.db に保存されます。漏洩時は再生成のうえ、全クライアントの接続トークンを更新してください。" />
+                  <HelpTip text="初回有効化時に UUID 乱数が自動生成されます。任意の文字列への変更や「トークンを再生成」も可能です。トークンは %APPDATA%\Argos\argos.db に暗号化して保存されます。漏洩時は再生成のうえ、全クライアントの接続トークンを更新してください。" />
                   <HelpTip text={`クライアント用 URL の例: ${clientUrlHint} （トークンもクライアントに同じものを設定）`} />
                 </span>
                 <span className="field-leader" aria-hidden="true" />
