@@ -93,7 +93,7 @@ impl AppState {
         let db_path = data_dir.join("argos.db");
         let db = Arc::new(Db::open(&db_path).map_err(|e| e.to_string())?);
         let mut settings = db.load_settings();
-        crate::search::ensure_server_token(&mut settings);
+        crate::search::ensure_server_token_for_db(&db, &mut settings);
         let _ = db.save_settings(&settings);
 
         let index_dir = data_dir.join("index");

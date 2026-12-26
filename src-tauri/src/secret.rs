@@ -44,6 +44,18 @@ pub fn open_setting(stored: &str, label: &str) -> (String, bool) {
     }
 }
 
+/// True when `stored` is a sealed value that cannot be opened on this machine.
+pub fn secret_unreadable(stored: &str) -> bool {
+    let Some(payload) = stored.strip_prefix(SEAL_PREFIX) else {
+        return false;
+    };
+    decode_sealed(payload).is_err()
+}
+
+pub fn is_plaintext_secret(stored: &str) -> bool {
+    !stored.is_empty() && !stored.starts_with(SEAL_PREFIX)
+}
+
 fn decode_sealed(payload: &str) -> Result<String, String> {
     let blob = STANDARD
         .decode(payload.as_bytes())

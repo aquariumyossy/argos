@@ -243,7 +243,7 @@ pub fn update_settings(
         crate::db::reported_context(&settings, &context_url, &context_model).is_some();
     crate::db::apply_runtime_llm_limits(&mut settings);
     let prev_engine = state.settings.read().ocr_engine.clone();
-    search::ensure_server_token(&mut settings);
+    search::ensure_server_token_for_db(&state.db, &mut settings);
 
     if settings.notes_shortcut.trim().is_empty() {
         settings.notes_shortcut = "Ctrl+Alt+N".into();
