@@ -291,7 +291,7 @@ export function PdfPages({
     );
     for (const node of nodes) observer.observe(node);
     return () => observer.disconnect();
-  }, [pages, path, outputName, scrollRef]);
+  }, [pages, path, outputName, scrollRef, quiet]);
 
   if (quiet || !pages) {
     if (!pages && !quiet) return <div className="preview-empty">読み込み中…</div>;
