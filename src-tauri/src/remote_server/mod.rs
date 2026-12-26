@@ -1,8 +1,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use parking_lot::{Mutex, RwLock};
@@ -13,9 +15,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::db::{Db, Settings};
 use crate::search::{
     assemble_search_scopes, build_search_filter, filter_hits_by_exts, filter_hits_by_path_prefix,
-    filter_out_email_hits, parse_date_range, run_local_search_multi, run_path_matches,
-    run_preview, run_preview_file, DateFilter, PreviewFile, RemoteShareSnapshot, ScopeListOpts,
-    SearchBackend, SearchHit, SearchOpts, SearchScopesResult, TantivyBackend, UserDictMatcher,
+    filter_out_email_hits, parse_date_range, run_local_search_multi, run_path_matches, run_preview,
+    run_preview_file, DateFilter, PreviewFile, RemoteShareSnapshot, ScopeListOpts, SearchBackend,
+    SearchHit, SearchOpts, SearchScopesResult, TantivyBackend, UserDictMatcher,
     MAX_SEARCH_PREFIXES,
 };
 
@@ -28,6 +30,8 @@ struct ServerState {
     share: Arc<Mutex<RemoteShareSnapshot>>,
     settings: Arc<RwLock<Settings>>,
     user_dict: Arc<RwLock<UserDictMatcher>>,
+    /// True when the listener is bound on all interfaces for LAN sharing.
+    lan: bool,
 }
 
 #[derive(Serialize)]
@@ -137,17 +141,101 @@ fn local_settings(settings: &Settings) -> Settings {
 }
 
 fn origin_host_is_loopback(origin: &HeaderValue) -> bool {
+    origin_is_trusted(origin)
+}
+
+fn host_without_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn host_is_loopback_name(host: &str) -> bool {
+    let host = host_without_brackets(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn origin_is_trusted(origin: &HeaderValue) -> bool {
     let Ok(raw) = origin.to_str() else {
         return false;
     };
+    if raw.eq_ignore_ascii_case("null") {
+        return false;
+    }
     let Ok(uri) = raw.parse::<axum::http::Uri>() else {
         return false;
     };
     match uri.host() {
-        Some("127.0.0.1") | Some("localhost") | Some("::1") => true,
+        Some(host) if host_is_loopback_name(host) => true,
+        Some(host) if host.eq_ignore_ascii_case("tauri.localhost") => true,
         Some(h) => h.eq_ignore_ascii_case("localhost"),
         None => false,
     }
+}
+
+fn parse_host_header(value: &HeaderValue) -> Option<String> {
+    let raw = value.to_str().ok()?.trim();
+    if raw.is_empty() || raw.contains('/') || raw.contains('@') || raw.contains(' ') {
+        return None;
+    }
+    let uri: axum::http::Uri = format!("http://{raw}").parse().ok()?;
+    uri.host()
+        .map(|host| host_without_brackets(host).to_ascii_lowercase())
+}
+
+fn is_hostname_label(label: &str) -> bool {
+    !label.is_empty()
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+fn host_is_lan_name(host: &str) -> bool {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some(prefix) = host.strip_suffix(".local") {
+        return !prefix.is_empty()
+            && prefix.split('.').all(is_hostname_label)
+            && !prefix.starts_with('.')
+            && !prefix.ends_with('.');
+    }
+    is_hostname_label(host)
+}
+
+fn host_is_allowed(value: &HeaderValue, lan: bool) -> bool {
+    let Some(host) = parse_host_header(value) else {
+        return false;
+    };
+    if host_is_loopback_name(&host) {
+        return true;
+    }
+    lan && host_is_lan_name(&host)
+}
+
+async fn validate_origin_and_host(
+    State(state): State<ServerState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(origin) = request.headers().get(header::ORIGIN) {
+        if !origin_is_trusted(origin) {
+            return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
+        }
+    }
+    if let Some(host) = request.headers().get(header::HOST) {
+        if !host_is_allowed(host, state.lan) {
+            return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+        }
+    }
+    next.run(request).await
 }
 
 fn loopback_cors() -> CorsLayer {
@@ -693,6 +781,10 @@ fn router(state: ServerState) -> Router {
         .route("/preview", post(preview))
         .route("/preview_file", post(preview_file))
         .route("/calendar", get(calendar))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            validate_origin_and_host,
+        ))
         .layer(loopback_cors())
         .with_state(state)
 }
@@ -781,6 +873,7 @@ impl RemoteServerHandle {
             share: self.share.clone(),
             settings,
             user_dict,
+            lan,
         };
         let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
         let addr = if lan {
@@ -901,6 +994,7 @@ mod tests {
             user_dict: Arc::new(RwLock::new(UserDictMatcher::from_words(
                 Vec::<String>::new(),
             ))),
+            lan: false,
         };
         (dir, state)
     }
@@ -1345,6 +1439,182 @@ mod tests {
             Some(200),
             "loopback /health should be 200 when LAN is off"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lan_state(token: &str) -> (std::path::PathBuf, ServerState) {
+        let (dir, mut state) = test_state(token);
+        state.lan = true;
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn disallowed_origin_is_403() {
+        let (dir, state) = test_state("secret");
+        let app = router(state);
+        let resp = oneshot(
+            app,
+            Request::builder()
+                .uri("/health")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn loopback_origin_and_missing_origin_are_allowed() {
+        let (dir, state) = test_state("secret");
+        let app = router(state);
+        for origin in [
+            None,
+            Some("http://localhost:1420"),
+            Some("http://127.0.0.1:17890"),
+            Some("http://[::1]:17890"),
+            Some("tauri://localhost"),
+            Some("http://tauri.localhost"),
+            Some("https://tauri.localhost"),
+        ] {
+            let mut builder = Request::builder().uri("/health");
+            if let Some(origin) = origin {
+                builder = builder.header(header::ORIGIN, origin);
+            }
+            let resp = oneshot(
+                app.clone(),
+                builder.body(Body::empty()).unwrap(),
+                loopback_info(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{origin:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn loopback_bind_rejects_non_loopback_host() {
+        let (dir, state) = test_state("secret");
+        let app = router(state);
+        let resp = oneshot(
+            app,
+            Request::builder()
+                .uri("/health")
+                .header(header::HOST, "evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+            loopback_info(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn loopback_host_values_are_allowed() {
+        let (dir, state) = test_state("secret");
+        let app = router(state);
+        for host in [
+            "localhost",
+            "localhost:17890",
+            "127.0.0.1:17890",
+            "[::1]:17890",
+        ] {
+            let resp = oneshot(
+                app.clone(),
+                Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+                loopback_info(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{host}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_bind_allows_ip_literal_and_local_hosts() {
+        let (dir, state) = lan_state("secret");
+        let app = router(state);
+        for host in [
+            "192.168.1.10:17890",
+            "100.64.0.10:17890",
+            "[fd00::10]:17890",
+            "argos-host",
+            "argos-host.local:17890",
+            "localhost:17890",
+        ] {
+            let resp = oneshot(
+                app.clone(),
+                Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+                lan_info(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{host}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_bind_rejects_external_hostname() {
+        let (dir, state) = lan_state("secret");
+        let app = router(state);
+        let resp = oneshot(
+            app,
+            Request::builder()
+                .uri("/health")
+                .header(header::HOST, "evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+            lan_info(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_request_without_origin_still_requires_bearer() {
+        let (dir, state) = lan_state("secret");
+        let app = router(state);
+        let body = serde_json::json!({ "query": "契約", "limit": 5 });
+        let denied = oneshot(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/search")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::HOST, "192.168.1.10:17890")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            lan_info(),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let allowed = oneshot(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri("/search")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::HOST, "192.168.1.10:17890")
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            lan_info(),
+        )
+        .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::secret::{protect, unprotect};
+
 const TOKEN_FILE: &str = "chatwork_token.bin";
 
 pub struct TokenStore {
@@ -62,77 +64,6 @@ impl TokenStore {
             Ok(Some(text))
         }
     }
-}
-
-#[cfg(windows)]
-fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Security::Cryptography::{
-        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-    };
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
-
-    let mut in_blob = CRYPT_INTEGER_BLOB {
-        cbData: data.len() as u32,
-        pbData: data.as_ptr() as *mut u8,
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        CryptProtectData(
-            &mut in_blob,
-            None,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-        .map_err(|e| format!("トークンの暗号化に失敗しました ({e})"))?;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let out = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
-        Ok(out)
-    }
-}
-
-#[cfg(windows)]
-fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Security::Cryptography::{
-        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-    };
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
-
-    let mut in_blob = CRYPT_INTEGER_BLOB {
-        cbData: data.len() as u32,
-        pbData: data.as_ptr() as *mut u8,
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        CryptUnprotectData(
-            &mut in_blob,
-            None,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-        .map_err(|_| "トークンの復号に失敗しました。再入力してください。".to_string())?;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let out = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
-        Ok(out)
-    }
-}
-
-/// Non-Windows builds: reversible XOR for unit tests and CI only — not for production secrets.
-#[cfg(not(windows))]
-fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(data.iter().map(|b| b ^ 0xA5).collect())
-}
-
-#[cfg(not(windows))]
-fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(data.iter().map(|b| b ^ 0xA5).collect())
 }
 
 #[cfg(test)]

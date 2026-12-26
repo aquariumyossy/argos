@@ -189,6 +189,60 @@ pub fn normalize_endpoint_priority(endpoints: &mut [LlmEndpoint]) {
     }
 }
 
+fn secret_store_error(err: String) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+        std::io::ErrorKind::Other,
+        err,
+    )))
+}
+
+fn seal_setting_or_err(plain: &str, label: &str) -> Result<String, rusqlite::Error> {
+    crate::secret::seal_setting(plain).map_err(|err| {
+        eprintln!("argos: failed to encrypt {label}");
+        secret_store_error(err)
+    })
+}
+
+fn sealed_endpoints_json(endpoints: &[LlmEndpoint]) -> Result<String, rusqlite::Error> {
+    let mut sealed = endpoints.to_vec();
+    for (index, endpoint) in sealed.iter_mut().enumerate() {
+        endpoint.api_key = seal_setting_or_err(
+            &endpoint.api_key,
+            &format!("llm_endpoints[{index}].api_key"),
+        )?;
+    }
+    Ok(serde_json::to_string(&sealed).unwrap_or_else(|_| "[]".into()))
+}
+
+fn persist_sealed_secrets(
+    conn: &rusqlite::Connection,
+    s: &Settings,
+) -> Result<(), rusqlite::Error> {
+    let pairs = [
+        (
+            "llm_api_key",
+            seal_setting_or_err(&s.llm_api_key, "llm_api_key")?,
+        ),
+        ("llm_endpoints", sealed_endpoints_json(&s.llm_endpoints)?),
+        (
+            "remote_server_token",
+            seal_setting_or_err(&s.remote_server_token, "remote_server_token")?,
+        ),
+        (
+            "remote_token",
+            seal_setting_or_err(&s.remote_token, "remote_token")?,
+        ),
+    ];
+    for (k, v) in pairs {
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![k, v],
+        )?;
+    }
+    Ok(())
+}
+
 /// Old databases have only the three single fields. They become the first entry.
 /// A stored list replaces those fields so the first entry stays the one every
 /// reader of `llm_base_url` already uses. Priority stays on that list, and only
@@ -2034,18 +2088,20 @@ impl Db {
         let mut saw_context_tokens = false;
         let mut saw_context_user_flag = false;
         let mut saw_llm_endpoints = false;
+        let mut secrets_need_migrate = false;
         let mut legacy_context_chars: Option<u32> = None;
         let conn = self.conn.lock();
-        let mut stmt = match conn.prepare("SELECT key, value FROM settings") {
-            Ok(st) => st,
-            Err(_) => return s,
-        };
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        });
-        if let Ok(rows) = rows {
-            for row in rows.flatten() {
-                match row.0.as_str() {
+        {
+            let mut stmt = match conn.prepare("SELECT key, value FROM settings") {
+                Ok(st) => st,
+                Err(_) => return s,
+            };
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            });
+            if let Ok(rows) = rows {
+                for row in rows.flatten() {
+                    match row.0.as_str() {
                     "shortcut" => s.shortcut = row.1,
                     "notes_shortcut" => s.notes_shortcut = row.1,
                     "max_results" => {
@@ -2076,7 +2132,12 @@ impl Db {
                         s.remote_server_enabled = row.1 == "1" || row.1 == "true"
                     }
                     "remote_server_port" => s.remote_server_port = row.1.parse().unwrap_or(17890),
-                    "remote_server_token" => s.remote_server_token = row.1,
+                    "remote_server_token" => {
+                        let (plain, migrate) =
+                            crate::secret::open_setting(&row.1, "remote_server_token");
+                        s.remote_server_token = plain;
+                        secrets_need_migrate |= migrate;
+                    }
                     "search_mode" => {
                         s.search_mode = match row.1.as_str() {
                             "remote" | "hybrid" | "local" => row.1,
@@ -2084,7 +2145,11 @@ impl Db {
                         }
                     }
                     "remote_url" => s.remote_url = row.1,
-                    "remote_token" => s.remote_token = row.1,
+                    "remote_token" => {
+                        let (plain, migrate) = crate::secret::open_setting(&row.1, "remote_token");
+                        s.remote_token = plain;
+                        secrets_need_migrate |= migrate;
+                    }
                     "remote_timeout_ms" => s.remote_timeout_ms = row.1.parse().unwrap_or(3000),
                     "pos_filter_enabled" => s.pos_filter_enabled = row.1 == "1" || row.1 == "true",
                     "mail_enabled" => s.mail_enabled = row.1 == "1" || row.1 == "true",
@@ -2121,11 +2186,23 @@ impl Db {
                             row.1
                         }
                     }
-                    "llm_api_key" => s.llm_api_key = row.1,
+                    "llm_api_key" => {
+                        let (plain, migrate) = crate::secret::open_setting(&row.1, "llm_api_key");
+                        s.llm_api_key = plain;
+                        secrets_need_migrate |= migrate;
+                    }
                     "llm_model" => s.llm_model = row.1,
                     "llm_endpoints" => {
                         saw_llm_endpoints = true;
                         s.llm_endpoints = serde_json::from_str(&row.1).unwrap_or_default();
+                        for (index, endpoint) in s.llm_endpoints.iter_mut().enumerate() {
+                            let (plain, migrate) = crate::secret::open_setting(
+                                &endpoint.api_key,
+                                &format!("llm_endpoints[{index}].api_key"),
+                            );
+                            endpoint.api_key = plain;
+                            secrets_need_migrate |= migrate;
+                        }
                     }
                     "llm_auto_switch" => {
                         s.llm_auto_switch = row.1 == "1" || row.1 == "true";
@@ -2210,26 +2287,36 @@ impl Db {
                     "chatwork_last_sync_at" => s.chatwork_last_sync_at = row.1,
                     _ => {}
                 }
-            }
-        }
-        if !saw_context_tokens {
-            if let Some(chars) = legacy_context_chars {
-                s.llm_max_context_tokens = context_tokens_from_legacy_chars(chars);
-                if !saw_context_user_flag && chars != LEGACY_DEFAULT_LLM_MAX_CONTEXT_CHARS {
-                    s.llm_context_user_set = true;
                 }
             }
-        } else if !saw_context_user_flag {
-            // An old file stored a length before this flag existed. Treat it as a cap.
-            s.llm_context_user_set = true;
+            if !saw_context_tokens {
+                if let Some(chars) = legacy_context_chars {
+                    s.llm_max_context_tokens = context_tokens_from_legacy_chars(chars);
+                    if !saw_context_user_flag && chars != LEGACY_DEFAULT_LLM_MAX_CONTEXT_CHARS {
+                        s.llm_context_user_set = true;
+                    }
+                }
+            } else if !saw_context_user_flag {
+                // An old file stored a length before this flag existed. Treat it as a cap.
+                s.llm_context_user_set = true;
+            }
+            migrate_llm_endpoints(&mut s, saw_llm_endpoints);
+            apply_runtime_llm_limits(&mut s);
         }
-        migrate_llm_endpoints(&mut s, saw_llm_endpoints);
-        apply_runtime_llm_limits(&mut s);
+        if secrets_need_migrate {
+            if let Err(err) = persist_sealed_secrets(&conn, &s) {
+                eprintln!("argos: failed to encrypt stored secrets: {err}");
+            }
+        }
         s
     }
 
     pub fn save_settings(&self, s: &Settings) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
+        let remote_server_token = seal_setting_or_err(&s.remote_server_token, "remote_server_token")?;
+        let remote_token = seal_setting_or_err(&s.remote_token, "remote_token")?;
+        let llm_api_key = seal_setting_or_err(&s.llm_api_key, "llm_api_key")?;
+        let llm_endpoints = sealed_endpoints_json(&s.llm_endpoints)?;
         let pairs = [
             ("shortcut", s.shortcut.clone()),
             ("notes_shortcut", s.notes_shortcut.clone()),
@@ -2245,10 +2332,10 @@ impl Db {
                 if s.remote_server_enabled { "1" } else { "0" }.to_string(),
             ),
             ("remote_server_port", s.remote_server_port.to_string()),
-            ("remote_server_token", s.remote_server_token.clone()),
+            ("remote_server_token", remote_server_token),
             ("search_mode", s.search_mode.clone()),
             ("remote_url", s.remote_url.clone()),
-            ("remote_token", s.remote_token.clone()),
+            ("remote_token", remote_token),
             ("remote_timeout_ms", s.remote_timeout_ms.to_string()),
             (
                 "pos_filter_enabled",
@@ -2296,12 +2383,9 @@ impl Db {
                 serde_json::to_string(&s.calendar_ical_feeds).unwrap_or_else(|_| "[]".into()),
             ),
             ("llm_base_url", s.llm_base_url.clone()),
-            ("llm_api_key", s.llm_api_key.clone()),
+            ("llm_api_key", llm_api_key),
             ("llm_model", s.llm_model.clone()),
-            (
-                "llm_endpoints",
-                serde_json::to_string(&s.llm_endpoints).unwrap_or_else(|_| "[]".into()),
-            ),
+            ("llm_endpoints", llm_endpoints),
             (
                 "llm_auto_switch",
                 if s.llm_auto_switch { "1" } else { "0" }.to_string(),
@@ -10550,5 +10634,176 @@ mod last_used_chat_tests {
             .unwrap();
         assert_eq!(row.content_hash, "abc");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod secret_settings_tests {
+    use super::*;
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("argos-db-secret-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn raw_setting(db: &Db, key: &str) -> String {
+        let conn = db.conn.lock();
+        conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
+        .unwrap_or_default()
+    }
+
+    fn put_raw(db: &Db, pairs: &[(&str, &str)]) {
+        let conn = db.conn.lock();
+        for (key, value) in pairs {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                rusqlite::params![key, value],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn secrets_round_trip_encrypted_and_empty_stays_empty() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("argos.db")).unwrap();
+        let mut s = Settings::default();
+        s.llm_api_key = "llm-secret-key".into();
+        s.llm_endpoints = vec![LlmEndpoint {
+            url: "http://127.0.0.1:11434/v1".into(),
+            api_key: "endpoint-secret-key".into(),
+            model: "local".into(),
+            priority: false,
+        }];
+        s.remote_server_token = "lan-host-token".into();
+        s.remote_token = "lan-client-token".into();
+        db.save_settings(&s).unwrap();
+
+        for key in ["llm_api_key", "remote_server_token", "remote_token"] {
+            let stored = raw_setting(&db, key);
+            assert!(
+                stored.starts_with(crate::secret::SEAL_PREFIX),
+                "{key} stored as {stored}"
+            );
+            assert_ne!(stored, "llm-secret-key");
+            assert_ne!(stored, "lan-host-token");
+            assert_ne!(stored, "lan-client-token");
+        }
+        let endpoints = raw_setting(&db, "llm_endpoints");
+        assert!(endpoints.contains(crate::secret::SEAL_PREFIX));
+        assert!(!endpoints.contains("endpoint-secret-key"));
+
+        let loaded = db.load_settings();
+        assert_eq!(loaded.llm_api_key, "endpoint-secret-key");
+        assert_eq!(loaded.llm_endpoints[0].api_key, "endpoint-secret-key");
+        assert_eq!(loaded.remote_server_token, "lan-host-token");
+        assert_eq!(loaded.remote_token, "lan-client-token");
+        assert!(!loaded.llm_api_key.starts_with(crate::secret::SEAL_PREFIX));
+
+        let mut empty = Settings::default();
+        empty.llm_api_key.clear();
+        empty.remote_server_token.clear();
+        empty.remote_token.clear();
+        empty.llm_endpoints = vec![LlmEndpoint {
+            url: "http://127.0.0.1:11434/v1".into(),
+            api_key: String::new(),
+            model: "local".into(),
+            priority: false,
+        }];
+        db.save_settings(&empty).unwrap();
+        assert_eq!(raw_setting(&db, "llm_api_key"), "");
+        assert_eq!(raw_setting(&db, "remote_server_token"), "");
+        assert_eq!(raw_setting(&db, "remote_token"), "");
+        let loaded_empty = db.load_settings();
+        assert!(loaded_empty.llm_api_key.is_empty());
+        assert!(loaded_empty.remote_server_token.is_empty());
+        assert!(loaded_empty.remote_token.is_empty());
+        assert!(loaded_empty.llm_endpoints[0].api_key.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_secrets_migrate_on_load_and_do_not_double_encrypt() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("argos.db")).unwrap();
+        put_raw(
+            &db,
+            &[
+                ("llm_api_key", "legacy-llm-key"),
+                (
+                    "llm_endpoints",
+                    r#"[{"url":"http://127.0.0.1:11434/v1","apiKey":"legacy-endpoint-key","model":"local"}]"#,
+                ),
+                ("remote_server_token", "legacy-host-token"),
+                ("remote_token", "legacy-client-token"),
+            ],
+        );
+
+        let loaded = db.load_settings();
+        assert_eq!(loaded.llm_api_key, "legacy-endpoint-key");
+        assert_eq!(loaded.llm_endpoints[0].api_key, "legacy-endpoint-key");
+        assert_eq!(loaded.remote_server_token, "legacy-host-token");
+        assert_eq!(loaded.remote_token, "legacy-client-token");
+
+        let stored_key = raw_setting(&db, "llm_api_key");
+        let stored_endpoints = raw_setting(&db, "llm_endpoints");
+        let stored_host = raw_setting(&db, "remote_server_token");
+        let stored_client = raw_setting(&db, "remote_token");
+        assert!(stored_key.starts_with(crate::secret::SEAL_PREFIX));
+        assert!(stored_endpoints.contains(crate::secret::SEAL_PREFIX));
+        assert!(!stored_endpoints.contains("legacy-endpoint-key"));
+        assert!(stored_host.starts_with(crate::secret::SEAL_PREFIX));
+        assert!(stored_client.starts_with(crate::secret::SEAL_PREFIX));
+
+        db.save_settings(&loaded).unwrap();
+        let again = db.load_settings();
+        assert_eq!(again.llm_api_key, "legacy-endpoint-key");
+        assert_eq!(again.remote_server_token, "legacy-host-token");
+        assert_eq!(again.remote_token, "legacy-client-token");
+        let resealed = raw_setting(&db, "llm_api_key");
+        assert!(resealed.starts_with(crate::secret::SEAL_PREFIX));
+        assert_eq!(
+            resealed.matches(crate::secret::SEAL_PREFIX).count(),
+            1,
+            "re-save must not double-encrypt"
+        );
+        let opened = crate::secret::open_setting(&resealed, "llm_api_key").0;
+        assert_eq!(opened, "legacy-endpoint-key");
+        assert!(!opened.starts_with(crate::secret::SEAL_PREFIX));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypt_failure_does_not_panic_or_expose_blob() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("argos.db")).unwrap();
+        let blob = format!("{}not-valid-base64!!!", crate::secret::SEAL_PREFIX);
+        put_raw(
+            &db,
+            &[
+                ("llm_api_key", &blob),
+                ("remote_server_token", &blob),
+                ("remote_token", &blob),
+                (
+                    "llm_endpoints",
+                    &format!(
+                        r#"[{{"url":"http://127.0.0.1:11434/v1","apiKey":"{blob}","model":"local"}}]"#
+                    ),
+                ),
+            ],
+        );
+        let loaded = db.load_settings();
+        assert!(loaded.llm_api_key.is_empty());
+        assert!(loaded.remote_server_token.is_empty());
+        assert!(loaded.remote_token.is_empty());
+        assert!(loaded.llm_endpoints[0].api_key.is_empty());
+        assert!(!loaded.llm_api_key.contains("dpapi"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
