@@ -240,23 +240,59 @@ fn sealed_or_preserved(
     seal_setting_or_err(plain, label)
 }
 
+fn endpoint_identity(endpoint: &LlmEndpoint) -> (String, String) {
+    (
+        crate::llm::normalize_base_url(&endpoint.url),
+        endpoint.model.trim().to_string(),
+    )
+}
+
+fn matched_stored_endpoint(
+    stored: &[LlmEndpoint],
+    used: &[bool],
+    index: usize,
+    endpoint: &LlmEndpoint,
+) -> Option<usize> {
+    let identity = endpoint_identity(endpoint);
+    if let Some(previous) = stored.get(index) {
+        if !used[index] && endpoint_identity(previous) == identity {
+            return Some(index);
+        }
+    }
+    stored.iter().enumerate().find_map(|(stored_index, previous)| {
+        if !used[stored_index] && endpoint_identity(previous) == identity {
+            Some(stored_index)
+        } else {
+            None
+        }
+    })
+}
+
 fn sealed_endpoints_json(
     conn: &rusqlite::Connection,
     endpoints: &[LlmEndpoint],
 ) -> Result<String, rusqlite::Error> {
     let stored: Vec<LlmEndpoint> =
         serde_json::from_str(&read_setting(conn, "llm_endpoints")).unwrap_or_default();
+    let stored_llm_api_key = read_setting(conn, "llm_api_key");
     let mut used = vec![false; stored.len()];
     let mut sealed = endpoints.to_vec();
     for (index, endpoint) in sealed.iter_mut().enumerate() {
+        let matched = matched_stored_endpoint(&stored, &used, index, endpoint);
+        if let Some(stored_index) = matched {
+            used[stored_index] = true;
+        }
         if endpoint.api_key.is_empty() {
-            if let Some((stored_index, previous)) = stored.iter().enumerate().find(|(i, previous)| {
-                !used[*i]
-                    && previous.url == endpoint.url
-                    && crate::secret::secret_unreadable(&previous.api_key)
-            }) {
-                used[stored_index] = true;
-                endpoint.api_key = previous.api_key.clone();
+            if let Some(stored_index) = matched {
+                if crate::secret::secret_unreadable(&stored[stored_index].api_key) {
+                    endpoint.api_key = stored[stored_index].api_key.clone();
+                    continue;
+                }
+            } else if stored.is_empty()
+                && index == 0
+                && crate::secret::secret_unreadable(&stored_llm_api_key)
+            {
+                endpoint.api_key = stored_llm_api_key.clone();
                 continue;
             }
         }
@@ -274,6 +310,24 @@ fn purge_migrated_plaintext(conn: &rusqlite::Connection) -> Result<(), rusqlite:
          VACUUM;
          PRAGMA wal_checkpoint(TRUNCATE);",
     )
+}
+
+const SECRETS_VACUUM_FLAG: &str = "secrets_vacuum_v1_done";
+
+#[cfg(test)]
+static SECRETS_VACUUM_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn purge_legacy_secret_storage_once(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+    if read_setting(conn, SECRETS_VACUUM_FLAG) == "1" {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA secure_delete=ON;")?;
+    purge_migrated_plaintext(conn)?;
+    #[cfg(test)]
+    SECRETS_VACUUM_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    write_setting(conn, SECRETS_VACUUM_FLAG, "1")?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(())
 }
 
 fn persist_plaintext_secrets(
@@ -2171,6 +2225,7 @@ impl Db {
                 created_at INTEGER NOT NULL
              );",
         )?;
+        purge_legacy_secret_storage_once(&conn)?;
         Ok(Self {
             conn: parking_lot::Mutex::new(conn),
         })
@@ -11042,6 +11097,221 @@ mod secret_settings_tests {
         assert_ne!(raw_setting(&db, "llm_api_key"), blob);
         assert_ne!(raw_setting(&db, "remote_server_token"), blob);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stored_endpoint_keys(db: &Db) -> Vec<String> {
+        let raw = raw_setting(db, "llm_endpoints");
+        let endpoints: Vec<LlmEndpoint> = serde_json::from_str(&raw).unwrap_or_default();
+        endpoints.into_iter().map(|endpoint| endpoint.api_key).collect()
+    }
+
+    #[test]
+    fn unreadable_endpoint_keys_stay_on_their_own_rows() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("argos.db")).unwrap();
+        let blob1 = format!("{}unreadable-endpoint-1!!!", crate::secret::SEAL_PREFIX);
+        let readable = crate::secret::seal_setting("readable-endpoint-key").unwrap();
+
+        put_raw(
+            &db,
+            &[(
+                "llm_endpoints",
+                &format!(
+                    r#"[{{"url":"http://127.0.0.1:11434/v1","apiKey":"","model":"first"}},{{"url":"http://127.0.0.1:11434/v1","apiKey":"{blob1}","model":"second"}}]"#
+                ),
+            )],
+        );
+        let loaded = db.load_settings();
+        db.save_settings(&loaded).unwrap();
+        assert_eq!(stored_endpoint_keys(&db), vec!["".to_string(), blob1.clone()]);
+
+        put_raw(
+            &db,
+            &[(
+                "llm_endpoints",
+                &format!(
+                    r#"[{{"url":"http://127.0.0.1:11434/v1","apiKey":"{readable}","model":"first"}},{{"url":"http://127.0.0.1:11434/v1","apiKey":"{blob1}","model":"second"}}]"#
+                ),
+            )],
+        );
+        let mut cleared = db.load_settings();
+        assert_eq!(cleared.llm_endpoints[0].api_key, "readable-endpoint-key");
+        cleared.llm_endpoints[0].api_key.clear();
+        cleared.llm_api_key.clear();
+        db.save_settings(&cleared).unwrap();
+        assert_eq!(stored_endpoint_keys(&db), vec!["".to_string(), blob1.clone()]);
+
+        let blob0 = format!("{}unreadable-endpoint-0!!!", crate::secret::SEAL_PREFIX);
+        put_raw(
+            &db,
+            &[(
+                "llm_endpoints",
+                &format!(
+                    r#"[{{"url":"http://127.0.0.1:11434/v1","apiKey":"{blob0}","model":"first"}},{{"url":"http://127.0.0.1:11434/v1","apiKey":"{blob1}","model":"second"}}]"#
+                ),
+            )],
+        );
+        let mut replaced = db.load_settings();
+        replaced.llm_endpoints[0].api_key = "replacement-endpoint-key".into();
+        replaced.llm_api_key = "replacement-endpoint-key".into();
+        db.save_settings(&replaced).unwrap();
+        let keys = stored_endpoint_keys(&db);
+        assert_eq!(keys[1], blob1);
+        assert_ne!(keys[0], blob0);
+        assert_ne!(keys[1], blob0);
+        assert_eq!(
+            crate::secret::open_setting(&keys[0], "llm_endpoints[0].api_key").0,
+            "replacement-endpoint-key"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_endpoint_key_survives_url_normalization_on_save() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("argos.db")).unwrap();
+        let blob = format!("{}unreadable-normalized-url!!!", crate::secret::SEAL_PREFIX);
+        put_raw(
+            &db,
+            &[(
+                "llm_endpoints",
+                &format!(
+                    r#"[{{"url":"http://127.0.0.1:11434/v1/","apiKey":"{blob}","model":"local"}}]"#
+                ),
+            )],
+        );
+        let mut loaded = db.load_settings();
+        crate::llm::endpoints::sync_settings_endpoints(&mut loaded);
+        assert_eq!(loaded.llm_endpoints[0].url, "http://127.0.0.1:11434/v1");
+        db.save_settings(&loaded).unwrap();
+        assert_eq!(stored_endpoint_keys(&db), vec![blob.clone()]);
+        assert!(raw_setting(&db, "llm_endpoints").contains(&blob));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_unreadable_llm_api_key_survives_startup_save_without_endpoints_row() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("argos.db")).unwrap();
+        let blob = format!("{}unreadable-legacy-llm-key!!!", crate::secret::SEAL_PREFIX);
+        put_raw(
+            &db,
+            &[
+                ("llm_base_url", "http://127.0.0.1:11434/v1"),
+                ("llm_api_key", &blob),
+                ("llm_model", "local"),
+            ],
+        );
+
+        let loaded = db.load_settings();
+        assert!(loaded.llm_api_key.is_empty());
+        assert!(loaded.llm_endpoints[0].api_key.is_empty());
+        db.save_settings(&loaded).unwrap();
+        assert_eq!(raw_setting(&db, "llm_api_key"), blob);
+        assert_eq!(stored_endpoint_keys(&db), vec![blob.clone()]);
+
+        let again = db.load_settings();
+        db.save_settings(&again).unwrap();
+        assert_eq!(raw_setting(&db, "llm_api_key"), blob);
+        assert_eq!(stored_endpoint_keys(&db), vec![blob]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_open_vacuums_deleted_plaintext_secrets_once() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let markers = [
+            "DELETED-PLAINTEXT-LLM-KEY-4c21",
+            "DELETED-PLAINTEXT-HOST-TOKEN-4c21",
+            "DELETED-PLAINTEXT-CLIENT-TOKEN-4c21",
+        ];
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA secure_delete=OFF;
+                 CREATE TABLE settings (
+                   key TEXT PRIMARY KEY,
+                   value TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            for (key, value) in [
+                ("llm_api_key", markers[0]),
+                ("remote_server_token", markers[1]),
+                ("remote_token", markers[2]),
+            ] {
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES(?1, ?2)",
+                    rusqlite::params![key, value],
+                )
+                .unwrap();
+            }
+            for i in 0..32 {
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES(?1, ?2)",
+                    rusqlite::params![format!("filler-{i}"), "x".repeat(200)],
+                )
+                .unwrap();
+            }
+            for key in ["llm_api_key", "remote_server_token", "remote_token"] {
+                conn.execute("DELETE FROM settings WHERE key=?1", [key])
+                    .unwrap();
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        for marker in markers {
+            assert!(
+                db_files_contain(&dir, marker),
+                "precondition: deleted {marker} should remain while secure_delete is off"
+            );
+        }
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(raw_setting(&db, SECRETS_VACUUM_FLAG), "1");
+        for marker in markers {
+            assert!(
+                !db_files_contain(&dir, marker),
+                "{marker} remained after the first upgrade open"
+            );
+        }
+        drop(db);
+
+        let leftover = "POST-VACUUM-DELETED-MARKER-4c21";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA secure_delete=OFF;").unwrap();
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES('vacuum_probe', ?1)",
+                [leftover],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM settings WHERE key='vacuum_probe'", [])
+                .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        assert!(
+            db_files_contain(&dir, leftover),
+            "precondition: probe plaintext should remain before the second open"
+        );
+        let runs_before = SECRETS_VACUUM_RUNS.load(std::sync::atomic::Ordering::SeqCst);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(raw_setting(&db, SECRETS_VACUUM_FLAG), "1");
+        assert_eq!(
+            SECRETS_VACUUM_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+            runs_before,
+            "second open must not VACUUM again"
+        );
+        assert!(
+            db_files_contain(&dir, leftover),
+            "second open vacuumed again and removed the probe"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
