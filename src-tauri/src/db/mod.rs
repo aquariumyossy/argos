@@ -247,25 +247,34 @@ fn endpoint_identity(endpoint: &LlmEndpoint) -> (String, String) {
     )
 }
 
-fn matched_stored_endpoint(
-    stored: &[LlmEndpoint],
-    used: &[bool],
-    index: usize,
-    endpoint: &LlmEndpoint,
-) -> Option<usize> {
-    let identity = endpoint_identity(endpoint);
-    if let Some(previous) = stored.get(index) {
-        if !used[index] && endpoint_identity(previous) == identity {
-            return Some(index);
+fn match_stored_endpoints(stored: &[LlmEndpoint], endpoints: &[LlmEndpoint]) -> Vec<Option<usize>> {
+    let mut used = vec![false; stored.len()];
+    let mut matches = vec![None; endpoints.len()];
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        if let Some(previous) = stored.get(index) {
+            if endpoint_identity(previous) == endpoint_identity(endpoint) {
+                used[index] = true;
+                matches[index] = Some(index);
+            }
         }
     }
-    stored.iter().enumerate().find_map(|(stored_index, previous)| {
-        if !used[stored_index] && endpoint_identity(previous) == identity {
-            Some(stored_index)
-        } else {
-            None
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        if matches[index].is_some() {
+            continue;
         }
-    })
+        let identity = endpoint_identity(endpoint);
+        if let Some(stored_index) = stored.iter().enumerate().find_map(|(stored_index, previous)| {
+            if !used[stored_index] && endpoint_identity(previous) == identity {
+                Some(stored_index)
+            } else {
+                None
+            }
+        }) {
+            used[stored_index] = true;
+            matches[index] = Some(stored_index);
+        }
+    }
+    matches
 }
 
 fn sealed_endpoints_json(
@@ -275,13 +284,10 @@ fn sealed_endpoints_json(
     let stored: Vec<LlmEndpoint> =
         serde_json::from_str(&read_setting(conn, "llm_endpoints")).unwrap_or_default();
     let stored_llm_api_key = read_setting(conn, "llm_api_key");
-    let mut used = vec![false; stored.len()];
+    let matches = match_stored_endpoints(&stored, endpoints);
     let mut sealed = endpoints.to_vec();
     for (index, endpoint) in sealed.iter_mut().enumerate() {
-        let matched = matched_stored_endpoint(&stored, &used, index, endpoint);
-        if let Some(stored_index) = matched {
-            used[stored_index] = true;
-        }
+        let matched = matches[index];
         if endpoint.api_key.is_empty() {
             if let Some(stored_index) = matched {
                 if crate::secret::secret_unreadable(&stored[stored_index].api_key) {
@@ -315,7 +321,14 @@ fn purge_migrated_plaintext(conn: &rusqlite::Connection) -> Result<(), rusqlite:
 const SECRETS_VACUUM_FLAG: &str = "secrets_vacuum_v1_done";
 
 #[cfg(test)]
-static SECRETS_VACUUM_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static SECRETS_VACUUM_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn secrets_vacuum_runs() -> usize {
+    SECRETS_VACUUM_RUNS.with(std::cell::Cell::get)
+}
 
 fn purge_legacy_secret_storage_once(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
     if read_setting(conn, SECRETS_VACUUM_FLAG) == "1" {
@@ -324,7 +337,7 @@ fn purge_legacy_secret_storage_once(conn: &rusqlite::Connection) -> Result<(), r
     conn.execute_batch("PRAGMA secure_delete=ON;")?;
     purge_migrated_plaintext(conn)?;
     #[cfg(test)]
-    SECRETS_VACUUM_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    SECRETS_VACUUM_RUNS.with(|runs| runs.set(runs.get() + 1));
     write_setting(conn, SECRETS_VACUUM_FLAG, "1")?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     Ok(())
@@ -11169,6 +11182,30 @@ mod secret_settings_tests {
     }
 
     #[test]
+    fn renaming_one_model_does_not_steal_another_rows_unreadable_key() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("argos.db")).unwrap();
+        let blob0 = format!("{}unreadable-rename-0!!!", crate::secret::SEAL_PREFIX);
+        let blob1 = format!("{}unreadable-rename-1!!!", crate::secret::SEAL_PREFIX);
+        put_raw(
+            &db,
+            &[(
+                "llm_endpoints",
+                &format!(
+                    r#"[{{"url":"http://127.0.0.1:11434/v1","apiKey":"{blob0}","model":"first"}},{{"url":"http://127.0.0.1:11434/v1","apiKey":"{blob1}","model":"second"}}]"#
+                ),
+            )],
+        );
+        let mut loaded = db.load_settings();
+        loaded.llm_endpoints[0].model = "second".into();
+        db.save_settings(&loaded).unwrap();
+        let keys = stored_endpoint_keys(&db);
+        assert_eq!(keys[1], blob1);
+        assert_ne!(keys[0], blob1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unreadable_endpoint_key_survives_url_normalization_on_save() {
         let dir = temp_dir();
         let db = Db::open(&dir.join("argos.db")).unwrap();
@@ -11300,11 +11337,11 @@ mod secret_settings_tests {
             db_files_contain(&dir, leftover),
             "precondition: probe plaintext should remain before the second open"
         );
-        let runs_before = SECRETS_VACUUM_RUNS.load(std::sync::atomic::Ordering::SeqCst);
+        let runs_before = secrets_vacuum_runs();
         let db = Db::open(&path).unwrap();
         assert_eq!(raw_setting(&db, SECRETS_VACUUM_FLAG), "1");
         assert_eq!(
-            SECRETS_VACUUM_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+            secrets_vacuum_runs(),
             runs_before,
             "second open must not VACUUM again"
         );
