@@ -134,6 +134,8 @@ fn office_kind_label(kind: &str) -> &'static str {
     match kind {
         "docx" => "Word",
         "html" => "HTML",
+        "pdf" => "PDF",
+        "png" | "jpeg" => "画像",
         _ => "Excel",
     }
 }

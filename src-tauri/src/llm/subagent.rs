@@ -1467,12 +1467,17 @@ fn child_save_notice(
         return Some(crate::llm::create_office::notice_body(file));
     }
     let name = crate::llm::created_files::created_output_name(tool, None, content)?;
-    let kind = if name.to_ascii_lowercase().ends_with(".xlsx") {
+    let lower = name.to_ascii_lowercase();
+    let kind = if lower.ends_with(".xlsx") {
         "xlsx"
-    } else if name.to_ascii_lowercase().ends_with(".html") {
+    } else if lower.ends_with(".html") {
         "html"
-    } else if name.to_ascii_lowercase().ends_with(".pdf") {
+    } else if lower.ends_with(".pdf") {
         "pdf"
+    } else if lower.ends_with(".png") {
+        "png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "jpeg"
     } else {
         "docx"
     };
@@ -1690,6 +1695,45 @@ mod tests {
             ),
             crate::llm::http_error::UNREACHABLE_MESSAGE
         );
+    }
+
+    #[test]
+    fn edit_scan_save_notices_use_pdf_and_image_labels() {
+        for (kind, name, label) in [
+            ("pdf", "印.pdf", "PDFファイルを保存しました"),
+            ("png", "印.png", "画像ファイルを保存しました"),
+            ("jpeg", "印.jpg", "画像ファイルを保存しました"),
+            ("jpeg", "印.jpeg", "画像ファイルを保存しました"),
+        ] {
+            let saved = crate::llm::create_office::SavedOfficeFile {
+                kind: kind.into(),
+                name: name.into(),
+                path: String::new(),
+                notes: String::new(),
+            };
+            let notice = child_save_notice("edit_scan", Some(&saved), "").expect(name);
+            assert!(notice.starts_with(label), "{notice}");
+            assert!(
+                notice.contains(&format!("[[argos-office]]\t{kind}\t{name}")),
+                "{notice}"
+            );
+            assert!(!notice.contains("Excel"), "{notice}");
+        }
+        for (marker_kind, name, kind, label) in [
+            ("pdf", "控え.pdf", "pdf", "PDFファイルを保存しました"),
+            ("png", "控え.png", "png", "画像ファイルを保存しました"),
+            ("jpeg", "控え.jpg", "jpeg", "画像ファイルを保存しました"),
+            ("jpeg", "控え.jpeg", "jpeg", "画像ファイルを保存しました"),
+        ] {
+            let content = format!("[[argos-office]]\t{marker_kind}\t{name}\n");
+            let notice = child_save_notice("edit_scan", None, &content).expect(name);
+            assert!(notice.starts_with(label), "{notice}");
+            assert!(
+                notice.contains(&format!("[[argos-office]]\t{kind}\t{name}")),
+                "{notice}"
+            );
+            assert!(!notice.contains("Excel"), "{notice}");
+        }
     }
 
     #[test]
