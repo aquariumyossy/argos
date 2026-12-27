@@ -346,6 +346,38 @@ async fn run_indexed_scan_look(
     ToolRun::Done(ToolExec::text(body))
 }
 
+/// Same look path as the parent turn, for a subagent that uses its own endpoint.
+pub(crate) async fn run_child_look_image(
+    state: Arc<AppState>,
+    thread_id: String,
+    arguments: String,
+    cancel: Arc<AtomicBool>,
+    settings: crate::db::Settings,
+) -> Result<ToolExec, ()> {
+    let parsed = llm::tool_args::parse_tool_arguments(tools::TOOL_LOOK_IMAGE, &arguments);
+    match parsed {
+        Err(message) => Ok(ToolExec::text(message)),
+        Ok(mut args) => {
+            let ignored = llm::tool_args::check_keys(tools::TOOL_LOOK_IMAGE, &mut args)
+                .ok()
+                .flatten();
+            let sources = state.db.list_llm_sources(&thread_id).unwrap_or_default();
+            let run = match tools::resolve_indexed_scan_look(&sources, &args) {
+                Ok(None) => {
+                    run_look_image(state, thread_id, arguments, cancel, settings).await
+                }
+                _ => {
+                    run_indexed_scan_look(state, thread_id, arguments, cancel, settings).await
+                }
+            };
+            match with_ignored_note(run, ignored) {
+                ToolRun::Cancelled => Err(()),
+                ToolRun::VisionUnsupported(exec) | ToolRun::Done(exec) => Ok(exec),
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 enum IndexedLookStop {
     Cancelled,
@@ -1921,7 +1953,7 @@ fn plan_chat_request(
             settings.mail_days_back,
         ));
     }
-    let tools_schema = tools::tools_schema_with(
+    let mut tools_schema = tools::tools_schema_with(
         web_search,
         remote_index,
         remote_only,
@@ -1929,6 +1961,12 @@ fn plan_chat_request(
         index_search,
         calendar,
     );
+    if crate::llm::subagent::delegation_enabled(settings) {
+        if let Some(list) = tools_schema.as_array_mut() {
+            list.push(crate::llm::subagent::tool_schema());
+        }
+        system.push_str(crate::llm::subagent::PARENT_SYSTEM_LINE);
+    }
     let schema_tokens = tool_schema_tokens(&tools_schema);
     let full_limit = crate::db::effective_context_tokens(settings) as usize;
     let required = required_prompt_tokens(&system, content, sources, &user_suffix);
@@ -3413,6 +3451,31 @@ async fn llm_send_inner<R: Runtime>(
                         } else {
                             None
                         };
+                    let delegate_calls: Vec<(usize, String)> = tool_call_list
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, tc)| tc.name == crate::llm::subagent::TOOL_DELEGATE)
+                        .map(|(index, tc)| (index, tc.arguments.clone()))
+                        .collect();
+                    let delegate_prefetch = if delegate_calls.is_empty() {
+                        None
+                    } else {
+                        let live = state.settings.read().clone();
+                        Some(
+                            crate::llm::subagent::run_parent_delegates(
+                                Some(app),
+                                Arc::clone(&state_arc),
+                                &live,
+                                &thread.id,
+                                thread_scope.as_deref(),
+                                web_search,
+                                &request_id,
+                                cancel.clone(),
+                                &delegate_calls,
+                            )
+                            .await,
+                        )
+                    };
                     for (parallel_index, tc) in tool_call_list.clone().into_iter().enumerate() {
                         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                             cancel_tools = true;
@@ -3514,8 +3577,32 @@ async fn llm_send_inner<R: Runtime>(
                             read_url_in_round += 1;
                         }
                         let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
+                        let mut delegate_outcome: Option<crate::llm::subagent::DelegateOutcome> =
+                            None;
                         let run = if let Some(ref execs) = parallel_prefetch {
                             ToolRun::Done(execs[parallel_index].clone())
+                        } else if tc.name == crate::llm::subagent::TOOL_DELEGATE {
+                            let outcome = delegate_prefetch
+                                .as_ref()
+                                .and_then(|rows| {
+                                    rows.iter()
+                                        .find(|(index, _)| *index == parallel_index)
+                                        .map(|(_, outcome)| outcome.clone())
+                                })
+                                .unwrap_or_else(|| crate::llm::subagent::DelegateOutcome {
+                                    exec: ToolExec::text("サブエージェントを実行できませんでした。"),
+                                    created_files: Vec::new(),
+                                    wrote_note_ids: Vec::new(),
+                                    notices: Vec::new(),
+                                    cancelled: false,
+                                });
+                            if outcome.cancelled {
+                                ToolRun::Cancelled
+                            } else {
+                                let exec = outcome.exec.clone();
+                                delegate_outcome = Some(outcome);
+                                ToolRun::Done(exec)
+                            }
                         } else if tc.name == tools::TOOL_LOOK_IMAGE {
                             let parsed =
                                 llm::tool_args::parse_tool_arguments(&tc.name, &tc.arguments);
@@ -3651,6 +3738,46 @@ async fn llm_send_inner<R: Runtime>(
                             }
                         }
                         consumed.extend(exec.consumed);
+                        if let Some(outcome) = delegate_outcome.as_ref() {
+                            crate::llm::subagent::merge_consumed(
+                                &mut consumed,
+                                &outcome.exec.consumed,
+                            );
+                            for nid in &outcome.wrote_note_ids {
+                                after_llm_note_write(&app, state.as_ref(), &thread.id, nid);
+                                if !wrote_note_ids.iter().any(|x| x == nid) {
+                                    wrote_note_ids.push(nid.clone());
+                                }
+                            }
+                            for notice in &outcome.notices {
+                                let _ = state.db.insert_llm_notice(&thread.id, notice);
+                            }
+                            for name in &outcome.created_files {
+                                if let Some(stamp) = crate::llm::created_files::stamp_of_output(
+                                    &state.data_dir,
+                                    name,
+                                ) {
+                                    if state
+                                        .db
+                                        .track_created_file(
+                                            &thread.id,
+                                            name,
+                                            stamp.size,
+                                            stamp.mtime_secs,
+                                        )
+                                        .is_ok()
+                                    {
+                                        deleted_now.retain(|have| !have.eq_ignore_ascii_case(name));
+                                        if !created_this_send
+                                            .iter()
+                                            .any(|have| have.eq_ignore_ascii_case(name))
+                                        {
+                                            created_this_send.push(name.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         emit_sources_updated(&app, &thread.id);
                         if let Some(nid) = exec.wrote_note_id.clone() {
                             after_llm_note_write(&app, state.as_ref(), &thread.id, &nid);
@@ -7882,6 +8009,36 @@ mod tests {
         );
         assert!(searched.content.contains("ウェブ検索に失敗"));
         assert!(!searched.content.contains("インデックス検索はオフです"));
+
+        {
+            let mut enabled = state.settings.write();
+            enabled.llm_endpoints = vec![crate::db::LlmEndpoint {
+                url: enabled.llm_base_url.clone(),
+                api_key: String::new(),
+                model: "fast".into(),
+                priority: false,
+            }];
+            enabled.llm_subagent_endpoint = 0;
+        }
+        let enabled_settings = state.settings.read().clone();
+        let enabled_plan = plan_chat_request(
+            &state,
+            &enabled_settings,
+            &thread,
+            question,
+            false,
+            &sources,
+            None,
+        );
+        assert!(schema_names(&enabled_plan.tools_schema)
+            .contains(&crate::llm::subagent::TOOL_DELEGATE.to_string()));
+        assert!(enabled_plan
+            .system
+            .contains(crate::llm::subagent::PARENT_SYSTEM_LINE.trim()));
+        {
+            let mut disabled = state.settings.write();
+            disabled.llm_subagent_endpoint = -1;
+        }
 
         state.db.set_llm_thread_search(&created.id, false).unwrap();
         let blocked = tools::execute_tool(

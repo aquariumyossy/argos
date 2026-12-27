@@ -218,6 +218,10 @@ pub fn update_settings(
         settings.llm_base_url = crate::db::DEFAULT_LLM_BASE_URL.into();
     }
     crate::llm::endpoints::sync_settings_endpoints(&mut settings);
+    settings.llm_subagent_endpoint = crate::llm::subagent::normalize_endpoint_index(
+        settings.llm_subagent_endpoint,
+        &settings.llm_endpoints,
+    );
     settings.llm_timeout_ms = settings.llm_timeout_ms.clamp(5_000, 600_000);
     settings.llm_search_top_k = settings.llm_search_top_k.clamp(1, 16);
     settings.searxng_url = crate::llm::searxng::normalize_base_url(&settings.searxng_url);

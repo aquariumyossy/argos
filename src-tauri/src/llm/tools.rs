@@ -4745,6 +4745,9 @@ fn dispatch_tool(
                 removed_keep_keys: Vec::new(),
             })
         }
+        crate::llm::subagent::TOOL_DELEGATE => Ok(ToolExec::text(
+            "delegate_subagent は親の会話だけが呼べます。入れ子では使えません。",
+        )),
         TOOL_READ_USAGE => Ok(ToolExec::text(read_usage_for_state(state, &args))),
         TOOL_UPDATE_SETTING => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");

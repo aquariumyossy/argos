@@ -30,6 +30,7 @@ pub mod scan_edit;
 pub mod searxng;
 pub mod server_context;
 pub mod status;
+pub mod subagent;
 pub mod summary;
 pub mod thinking;
 pub mod tool_args;

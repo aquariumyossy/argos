@@ -69,6 +69,9 @@ pub struct Settings {
     /// When false and no endpoint is priority, every job uses the first and does not probe.
     /// A priority endpoint is used instead, still without a probe, and no other endpoint is used.
     pub llm_auto_switch: bool,
+    /// Index into `llm_endpoints` for the subagent. `-1` means unset / disabled.
+    #[serde(default = "default_subagent_endpoint")]
+    pub llm_subagent_endpoint: i32,
     pub llm_timeout_ms: u32,
     /// Soft cap for one request, in tokens (not characters).
     /// The settings screen no longer edits this. An old file's value is a cap.
@@ -127,6 +130,10 @@ pub fn normalize_ocr_engine(engine: &str) -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_subagent_endpoint() -> i32 {
+    -1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -724,6 +731,7 @@ impl Default for Settings {
             llm_model: String::new(),
             llm_endpoints: Vec::new(),
             llm_auto_switch: false,
+            llm_subagent_endpoint: -1,
             llm_timeout_ms: DEFAULT_LLM_TIMEOUT_MS,
             llm_max_context_tokens: DEFAULT_LLM_MAX_CONTEXT_TOKENS,
             llm_context_from_server: false,
@@ -2376,6 +2384,9 @@ impl Db {
                     "llm_auto_switch" => {
                         s.llm_auto_switch = row.1 == "1" || row.1 == "true";
                     }
+                    "llm_subagent_endpoint" => {
+                        s.llm_subagent_endpoint = row.1.parse().unwrap_or(-1);
+                    }
                     "llm_timeout_ms" => {
                         s.llm_timeout_ms = row.1.parse().unwrap_or(DEFAULT_LLM_TIMEOUT_MS)
                     }
@@ -2470,6 +2481,10 @@ impl Db {
                 s.llm_context_user_set = true;
             }
             migrate_llm_endpoints(&mut s, saw_llm_endpoints);
+            s.llm_subagent_endpoint = crate::llm::subagent::normalize_endpoint_index(
+                s.llm_subagent_endpoint,
+                &s.llm_endpoints,
+            );
             apply_runtime_llm_limits(&mut s);
         }
         if secrets_need_migrate {
@@ -2565,6 +2580,10 @@ impl Db {
             (
                 "llm_auto_switch",
                 if s.llm_auto_switch { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "llm_subagent_endpoint",
+                s.llm_subagent_endpoint.to_string(),
             ),
             ("llm_timeout_ms", s.llm_timeout_ms.to_string()),
             (
@@ -10050,6 +10069,20 @@ mod folder_index_status_tests {
         assert_eq!(again.llm_endpoints.len(), 2);
         assert_eq!(again.llm_model, "first");
         assert!(again.llm_endpoints.iter().all(|endpoint| !endpoint.priority));
+        assert_eq!(again.llm_subagent_endpoint, -1);
+
+        let mut picked = again.clone();
+        picked.llm_subagent_endpoint = 1;
+        db.save_settings(&picked).unwrap();
+        let stored = db.load_settings();
+        assert_eq!(stored.llm_subagent_endpoint, 1);
+
+        let mut removed = stored.clone();
+        removed.llm_endpoints.pop();
+        db.save_settings(&removed).unwrap();
+        let cleared = db.load_settings();
+        assert_eq!(cleared.llm_endpoints.len(), 1);
+        assert_eq!(cleared.llm_subagent_endpoint, -1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

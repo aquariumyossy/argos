@@ -115,6 +115,7 @@ fn schema_keys() -> &'static HashMap<String, BTreeSet<String>> {
             tools::tools_schema_with(true, false, true, true, true, true),
             tools::tools_schema_with(true, false, false, true, false, true),
             tools::routine_tools_schema(true),
+            serde_json::json!([crate::llm::subagent::tool_schema()]),
         ] {
             for tool in schema.as_array().into_iter().flatten() {
                 let Some(name) = tool.pointer("/function/name").and_then(Value::as_str) else {
