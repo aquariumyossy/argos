@@ -92,6 +92,7 @@ type SettingsData = {
   llmModel: string;
   llmEndpoints: LlmEndpoint[];
   llmAutoSwitch: boolean;
+  llmSubagentEndpoint: number;
   llmTimeoutMs: number;
   llmMaxContextTokens: number;
   llmSystemPrompt: string;
@@ -767,6 +768,18 @@ function normalizeSettings(s: SettingsData): SettingsData {
       s.llmApiKey = first.apiKey;
       s.llmModel = first.model;
     }
+  }
+  if (typeof s.llmSubagentEndpoint !== "number" || !Number.isFinite(s.llmSubagentEndpoint)) {
+    s.llmSubagentEndpoint = -1;
+  } else {
+    s.llmSubagentEndpoint = Math.trunc(s.llmSubagentEndpoint);
+  }
+  if (
+    s.llmSubagentEndpoint < 0 ||
+    s.llmSubagentEndpoint >= s.llmEndpoints.length ||
+    !s.llmEndpoints[s.llmSubagentEndpoint]?.url.trim()
+  ) {
+    s.llmSubagentEndpoint = -1;
   }
   if (typeof s.llmTimeoutMs !== "number" || !Number.isFinite(s.llmTimeoutMs)) {
     s.llmTimeoutMs = 120000;
@@ -2005,7 +2018,15 @@ export default function Settings() {
       i === index ? { ...ep, ...patch } : ep,
     );
     dirtyChatFields.current.add("llmEndpoints");
-    setSettings(withEndpoints(settings, endpoints));
+    const next = withEndpoints(settings, endpoints);
+    if (
+      next.llmSubagentEndpoint >= 0 &&
+      !next.llmEndpoints[next.llmSubagentEndpoint]?.url.trim()
+    ) {
+      setSettings({ ...next, llmSubagentEndpoint: -1 });
+      return;
+    }
+    setSettings(next);
   }
 
   function allocLlmEndpointId(): string {
@@ -2064,7 +2085,13 @@ export default function Settings() {
     replaceLlmEndpointIds(llmEndpointIdsRef.current.filter((_, i) => i !== index));
     dropLlmEndpointClientState(removedId);
     dirtyChatFields.current.add("llmEndpoints");
-    setSettings(withEndpoints(settings, endpoints));
+    const next = withEndpoints(settings, endpoints);
+    if (next.llmSubagentEndpoint === index) {
+      next.llmSubagentEndpoint = -1;
+    } else if (next.llmSubagentEndpoint > index) {
+      next.llmSubagentEndpoint -= 1;
+    }
+    setSettings(next);
     setLlmModelsByRow((prev) => remapIndexedRecord(prev, index));
   }
 
@@ -3730,6 +3757,39 @@ export default function Settings() {
                 >
                   <option value="off">オフ</option>
                   <option value="on">オン</option>
+                </select>
+              </label>
+              <label>
+                <span className="field-label">
+                  サブエージェントの接続先
+                  <HelpTip text="調査や文書作業を、登録した接続先の1つへ任せます。使わないときは親の会話だけで動きます。自動切り替えは使わず、選んだ接続先だけへ送ります。接続できないときは親が自分で続けます。" />
+                </span>
+                <span className="field-leader" aria-hidden="true" />
+                <select
+                  aria-label="サブエージェントの接続先"
+                  value={
+                    settings.llmSubagentEndpoint >= 0
+                      ? String(settings.llmSubagentEndpoint)
+                      : ""
+                  }
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setSettings({
+                      ...settings,
+                      llmSubagentEndpoint: raw === "" ? -1 : Number(raw),
+                    });
+                  }}
+                >
+                  <option value="">使わない</option>
+                  {settings.llmEndpoints.map((ep, index) => (
+                    <option
+                      key={`subagent-endpoint-${index}`}
+                      value={String(index)}
+                      disabled={!ep.url.trim()}
+                    >
+                      {`接続先 ${index + 1}${ep.model.trim() ? `（${ep.model.trim()}）` : ""}`}
+                    </option>
+                  ))}
                 </select>
               </label>
             </div>
