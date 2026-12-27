@@ -145,6 +145,25 @@ describe("subagent endpoint setting", () => {
     ).toBe("");
   });
 
+  it("clears the selection as soon as the chosen endpoint URL is emptied", async () => {
+    mockSettings({ ...baseSettings, llmSubagentEndpoint: 1 });
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+
+    const select = (await screen.findByRole("combobox", {
+      name: "サブエージェントの接続先",
+    })) as HTMLSelectElement;
+    expect(select.value).toBe("1");
+
+    fireEvent.change(screen.getByRole("textbox", { name: "接続先 2 のベース URL" }), {
+      target: { value: "" },
+    });
+    expect(
+      (screen.getByRole("combobox", { name: "サブエージェントの接続先" }) as HTMLSelectElement)
+        .value,
+    ).toBe("");
+  });
+
   it("treats a missing saved endpoint as unused", async () => {
     mockSettings({ ...baseSettings, llmSubagentEndpoint: 4 });
     render(<Settings />);

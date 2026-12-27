@@ -116,6 +116,9 @@ pub struct DelegateOutcome {
     pub cancelled: bool,
     /// True only when the child model call itself failed. Successful answer text is never a failure.
     pub failed: bool,
+    /// Articles the child verified with `law_article`. The parent uses these so its
+    /// final answer does not mark those citations `（要確認）`.
+    pub verified_cites: Vec<crate::statute::VerifiedCite>,
 }
 
 impl DelegateOutcome {
@@ -127,6 +130,7 @@ impl DelegateOutcome {
             notices: Vec::new(),
             cancelled: false,
             failed: false,
+            verified_cites: Vec::new(),
         }
     }
 
@@ -138,6 +142,7 @@ impl DelegateOutcome {
             notices: Vec::new(),
             cancelled: true,
             failed: false,
+            verified_cites: Vec::new(),
         }
     }
 }
@@ -439,10 +444,19 @@ fn emit_progress<R: Runtime>(
     );
 }
 
+pub(crate) fn new_turn_gate() -> Arc<TurnGate> {
+    Arc::new(TurnGate::new())
+}
+
+pub(crate) fn delegate_is_research(arguments: &str) -> bool {
+    parse_request(arguments)
+        .map(|request| request.mode == Mode::Research)
+        .unwrap_or(false)
+}
+
 /// Run every `delegate_subagent` call from one parent turn.
-/// Research calls share a limit of 3. Work calls stay serial and start only
-/// after every research call in the turn has finished, so a 1-slot server
-/// does not see research and work at the same time.
+/// Consecutive research calls share a limit of 3. Work calls stay serial.
+/// Calls run in the emitted order, so a later group can see earlier work.
 /// A concurrency failure switches the rest of that turn to serial research.
 pub async fn run_parent_delegates<R: Runtime>(
     app: Option<&AppHandle<R>>,
@@ -455,78 +469,110 @@ pub async fn run_parent_delegates<R: Runtime>(
     cancel: Arc<AtomicBool>,
     calls: &[(usize, String)],
 ) -> Vec<(usize, DelegateOutcome)> {
-    let gate = Arc::new(TurnGate::new());
-    let mut research = Vec::new();
-    let mut work = Vec::new();
-    let mut early = Vec::new();
-    for (index, arguments) in calls {
-        match parse_request(arguments) {
-            Ok(request) if request.mode == Mode::Work => work.push((*index, arguments.clone())),
-            Ok(_) => research.push((*index, arguments.clone())),
-            Err(message) => early.push((*index, DelegateOutcome::text(message))),
-        }
-    }
+    run_delegates_with_gate(
+        app,
+        state,
+        parent_settings,
+        thread_id,
+        thread_scope,
+        web_search,
+        request_id,
+        cancel,
+        new_turn_gate(),
+        calls,
+    )
+    .await
+}
 
-    let mut jobs = Vec::new();
-    for (index, arguments) in research {
-        let app = app.cloned();
-        let state = Arc::clone(&state);
-        let parent_settings = parent_settings.clone();
-        let thread_id = thread_id.to_string();
-        let thread_scope = thread_scope.map(str::to_string);
-        let request_id = request_id.to_string();
-        let cancel = Arc::clone(&cancel);
-        let gate = Arc::clone(&gate);
-        jobs.push(async move {
-            let outcome = run_one_scheduled(
-                app.as_ref(),
-                state,
-                &parent_settings,
-                &thread_id,
-                thread_scope.as_deref(),
-                web_search,
-                &request_id,
-                cancel,
-                &arguments,
-                gate,
-            )
-            .await;
-            (index, outcome)
-        });
-    }
-    let mut out = futures_util::future::join_all(jobs).await;
-    out.extend(early);
-
-    for (index, arguments) in work {
-        if cancel.load(Ordering::SeqCst) {
-            out.push((index, DelegateOutcome::cancelled()));
-            continue;
+pub(crate) async fn run_delegates_with_gate<R: Runtime>(
+    app: Option<&AppHandle<R>>,
+    state: Arc<AppState>,
+    parent_settings: &Settings,
+    thread_id: &str,
+    thread_scope: Option<&str>,
+    web_search: bool,
+    request_id: &str,
+    cancel: Arc<AtomicBool>,
+    gate: Arc<TurnGate>,
+    calls: &[(usize, String)],
+) -> Vec<(usize, DelegateOutcome)> {
+    let mut ordered = calls.to_vec();
+    ordered.sort_by_key(|(index, _)| *index);
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < ordered.len() {
+        let research_group = delegate_is_research(&ordered[cursor].1);
+        let mut end = cursor + 1;
+        if research_group {
+            while end < ordered.len() && delegate_is_research(&ordered[end].1) {
+                end += 1;
+            }
         }
-        let outcome = run_one_scheduled(
-            app,
-            Arc::clone(&state),
-            parent_settings,
-            thread_id,
-            thread_scope,
-            web_search,
-            request_id,
-            Arc::clone(&cancel),
-            &arguments,
-            Arc::clone(&gate),
-        )
-        .await;
-        out.push((index, outcome));
+        if research_group && end - cursor > 1 {
+            let mut jobs = Vec::new();
+            for (index, arguments) in &ordered[cursor..end] {
+                let app = app.cloned();
+                let state = Arc::clone(&state);
+                let parent_settings = parent_settings.clone();
+                let thread_id = thread_id.to_string();
+                let thread_scope = thread_scope.map(str::to_string);
+                let request_id = request_id.to_string();
+                let cancel = Arc::clone(&cancel);
+                let gate = Arc::clone(&gate);
+                let index = *index;
+                let arguments = arguments.clone();
+                jobs.push(async move {
+                    let outcome = run_one_scheduled(
+                        app.as_ref(),
+                        state,
+                        &parent_settings,
+                        &thread_id,
+                        thread_scope.as_deref(),
+                        web_search,
+                        &request_id,
+                        cancel,
+                        &arguments,
+                        gate,
+                    )
+                    .await;
+                    (index, outcome)
+                });
+            }
+            out.extend(futures_util::future::join_all(jobs).await);
+        } else {
+            let (index, arguments) = &ordered[cursor];
+            if cancel.load(Ordering::SeqCst) {
+                out.push((*index, DelegateOutcome::cancelled()));
+            } else {
+                let outcome = run_one_scheduled(
+                    app,
+                    Arc::clone(&state),
+                    parent_settings,
+                    thread_id,
+                    thread_scope,
+                    web_search,
+                    request_id,
+                    Arc::clone(&cancel),
+                    arguments,
+                    Arc::clone(&gate),
+                )
+                .await;
+                out.push((*index, outcome));
+            }
+        }
+        cursor = end;
     }
     out.sort_by_key(|(index, _)| *index);
     out
 }
 
-struct TurnGate {
+pub(crate) struct TurnGate {
     research_slots: Semaphore,
     work_lock: Mutex<()>,
     serial_research: AtomicBool,
     serial_lock: Mutex<()>,
     in_flight_research: AtomicUsize,
+    saw_concurrent_research: AtomicBool,
 }
 
 impl TurnGate {
@@ -537,6 +583,7 @@ impl TurnGate {
             serial_research: AtomicBool::new(false),
             serial_lock: Mutex::new(()),
             in_flight_research: AtomicUsize::new(0),
+            saw_concurrent_research: AtomicBool::new(false),
         }
     }
 }
@@ -641,7 +688,10 @@ async fn run_research_with_fallback<R: Runtime>(
             drop(permit);
             continue;
         }
-        gate.in_flight_research.fetch_add(1, Ordering::SeqCst);
+        let in_flight = gate.in_flight_research.fetch_add(1, Ordering::SeqCst) + 1;
+        if in_flight > 1 {
+            gate.saw_concurrent_research.store(true, Ordering::SeqCst);
+        }
         let outcome = run_child(
             app,
             Arc::clone(&state),
@@ -659,7 +709,9 @@ async fn run_research_with_fallback<R: Runtime>(
         if outcome.cancelled || cancel.load(Ordering::SeqCst) {
             return outcome;
         }
-        if concurrency_fallback_needed(&outcome) {
+        if concurrency_fallback_needed(&outcome)
+            && gate.saw_concurrent_research.load(Ordering::SeqCst)
+        {
             gate.serial_research.store(true, Ordering::SeqCst);
             let _guard = gate.serial_lock.lock().await;
             while gate.in_flight_research.load(Ordering::SeqCst) > 0 {
@@ -806,12 +858,21 @@ async fn run_child<R: Runtime>(
     let mut wrote_note_ids: Vec<String> = Vec::new();
     let mut notices: Vec<String> = Vec::new();
     let mut gathered: Vec<String> = Vec::new();
+    let mut verified_cites: Vec<crate::statute::VerifiedCite> = Vec::new();
+    let mut unclosed_call_retried = false;
+    let mut length_retried = false;
     let runaway = crate::llm::runaway_chars_for(&child_settings.llm_base_url);
     let inject_budget = child_inject_budget(&child_settings, &schema, &turns);
 
     loop {
         if cancel.load(Ordering::SeqCst) {
-            return finish_cancelled(consumed, created_files, wrote_note_ids, notices);
+            return finish_cancelled(
+                consumed,
+                created_files,
+                wrote_note_ids,
+                notices,
+                verified_cites,
+            );
         }
         if use_tools && rounds >= budget {
             use_tools = false;
@@ -841,7 +902,13 @@ async fn run_child<R: Runtime>(
         {
             Ok(out) => out,
             Err(err) if crate::llm::is_cancelled_error(&err) => {
-                return finish_cancelled(consumed, created_files, wrote_note_ids, notices);
+                return finish_cancelled(
+                    consumed,
+                    created_files,
+                    wrote_note_ids,
+                    notices,
+                    verified_cites,
+                );
             }
             Err(err) => {
                 let worked = rounds > 0
@@ -882,9 +949,34 @@ async fn run_child<R: Runtime>(
                     cancelled: false,
                     // A partial report is a usable result. Do not treat it as a fresh call failure.
                     failed: !worked,
+                    verified_cites,
                 };
             }
         };
+
+        let cut_call = out.unclosed_tool_call && use_tools && out.tool_calls.is_empty();
+        if cut_call && !unclosed_call_retried {
+            unclosed_call_retried = true;
+            turns.extend(crate::llm::unclosed_tool_call_retry_turns(&out.content));
+            continue;
+        }
+        let length_cut = use_tools
+            && out.tool_calls.is_empty()
+            && length_stopped(&out.finish_reason);
+        if length_cut && !length_retried && !cut_call {
+            length_retried = true;
+            let said = out.content.trim();
+            turns.push(ChatTurn::text(
+                "assistant",
+                if said.is_empty() {
+                    crate::llm::UNCLOSED_TOOL_CALL_PLACEHOLDER
+                } else {
+                    said
+                },
+            ));
+            turns.push(ChatTurn::text("user", LENGTH_CUT_HINT));
+            continue;
+        }
 
         if out.tool_calls.is_empty() || !use_tools {
             let mut text = out.content.trim().to_string();
@@ -895,6 +987,33 @@ async fn run_child<R: Runtime>(
                     "{text}\n\n{}",
                     partial_report(request.mode, &gathered, &created_files, true)
                 );
+            }
+            if cut_call {
+                if text.is_empty() {
+                    text = crate::llm::UNCLOSED_TOOL_CALL_NOTICE.to_string();
+                } else if !text.contains(crate::llm::UNCLOSED_TOOL_CALL_NOTICE) {
+                    text = format!("{text}\n\n{}", crate::llm::UNCLOSED_TOOL_CALL_NOTICE);
+                }
+            } else if length_cut {
+                if !gathered.is_empty() || !created_files.is_empty() || !wrote_note_ids.is_empty()
+                {
+                    let partial =
+                        partial_report(request.mode, &gathered, &created_files, true);
+                    if !text.contains("ここまでの結果") {
+                        text = if text.is_empty() {
+                            partial
+                        } else {
+                            format!("{text}\n\n{partial}")
+                        };
+                    }
+                }
+                if !text.contains(LENGTH_CUT_NOTICE) {
+                    text = if text.is_empty() {
+                        LENGTH_CUT_NOTICE.to_string()
+                    } else {
+                        format!("{text}\n\n{LENGTH_CUT_NOTICE}")
+                    };
+                }
             }
             return DelegateOutcome {
                 exec: ToolExec {
@@ -910,6 +1029,7 @@ async fn run_child<R: Runtime>(
                 notices,
                 cancelled: false,
                 failed: false,
+                verified_cites,
             };
         }
 
@@ -944,7 +1064,13 @@ async fn run_child<R: Runtime>(
 
         for call in out.tool_calls {
             if cancel.load(Ordering::SeqCst) {
-                return finish_cancelled(consumed, created_files, wrote_note_ids, notices);
+                return finish_cancelled(
+                    consumed,
+                    created_files,
+                    wrote_note_ids,
+                    notices,
+                    verified_cites,
+                );
             }
             emit_progress(
                 app,
@@ -970,7 +1096,13 @@ async fn run_child<R: Runtime>(
                 {
                     Ok(exec) => exec,
                     Err(_) => {
-                        return finish_cancelled(consumed, created_files, wrote_note_ids, notices);
+                        return finish_cancelled(
+                            consumed,
+                            created_files,
+                            wrote_note_ids,
+                            notices,
+                            verified_cites,
+                        );
                     }
                 }
             } else {
@@ -999,6 +1131,9 @@ async fn run_child<R: Runtime>(
                     Err(err) => ToolExec::text(format!("ツール実行に失敗しました: {err}")),
                 }
             };
+            if call.name == tools::TOOL_LAW {
+                verified_cites.extend(crate::statute::verified_from_delivered(&exec.content));
+            }
             if call.name == tools::TOOL_READ_NOTE {
                 if let Some(note_id) = tools::note_id_in_read_result(&exec.content) {
                     if let Ok(Some(note)) = state.db.get_note(&note_id) {
@@ -1073,11 +1208,20 @@ async fn run_child<R: Runtime>(
     }
 }
 
+const LENGTH_CUT_HINT: &str = "直前の応答が途中で切れています。ツール呼び出しまたは報告を、途中で切らずに最後まで書いてください。";
+const LENGTH_CUT_NOTICE: &str = "応答が途中で切れたため、不完全な可能性があります。";
+
+fn length_stopped(finish_reason: &str) -> bool {
+    let reason = finish_reason.trim().to_ascii_lowercase();
+    reason == "length" || reason == "max_tokens"
+}
+
 fn finish_cancelled(
     consumed: Vec<(String, i64)>,
     created_files: Vec<String>,
     wrote_note_ids: Vec<String>,
     notices: Vec<String>,
+    verified_cites: Vec<crate::statute::VerifiedCite>,
 ) -> DelegateOutcome {
     let mut content = "中断しました。".to_string();
     if !created_files.is_empty() {
@@ -1102,6 +1246,7 @@ fn finish_cancelled(
         notices,
         cancelled: true,
         failed: false,
+        verified_cites,
     }
 }
 
@@ -1496,8 +1641,12 @@ mod tests {
     }
 
     fn content_stop(text: &str) -> Vec<u8> {
+        content_finish(text, "stop")
+    }
+
+    fn content_finish(text: &str, finish: &str) -> Vec<u8> {
         sse_message(serde_json::json!({
-            "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }]
+            "choices": [{ "delta": { "content": text }, "finish_reason": finish }]
         }))
     }
 
@@ -2247,6 +2396,219 @@ mod tests {
             "{}",
             outcome.exec.content
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const CUT_TOOL_CALL: &str =
+        "<tool_call>\n<function=list_notes>\n<parameter=unused>\n";
+
+    #[tokio::test]
+    async fn unclosed_child_tool_call_is_retried_once() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let (port, seen) = serve_script_recording(vec![
+            content_stop(&format!("報告書を作成します。\n{CUT_TOOL_CALL}")),
+            content_stop("調査結果です。"),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.exec.content.contains("調査結果です"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[1].contains(crate::llm::UNCLOSED_TOOL_CALL_HINT),
+            "{}",
+            requests[1]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn second_unclosed_child_tool_call_returns_a_notice() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let cut = format!("報告書を作成します。\n{CUT_TOOL_CALL}");
+        let port = serve_script(vec![content_stop(&cut), content_stop(&cut)]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0]
+                .1
+                .exec
+                .content
+                .contains(crate::llm::UNCLOSED_TOOL_CALL_NOTICE),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn length_cut_child_preamble_is_retried_then_warned() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let (port, seen) = serve_script_recording(vec![
+            content_finish("報告書を作成します。", "length"),
+            content_stop("調査結果です。"),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.exec.content.contains("調査結果です"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        assert!(
+            !outcomes[0].1.exec.content.contains("報告書を作成します"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].contains(LENGTH_CUT_HINT), "{}", requests[1]);
+
+        let port = serve_script(vec![
+            content_finish("報告書を作成します。", "length"),
+            content_finish("まだ途中です。", "length"),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.exec.content.contains(LENGTH_CUT_NOTICE),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn lone_research_busy_failure_is_not_rerun() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::Mutex::new(0usize));
+        let record = count.clone();
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let record = record.clone();
+            std::thread::spawn(move || {
+                let _ = read_http_request(&mut sock);
+                *record.lock().unwrap() += 1;
+                let body = r#"{"error":"busy"}"#;
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, response.as_bytes());
+            });
+        });
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"一件だけ"}"#.into())],
+        )
+        .await;
+        assert!(outcomes[0].1.failed, "{}", outcomes[0].1.exec.content);
+        assert_eq!(*count.lock().unwrap(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn child_law_article_verification_is_kept_on_the_outcome() {
+        let (dir, state) = test_state();
+        crate::statute::prepare_service(&state.statute).expect("statute seed");
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let port = serve_script(vec![
+            tool_call("law_article", r#"{"law":"民法","article":"1"}"#),
+            content_stop("民法第1条を確認しました。"),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"民法第1条"}"#.into())],
+        )
+        .await;
+        assert!(
+            !outcomes[0].1.verified_cites.is_empty(),
+            "{:?}",
+            outcomes[0].1.verified_cites
+        );
+        let marked = crate::statute::mark_unverified(
+            "民法第1条を確認しました。",
+            &outcomes[0].1.verified_cites,
+        );
+        assert!(!marked.contains("（要確認）"), "{marked}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

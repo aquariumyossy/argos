@@ -2018,7 +2018,15 @@ export default function Settings() {
       i === index ? { ...ep, ...patch } : ep,
     );
     dirtyChatFields.current.add("llmEndpoints");
-    setSettings(withEndpoints(settings, endpoints));
+    const next = withEndpoints(settings, endpoints);
+    if (
+      next.llmSubagentEndpoint >= 0 &&
+      !next.llmEndpoints[next.llmSubagentEndpoint]?.url.trim()
+    ) {
+      setSettings({ ...next, llmSubagentEndpoint: -1 });
+      return;
+    }
+    setSettings(next);
   }
 
   function allocLlmEndpointId(): string {

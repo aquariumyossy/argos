@@ -659,9 +659,11 @@ fn apply_delegate_outcome<R: Runtime>(
     wrote_note_ids: &mut Vec<String>,
     created_this_send: &mut Vec<String>,
     deleted_now: &mut Vec<String>,
+    verified_cites: &mut Vec<crate::statute::VerifiedCite>,
     outcome: &crate::llm::subagent::DelegateOutcome,
 ) {
     crate::llm::subagent::merge_consumed(consumed, &outcome.exec.consumed);
+    verified_cites.extend(outcome.verified_cites.iter().cloned());
     for nid in &outcome.wrote_note_ids {
         after_llm_note_write(app, state, thread_id, nid);
         if !wrote_note_ids.iter().any(|id| id == nid) {
@@ -3491,18 +3493,35 @@ async fn llm_send_inner<R: Runtime>(
                         } else {
                             None
                         };
-                    let delegate_calls: Vec<(usize, String)> = tool_call_list
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, tc)| tc.name == crate::llm::subagent::TOOL_DELEGATE)
-                        .map(|(index, tc)| (index, tc.arguments.clone()))
-                        .collect();
-                    let delegate_prefetch = if delegate_calls.is_empty() {
-                        None
-                    } else {
-                        let live = state.settings.read().clone();
-                        Some(
-                            crate::llm::subagent::run_parent_delegates(
+                    let delegate_gate = crate::llm::subagent::new_turn_gate();
+                    let mut delegate_done: std::collections::HashMap<
+                        usize,
+                        crate::llm::subagent::DelegateOutcome,
+                    > = std::collections::HashMap::new();
+                    for (parallel_index, tc) in tool_call_list.clone().into_iter().enumerate() {
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            cancel_tools = true;
+                        }
+                        if !cancel_tools
+                            && tc.name == crate::llm::subagent::TOOL_DELEGATE
+                            && !delegate_done.contains_key(&parallel_index)
+                        {
+                            let mut batch = vec![(parallel_index, tc.arguments.clone())];
+                            if crate::llm::subagent::delegate_is_research(&tc.arguments) {
+                                let mut next = parallel_index + 1;
+                                while next < tool_call_list.len()
+                                    && tool_call_list[next].name
+                                        == crate::llm::subagent::TOOL_DELEGATE
+                                    && crate::llm::subagent::delegate_is_research(
+                                        &tool_call_list[next].arguments,
+                                    )
+                                {
+                                    batch.push((next, tool_call_list[next].arguments.clone()));
+                                    next += 1;
+                                }
+                            }
+                            let live = state.settings.read().clone();
+                            let rows = crate::llm::subagent::run_delegates_with_gate(
                                 Some(app),
                                 Arc::clone(&state_arc),
                                 &live,
@@ -3511,22 +3530,18 @@ async fn llm_send_inner<R: Runtime>(
                                 web_search,
                                 &request_id,
                                 cancel.clone(),
-                                &delegate_calls,
+                                Arc::clone(&delegate_gate),
+                                &batch,
                             )
-                            .await,
-                        )
-                    };
-                    for (parallel_index, tc) in tool_call_list.clone().into_iter().enumerate() {
-                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                            cancel_tools = true;
+                            .await;
+                            for (index, outcome) in rows {
+                                delegate_done.insert(index, outcome);
+                            }
                         }
                         if cancel_tools {
                             if tc.name == crate::llm::subagent::TOOL_DELEGATE {
-                                if let Some(outcome) = delegate_prefetch.as_ref().and_then(|rows| {
-                                    rows.iter()
-                                        .find(|(index, _)| *index == parallel_index)
-                                        .map(|(_, outcome)| outcome.clone())
-                                }) {
+                                if let Some(outcome) = delegate_done.get(&parallel_index).cloned()
+                                {
                                     apply_delegate_outcome(
                                         &app,
                                         state.as_ref(),
@@ -3535,6 +3550,7 @@ async fn llm_send_inner<R: Runtime>(
                                         &mut wrote_note_ids,
                                         &mut created_this_send,
                                         &mut deleted_now,
+                                        &mut verified_cites,
                                         &outcome,
                                     );
                                     let content = fit_tool_text(
@@ -3655,13 +3671,9 @@ async fn llm_send_inner<R: Runtime>(
                         let run = if let Some(ref execs) = parallel_prefetch {
                             ToolRun::Done(execs[parallel_index].clone())
                         } else if tc.name == crate::llm::subagent::TOOL_DELEGATE {
-                            let outcome = delegate_prefetch
-                                .as_ref()
-                                .and_then(|rows| {
-                                    rows.iter()
-                                        .find(|(index, _)| *index == parallel_index)
-                                        .map(|(_, outcome)| outcome.clone())
-                                })
+                            let outcome = delegate_done
+                                .get(&parallel_index)
+                                .cloned()
                                 .unwrap_or_else(|| crate::llm::subagent::DelegateOutcome {
                                     exec: ToolExec::text("サブエージェントを実行できませんでした。"),
                                     created_files: Vec::new(),
@@ -3669,6 +3681,7 @@ async fn llm_send_inner<R: Runtime>(
                                     notices: Vec::new(),
                                     cancelled: false,
                                     failed: false,
+                                    verified_cites: Vec::new(),
                                 });
                             let exec = outcome.exec.clone();
                             delegate_outcome = Some(outcome);
@@ -3817,6 +3830,7 @@ async fn llm_send_inner<R: Runtime>(
                                 &mut wrote_note_ids,
                                 &mut created_this_send,
                                 &mut deleted_now,
+                                &mut verified_cites,
                                 outcome,
                             );
                         }
@@ -13026,6 +13040,170 @@ mod tests {
             !deleted.content.contains("この会話で作ったファイルではありません"),
             "{}",
             deleted.content
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn two_tool_calls(
+        first_id: &str,
+        first_name: &str,
+        first_args: serde_json::Value,
+        second_id: &str,
+        second_name: &str,
+        second_args: serde_json::Value,
+    ) -> Vec<u8> {
+        sse_message(serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": first_id,
+                            "function": {
+                                "name": first_name,
+                                "arguments": first_args.to_string()
+                            }
+                        },
+                        {
+                            "index": 1,
+                            "id": second_id,
+                            "function": {
+                                "name": second_name,
+                                "arguments": second_args.to_string()
+                            }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+    }
+
+    fn point_parent_and_child(
+        state: &crate::state::AppState,
+        parent_port: u16,
+        child_port: u16,
+    ) {
+        let mut settings = state.settings.write();
+        settings.llm_endpoints = vec![
+            crate::db::LlmEndpoint {
+                url: format!("http://127.0.0.1:{parent_port}/v1"),
+                api_key: String::new(),
+                model: "parent".into(),
+                priority: false,
+            },
+            crate::db::LlmEndpoint {
+                url: format!("http://127.0.0.1:{child_port}/v1"),
+                api_key: String::new(),
+                model: "fast".into(),
+                priority: false,
+            },
+        ];
+        settings.llm_subagent_endpoint = 1;
+        settings.llm_model = "parent".into();
+    }
+
+    #[tokio::test]
+    async fn parent_answer_keeps_law_articles_verified_by_a_subagent() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-subagent-law-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (child_port, _) = serve_script(vec![
+            tool_call_named(
+                "law",
+                "law_article",
+                serde_json::json!({"law":"民法","article":"1"}),
+            ),
+            content_stop("民法第1条を確認しました。"),
+        ]);
+        let (parent_port, _) = serve_script(vec![
+            tool_call_named(
+                "pd",
+                "delegate_subagent",
+                serde_json::json!({"mode":"research","task":"民法第1条を確認して"}),
+            ),
+            content_stop("民法第1条を確認しました。"),
+        ]);
+        let state = test_state(&dir, parent_port, 8);
+        crate::statute::prepare_service(&state.statute).expect("statute seed");
+        point_parent_and_child(&state, parent_port, child_port);
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "民法第1条を教えて".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        let answer = final_answer(&messages);
+        assert!(
+            answer.content.contains("民法第1条"),
+            "{}",
+            answer.content
+        );
+        assert!(
+            !answer.content.contains("（要確認）"),
+            "{}",
+            answer.content
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn create_note_runs_before_a_later_delegate_in_the_same_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-subagent-order-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (child_port, child_seen) = serve_script(vec![
+            tool_call_named("ln", "list_notes", serde_json::json!({})),
+            content_stop("同ターンのノートを確認しました。"),
+        ]);
+        let (parent_port, _) = serve_script(vec![
+            two_tool_calls(
+                "cn",
+                "create_note",
+                serde_json::json!({"title":"同ターンのノート","memo":"先に作る"}),
+                "pd",
+                "delegate_subagent",
+                serde_json::json!({"mode":"research","task":"ノート一覧を見て"}),
+            ),
+            content_stop("確認しました。"),
+        ]);
+        let state = test_state(&dir, parent_port, 8);
+        point_parent_and_child(&state, parent_port, child_port);
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "ノートを作って一覧を見て".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let child_requests = child_seen.lock().unwrap().clone();
+        assert!(
+            child_requests.len() >= 2,
+            "{child_requests:?}"
+        );
+        assert!(
+            child_requests[1].contains("同ターンのノート"),
+            "{}",
+            child_requests[1]
         );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
