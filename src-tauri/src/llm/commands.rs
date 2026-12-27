@@ -3681,6 +3681,7 @@ async fn llm_send_inner<R: Runtime>(
                                     notices: Vec::new(),
                                     cancelled: false,
                                     failed: false,
+                                    concurrency_failed: false,
                                     verified_cites: Vec::new(),
                                 });
                             let exec = outcome.exec.clone();
@@ -13204,6 +13205,74 @@ mod tests {
             child_requests[1].contains("同ターンのノート"),
             "{}",
             child_requests[1]
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn renamed_work_subagent_file_stays_deletable() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-subagent-rename-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (child_port, _) = serve_script(vec![
+            tool_call_named(
+                "docx",
+                "create_docx",
+                serde_json::json!({"filename":"メモ","blocks":[{"type":"paragraph","text":"本文"}]}),
+            ),
+            tool_call_named(
+                "ren",
+                "output_file",
+                serde_json::json!({"action":"rename","filename":"メモ.docx","new_filename":"改名.docx"}),
+            ),
+            content_stop("改名しました。"),
+        ]);
+        let (parent_port, _) = serve_script(vec![
+            tool_call_named(
+                "pd",
+                "delegate_subagent",
+                serde_json::json!({"mode":"work","task":"メモを作って改名して"}),
+            ),
+            content_stop("改名しました。"),
+        ]);
+        let state = test_state(&dir, parent_port, 8);
+        point_parent_and_child(&state, parent_port, child_port);
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "メモを作って改名して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let record = state
+            .db
+            .created_file_record(&result.thread.id, "改名.docx")
+            .unwrap();
+        assert!(record.is_some(), "renamed file must stay tracked");
+        let deleted = tools::execute_tool(
+            &state,
+            &result.thread.id,
+            "delete_output_file",
+            r#"{"filename":"改名.docx"}"#,
+            None,
+            false,
+            "req",
+            &std::collections::HashMap::new(),
+        );
+        assert!(
+            !deleted
+                .content
+                .contains("この会話で作ったファイルではありません"),
+            "{}",
+            deleted.content
         );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);

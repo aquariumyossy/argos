@@ -116,6 +116,9 @@ pub struct DelegateOutcome {
     pub cancelled: bool,
     /// True only when the child model call itself failed. Successful answer text is never a failure.
     pub failed: bool,
+    /// True when a model call failed for a concurrency or transport reason.
+    /// Kept separate from `failed` so a child that already ran tools still falls back.
+    pub concurrency_failed: bool,
     /// Articles the child verified with `law_article`. The parent uses these so its
     /// final answer does not mark those citations `（要確認）`.
     pub verified_cites: Vec<crate::statute::VerifiedCite>,
@@ -130,6 +133,7 @@ impl DelegateOutcome {
             notices: Vec::new(),
             cancelled: false,
             failed: false,
+            concurrency_failed: false,
             verified_cites: Vec::new(),
         }
     }
@@ -142,6 +146,7 @@ impl DelegateOutcome {
             notices: Vec::new(),
             cancelled: true,
             failed: false,
+            concurrency_failed: false,
             verified_cites: Vec::new(),
         }
     }
@@ -231,11 +236,13 @@ pub fn child_settings(settings: &Settings) -> Result<Settings, String> {
     child.llm_model = endpoint.model.clone();
     child.llm_auto_switch = false;
     // Keep only the subagent row so context lookup cannot follow the parent priority endpoint.
+    // `priority: false` keeps a connection failure from being reported as the parent's
+    // pinned priority endpoint. Context lookup then uses `llm_base_url` / `llm_model`.
     child.llm_endpoints = vec![LlmEndpoint {
         url: endpoint.url,
         api_key: endpoint.api_key,
         model: endpoint.model,
-        priority: true,
+        priority: false,
     }];
     Ok(child)
 }
@@ -370,7 +377,7 @@ pub fn schema_tool_names(schema: &Value) -> Vec<String> {
 
 /// Concurrency fallback looks only at a failed child call, never at a successful answer.
 pub fn concurrency_fallback_needed(outcome: &DelegateOutcome) -> bool {
-    outcome.failed && !outcome.cancelled && is_concurrency_related_failure(&outcome.exec.content)
+    outcome.concurrency_failed && !outcome.cancelled
 }
 
 pub fn is_concurrency_related_failure(error: &str) -> bool {
@@ -507,6 +514,9 @@ pub(crate) async fn run_delegates_with_gate<R: Runtime>(
             while end < ordered.len() && delegate_is_research(&ordered[end].1) {
                 end += 1;
             }
+            // A later lone research call must not inherit an earlier batch's overlap.
+            gate.saw_concurrent_research
+                .store(false, Ordering::SeqCst);
         }
         if research_group && end - cursor > 1 {
             let mut jobs = Vec::new();
@@ -861,6 +871,8 @@ async fn run_child<R: Runtime>(
     let mut verified_cites: Vec<crate::statute::VerifiedCite> = Vec::new();
     let mut unclosed_call_retried = false;
     let mut length_retried = false;
+    let mut length_prefix: Option<String> = None;
+    let mut cut_hold = crate::llm::thinking::CutHold::default();
     let runaway = crate::llm::runaway_chars_for(&child_settings.llm_base_url);
     let inject_budget = child_inject_budget(&child_settings, &schema, &turns);
 
@@ -873,6 +885,9 @@ async fn run_child<R: Runtime>(
                 notices,
                 verified_cites,
             );
+        }
+        if cut_hold.tools_off {
+            use_tools = false;
         }
         if use_tools && rounds >= budget {
             use_tools = false;
@@ -888,15 +903,14 @@ async fn run_child<R: Runtime>(
             fit_followup_request(&mut turns, inject_budget);
         }
         let turns_sent = turns.clone();
-        let out = match crate::llm::stream_chat(
+        let out = match stream_child_with_recovery(
             &child_settings,
             &turns_sent,
             cancel.clone(),
-            if use_tools { Some(&schema) } else { None },
+            &schema,
+            use_tools,
             runaway,
-            None,
-            None,
-            |_kind, _delta| {},
+            &mut cut_hold,
         )
         .await
         {
@@ -911,11 +925,29 @@ async fn run_child<R: Runtime>(
                 );
             }
             Err(err) => {
+                let concurrency_failed = is_concurrency_related_failure(&err);
+                let err = user_facing_child_error(&err);
                 let worked = rounds > 0
                     || !gathered.is_empty()
                     || !created_files.is_empty()
-                    || !wrote_note_ids.is_empty();
-                let content = if worked {
+                    || !wrote_note_ids.is_empty()
+                    || length_prefix.as_ref().is_some_and(|text| !text.is_empty());
+                let content = if let Some(prefix) = length_prefix.as_ref().filter(|text| !text.is_empty())
+                {
+                    let mut text = prefix.clone();
+                    text.push_str("\n\n");
+                    text.push_str(LENGTH_CUT_NOTICE);
+                    if worked && (!gathered.is_empty() || !created_files.is_empty()) {
+                        text.push_str("\n\n");
+                        text.push_str(&partial_report(
+                            request.mode,
+                            &gathered,
+                            &created_files,
+                            rounds >= budget,
+                        ));
+                    }
+                    text
+                } else if worked {
                     let mut text = partial_report(
                         request.mode,
                         &gathered,
@@ -949,6 +981,7 @@ async fn run_child<R: Runtime>(
                     cancelled: false,
                     // A partial report is a usable result. Do not treat it as a fresh call failure.
                     failed: !worked,
+                    concurrency_failed,
                     verified_cites,
                 };
             }
@@ -960,18 +993,17 @@ async fn run_child<R: Runtime>(
             turns.extend(crate::llm::unclosed_tool_call_retry_turns(&out.content));
             continue;
         }
-        let length_cut = use_tools
-            && out.tool_calls.is_empty()
-            && length_stopped(&out.finish_reason);
-        if length_cut && !length_retried && !cut_call {
+        let length_cut = out.tool_calls.is_empty() && length_stopped(&out.finish_reason);
+        if length_cut && use_tools && !length_retried && !cut_call {
             length_retried = true;
-            let said = out.content.trim();
+            let said = out.content.trim().to_string();
+            length_prefix = Some(said.clone());
             turns.push(ChatTurn::text(
                 "assistant",
                 if said.is_empty() {
                     crate::llm::UNCLOSED_TOOL_CALL_PLACEHOLDER
                 } else {
-                    said
+                    &said
                 },
             ));
             turns.push(ChatTurn::text("user", LENGTH_CUT_HINT));
@@ -980,7 +1012,21 @@ async fn run_child<R: Runtime>(
 
         if out.tool_calls.is_empty() || !use_tools {
             let mut text = out.content.trim().to_string();
-            if text.is_empty() {
+            if let Some(prefix) = length_prefix.as_deref().filter(|prefix| !prefix.is_empty()) {
+                if text.is_empty() || length_cut {
+                    text = if text.is_empty() {
+                        prefix.to_string()
+                    } else {
+                        crate::llm::completeness::append_continuation(prefix, &text)
+                    };
+                    if !text.contains(LENGTH_CUT_NOTICE) {
+                        text.push_str("\n\n");
+                        text.push_str(LENGTH_CUT_NOTICE);
+                    }
+                } else {
+                    text = crate::llm::completeness::append_continuation(prefix, &text);
+                }
+            } else if text.is_empty() {
                 text = partial_report(request.mode, &gathered, &created_files, rounds >= budget);
             } else if rounds >= budget && !text.contains("未完了") {
                 text = format!(
@@ -997,8 +1043,12 @@ async fn run_child<R: Runtime>(
             } else if length_cut {
                 if !gathered.is_empty() || !created_files.is_empty() || !wrote_note_ids.is_empty()
                 {
-                    let partial =
-                        partial_report(request.mode, &gathered, &created_files, true);
+                    let partial = partial_report(
+                        request.mode,
+                        &gathered,
+                        &created_files,
+                        rounds >= budget,
+                    );
                     if !text.contains("ここまでの結果") {
                         text = if text.is_empty() {
                             partial
@@ -1029,6 +1079,7 @@ async fn run_child<R: Runtime>(
                 notices,
                 cancelled: false,
                 failed: false,
+                concurrency_failed: false,
                 verified_cites,
             };
         }
@@ -1193,6 +1244,15 @@ async fn run_child<R: Runtime>(
                     created_files.push(name);
                 }
             }
+            if let Some((old_name, new_name)) = renamed_output_names(&call.name, &exec.content) {
+                created_files.retain(|have| !have.eq_ignore_ascii_case(&old_name));
+                if !created_files
+                    .iter()
+                    .any(|have| have.eq_ignore_ascii_case(&new_name))
+                {
+                    created_files.push(new_name);
+                }
+            }
             consumed.extend(exec.consumed.iter().cloned());
             gathered.push(format!("{}: {}", call.name, clip_gather(&exec.content)));
             turns.push(ChatTurn {
@@ -1204,6 +1264,112 @@ async fn run_child<R: Runtime>(
                 reasoning: None,
                 images: Vec::new(),
             });
+        }
+    }
+}
+
+fn user_facing_child_error(error: &str) -> String {
+    if error.starts_with(crate::llm::thinking::THINKING_RUNAWAY_PREFIX) {
+        crate::llm::thinking::finish_runaway(error)
+    } else if error == crate::llm::thinking::THINKING_BRIDGE_ERROR {
+        crate::llm::thinking::thinking_bridge_error()
+    } else {
+        error.to_string()
+    }
+}
+
+fn child_cut_reply(
+    result: &Result<crate::llm::StreamOutcome, String>,
+) -> crate::llm::thinking::CutReply {
+    match result {
+        Err(error) if error.starts_with(crate::llm::thinking::THINKING_RUNAWAY_PREFIX) => {
+            crate::llm::thinking::CutReply::OverCap
+        }
+        Err(error) if crate::llm::is_tools_unsupported_error(error) => {
+            crate::llm::thinking::CutReply::ToolsRejected
+        }
+        Err(_) => crate::llm::thinking::CutReply::Other,
+        Ok(out) if !out.tool_calls.is_empty() || out.finish_reason == "tool_calls" => {
+            crate::llm::thinking::CutReply::NeedsTools
+        }
+        Ok(_) => crate::llm::thinking::CutReply::Answer,
+    }
+}
+
+/// Same thinking-cap recovery as the parent chat: one thinking-off retry, then
+/// at most one tools-off fallback. Raw `thinking-runaway:*` / `thinking-bridge`
+/// strings are not returned to the parent.
+async fn stream_child_with_recovery(
+    child_settings: &Settings,
+    turns: &[ChatTurn],
+    cancel: Arc<AtomicBool>,
+    schema: &Value,
+    use_tools: bool,
+    runaway: usize,
+    cut_hold: &mut crate::llm::thinking::CutHold,
+) -> Result<crate::llm::StreamOutcome, String> {
+    let thinking_on =
+        crate::llm::thinking::thinking_enabled(child_settings) && !cut_hold.thinking_off;
+    let mut cut = if cut_hold.thinking_off {
+        crate::llm::thinking::ThinkingCut::held(use_tools)
+    } else {
+        crate::llm::thinking::ThinkingCut::start(thinking_on, use_tools)
+    };
+    let mut bridge_retried = false;
+    let mut thinking_off_settings = None;
+    loop {
+        let request = cut.request();
+        let call_settings = if request.thinking_off {
+            thinking_off_settings.get_or_insert_with(|| {
+                let mut off = child_settings.clone();
+                off.llm_thinking = "off".into();
+                off
+            })
+        } else {
+            child_settings
+        };
+        let streamed = crate::llm::stream_chat(
+            call_settings,
+            turns,
+            cancel.clone(),
+            if request.tools { Some(schema) } else { None },
+            runaway,
+            None,
+            None,
+            |_kind, _delta| {},
+        )
+        .await;
+        match &streamed {
+            Err(error)
+                if error == crate::llm::thinking::THINKING_BRIDGE_ERROR && !bridge_retried =>
+            {
+                bridge_retried = true;
+                continue;
+            }
+            Err(error) if error == crate::llm::thinking::THINKING_BRIDGE_ERROR => {
+                return Err(crate::llm::thinking::thinking_bridge_error());
+            }
+            _ => {}
+        }
+        let reply = child_cut_reply(&streamed);
+        let step = if cut.in_recovery() || matches!(reply, crate::llm::thinking::CutReply::OverCap)
+        {
+            cut.observe(reply)
+        } else {
+            crate::llm::thinking::CutStep::Pass
+        };
+        match step {
+            crate::llm::thinking::CutStep::Pass => return streamed,
+            crate::llm::thinking::CutStep::Again(_) => continue,
+            crate::llm::thinking::CutStep::Answer { tools } => {
+                cut_hold.observe_answer(tools);
+                return streamed;
+            }
+            crate::llm::thinking::CutStep::Stop { over_cap: true } => {
+                let err = streamed.as_ref().err().map(String::as_str).unwrap_or("");
+                return Err(crate::llm::thinking::finish_runaway(err));
+            }
+            crate::llm::thinking::CutStep::Stop { over_cap: false } => return streamed,
         }
     }
 }
@@ -1246,7 +1412,32 @@ fn finish_cancelled(
         notices,
         cancelled: true,
         failed: false,
+        concurrency_failed: false,
         verified_cites,
+    }
+}
+
+fn renamed_output_names(tool: &str, content: &str) -> Option<(String, String)> {
+    if tool != tools::TOOL_OUTPUT_FILE && tool != "output_file" {
+        return None;
+    }
+    if !content.starts_with("リネームしました。") {
+        return None;
+    }
+    let old_name = content
+        .lines()
+        .find_map(|line| line.strip_prefix("旧ファイル名: "))?
+        .trim()
+        .to_string();
+    let new_name = content
+        .lines()
+        .find_map(|line| line.strip_prefix("新ファイル名: "))?
+        .trim()
+        .to_string();
+    if old_name.is_empty() || new_name.is_empty() {
+        None
+    } else {
+        Some((old_name, new_name))
     }
 }
 
@@ -1360,7 +1551,7 @@ mod tests {
         assert!(!child.llm_auto_switch);
         assert_eq!(child.llm_endpoints.len(), 1);
         assert_eq!(child.llm_endpoints[0].url, "http://127.0.0.1:11435/v1");
-        assert!(child.llm_endpoints[0].priority);
+        assert!(!child.llm_endpoints[0].priority);
     }
 
     #[test]
@@ -1399,6 +1590,36 @@ mod tests {
         assert_eq!(
             crate::db::job_context_target(&child),
             ("http://127.0.0.1:11435/v1".into(), "fast".into())
+        );
+        assert!(!child.llm_endpoints[0].priority);
+    }
+
+    #[test]
+    fn child_settings_do_not_pin_the_subagent_as_the_priority_endpoint() {
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = false;
+        settings.llm_endpoints = vec![
+            LlmEndpoint {
+                url: "http://127.0.0.1:11434/v1".into(),
+                api_key: String::new(),
+                model: "parent".into(),
+                priority: true,
+            },
+            endpoint("http://127.0.0.1:11435/v1", "fast"),
+        ];
+        settings.llm_subagent_endpoint = 1;
+        settings.llm_base_url = "http://127.0.0.1:11434/v1".into();
+        settings.llm_model = "parent".into();
+        let child = child_settings(&settings).unwrap();
+        assert!(!child.llm_auto_switch);
+        assert_eq!(child.llm_endpoints.len(), 1);
+        assert!(!child.llm_endpoints[0].priority);
+        assert_eq!(
+            crate::llm::endpoints::failure_for_pinned_job(
+                &child,
+                crate::llm::http_error::UNREACHABLE_MESSAGE,
+            ),
+            crate::llm::http_error::UNREACHABLE_MESSAGE
         );
     }
 
@@ -1577,6 +1798,7 @@ mod tests {
         assert!(!outcome.failed);
         assert!(!concurrency_fallback_needed(&outcome));
         outcome.failed = true;
+        outcome.concurrency_failed = true;
         outcome.exec.content = format!(
             "サブエージェントの呼び出しに失敗しました: {}",
             crate::llm::http_error::BUSY_MESSAGE
@@ -2494,12 +2716,12 @@ mod tests {
         )
         .await;
         assert!(
-            outcomes[0].1.exec.content.contains("調査結果です"),
+            outcomes[0].1.exec.content.contains("報告書を作成します"),
             "{}",
             outcomes[0].1.exec.content
         );
         assert!(
-            !outcomes[0].1.exec.content.contains("報告書を作成します"),
+            outcomes[0].1.exec.content.contains("調査結果です"),
             "{}",
             outcomes[0].1.exec.content
         );
@@ -2526,7 +2748,26 @@ mod tests {
         )
         .await;
         assert!(
+            outcomes[0].1.exec.content.contains("報告書を作成します"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        assert!(
+            outcomes[0].1.exec.content.contains("まだ途中です"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        assert!(
             outcomes[0].1.exec.content.contains(LENGTH_CUT_NOTICE),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        assert!(
+            !outcomes[0]
+                .1
+                .exec
+                .content
+                .contains("ツール往復の上限"),
             "{}",
             outcomes[0].1.exec.content
         );
@@ -2609,6 +2850,433 @@ mod tests {
             &outcomes[0].1.verified_cites,
         );
         assert!(!marked.contains("（要確認）"), "{marked}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn reasoning_over_cap() -> Vec<u8> {
+        sse_message(serde_json::json!({
+            "choices": [{ "delta": { "reasoning_content": "あ".repeat(100_000) } }]
+        }))
+    }
+
+    fn bridge_reply() -> Vec<u8> {
+        content_stop(crate::llm::thinking::THINKING_BRIDGE)
+    }
+
+    #[tokio::test]
+    async fn thinking_runaway_retries_with_thinking_off_and_hides_the_sentinel() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let (port, seen) = serve_script_recording(vec![
+            reasoning_over_cap(),
+            content_stop("調査結果です。"),
+        ]);
+        point_subagent(&state, port);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "on".into();
+        }
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.exec.content.contains("調査結果です"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        assert!(
+            !outcomes[0].1.exec.content.contains("thinking-runaway"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[1].contains("\"enable_thinking\":false"),
+            "{}",
+            requests[1]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn thinking_off_rejection_still_recovers_a_runaway_child() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let port = serve_script(vec![
+            reasoning_over_cap(),
+            http_status(
+                400,
+                "Bad Request",
+                r#"{"error":"enable_thinking cannot be disabled"}"#,
+            ),
+            content_stop("調査結果です。"),
+        ]);
+        point_subagent(&state, port);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "on".into();
+        }
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.exec.content.contains("調査結果です"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        assert!(
+            !outcomes[0].1.exec.content.contains("thinking-runaway"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn thinking_bridge_is_retried_once_and_the_final_error_is_japanese() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let port = serve_script(vec![bridge_reply(), content_stop("調査結果です。")]);
+        point_subagent(&state, port);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "on".into();
+        }
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.exec.content.contains("調査結果です"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+
+        let port = serve_script(vec![bridge_reply(), bridge_reply()]);
+        point_subagent(&state, port);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "on".into();
+        }
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        let text = &outcomes[0].1.exec.content;
+        assert!(
+            text.contains(&crate::llm::thinking::thinking_bridge_error()),
+            "{text}"
+        );
+        assert!(!text.contains("thinking-bridge"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn unreachable_subagent_reports_a_normal_connection_error() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        point_subagent(&state, port);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_auto_switch = false;
+        }
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        let text = &outcomes[0].1.exec.content;
+        assert!(
+            text.contains(crate::llm::http_error::UNREACHABLE_MESSAGE),
+            "{text}"
+        );
+        assert!(
+            !text.contains(crate::llm::endpoints::PRIORITY_UNREACHABLE_MESSAGE),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn length_retry_keeps_the_first_half_when_the_retry_fails() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let port = serve_script(vec![
+            content_finish("前半の報告です。", "length"),
+            http_status(500, "Internal Server Error", r#"{"error":"failed"}"#),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        let text = &outcomes[0].1.exec.content;
+        assert!(text.contains("前半の報告です。"), "{text}");
+        assert!(text.contains(LENGTH_CUT_NOTICE), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn round_two_concurrency_failure_still_falls_back_to_serial() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let flight = in_flight.clone();
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let flight = flight.clone();
+            std::thread::spawn(move || {
+                let buf = read_http_request(&mut sock);
+                let body = String::from_utf8_lossy(&buf);
+                let followup = body.contains("\"role\":\"tool\"") || body.contains("\"role\": \"tool\"");
+                if !followup {
+                    let response = tool_call("list_notes", "{}");
+                    let _ = std::io::Write::write_all(&mut sock, &response);
+                    return;
+                }
+                let now = flight.fetch_add(1, Ordering::SeqCst) + 1;
+                if now > 1 {
+                    flight.fetch_sub(1, Ordering::SeqCst);
+                    let busy = r#"{"error":"busy"}"#;
+                    let response = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{busy}",
+                        busy.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut sock, response.as_bytes());
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let response = content_stop("調査結果です。");
+                let _ = std::io::Write::write_all(&mut sock, &response);
+                flight.fetch_sub(1, Ordering::SeqCst);
+            });
+        });
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[
+                (0, r#"{"mode":"research","task":"一件目"}"#.into()),
+                (1, r#"{"mode":"research","task":"二件目"}"#.into()),
+            ],
+        )
+        .await;
+        assert_eq!(outcomes.len(), 2);
+        for (_, outcome) in &outcomes {
+            assert!(
+                outcome.exec.content.contains("調査結果です"),
+                "{}",
+                outcome.exec.content
+            );
+            assert!(!outcome.cancelled);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn later_lone_research_busy_failure_is_not_rerun() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::Mutex::new(0usize));
+        let record = count.clone();
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let record = record.clone();
+            std::thread::spawn(move || {
+                let _ = read_http_request(&mut sock);
+                let n = {
+                    let mut seen = record.lock().unwrap();
+                    *seen += 1;
+                    *seen
+                };
+                if n <= 3 {
+                    let response = content_stop("調査結果です。");
+                    let _ = std::io::Write::write_all(&mut sock, &response);
+                    return;
+                }
+                let busy = r#"{"error":"busy"}"#;
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{busy}",
+                    busy.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, response.as_bytes());
+            });
+        });
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[
+                (0, r#"{"mode":"research","task":"一件目"}"#.into()),
+                (1, r#"{"mode":"research","task":"二件目"}"#.into()),
+                (2, r#"{"mode":"work","task":"書いて"}"#.into()),
+                (3, r#"{"mode":"research","task":"三件目"}"#.into()),
+            ],
+        )
+        .await;
+        assert_eq!(outcomes.len(), 4);
+        assert!(outcomes[3].1.failed, "{}", outcomes[3].1.exec.content);
+        assert_eq!(*count.lock().unwrap(), 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn work_subagent_rename_keeps_the_new_file_tracked() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("作業", true).unwrap();
+        let port = serve_script(vec![
+            tool_call(
+                "create_docx",
+                r#"{"filename":"メモ","blocks":[{"type":"paragraph","text":"本文"}]}"#,
+            ),
+            tool_call(
+                "output_file",
+                r#"{"action":"rename","filename":"メモ.docx","new_filename":"改名.docx"}"#,
+            ),
+            content_stop("改名しました。"),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"work","task":"メモを作って改名して"}"#.into())],
+        )
+        .await;
+        let files = &outcomes[0].1.created_files;
+        assert!(
+            files.iter().any(|name| name == "改名.docx"),
+            "{files:?} {}",
+            outcomes[0].1.exec.content
+        );
+        assert!(
+            !files.iter().any(|name| name == "メモ.docx"),
+            "{files:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn truncated_step_limit_summary_keeps_the_cut_notice() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let mut script = Vec::new();
+        for _ in 0..4 {
+            script.push(tool_call("list_notes", "{}"));
+        }
+        script.push(content_finish("要約の途中です。", "length"));
+        let port = serve_script(script);
+        point_subagent(&state, port);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_tool_rounds = 8;
+        }
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(
+                0,
+                r#"{"mode":"research","task":"ノートを見る","depth":"quick"}"#.into(),
+            )],
+        )
+        .await;
+        let text = &outcomes[0].1.exec.content;
+        assert!(text.contains("要約の途中です。"), "{text}");
+        assert!(text.contains(LENGTH_CUT_NOTICE), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
