@@ -114,6 +114,8 @@ pub struct DelegateOutcome {
     pub wrote_note_ids: Vec<String>,
     pub notices: Vec<String>,
     pub cancelled: bool,
+    /// True only when the child model call itself failed. Successful answer text is never a failure.
+    pub failed: bool,
 }
 
 impl DelegateOutcome {
@@ -124,6 +126,7 @@ impl DelegateOutcome {
             wrote_note_ids: Vec::new(),
             notices: Vec::new(),
             cancelled: false,
+            failed: false,
         }
     }
 
@@ -134,6 +137,7 @@ impl DelegateOutcome {
             wrote_note_ids: Vec::new(),
             notices: Vec::new(),
             cancelled: true,
+            failed: false,
         }
     }
 }
@@ -217,10 +221,17 @@ pub fn child_settings(settings: &Settings) -> Result<Settings, String> {
         );
     }
     let mut child = settings.clone();
-    child.llm_base_url = endpoint.url;
-    child.llm_api_key = endpoint.api_key;
-    child.llm_model = endpoint.model;
+    child.llm_base_url = endpoint.url.clone();
+    child.llm_api_key = endpoint.api_key.clone();
+    child.llm_model = endpoint.model.clone();
     child.llm_auto_switch = false;
+    // Keep only the subagent row so context lookup cannot follow the parent priority endpoint.
+    child.llm_endpoints = vec![LlmEndpoint {
+        url: endpoint.url,
+        api_key: endpoint.api_key,
+        model: endpoint.model,
+        priority: true,
+    }];
     Ok(child)
 }
 
@@ -352,6 +363,11 @@ pub fn schema_tool_names(schema: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Concurrency fallback looks only at a failed child call, never at a successful answer.
+pub fn concurrency_fallback_needed(outcome: &DelegateOutcome) -> bool {
+    outcome.failed && !outcome.cancelled && is_concurrency_related_failure(&outcome.exec.content)
+}
+
 pub fn is_concurrency_related_failure(error: &str) -> bool {
     if crate::llm::is_cancelled_error(error) {
         return false;
@@ -424,7 +440,9 @@ fn emit_progress<R: Runtime>(
 }
 
 /// Run every `delegate_subagent` call from one parent turn.
-/// Research calls share a limit of 3. Work calls stay serial.
+/// Research calls share a limit of 3. Work calls stay serial and start only
+/// after every research call in the turn has finished, so a 1-slot server
+/// does not see research and work at the same time.
 /// A concurrency failure switches the rest of that turn to serial research.
 pub async fn run_parent_delegates<R: Runtime>(
     app: Option<&AppHandle<R>>,
@@ -438,8 +456,19 @@ pub async fn run_parent_delegates<R: Runtime>(
     calls: &[(usize, String)],
 ) -> Vec<(usize, DelegateOutcome)> {
     let gate = Arc::new(TurnGate::new());
-    let mut jobs = Vec::new();
+    let mut research = Vec::new();
+    let mut work = Vec::new();
+    let mut early = Vec::new();
     for (index, arguments) in calls {
+        match parse_request(arguments) {
+            Ok(request) if request.mode == Mode::Work => work.push((*index, arguments.clone())),
+            Ok(_) => research.push((*index, arguments.clone())),
+            Err(message) => early.push((*index, DelegateOutcome::text(message))),
+        }
+    }
+
+    let mut jobs = Vec::new();
+    for (index, arguments) in research {
         let app = app.cloned();
         let state = Arc::clone(&state);
         let parent_settings = parent_settings.clone();
@@ -447,9 +476,7 @@ pub async fn run_parent_delegates<R: Runtime>(
         let thread_scope = thread_scope.map(str::to_string);
         let request_id = request_id.to_string();
         let cancel = Arc::clone(&cancel);
-        let arguments = arguments.clone();
         let gate = Arc::clone(&gate);
-        let index = *index;
         jobs.push(async move {
             let outcome = run_one_scheduled(
                 app.as_ref(),
@@ -467,7 +494,31 @@ pub async fn run_parent_delegates<R: Runtime>(
             (index, outcome)
         });
     }
-    futures_util::future::join_all(jobs).await
+    let mut out = futures_util::future::join_all(jobs).await;
+    out.extend(early);
+
+    for (index, arguments) in work {
+        if cancel.load(Ordering::SeqCst) {
+            out.push((index, DelegateOutcome::cancelled()));
+            continue;
+        }
+        let outcome = run_one_scheduled(
+            app,
+            Arc::clone(&state),
+            parent_settings,
+            thread_id,
+            thread_scope,
+            web_search,
+            request_id,
+            Arc::clone(&cancel),
+            &arguments,
+            Arc::clone(&gate),
+        )
+        .await;
+        out.push((index, outcome));
+    }
+    out.sort_by_key(|(index, _)| *index);
+    out
 }
 
 struct TurnGate {
@@ -608,11 +659,7 @@ async fn run_research_with_fallback<R: Runtime>(
         if outcome.cancelled || cancel.load(Ordering::SeqCst) {
             return outcome;
         }
-        let parallel_attempt = true;
-        if parallel_attempt
-            && is_concurrency_related_failure(&outcome.exec.content)
-            && !outcome.exec.content.starts_with("mode ")
-        {
+        if concurrency_fallback_needed(&outcome) {
             gate.serial_research.store(true, Ordering::SeqCst);
             let _guard = gate.serial_lock.lock().await;
             while gate.in_flight_research.load(Ordering::SeqCst) > 0 {
@@ -769,8 +816,10 @@ async fn run_child<R: Runtime>(
         if use_tools && rounds >= budget {
             use_tools = false;
             if !stop_hint_sent {
-                turns.push(ChatTurn::text("user", limit_summary_hint(request.mode)));
-                turns.push(ChatTurn::text("user", STOP_TOOLS_HINT));
+                turns.push(ChatTurn::text(
+                    "user",
+                    format!("{}\n{}", limit_summary_hint(request.mode), STOP_TOOLS_HINT),
+                ));
                 stop_hint_sent = true;
             }
         }
@@ -795,18 +844,44 @@ async fn run_child<R: Runtime>(
                 return finish_cancelled(consumed, created_files, wrote_note_ids, notices);
             }
             Err(err) => {
+                let worked = rounds > 0
+                    || !gathered.is_empty()
+                    || !created_files.is_empty()
+                    || !wrote_note_ids.is_empty();
+                let content = if worked {
+                    let mut text = partial_report(
+                        request.mode,
+                        &gathered,
+                        &created_files,
+                        rounds >= budget,
+                    );
+                    if !wrote_note_ids.is_empty() {
+                        text.push_str(&format!(
+                            "\n更新したノート: {}",
+                            wrote_note_ids.join("、")
+                        ));
+                    }
+                    text.push_str(&format!(
+                        "\n最終まとめの取得に失敗しました（{err}）。上の途中結果を使ってください。"
+                    ));
+                    text
+                } else {
+                    format!("サブエージェントの呼び出しに失敗しました: {err}")
+                };
                 return DelegateOutcome {
                     exec: ToolExec {
-                        content: format!("サブエージェントの呼び出しに失敗しました: {err}"),
+                        content,
                         consumed,
                         saved_file: None,
-                        wrote_note_id: wrote_note_ids.last().cloned(),
+                        wrote_note_id: None,
                         removed_keep_keys: Vec::new(),
                     },
                     created_files,
                     wrote_note_ids,
                     notices,
                     cancelled: false,
+                    // A partial report is a usable result. Do not treat it as a fresh call failure.
+                    failed: !worked,
                 };
             }
         };
@@ -826,13 +901,15 @@ async fn run_child<R: Runtime>(
                     content: text,
                     consumed,
                     saved_file: None,
-                    wrote_note_id: wrote_note_ids.last().cloned(),
+                    // The parent must re-read before it overwrites a note the child wrote.
+                    wrote_note_id: None,
                     removed_keep_keys: Vec::new(),
                 },
                 created_files,
                 wrote_note_ids,
                 notices,
                 cancelled: false,
+                failed: false,
             };
         }
 
@@ -941,6 +1018,16 @@ async fn run_child<R: Runtime>(
                 if let Some(app) = app {
                     commands::after_llm_note_write(app, state.as_ref(), thread_id, &note_id);
                 }
+                if let Ok(Some(note)) = state.db.get_note(&note_id) {
+                    let stamp = tools::note_content_stamp(&note.memo, &note.title);
+                    let badges = tools::ordered_note_badge_ids(&state, &note_id);
+                    for read in &mut this_send_reads {
+                        if read.note_id == note_id {
+                            read.stamp = stamp;
+                            read.badge_now = badges.clone();
+                        }
+                    }
+                }
                 if !wrote_note_ids.iter().any(|id| id == &note_id) {
                     wrote_note_ids.push(note_id);
                 }
@@ -992,18 +1079,29 @@ fn finish_cancelled(
     wrote_note_ids: Vec<String>,
     notices: Vec<String>,
 ) -> DelegateOutcome {
+    let mut content = "中断しました。".to_string();
+    if !created_files.is_empty() {
+        content.push_str(&format!(
+            "\n作成・編集したファイル: {}",
+            created_files.join("、")
+        ));
+    }
+    if !wrote_note_ids.is_empty() {
+        content.push_str(&format!("\n更新したノート: {}", wrote_note_ids.join("、")));
+    }
     DelegateOutcome {
         exec: ToolExec {
-            content: "中断しました。".into(),
+            content,
             consumed,
             saved_file: None,
-            wrote_note_id: wrote_note_ids.last().cloned(),
+            wrote_note_id: None,
             removed_keep_keys: Vec::new(),
         },
         created_files,
         wrote_note_ids,
         notices,
         cancelled: true,
+        failed: false,
     }
 }
 
@@ -1115,6 +1213,48 @@ mod tests {
         assert_eq!(child.llm_base_url, "http://127.0.0.1:11435/v1");
         assert_eq!(child.llm_model, "fast");
         assert!(!child.llm_auto_switch);
+        assert_eq!(child.llm_endpoints.len(), 1);
+        assert_eq!(child.llm_endpoints[0].url, "http://127.0.0.1:11435/v1");
+        assert!(child.llm_endpoints[0].priority);
+    }
+
+    #[test]
+    fn child_context_limit_follows_the_subagent_endpoint_not_the_parent_priority() {
+        let mut settings = Settings::default();
+        settings.llm_auto_switch = false;
+        settings.llm_endpoints = vec![
+            LlmEndpoint {
+                url: "http://127.0.0.1:11434/v1".into(),
+                api_key: String::new(),
+                model: "parent".into(),
+                priority: true,
+            },
+            endpoint("http://127.0.0.1:11435/v1", "fast"),
+        ];
+        settings.llm_subagent_endpoint = 1;
+        settings.llm_base_url = "http://127.0.0.1:11434/v1".into();
+        settings.llm_model = "parent".into();
+        settings.llm_endpoint_contexts = vec![
+            crate::db::EndpointContext {
+                url: "http://127.0.0.1:11434/v1".into(),
+                model: "parent".into(),
+                tokens: Some(8_000),
+                checked: true,
+            },
+            crate::db::EndpointContext {
+                url: "http://127.0.0.1:11435/v1".into(),
+                model: "fast".into(),
+                tokens: Some(32_000),
+                checked: true,
+            },
+        ];
+        assert_eq!(crate::db::effective_context_tokens(&settings), 8_000);
+        let child = child_settings(&settings).unwrap();
+        assert_eq!(crate::db::effective_context_tokens(&child), 32_000);
+        assert_eq!(
+            crate::db::job_context_target(&child),
+            ("http://127.0.0.1:11435/v1".into(), "fast".into())
+        );
     }
 
     #[test]
@@ -1284,6 +1424,21 @@ mod tests {
         assert!(!is_concurrency_related_failure("task が空です。"));
     }
 
+    #[test]
+    fn successful_answer_text_is_not_a_concurrency_failure() {
+        let mut outcome = DelegateOutcome::text(
+            "調査結果です。timeout slot 429 503 混雑 時間切れ と書いてあるだけです。",
+        );
+        assert!(!outcome.failed);
+        assert!(!concurrency_fallback_needed(&outcome));
+        outcome.failed = true;
+        outcome.exec.content = format!(
+            "サブエージェントの呼び出しに失敗しました: {}",
+            crate::llm::http_error::BUSY_MESSAGE
+        );
+        assert!(concurrency_fallback_needed(&outcome));
+    }
+
     fn test_state() -> (std::path::PathBuf, Arc<crate::state::AppState>) {
         let dir = std::env::temp_dir().join(format!("argos-subagent-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1346,14 +1501,26 @@ mod tests {
         }))
     }
 
+    fn http_status(code: u16, reason: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
     fn tool_call(name: &str, arguments: &str) -> Vec<u8> {
+        tool_call_id("c1", name, arguments)
+    }
+
+    fn tool_call_id(id: &str, name: &str, arguments: &str) -> Vec<u8> {
         sse_message(serde_json::json!({
             "choices": [{
                 "delta": {
                     "content": "",
                     "tool_calls": [{
                         "index": 0,
-                        "id": "c1",
+                        "id": id,
                         "function": { "name": name, "arguments": arguments }
                     }]
                 },
@@ -1396,19 +1563,85 @@ mod tests {
     }
 
     fn serve_script(script: Vec<Vec<u8>>) -> u16 {
+        serve_script_recording(script).0
+    }
+
+    fn serve_script_recording(
+        script: Vec<Vec<u8>>,
+    ) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
         std::thread::spawn(move || {
             for response in script {
                 let Ok((mut sock, _)) = listener.accept() else {
                     return;
                 };
-                let _ = read_http_request(&mut sock);
+                let buf = read_http_request(&mut sock);
+                let body = String::from_utf8_lossy(&buf);
+                let body = body.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                record.lock().unwrap().push(body);
                 let _ = std::io::Write::write_all(&mut sock, &response);
                 let _ = std::io::Write::flush(&mut sock);
             }
         });
-        port
+        (port, seen)
+    }
+
+    fn serve_success_text(text: &'static str) -> (u16, Arc<std::sync::Mutex<usize>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::Mutex::new(0usize));
+        let record = count.clone();
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let record = record.clone();
+            std::thread::spawn(move || {
+                let _ = read_http_request(&mut sock);
+                *record.lock().unwrap() += 1;
+                let response = content_stop(text);
+                let _ = std::io::Write::write_all(&mut sock, &response);
+            });
+        });
+        (port, count)
+    }
+
+    fn serve_peak_slot() -> (u16, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peak = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_flag = peak.clone();
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let peak = peak_flag.clone();
+            let in_flight = in_flight.clone();
+            std::thread::spawn(move || {
+                let _ = read_http_request(&mut sock);
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                if now > 1 {
+                    let body = r#"{"error":"busy"}"#;
+                    let response = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut sock, response.as_bytes());
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let response = content_stop("調査結果です。");
+                let _ = std::io::Write::write_all(&mut sock, &response);
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            });
+        });
+        (port, peak)
     }
 
     fn serve_single_slot() -> (u16, Arc<std::sync::Mutex<Vec<u16>>>) {
@@ -1725,6 +1958,294 @@ mod tests {
         assert!(
             seen.iter().filter(|status| **status == 200).count() >= 2,
             "{seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn successful_research_answer_with_timeout_words_is_not_retried() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let answer = "確認しました。timeout slot 429 503 混雑 時間切れ は本文です。";
+        let (port, count) = serve_success_text(answer);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[
+                (0, r#"{"mode":"research","task":"一件目"}"#.into()),
+                (1, r#"{"mode":"research","task":"二件目"}"#.into()),
+            ],
+        )
+        .await;
+        assert_eq!(outcomes.len(), 2);
+        for (_, outcome) in &outcomes {
+            assert!(!outcome.failed, "{}", outcome.exec.content);
+            assert_eq!(outcome.exec.content, answer);
+        }
+        assert_eq!(*count.lock().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mixed_research_and_work_do_not_overlap_on_a_one_slot_server() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let (port, peak) = serve_peak_slot();
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[
+                (0, r#"{"mode":"research","task":"調べて"}"#.into()),
+                (1, r#"{"mode":"work","task":"書いて"}"#.into()),
+            ],
+        )
+        .await;
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].0, 0);
+        assert_eq!(outcomes[1].0, 1);
+        for (_, outcome) in &outcomes {
+            assert!(
+                outcome.exec.content.contains("調査結果です"),
+                "{}",
+                outcome.exec.content
+            );
+            assert!(!outcome.failed, "{}", outcome.exec.content);
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn step_limit_summary_uses_one_user_turn() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let mut script = Vec::new();
+        for _ in 0..4 {
+            script.push(tool_call("list_notes", "{}"));
+        }
+        script.push(content_stop("ここまでの結果です。未完了: 残りの確認。"));
+        let (port, seen) = serve_script_recording(script);
+        point_subagent(&state, port);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_tool_rounds = 8;
+        }
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(
+                0,
+                r#"{"mode":"research","task":"ノートを見る","depth":"quick"}"#.into(),
+            )],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.exec.content.contains("未完了"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        let requests = seen.lock().unwrap().clone();
+        let last = requests.last().expect("summary request");
+        let body: serde_json::Value = serde_json::from_str(last).unwrap();
+        let roles: Vec<&str> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["role"].as_str())
+            .collect();
+        assert!(
+            roles.windows(2).all(|pair| pair[0] != "user" || pair[1] != "user"),
+            "{roles:?}"
+        );
+        assert!(last.contains("ツール往復の上限"), "{last}");
+        assert!(last.contains("ツールはこれ以上使わず"), "{last}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn work_subagent_can_write_the_same_note_twice() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("作業", true).unwrap();
+        let note = state.db.create_note("下書き").unwrap();
+        state.db.update_note_memo(&note.id, "最初の本文").unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let read = format!(r#"{{"note_id":"{}"}}"#, note.id);
+        let first = format!(r#"{{"note_id":"{}","memo":"一度目の本文"}}"#, note.id);
+        let second = format!(r#"{{"note_id":"{}","memo":"二度目の本文"}}"#, note.id);
+        let port = serve_script(vec![
+            tool_call_id("r1", "read_note", &read),
+            tool_call_id("w1", "write_note", &first),
+            tool_call_id("w2", "write_note", &second),
+            content_stop("ノートを二度更新しました。"),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"work","task":"ノートを二度直して"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.exec.content.contains("二度更新"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        let saved = state.db.get_note(&note.id).unwrap().unwrap();
+        assert_eq!(saved.memo, "二度目の本文");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_summary_after_the_step_limit_keeps_partial_results() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let mut script = Vec::new();
+        for _ in 0..4 {
+            script.push(tool_call("list_notes", "{}"));
+        }
+        script.push(http_status(500, "Internal Server Error", r#"{"error":"failed"}"#));
+        let port = serve_script(script);
+        point_subagent(&state, port);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_tool_rounds = 8;
+        }
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(
+                0,
+                r#"{"mode":"research","task":"ノートを見る","depth":"quick"}"#.into(),
+            )],
+        )
+        .await;
+        let outcome = &outcomes[0].1;
+        assert!(!outcome.failed, "{}", outcome.exec.content);
+        assert!(
+            outcome.exec.content.contains("ここまでの結果"),
+            "{}",
+            outcome.exec.content
+        );
+        assert!(
+            outcome.exec.content.contains("最終まとめの取得に失敗しました"),
+            "{}",
+            outcome.exec.content
+        );
+        assert!(
+            outcome.exec.content.contains("list_notes"),
+            "{}",
+            outcome.exec.content
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_files_the_work_subagent_already_created() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("作業", true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let created = Arc::new(AtomicBool::new(false));
+        let flag = created.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            let response = tool_call(
+                "create_docx",
+                r#"{"filename":"メモ","blocks":[{"type":"paragraph","text":"本文"}]}"#,
+            );
+            let _ = std::io::Write::write_all(&mut sock, &response);
+            let _ = std::io::Write::flush(&mut sock);
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+            drop(sock);
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            flag.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            let _ = std::io::Write::write_all(&mut sock, &content_stop("遅い"));
+        });
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = cancel.clone();
+        let waiter = created.clone();
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                if waiter.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            cancel_flag.store(true, Ordering::SeqCst);
+        });
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            cancel,
+            &[(0, r#"{"mode":"work","task":"メモを作って"}"#.into())],
+        )
+        .await;
+        let outcome = &outcomes[0].1;
+        assert!(outcome.cancelled, "{}", outcome.exec.content);
+        assert!(
+            outcome
+                .created_files
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("メモ.docx")),
+            "{:?} {}",
+            outcome.created_files,
+            outcome.exec.content
+        );
+        assert!(
+            outcome.exec.content.contains("メモ.docx"),
+            "{}",
+            outcome.exec.content
         );
         let _ = std::fs::remove_dir_all(dir);
     }

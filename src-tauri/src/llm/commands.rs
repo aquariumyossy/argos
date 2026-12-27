@@ -650,6 +650,46 @@ pub(crate) fn stamps_granted_for_write(
     out
 }
 
+/// Keep child writes, notices, and created files even when the parent turn is stopping.
+fn apply_delegate_outcome<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    thread_id: &str,
+    consumed: &mut Vec<(String, i64)>,
+    wrote_note_ids: &mut Vec<String>,
+    created_this_send: &mut Vec<String>,
+    deleted_now: &mut Vec<String>,
+    outcome: &crate::llm::subagent::DelegateOutcome,
+) {
+    crate::llm::subagent::merge_consumed(consumed, &outcome.exec.consumed);
+    for nid in &outcome.wrote_note_ids {
+        after_llm_note_write(app, state, thread_id, nid);
+        if !wrote_note_ids.iter().any(|id| id == nid) {
+            wrote_note_ids.push(nid.clone());
+        }
+    }
+    for notice in &outcome.notices {
+        let _ = state.db.insert_llm_notice(thread_id, notice);
+    }
+    for name in &outcome.created_files {
+        if let Some(stamp) = crate::llm::created_files::stamp_of_output(&state.data_dir, name) {
+            if state
+                .db
+                .track_created_file(thread_id, name, stamp.size, stamp.mtime_secs)
+                .is_ok()
+            {
+                deleted_now.retain(|have| !have.eq_ignore_ascii_case(name));
+                if !created_this_send
+                    .iter()
+                    .any(|have| have.eq_ignore_ascii_case(name))
+                {
+                    created_this_send.push(name.clone());
+                }
+            }
+        }
+    }
+}
+
 fn emit_chat_reset<R: Runtime>(app: &AppHandle<R>, request_id: &str, thread_id: &str) {
     let _ = app.emit(
         "llm-chat-delta",
@@ -3481,6 +3521,39 @@ async fn llm_send_inner<R: Runtime>(
                             cancel_tools = true;
                         }
                         if cancel_tools {
+                            if tc.name == crate::llm::subagent::TOOL_DELEGATE {
+                                if let Some(outcome) = delegate_prefetch.as_ref().and_then(|rows| {
+                                    rows.iter()
+                                        .find(|(index, _)| *index == parallel_index)
+                                        .map(|(_, outcome)| outcome.clone())
+                                }) {
+                                    apply_delegate_outcome(
+                                        &app,
+                                        state.as_ref(),
+                                        &thread.id,
+                                        &mut consumed,
+                                        &mut wrote_note_ids,
+                                        &mut created_this_send,
+                                        &mut deleted_now,
+                                        &outcome,
+                                    );
+                                    let content = fit_tool_text(
+                                        outcome.exec.content,
+                                        tool_budget,
+                                        tool_used,
+                                    );
+                                    tool_used += estimate_tokens(&content);
+                                    push_tool_turn(
+                                        &state.db,
+                                        &thread.id,
+                                        &mut current_turns,
+                                        &tc.name,
+                                        &tc.id,
+                                        content,
+                                    )?;
+                                    continue;
+                                }
+                            }
                             let content =
                                 fit_tool_text("中断しました。".into(), tool_budget, tool_used);
                             tool_used += estimate_tokens(&content);
@@ -3595,14 +3668,11 @@ async fn llm_send_inner<R: Runtime>(
                                     wrote_note_ids: Vec::new(),
                                     notices: Vec::new(),
                                     cancelled: false,
+                                    failed: false,
                                 });
-                            if outcome.cancelled {
-                                ToolRun::Cancelled
-                            } else {
-                                let exec = outcome.exec.clone();
-                                delegate_outcome = Some(outcome);
-                                ToolRun::Done(exec)
-                            }
+                            let exec = outcome.exec.clone();
+                            delegate_outcome = Some(outcome);
+                            ToolRun::Done(exec)
                         } else if tc.name == tools::TOOL_LOOK_IMAGE {
                             let parsed =
                                 llm::tool_args::parse_tool_arguments(&tc.name, &tc.arguments);
@@ -3739,55 +3809,30 @@ async fn llm_send_inner<R: Runtime>(
                         }
                         consumed.extend(exec.consumed);
                         if let Some(outcome) = delegate_outcome.as_ref() {
-                            crate::llm::subagent::merge_consumed(
+                            apply_delegate_outcome(
+                                &app,
+                                state.as_ref(),
+                                &thread.id,
                                 &mut consumed,
-                                &outcome.exec.consumed,
+                                &mut wrote_note_ids,
+                                &mut created_this_send,
+                                &mut deleted_now,
+                                outcome,
                             );
-                            for nid in &outcome.wrote_note_ids {
-                                after_llm_note_write(&app, state.as_ref(), &thread.id, nid);
-                                if !wrote_note_ids.iter().any(|x| x == nid) {
-                                    wrote_note_ids.push(nid.clone());
-                                }
-                            }
-                            for notice in &outcome.notices {
-                                let _ = state.db.insert_llm_notice(&thread.id, notice);
-                            }
-                            for name in &outcome.created_files {
-                                if let Some(stamp) = crate::llm::created_files::stamp_of_output(
-                                    &state.data_dir,
-                                    name,
-                                ) {
-                                    if state
-                                        .db
-                                        .track_created_file(
-                                            &thread.id,
-                                            name,
-                                            stamp.size,
-                                            stamp.mtime_secs,
-                                        )
-                                        .is_ok()
-                                    {
-                                        deleted_now.retain(|have| !have.eq_ignore_ascii_case(name));
-                                        if !created_this_send
-                                            .iter()
-                                            .any(|have| have.eq_ignore_ascii_case(name))
-                                        {
-                                            created_this_send.push(name.clone());
-                                        }
-                                    }
-                                }
-                            }
                         }
                         emit_sources_updated(&app, &thread.id);
                         if let Some(nid) = exec.wrote_note_id.clone() {
                             after_llm_note_write(&app, state.as_ref(), &thread.id, &nid);
-                            if let Ok(Some(note)) = state.db.get_note(&nid) {
-                                let stamp = tools::note_content_stamp(&note.memo, &note.title);
-                                let badges = tools::ordered_note_badge_ids(state.as_ref(), &nid);
-                                for read in &mut this_send_reads {
-                                    if read.note_id == nid {
-                                        read.stamp = stamp;
-                                        read.badge_now = badges.clone();
+                            // A child write must not refresh the parent's read stamp.
+                            if tc.name != crate::llm::subagent::TOOL_DELEGATE {
+                                if let Ok(Some(note)) = state.db.get_note(&nid) {
+                                    let stamp = tools::note_content_stamp(&note.memo, &note.title);
+                                    let badges = tools::ordered_note_badge_ids(state.as_ref(), &nid);
+                                    for read in &mut this_send_reads {
+                                        if read.note_id == nid {
+                                            read.stamp = stamp;
+                                            read.badge_now = badges.clone();
+                                        }
                                     }
                                 }
                             }
@@ -12780,6 +12825,208 @@ mod tests {
             .unwrap()
             .cancel
             .load(std::sync::atomic::Ordering::SeqCst));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tool_call_named(id: &str, name: &str, arguments: serde_json::Value) -> Vec<u8> {
+        sse_message(serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "content": "",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": id,
+                        "function": {
+                            "name": name,
+                            "arguments": arguments.to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+    }
+
+    #[tokio::test]
+    async fn parent_write_note_must_reread_after_a_work_subagent_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-subagent-note-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(crate::db::Db::open(&dir.join("argos.db")).unwrap());
+        let note = db.create_note("下書き").unwrap();
+        db.update_note_memo(&note.id, "親が読んだ本文").unwrap();
+        let read_args = serde_json::json!({ "note_id": note.id });
+        let child_write = serde_json::json!({ "note_id": note.id, "memo": "子が書いた本文" });
+        let parent_write = serde_json::json!({ "note_id": note.id, "memo": "親が上書きした本文" });
+        let (child_port, _) = serve_script(vec![
+            tool_call_named("cr", "read_note", read_args.clone()),
+            tool_call_named("cw", "write_note", child_write),
+            content_stop("子がノートを更新しました。"),
+        ]);
+        let delegate = serde_json::json!({
+            "mode": "work",
+            "task": "ノートを直して"
+        });
+        let (parent_port, _) = serve_script(vec![
+            tool_call_named("pr", "read_note", read_args),
+            tool_call_named("pd", "delegate_subagent", delegate),
+            tool_call_named("pw", "write_note", parent_write),
+            content_stop("確認しました。"),
+        ]);
+        let state = test_state(&dir, parent_port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_endpoints = vec![
+                crate::db::LlmEndpoint {
+                    url: format!("http://127.0.0.1:{parent_port}/v1"),
+                    api_key: String::new(),
+                    model: "parent".into(),
+                    priority: false,
+                },
+                crate::db::LlmEndpoint {
+                    url: format!("http://127.0.0.1:{child_port}/v1"),
+                    api_key: String::new(),
+                    model: "fast".into(),
+                    priority: false,
+                },
+            ];
+            settings.llm_subagent_endpoint = 1;
+            settings.llm_model = "parent".into();
+        }
+        let thread = state.db.create_llm_thread("ノート", true).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "ノートを確認して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let saved = state.db.get_note(&note.id).unwrap().unwrap();
+        assert_eq!(saved.memo, "子が書いた本文", "{}", saved.memo);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        assert!(
+            messages.iter().any(|message| {
+                message.role == "tool" && message.content.contains("もう一度 read_note")
+            }),
+            "{messages:?}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_tracks_a_file_the_work_subagent_already_saved() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-subagent-cancel-file-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let child_port = child_listener.local_addr().unwrap().port();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = started.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = child_listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            let response = create_docx_call();
+            let _ = std::io::Write::write_all(&mut sock, &response);
+            let _ = std::io::Write::flush(&mut sock);
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+            drop(sock);
+            let Ok((mut sock, _)) = child_listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            let _ = std::io::Write::write_all(&mut sock, &content_stop("遅い"));
+        });
+        let (parent_port, _) = serve_script(vec![tool_call_named(
+            "pd",
+            "delegate_subagent",
+            serde_json::json!({"mode":"work","task":"メモを作って"}),
+        )]);
+        let state = test_state(&dir, parent_port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_endpoints = vec![
+                crate::db::LlmEndpoint {
+                    url: format!("http://127.0.0.1:{parent_port}/v1"),
+                    api_key: String::new(),
+                    model: "parent".into(),
+                    priority: false,
+                },
+                crate::db::LlmEndpoint {
+                    url: format!("http://127.0.0.1:{child_port}/v1"),
+                    api_key: String::new(),
+                    model: "fast".into(),
+                    priority: false,
+                },
+            ];
+            settings.llm_subagent_endpoint = 1;
+            settings.llm_model = "parent".into();
+        }
+        let waiter = started.clone();
+        let cancel_state = state.clone();
+        tokio::spawn(async move {
+            for _ in 0..150 {
+                if waiter.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let _ = cancel_state.cancel_llm();
+        });
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "メモを作って".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.cancelled, "send should stop after cancel");
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        assert!(
+            messages.iter().any(|message| {
+                message.role == "tool" && message.content.contains("メモ.docx")
+            }),
+            "{messages:?}"
+        );
+        let record = state
+            .db
+            .created_file_record(&result.thread.id, "メモ.docx")
+            .unwrap();
+        assert!(record.is_some(), "created file must stay tracked after cancel");
+        let deleted = tools::execute_tool(
+            &state,
+            &result.thread.id,
+            "delete_output_file",
+            r#"{"filename":"メモ.docx"}"#,
+            None,
+            false,
+            "req",
+            &std::collections::HashMap::new(),
+        );
+        assert!(
+            !deleted.content.contains("この会話で作ったファイルではありません"),
+            "{}",
+            deleted.content
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
