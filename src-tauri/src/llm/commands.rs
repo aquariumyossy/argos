@@ -13277,4 +13277,128 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn renaming_an_untracked_file_does_not_make_it_deletable() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-subagent-rename-foreign-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("output")).unwrap();
+        std::fs::write(dir.join("output").join("他人.docx"), b"other").unwrap();
+        let (child_port, _) = serve_script(vec![
+            tool_call_named(
+                "ren",
+                "output_file",
+                serde_json::json!({"action":"rename","filename":"他人.docx","new_filename":"奪取.docx"}),
+            ),
+            content_stop("改名しました。"),
+        ]);
+        let (parent_port, _) = serve_script(vec![
+            tool_call_named(
+                "pd",
+                "delegate_subagent",
+                serde_json::json!({"mode":"work","task":"改名して"}),
+            ),
+            content_stop("確認しました。"),
+        ]);
+        let state = test_state(&dir, parent_port, 8);
+        point_parent_and_child(&state, parent_port, child_port);
+        let other = state.db.create_llm_thread("別会話", true).unwrap();
+        state
+            .db
+            .track_created_file(&other.id, "他人.docx", 5, 1)
+            .unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "改名して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let deleted = tools::execute_tool(
+            &state,
+            &result.thread.id,
+            "delete_output_file",
+            r#"{"filename":"奪取.docx"}"#,
+            None,
+            false,
+            "req",
+            &std::collections::HashMap::new(),
+        );
+        assert!(
+            deleted
+                .content
+                .contains("この会話で作ったファイルではありません"),
+            "{}",
+            deleted.content
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn renamed_child_notice_points_at_the_new_filename() {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-subagent-rename-notice-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (child_port, _) = serve_script(vec![
+            tool_call_named(
+                "docx",
+                "create_docx",
+                serde_json::json!({"filename":"メモ","blocks":[{"type":"paragraph","text":"本文"}]}),
+            ),
+            tool_call_named(
+                "ren",
+                "output_file",
+                serde_json::json!({"action":"rename","filename":"メモ.docx","new_filename":"改名.docx"}),
+            ),
+            content_stop("改名しました。"),
+        ]);
+        let (parent_port, _) = serve_script(vec![
+            tool_call_named(
+                "pd",
+                "delegate_subagent",
+                serde_json::json!({"mode":"work","task":"メモを作って改名して"}),
+            ),
+            content_stop("改名しました。"),
+        ]);
+        let state = test_state(&dir, parent_port, 8);
+        point_parent_and_child(&state, parent_port, child_port);
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "メモを作って改名して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        let notices: Vec<_> = messages
+            .iter()
+            .filter(|message| message.kind == crate::db::LLM_MESSAGE_NOTICE)
+            .map(|message| message.content.clone())
+            .collect();
+        assert!(
+            notices.iter().any(|notice| notice.contains("改名.docx")),
+            "{notices:?}"
+        );
+        assert!(
+            notices.iter().all(|notice| !notice.contains("メモ.docx")),
+            "{notices:?}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

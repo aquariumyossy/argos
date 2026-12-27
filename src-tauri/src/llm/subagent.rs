@@ -730,7 +730,7 @@ async fn run_research_with_fallback<R: Runtime>(
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            return run_child(
+            let rerun = run_child(
                 app,
                 Arc::clone(&state),
                 parent_settings,
@@ -742,9 +742,24 @@ async fn run_research_with_fallback<R: Runtime>(
                 request,
             )
             .await;
+            if rerun_lost_partial(&outcome, &rerun) {
+                return outcome;
+            }
+            return rerun;
         }
         return outcome;
     }
+}
+
+fn rerun_lost_partial(first: &DelegateOutcome, rerun: &DelegateOutcome) -> bool {
+    if rerun.cancelled || !(rerun.failed || rerun.concurrency_failed) {
+        return false;
+    }
+    !first.failed
+        && (!first.created_files.is_empty()
+            || !first.wrote_note_ids.is_empty()
+            || first.exec.content.contains("ここまでの結果")
+            || first.exec.content.contains("最終まとめの取得に失敗しました"))
 }
 
 /// Test seam: schedule research jobs with the same gate the parent turn uses.
@@ -1026,7 +1041,8 @@ async fn run_child<R: Runtime>(
                 } else {
                     text = crate::llm::completeness::append_continuation(prefix, &text);
                 }
-            } else if text.is_empty() {
+            }
+            if text.is_empty() {
                 text = partial_report(request.mode, &gathered, &created_files, rounds >= budget);
             } else if rounds >= budget && !text.contains("未完了") {
                 text = format!(
@@ -1085,6 +1101,7 @@ async fn run_child<R: Runtime>(
         }
 
         rounds += 1;
+        length_prefix = None;
         let tool_calls_json = json!(out
             .tool_calls
             .iter()
@@ -1218,10 +1235,11 @@ async fn run_child<R: Runtime>(
                     wrote_note_ids.push(note_id);
                 }
             }
+            if let Some(notice) = child_save_notice(&call.name, exec.saved_file.as_ref(), &exec.content)
+            {
+                notices.push(notice);
+            }
             if let Some(saved) = exec.saved_file.as_ref() {
-                if let Some(notice) = tools::office_saved_notice(&call.name, Some(saved)) {
-                    notices.push(notice);
-                }
                 if let Some(name) = crate::llm::created_files::created_output_name(
                     &call.name,
                     Some(saved),
@@ -1245,12 +1263,26 @@ async fn run_child<R: Runtime>(
                 }
             }
             if let Some((old_name, new_name)) = renamed_output_names(&call.name, &exec.content) {
-                created_files.retain(|have| !have.eq_ignore_ascii_case(&old_name));
-                if !created_files
+                let owned = created_files
                     .iter()
-                    .any(|have| have.eq_ignore_ascii_case(&new_name))
-                {
-                    created_files.push(new_name);
+                    .any(|have| have.eq_ignore_ascii_case(&old_name));
+                if owned {
+                    created_files.retain(|have| !have.eq_ignore_ascii_case(&old_name));
+                    if !created_files
+                        .iter()
+                        .any(|have| have.eq_ignore_ascii_case(&new_name))
+                    {
+                        created_files.push(new_name.clone());
+                    }
+                    let new_path = crate::llm::create_office::output_dir(&state.data_dir)
+                        .join(&new_name)
+                        .to_string_lossy()
+                        .into_owned();
+                    for notice in &mut notices {
+                        *notice = crate::llm::output_files::rewrite_output_text(
+                            notice, &old_name, &new_name, &new_path,
+                        );
+                    }
                 }
             }
             consumed.extend(exec.consumed.iter().cloned());
@@ -1415,6 +1447,43 @@ fn finish_cancelled(
         concurrency_failed: false,
         verified_cites,
     }
+}
+
+fn child_save_notice(
+    tool: &str,
+    saved: Option<&crate::llm::create_office::SavedOfficeFile>,
+    content: &str,
+) -> Option<String> {
+    if let Some(notice) = tools::office_saved_notice(tool, saved) {
+        return Some(notice);
+    }
+    if tool != tools::TOOL_EDIT_HTML
+        && tool != tools::TOOL_EDIT_OFFICE
+        && tool != crate::llm::scan_edit::TOOL_EDIT_SCAN
+    {
+        return None;
+    }
+    if let Some(file) = saved {
+        return Some(crate::llm::create_office::notice_body(file));
+    }
+    let name = crate::llm::created_files::created_output_name(tool, None, content)?;
+    let kind = if name.to_ascii_lowercase().ends_with(".xlsx") {
+        "xlsx"
+    } else if name.to_ascii_lowercase().ends_with(".html") {
+        "html"
+    } else if name.to_ascii_lowercase().ends_with(".pdf") {
+        "pdf"
+    } else {
+        "docx"
+    };
+    Some(crate::llm::create_office::notice_body(
+        &crate::llm::create_office::SavedOfficeFile {
+            kind: kind.into(),
+            name,
+            path: String::new(),
+            notes: String::new(),
+        },
+    ))
 }
 
 fn renamed_output_names(tool: &str, content: &str) -> Option<(String, String)> {
@@ -3277,6 +3346,179 @@ mod tests {
         let text = &outcomes[0].1.exec.content;
         assert!(text.contains("要約の途中です。"), "{text}");
         assert!(text.contains(LENGTH_CUT_NOTICE), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn renaming_a_file_this_child_did_not_create_does_not_track_it() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("作業", true).unwrap();
+        let output = dir.join("output");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("他人.docx"), b"other").unwrap();
+        let port = serve_script(vec![
+            tool_call(
+                "output_file",
+                r#"{"action":"rename","filename":"他人.docx","new_filename":"奪取.docx"}"#,
+            ),
+            content_stop("改名しました。"),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"work","task":"他人のファイルを改名して"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.created_files.is_empty(),
+            "{:?}",
+            outcomes[0].1.created_files
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn serial_rerun_failure_keeps_the_first_partial_result() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let flight = in_flight.clone();
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let flight = flight.clone();
+            std::thread::spawn(move || {
+                let buf = read_http_request(&mut sock);
+                let body = String::from_utf8_lossy(&buf);
+                let followup =
+                    body.contains("\"role\":\"tool\"") || body.contains("\"role\": \"tool\"");
+                if !followup {
+                    let response = tool_call("list_notes", "{}");
+                    let _ = std::io::Write::write_all(&mut sock, &response);
+                    return;
+                }
+                let now = flight.fetch_add(1, Ordering::SeqCst) + 1;
+                flight.fetch_sub(1, Ordering::SeqCst);
+                let _ = now;
+                let busy = r#"{"error":"busy"}"#;
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{busy}",
+                    busy.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, response.as_bytes());
+            });
+        });
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[
+                (0, r#"{"mode":"research","task":"一件目"}"#.into()),
+                (1, r#"{"mode":"research","task":"二件目"}"#.into()),
+            ],
+        )
+        .await;
+        for (_, outcome) in &outcomes {
+            assert!(
+                outcome.exec.content.contains("ここまでの結果")
+                    || outcome.exec.content.contains("list_notes"),
+                "{}",
+                outcome.exec.content
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn length_cut_then_tools_still_returns_gathered_results() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let port = serve_script(vec![
+            content_finish("前半です。", "length"),
+            tool_call("list_notes", "{}"),
+            content_stop(""),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        let text = &outcomes[0].1.exec.content;
+        assert!(
+            text.contains("list_notes") || text.contains("ここまでの結果"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn work_subagent_edit_html_emits_a_save_notice() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("作業", true).unwrap();
+        let html = "<!DOCTYPE html><html><body><p>初稿</p></body></html>";
+        let edited = "<!DOCTYPE html><html><body><p>直した</p></body></html>";
+        let port = serve_script(vec![
+            tool_call(
+                "create_html",
+                &serde_json::json!({"filename":"案内","html": html}).to_string(),
+            ),
+            tool_call(
+                "edit_html",
+                &serde_json::json!({"filename":"案内.html","html": edited}).to_string(),
+            ),
+            content_stop("直しました。"),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"work","task":"HTMLを直して"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0]
+                .1
+                .notices
+                .iter()
+                .any(|notice| notice.contains("[[argos-office]]") && notice.contains(".html")),
+            "{:?} {}",
+            outcomes[0].1.notices,
+            outcomes[0].1.exec.content
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
