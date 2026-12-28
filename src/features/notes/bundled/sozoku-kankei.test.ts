@@ -946,6 +946,231 @@ describe("inheritance chart template", () => {
     }
   });
 
+  it("keeps an 18-person chart free of box penetrations and detached family lines", () => {
+    const persons: Record<string, unknown>[] = [
+      { id: "p1", name: "被相続人", kind: "dec", death: "令和7年12月1日", of: ["p8", "p9"] },
+      { id: "p2", name: "配偶者", role: "相続人" },
+      { id: "p3", name: "長男", role: "相続人", of: ["p1", "p2"] },
+      { id: "p4", name: "長女", role: "相続人", of: ["p1", "p2"] },
+      { id: "p5", name: "次男", role: "相続人", of: ["p1", "p2"] },
+      { id: "p6", name: "長男の配偶者" },
+      { id: "p7", name: "孫", of: ["p3", "p6"] },
+      { id: "p8", name: "父", death: "平成10年8月8日" },
+      { id: "p9", name: "母", death: "平成20年9月9日" },
+      { id: "p10", name: "兄", of: ["p8", "p9"], death: "令和2年5月5日" },
+      { id: "p11", name: "兄の配偶者" },
+      { id: "p12", name: "甥", of: ["p10", "p11"] },
+      { id: "p13", name: "姉", of: ["p8", "p9"] },
+      { id: "p14", name: "姉の配偶者" },
+      { id: "p15", name: "姪", of: ["p13", "p14"] },
+      { id: "p16", name: "長女の配偶者" },
+      { id: "p17", name: "長女の子", of: ["p4", "p16"] },
+      { id: "p18", name: "次男の配偶者" },
+    ];
+    const marriages = [
+      { id: "m1", a: "p1", b: "p2" },
+      { id: "m2", a: "p3", b: "p6" },
+      { id: "m3", a: "p8", b: "p9" },
+      { id: "m4", a: "p10", b: "p11" },
+      { id: "m5", a: "p13", b: "p14" },
+      { id: "m6", a: "p4", b: "p16" },
+      { id: "m7", a: "p5", b: "p18" },
+    ];
+    for (const layout of ["horizontal", "vertical"] as const) {
+      renderChart({ decedent: "p1", layout, persons, marriages });
+      const boxes = persons.map((person) => {
+        const id = String(person.id);
+        return { id, ...pos(id) };
+      });
+      const lines = [...document.querySelectorAll("#svg line")].map((line) => ({
+        f: line.getAttribute("data-family") ?? "",
+        x1: Number(line.getAttribute("x1")),
+        y1: Number(line.getAttribute("y1")),
+        x2: Number(line.getAttribute("x2")),
+        y2: Number(line.getAttribute("y2")),
+      }));
+      for (const line of lines) {
+        for (const box of boxes) {
+          const horizontal = Math.abs(line.y1 - line.y2) < 0.5;
+          const vertical = Math.abs(line.x1 - line.x2) < 0.5;
+          const hit = horizontal
+            ? line.y1 > box.y + 1 &&
+              line.y1 < box.y + box.h - 1 &&
+              Math.max(line.x1, line.x2) > box.x + 1 &&
+              Math.min(line.x1, line.x2) < box.x + box.w - 1
+            : vertical
+              ? line.x1 > box.x + 1 &&
+                line.x1 < box.x + box.w - 1 &&
+                Math.max(line.y1, line.y2) > box.y + 1 &&
+                Math.min(line.y1, line.y2) < box.y + box.h - 1
+              : false;
+          expect(hit, `${layout} ${box.id} ${line.x1},${line.y1}-${line.x2},${line.y2}`).toBe(false);
+        }
+      }
+      const touches = (id: string) => {
+        const box = pos(id);
+        return lines.some((line) => {
+          if (!line.f) return false;
+          const near = (x: number, y: number) =>
+            x >= box.x - 1 && x <= box.x + box.w + 1 && y >= box.y - 1 && y <= box.y + box.h + 1;
+          return near(line.x1, line.y1) || near(line.x2, line.y2);
+        });
+      };
+      for (const person of persons) {
+        if (!person.of) continue;
+        expect(touches(String(person.id)), `${layout} ${person.id}`).toBe(true);
+      }
+    }
+  });
+
+  it("routes a uniform vertical three-parent grandchild adoption around boxes", () => {
+    renderChart({
+      decedent: "d",
+      layout: "vertical",
+      persons: [
+        { id: "d", name: "被相続人", kind: "dec", death: "令和7年" },
+        { id: "s", name: "配偶者" },
+        { id: "c1", name: "子", of: ["d", "s"] },
+        { id: "cw", name: "子の配偶者" },
+        { id: "g1", name: "孫養子", of: ["c1", "cw", "d"] },
+      ],
+      marriages: [
+        { id: "m1", a: "d", b: "s" },
+        { id: "m2", a: "c1", b: "cw" },
+      ],
+    });
+    const boxes = ["d", "s", "c1", "cw", "g1"].map((id) => ({ id, ...pos(id) }));
+    for (const line of document.querySelectorAll("#svg line")) {
+      const x1 = Number(line.getAttribute("x1"));
+      const y1 = Number(line.getAttribute("y1"));
+      const x2 = Number(line.getAttribute("x2"));
+      const y2 = Number(line.getAttribute("y2"));
+      for (const box of boxes) {
+        const horizontal = Math.abs(y1 - y2) < 0.5;
+        const vertical = Math.abs(x1 - x2) < 0.5;
+        const hit = horizontal
+          ? y1 > box.y + 1 &&
+            y1 < box.y + box.h - 1 &&
+            Math.max(x1, x2) > box.x + 1 &&
+            Math.min(x1, x2) < box.x + box.w - 1
+          : vertical
+            ? x1 > box.x + 1 &&
+              x1 < box.x + box.w - 1 &&
+              Math.max(y1, y2) > box.y + 1 &&
+              Math.min(y1, y2) < box.y + box.h - 1
+            : false;
+        expect(hit, `${box.id} ${x1},${y1}-${x2},${y2}`).toBe(false);
+      }
+    }
+  });
+
+  it("keeps tall-box vertical grandchild adoption clear for every person order", () => {
+    const proto = HTMLElement.prototype;
+    const original = Object.getOwnPropertyDescriptor(proto, "offsetHeight");
+    Object.defineProperty(proto, "offsetHeight", {
+      configurable: true,
+      get() {
+        if (this.classList?.contains("person") && (this.textContent ?? "").includes("高い箱")) {
+          return 140;
+        }
+        return original?.get ? original.get.call(this) : 72;
+      },
+    });
+    const base = [
+      { id: "d", name: "被相続人", kind: "dec", death: "令和7年" },
+      { id: "c1", name: "子", of: "d" },
+      { id: "cw", name: "子の配偶者" },
+      { id: "tall", name: "高い箱", of: "d", note: "高い箱" },
+      { id: "g1", name: "孫養子", of: ["c1", "cw", "d"] },
+    ];
+    const orders: (typeof base)[] = [];
+    const walk = (left: typeof base, acc: typeof base) => {
+      if (!left.length) {
+        orders.push(acc);
+        return;
+      }
+      left.forEach((person, index) => {
+        walk(
+          left.filter((_, item) => item !== index),
+          [...acc, person],
+        );
+      });
+    };
+    walk(base, []);
+    try {
+      expect(orders).toHaveLength(120);
+      for (const persons of orders) {
+        renderChart({
+          decedent: "d",
+          layout: "vertical",
+          persons,
+          marriages: [{ id: "m1", a: "c1", b: "cw" }],
+        });
+        const boxes = persons.map((person) => ({ id: person.id, ...pos(person.id) }));
+        for (const line of document.querySelectorAll("#svg line")) {
+          const x1 = Number(line.getAttribute("x1"));
+          const y1 = Number(line.getAttribute("y1"));
+          const x2 = Number(line.getAttribute("x2"));
+          const y2 = Number(line.getAttribute("y2"));
+          for (const box of boxes) {
+            const horizontal = Math.abs(y1 - y2) < 0.5;
+            const vertical = Math.abs(x1 - x2) < 0.5;
+            const hit = horizontal
+              ? y1 > box.y + 1 &&
+                y1 < box.y + box.h - 1 &&
+                Math.max(x1, x2) > box.x + 1 &&
+                Math.min(x1, x2) < box.x + box.w - 1
+              : vertical
+                ? x1 > box.x + 1 &&
+                  x1 < box.x + box.w - 1 &&
+                  Math.max(y1, y2) > box.y + 1 &&
+                  Math.min(y1, y2) < box.y + box.h - 1
+                : false;
+            expect(hit, `${persons.map((person) => person.id).join(",")} ${box.id}`).toBe(false);
+          }
+        }
+      }
+    } finally {
+      if (original) Object.defineProperty(proto, "offsetHeight", original);
+      else delete (proto as { offsetHeight?: unknown }).offsetHeight;
+    }
+  });
+
+  it("does not let an isolated person pull the main family bus downward", () => {
+    renderChart({
+      decedent: "d",
+      layout: "vertical",
+      persons: [
+        { id: "d", name: "被相続人", kind: "dec", death: "令和7年" },
+        { id: "c1", name: "子", of: "d" },
+        { id: "iso", name: "知人" },
+      ],
+    });
+    const boxes = ["d", "c1", "iso"].map((id) => ({ id, ...pos(id) }));
+    for (const line of document.querySelectorAll("#svg line")) {
+      const x1 = Number(line.getAttribute("x1"));
+      const y1 = Number(line.getAttribute("y1"));
+      const x2 = Number(line.getAttribute("x2"));
+      const y2 = Number(line.getAttribute("y2"));
+      for (const box of boxes) {
+        const horizontal = Math.abs(y1 - y2) < 0.5;
+        const vertical = Math.abs(x1 - x2) < 0.5;
+        const hit = horizontal
+          ? y1 > box.y + 1 &&
+            y1 < box.y + box.h - 1 &&
+            Math.max(x1, x2) > box.x + 1 &&
+            Math.min(x1, x2) < box.x + box.w - 1
+          : vertical
+            ? x1 > box.x + 1 &&
+              x1 < box.x + box.w - 1 &&
+              Math.max(y1, y2) > box.y + 1 &&
+              Math.min(y1, y2) < box.y + box.h - 1
+            : false;
+        expect(hit, `${box.id} ${x1},${y1}-${x2},${y2}`).toBe(false);
+      }
+    }
+  });
+
   it("does not gray uncertain or negative renunciation wording", () => {
     for (const role of [
       "相続放棄しなかった",
