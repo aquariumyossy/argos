@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useWindowFontSize } from "../settings/windowFontSize";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
+import { noteIdFromArgosHref } from "../chat/assistantMd";
 import { useChatUnread } from "../chat/useChatUnread";
 import { pendingAriaLabel, pendingBadgeLabel } from "./pendingBadge";
+import { RoutineResultBody } from "./RoutineResultBody";
 import { usePendingCount } from "./usePendingCount";
 import "./routines.css";
 
@@ -233,6 +236,8 @@ export default function Routines() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
 
   const setCreatingMode = (value: boolean) => {
     creatingRef.current = value;
@@ -363,6 +368,45 @@ export default function Routines() {
       const opened = await invoke<RoutineRunRow>("routine_open_run", { id: run.id });
       setOpenRun(opened);
       await loadRuns(selectedId);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  useEffect(() => {
+    setCopied(false);
+  }, [openRun?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+    };
+  }, []);
+
+  const copyText = openRun
+    ? openRun.status === "error"
+      ? openRun.error || openRun.result
+      : openRun.result || openRun.error
+    : "";
+
+  async function copyOpenRun() {
+    if (!copyText) return;
+    try {
+      await writeText(copyText);
+      setCopied(true);
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 1600);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function openNote(noteId: string) {
+    const id = noteIdFromArgosHref(`argos://note/${noteId}`);
+    if (!id) return;
+    try {
+      await invoke("set_active_note", { id });
+      await invoke("show_notes_window");
     } catch (err) {
       setError(String(err));
     }
@@ -539,8 +583,37 @@ export default function Routines() {
             </section>
             {openRun ? (
               <section className="routines-result">
-                <h3>結果</h3>
-                <pre>{openRun.result || openRun.error || "（本文なし）"}</pre>
+                <div className="routines-result-head">
+                  <h3>結果</h3>
+                  <div className="routines-result-tools">
+                    {copied ? (
+                      <span className="routines-muted" role="status">
+                        コピーしました
+                      </span>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="routines-btn"
+                      disabled={!copyText}
+                      onClick={() => void copyOpenRun()}
+                    >
+                      コピー
+                    </button>
+                  </div>
+                </div>
+                {openRun.status === "error" && (openRun.error || openRun.result) ? (
+                  <pre className="routines-result-error">{openRun.error || openRun.result}</pre>
+                ) : openRun.result ? (
+                  <RoutineResultBody
+                    key={openRun.id}
+                    text={openRun.result}
+                    onOpenNote={(id) => void openNote(id)}
+                  />
+                ) : openRun.error ? (
+                  <pre className="routines-result-error">{openRun.error}</pre>
+                ) : (
+                  <p className="routines-muted">（本文なし）</p>
+                )}
               </section>
             ) : null}
           </>

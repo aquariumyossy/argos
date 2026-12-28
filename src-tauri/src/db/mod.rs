@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::notes_md;
 
 mod routines;
-pub use routines::{RoutineRow, RoutineRunRow};
+pub use routines::{RoutineRow, RoutineRunJoined, RoutineRunRow};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -465,6 +465,10 @@ pub const LLM_REREAD_SENTINEL: &str = "根拠にする条を read_unit で読み
 pub const LLM_SETUP_HINT: &str =
     "初期設定、使い方、自分の設定を聞かれたときは、先に read_usage の topic を status にして現状を確認し、足りない項目は確認ボタンを使いながら一つずつ案内してください。";
 pub const LLM_SETUP_SENTINEL: &str = "topic を status にして現状を確認";
+/// Appended on each request, including a prompt the user edited.
+pub const LLM_ROUTINE_RUN_HINT: &str =
+    "過去の行動予定の実行結果を聞かれたときは search_routine_runs で探し、必要な実行は run_id を指定して全文を読んでください。";
+pub const LLM_ROUTINE_RUN_SENTINEL: &str = "search_routine_runs で探し";
 /// Previous default, before third-party text and counts were called out.
 /// Unedited copies are replaced. A prompt the user changed is left alone.
 pub const LEGACY_PRE_MATERIAL_LLM_SYSTEM_PROMPT: &str =

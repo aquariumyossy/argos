@@ -66,8 +66,11 @@
 }
 
 .routines-sidebar-head h1,
-.routines-main h2,
-.routines-main h3 {
+.routines-main-head h2,
+.routines-prompt h3,
+.routines-main > section > h3,
+.routines-result-head h3,
+.routines-form h2 {
   margin: 0;
   font-size: 1.05rem;
 }
@@ -233,12 +236,59 @@
   border-bottom: 1px solid var(--line);
 }
 
-.routines-result pre {
+.routines-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.routines-result-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.routines-result-md,
+.routines-result > pre {
   white-space: pre-wrap;
   background: rgba(255, 253, 248, 0.9);
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 12px;
+}
+
+.routines-result-md {
+  white-space: normal;
+}
+
+.routines-result-md .chat-msg-body {
+  white-space: normal;
+}
+
+.routines-result-md .md-body h1,
+.routines-result-md .md-body h2 {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.routines-result-md .md-body h1 {
+  font-size: 1.28em;
+  margin: 1.15em 0 0.4em;
+}
+
+.routines-result-md .md-body h2 {
+  font-size: 1.14em;
+  margin: 1.2em 0 0.4em;
+}
+
+.routines-result-md .md-body h3 {
+  font-size: 1.05em;
+  margin: 1em 0 0.35em;
+}
+
+.routines-result-error {
+  color: #8a2b2b;
 }
 
 .routines-badge {

@@ -65,6 +65,7 @@ const DISALLOWED_TOOLS: &[&str] = &[
     "delete_routine",
     "set_routine_enabled",
     "list_routines",
+    "search_routine_runs",
     "run_routine",
     tools::TOOL_READ_USAGE,
 ];
