@@ -40,6 +40,14 @@ pub struct RoutineRunRow {
 const ROUTINE_COLS: &str = "id, name, prompt, enabled, schedule_kind, schedule_json, path_prefix, pending_mode, next_run_at, last_run_at, created_at, updated_at, COALESCE(chat_thread_id, '')";
 const RUN_COLS: &str =
     "id, routine_id, started_at, finished_at, status, result, error, pending, read_at, trigger";
+const RUN_JOIN_COLS: &str = "r.id, r.routine_id, r.started_at, r.finished_at, r.status, r.result, r.error, r.pending, r.read_at, r.trigger, COALESCE(n.name, '')";
+
+/// One run plus the routine name. The name is empty when the routine row is gone.
+#[derive(Debug, Clone)]
+pub struct RoutineRunJoined {
+    pub run: RoutineRunRow,
+    pub routine_name: String,
+}
 
 fn map_routine(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRow> {
     Ok(RoutineRow {
@@ -71,6 +79,13 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRunRow> {
         pending: row.get::<_, i64>(7)? != 0,
         read_at: row.get(8)?,
         trigger: row.get(9)?,
+    })
+}
+
+fn map_run_joined(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRunJoined> {
+    Ok(RoutineRunJoined {
+        run: map_run(row)?,
+        routine_name: row.get(10)?,
     })
 }
 
@@ -161,6 +176,57 @@ impl Db {
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query_map([id], map_run)?;
         Ok(rows.next().transpose()?)
+    }
+
+    /// Newest first. Includes runs whose routine row is missing.
+    pub fn list_routine_runs_joined(&self) -> Result<Vec<RoutineRunJoined>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {RUN_JOIN_COLS} FROM routine_runs r LEFT JOIN routines n ON n.id = r.routine_id ORDER BY r.started_at DESC, r.rowid DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_run_joined)?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn get_routine_run_joined(
+        &self,
+        id: &str,
+    ) -> Result<Option<RoutineRunJoined>, rusqlite::Error> {
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {RUN_JOIN_COLS} FROM routine_runs r LEFT JOIN routines n ON n.id = r.routine_id WHERE r.id=?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query_map([id], map_run_joined)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Test helper: insert a run whose routine row is already gone.
+    #[cfg(test)]
+    pub fn insert_orphan_routine_run(&self, row: &RoutineRunRow) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+        let inserted = conn.execute(
+            "INSERT INTO routine_runs(id, routine_id, started_at, finished_at, status, result, error, pending, read_at, trigger)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                row.id,
+                row.routine_id,
+                row.started_at,
+                row.finished_at,
+                row.status,
+                row.result,
+                row.error,
+                if row.pending { 1 } else { 0 },
+                row.read_at,
+                row.trigger
+            ],
+        );
+        let restored = conn.execute_batch("PRAGMA foreign_keys=ON;");
+        inserted?;
+        restored?;
+        Ok(())
     }
 
     pub fn insert_routine_run(&self, row: &RoutineRunRow) -> Result<(), rusqlite::Error> {

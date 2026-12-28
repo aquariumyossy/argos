@@ -7394,6 +7394,7 @@ mod tests {
         assert!(calendar_data_ready(true, "2026-12-01T00:00:00Z"));
         let chat_schema = tools_schema(false, false, false, false).to_string();
         assert!(chat_schema.contains("list_routines"));
+        assert!(chat_schema.contains("search_routine_runs"));
         assert!(chat_schema.contains("create_routine"));
         assert!(chat_schema.contains("最新のユーザーメッセージに付いた送信日時"));
         let routine_schema = routine_tools_schema(true).to_string();
@@ -7401,6 +7402,7 @@ mod tests {
         assert!(routine_schema.contains(TOOL_READ_NOTE));
         assert!(!routine_schema.contains("create_docx"));
         assert!(!routine_schema.contains("delete_routine"));
+        assert!(!routine_schema.contains("search_routine_runs"));
         assert!(!routine_schema.contains(TOOL_SEARCH_WEB));
         assert!(!routine_schema.contains("update_setting"));
         let id = "01234567-89ab-4def-8123-456789abcdef";
@@ -8158,6 +8160,36 @@ mod tests {
             &HashMap::new(),
         );
         assert!(listed.content.contains("行動予定はまだありません"), "{}", listed.content);
+        let runs = execute_tool(
+            &state,
+            &chat.id,
+            "search_routine_runs",
+            "{}",
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(
+            runs.content.contains("実行履歴はまだありません"),
+            "{}",
+            runs.content
+        );
+        let blocked_runs = execute_tool(
+            &state,
+            &thread.id,
+            "search_routine_runs",
+            "{}",
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(
+            blocked_runs.content.contains("行動予定では"),
+            "{}",
+            blocked_runs.content
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

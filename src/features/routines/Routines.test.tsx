@@ -2,9 +2,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Routines from "./Routines";
 
-const { mockInvoke, listeners } = vi.hoisted(() => ({
+const { mockInvoke, listeners, mockWriteText } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
   listeners: new Map<string, () => void>(),
+  mockWriteText: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -18,6 +19,10 @@ vi.mock("@tauri-apps/api/event", () => ({
       if (listeners.get(name) === cb) listeners.delete(name);
     };
   },
+}));
+
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
+  writeText: (...args: unknown[]) => mockWriteText(...args),
 }));
 
 const routine = {
@@ -56,6 +61,8 @@ beforeEach(() => {
   runningId = null;
   listeners.clear();
   mockInvoke.mockReset();
+  mockWriteText.mockReset();
+  mockWriteText.mockResolvedValue(undefined);
   mockInvoke.mockImplementation(async (cmd: string) => {
     switch (cmd) {
       case "get_settings":
@@ -68,10 +75,12 @@ beforeEach(() => {
         return pendingCount;
       case "routine_list_runs":
         return runs.map((row) => ({ ...row }));
-      case "routine_open_run":
+      case "routine_open_run": {
         pendingCount = 0;
-        runs = [{ ...pendingRun, pending: false, readAt: 1 }];
-        return runs[0];
+        const opened = { ...(runs[0] ?? pendingRun), pending: false, readAt: 1 };
+        runs = [opened];
+        return opened;
+      }
       case "routine_set_enabled":
         return { ...routine, enabled: false };
       case "routine_run_now":
@@ -102,6 +111,57 @@ describe("行動予定", () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("routine_open_run", { id: "run1" });
     });
+  });
+
+  it("renders a Markdown result and copies the displayed text", async () => {
+    runs = [
+      {
+        ...pendingRun,
+        result: "# 見出し\n\n**強調** と [外部](https://example.com/a)\n\n- 項目\n",
+      },
+    ];
+    render(<Routines />);
+    fireEvent.click(await screen.findByRole("button", { name: /完了/ }));
+    expect(await screen.findByRole("heading", { name: "見出し" })).toBeTruthy();
+    expect(screen.getByText("強調")).toBeTruthy();
+    const link = screen.getByRole("link", { name: "外部" });
+    expect(link.getAttribute("href")).toBe("https://example.com/a");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toContain("noreferrer");
+    fireEvent.click(screen.getByRole("button", { name: "コピー" }));
+    await waitFor(() => {
+      expect(mockWriteText).toHaveBeenCalledWith(
+        "# 見出し\n\n**強調** と [外部](https://example.com/a)\n\n- 項目\n",
+      );
+    });
+    expect(await screen.findByText("コピーしました")).toBeTruthy();
+  });
+
+  it("shows an error-only result in a plain block and copies the error", async () => {
+    runs = [
+      {
+        ...pendingRun,
+        status: "error",
+        result: "",
+        error: "接続に失敗しました\nstack line",
+      },
+    ];
+    render(<Routines />);
+    fireEvent.click(await screen.findByRole("button", { name: /失敗/ }));
+    const block = await screen.findByText(/接続に失敗しました/);
+    expect(block.closest("pre")?.className).toContain("routines-result-error");
+    expect(block.closest("pre")?.textContent).toBe("接続に失敗しました\nstack line");
+    fireEvent.click(screen.getByRole("button", { name: "コピー" }));
+    await waitFor(() => {
+      expect(mockWriteText).toHaveBeenCalledWith("接続に失敗しました\nstack line");
+    });
+  });
+
+  it("keeps （本文なし） when both result and error are empty", async () => {
+    runs = [{ ...pendingRun, result: "", error: "" }];
+    render(<Routines />);
+    fireEvent.click(await screen.findByRole("button", { name: /完了/ }));
+    expect(await screen.findByText("（本文なし）")).toBeTruthy();
   });
 
   it("can create from the empty form and trigger 今すぐ実行", async () => {

@@ -75,6 +75,7 @@ mod tests {
             "copy_indexed_office",
             "create_routine",
             "delete_routine",
+            "search_routine_runs",
         ] {
             assert!(!routine_allows_tool(name), "{name}");
         }
