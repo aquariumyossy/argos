@@ -604,7 +604,11 @@ export default function Routines() {
                 {openRun.status === "error" && (openRun.error || openRun.result) ? (
                   <pre className="routines-result-error">{openRun.error || openRun.result}</pre>
                 ) : openRun.result ? (
-                  <RoutineResultBody text={openRun.result} onOpenNote={(id) => void openNote(id)} />
+                  <RoutineResultBody
+                    key={openRun.id}
+                    text={openRun.result}
+                    onOpenNote={(id) => void openNote(id)}
+                  />
                 ) : openRun.error ? (
                   <pre className="routines-result-error">{openRun.error}</pre>
                 ) : (

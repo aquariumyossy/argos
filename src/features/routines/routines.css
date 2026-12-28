@@ -250,7 +250,7 @@
 }
 
 .routines-result-md,
-.routines-result pre {
+.routines-result > pre {
   white-space: pre-wrap;
   background: rgba(255, 253, 248, 0.9);
   border: 1px solid var(--line);

@@ -487,6 +487,12 @@ fn json_usize(value: Option<&Value>) -> Option<usize> {
     if let Some(n) = value.as_i64() {
         return usize::try_from(n).ok();
     }
+    if let Some(n) = value.as_f64() {
+        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= usize::MAX as f64 {
+            return Some(n as usize);
+        }
+        return None;
+    }
     value
         .as_str()
         .and_then(|text| text.trim().parse::<usize>().ok())
@@ -775,7 +781,7 @@ fn read_routine_run(db: &Db, run_id: &str, offset: usize) -> String {
             }
         ),
     ];
-    if offset > total {
+    if total > 0 && offset >= total {
         lines.push(format!(
             "result: offset が本文の長さを超えています。全 {total} 文字。"
         ));
@@ -1390,6 +1396,41 @@ mod tests {
                 RUN_RESULT_CAP + 80
             )),
             "{rest}"
+        );
+
+        let total = RUN_RESULT_CAP + 80;
+        let at_end = execute_routine_tool(
+            &db,
+            "",
+            "search_routine_runs",
+            &json!({ "run_id": "run-huge", "offset": total }),
+        )
+        .unwrap();
+        assert!(
+            at_end.contains("offset が本文の長さを超えています"),
+            "{at_end}"
+        );
+        assert!(!at_end.contains("（本文なし）"), "{at_end}");
+        assert!(
+            !at_end.contains(&format!("{}文字目から{}文字目", total + 1, total)),
+            "{at_end}"
+        );
+
+        let float_offset = execute_routine_tool(
+            &db,
+            "",
+            "search_routine_runs",
+            &json!({ "run_id": "run-huge", "offset": 6000.0 }),
+        )
+        .unwrap();
+        assert!(float_offset.contains(&"い".repeat(80)), "{float_offset}");
+        assert!(
+            float_offset.contains(&format!(
+                "{}文字目から{}文字目",
+                RUN_RESULT_CAP + 1,
+                RUN_RESULT_CAP + 80
+            )),
+            "{float_offset}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
