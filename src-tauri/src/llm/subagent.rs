@@ -69,7 +69,7 @@ const DISALLOWED_TOOLS: &[&str] = &[
     tools::TOOL_READ_USAGE,
 ];
 
-pub const PARENT_SYSTEM_LINE: &str = "\n調査や文書作業は delegate_subagent に任せられます。mode は research（読むだけ）か work（ノートとファイルの作成・編集も可）。task に依頼を書き、必要なら depth に quick / standard / thorough を付けます。結果の [n] とファイル名を確認してから利用者に答えてください。";
+pub const PARENT_SYSTEM_LINE: &str = "\n調査や文書作業は delegate_subagent に任せられます。mode は research（読むだけ）か work（ノートとファイルの作成・編集も可）。task に依頼を書き、必要なら depth に quick / standard / thorough を付けます。結果の [n] とファイル名を確認してから利用者に答えてください。独立した調査対象が2つ以上あるときは、メインで順に調べず research を並行して任せてください。複数のファイルを広く読む調査はサブエージェントに任せ、短い要約を受け取ってメインの文脈を空けてください。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -157,7 +157,7 @@ pub fn tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_DELEGATE,
-            "description": "調査や文書作業をサブエージェントへ任せる。research は読むだけ。work はノートと出力ファイルの作成・編集もできる。同じ応答の research は最大3件まで並行し、work は1件ずつ。結果の [n] とファイル名を確認してから答える。",
+            "description": "調査や文書作業をサブエージェントへ任せる。research は読むだけ。work はノートと出力ファイルの作成・編集もできる。同じ応答の research は最大3件まで並行し、work は1件ずつ。結果の [n] とファイル名を確認してから答える。独立した調査が2件以上あるときは research を並行して呼ぶ。複数ファイルを広く読むときは任せ、短い要約を受け取る。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1630,6 +1630,20 @@ mod tests {
             model: model.into(),
             priority: false,
         }
+    }
+
+    #[test]
+    fn parent_guidance_says_when_to_delegate() {
+        assert!(PARENT_SYSTEM_LINE.contains("独立した調査対象が2つ以上"));
+        assert!(PARENT_SYSTEM_LINE.contains("research を並行"));
+        assert!(PARENT_SYSTEM_LINE.contains("短い要約"));
+        let description = tool_schema()["function"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(description.contains("独立した調査が2件以上"), "{description}");
+        assert!(description.contains("research を並行"), "{description}");
+        assert!(description.contains("短い要約"), "{description}");
     }
 
     #[test]
