@@ -375,4 +375,197 @@ describe("inheritance chart template", () => {
     expect(warn).toContain("p9");
     expect(document.querySelectorAll(".person")).toHaveLength(4);
   });
+
+  it("does not warn that a living spouse lacks death for the decedent's own child", () => {
+    renderChart({
+      decedent: "p1",
+      persons: [
+        { id: "p1", name: "被相続人", kind: "dec", death: "令和7年12月1日" },
+        { id: "p2", name: "配偶者", role: "相続人" },
+        { id: "p3", name: "長男", role: "相続人", of: ["p1", "p2"] },
+      ],
+      marriages: [{ id: "m1", a: "p1", b: "p2", note: "昭和48年婚姻" }],
+    });
+    expect(document.getElementById("warn")?.textContent ?? "").not.toContain("代襲");
+    expect(document.getElementById("warn")?.style.display).not.toBe("block");
+  });
+
+  it("does not treat non-heir phrasing as an heir", () => {
+    for (const role of ["被相続人", "相続人ではない", "非相続人", "相続人でない", "相続人なし"]) {
+      renderChart({
+        decedent: "p1",
+        persons: [
+          { id: "p1", name: "本人", kind: "dec", death: "令和7年1月1日" },
+          { id: "p2", name: "長男", of: "p1" },
+          { id: "p3", name: "孫", of: "p2", role },
+        ],
+      });
+      expect(document.getElementById("warn")?.textContent ?? "", role).not.toContain(
+        "代襲相続の前提",
+      );
+    }
+  });
+
+  it("scales a tall chart to A4 and keeps the address table next to the scaled chart", () => {
+    const persons: Record<string, unknown>[] = [
+      { id: "p1", name: "被相続人", kind: "dec", death: "令和7年1月1日", addr: "住所甲" },
+    ];
+    for (let i = 0; i < 18; i++) persons.push({ id: `c${i}`, name: `子${i}`, of: "p1" });
+    renderChart({ decedent: "p1", layout: "horizontal", persons, marriages: [] });
+    const wrap = document.getElementById("stageWrap");
+    const stage = document.getElementById("stage");
+    const scale = Number(wrap?.getAttribute("data-scale"));
+    expect(scale).toBeGreaterThan(0);
+    expect(scale).toBeLessThan(1);
+    const stageH = parseFloat(stage?.style.height ?? "0");
+    const wrapH = parseFloat(wrap?.style.height ?? "0");
+    expect(wrapH).toBeCloseTo(stageH * scale, 3);
+    expect(wrapH).toBeLessThan(stageH);
+    expect(document.getElementById("extra")?.textContent).toContain("住所甲");
+  });
+
+  it("starts a child branch on a non-adjacent marriage line", () => {
+    renderChart({
+      decedent: "p1",
+      persons: [
+        { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+        { id: "p2", name: "前妻" },
+        { id: "p3", name: "後妻" },
+        { id: "p4", name: "内縁の相手" },
+        { id: "p5", name: "内縁の子", of: ["p1", "p4"] },
+      ],
+      marriages: [
+        { id: "m1", a: "p1", b: "p2" },
+        { id: "m2", a: "p1", b: "p3" },
+        { id: "m3", a: "p1", b: "p4", single: true },
+      ],
+    });
+    const marriageX = [...document.querySelectorAll('[data-marriage="m3"]')]
+      .map((line) => Number(line.getAttribute("x1")))
+      .concat(
+        [...document.querySelectorAll('[data-marriage="m3"]')].map((line) =>
+          Number(line.getAttribute("x2")),
+        ),
+      );
+    const lane = Math.max(...marriageX);
+    const childLines = [...document.querySelectorAll('[data-family="p1|p4"]')];
+    expect(childLines.length).toBeGreaterThan(0);
+    const startsOnLane = childLines.some(
+      (line) =>
+        Math.abs(Number(line.getAttribute("x1")) - lane) < 1 ||
+        Math.abs(Number(line.getAttribute("x2")) - lane) < 1,
+    );
+    expect(startsOnLane).toBe(true);
+  });
+
+  it("draws unmarried and cross-generation parent lines without crossing other boxes", () => {
+    const cases = [
+      {
+        decedent: "p1",
+        persons: [
+          { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+          { id: "p2", name: "親甲" },
+          { id: "p3", name: "親乙" },
+          { id: "p4", name: "子", of: ["p2", "p3"] },
+        ],
+      },
+      {
+        decedent: "p1",
+        persons: [
+          { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+          { id: "c1", name: "子", of: "p1", death: "令和6年" },
+          { id: "g1", name: "養子", of: ["c1", "p1"] },
+        ],
+      },
+    ];
+    for (const data of cases) {
+      renderChart(data);
+      const boxes = [...document.querySelectorAll(".person")].map((el) => ({
+        id: (el as HTMLElement).dataset.pid,
+        ...pos((el as HTMLElement).dataset.pid ?? ""),
+      }));
+      for (const line of document.querySelectorAll("#svg line[data-family]")) {
+        const x1 = Number(line.getAttribute("x1"));
+        const y1 = Number(line.getAttribute("y1"));
+        const x2 = Number(line.getAttribute("x2"));
+        const y2 = Number(line.getAttribute("y2"));
+        for (const box of boxes) {
+          const horizontal = Math.abs(y1 - y2) < 0.5;
+          const vertical = Math.abs(x1 - x2) < 0.5;
+          const hit = horizontal
+            ? y1 > box.y + 1 &&
+              y1 < box.y + box.h - 1 &&
+              Math.max(x1, x2) > box.x + 1 &&
+              Math.min(x1, x2) < box.x + box.w - 1
+            : vertical
+              ? x1 > box.x + 1 &&
+                x1 < box.x + box.w - 1 &&
+                Math.max(y1, y2) > box.y + 1 &&
+                Math.min(y1, y2) < box.y + box.h - 1
+              : false;
+          expect(hit, `${box.id} ${x1},${y1}-${x2},${y2}`).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("keeps an isolated family from overlapping the main tree", () => {
+    renderChart({
+      decedent: "p1",
+      persons: [
+        { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+        { id: "p2", name: "配偶者" },
+        { id: "p3", name: "子", of: ["p1", "p2"] },
+        { id: "x1", name: "知人" },
+        { id: "x2", name: "知人の子", of: "x1" },
+      ],
+      marriages: [{ id: "m1", a: "p1", b: "p2" }],
+    });
+    const main = ["p1", "p2", "p3"].map(pos);
+    const other = ["x1", "x2"].map(pos);
+    for (const a of main) {
+      for (const b of other) expect(overlap(a, b)).toBe(false);
+    }
+  });
+
+  it("keeps a horizontal marriage note off the parent-child stem", () => {
+    renderChart({
+      decedent: "p1",
+      layout: "horizontal",
+      persons: [
+        { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+        { id: "p2", name: "配偶者" },
+        { id: "p3", name: "子", of: ["p1", "p2"] },
+      ],
+      marriages: [{ id: "m1", a: "p1", b: "p2", note: "昭和48年婚姻" }],
+    });
+    const note = document.querySelector("[data-mnote]");
+    expect(note?.textContent).toBe("昭和48年婚姻");
+    const noteY = Number(note?.getAttribute("y"));
+    const stem = [...document.querySelectorAll('[data-family="p1|p2"]')].find(
+      (line) => line.getAttribute("y1") === line.getAttribute("y2"),
+    );
+    expect(stem).toBeTruthy();
+    expect(Math.abs(noteY - Number(stem?.getAttribute("y1")))).toBeGreaterThan(4);
+  });
+
+  it("does not gray uncertain or negative renunciation wording", () => {
+    for (const role of [
+      "相続放棄しなかった",
+      "相続放棄の事実はない",
+      "相続放棄は無い",
+      "相続放棄（未確認）",
+      "相続放棄を検討中",
+      "相続放棄を撤回",
+    ]) {
+      renderChart({
+        decedent: "p1",
+        persons: [
+          { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+          { id: "p2", name: "子", of: "p1", role },
+        ],
+      });
+      expect(box("p2").className, role).not.toContain("ren");
+    }
+  });
 });

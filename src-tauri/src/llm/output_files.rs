@@ -33,6 +33,8 @@ pub const HTML_SOURCE_NOTE: &str =
     "以下は HTML のソースです。edit_html の html には、このソースだけを渡してください。";
 /// Returned instead of a source that `fit_tool_text` would cut.
 pub const HTML_READ_REFUSAL: &str = "この HTML は文脈に入りきらないため、ソースは返していません。切れた本文を edit_html に渡さないでください。ファイルは保存されていません。";
+/// Template HTML whose full source does not fit. The embedded JSON is enough to verify and edit.
+pub const HTML_DATA_NOTE: &str = "以下はひな形 HTML に埋め込まれた JSON です。全文は文脈に入りきらないため返していません。照合はこの JSON で行い、修正は edit_html の data で行ってください。";
 
 struct ListedFile {
     name: String,
@@ -93,10 +95,32 @@ pub fn deliver_html_read(content: String, budget_tokens: usize, used_tokens: usi
     }
     let fitted = crate::llm::context::fit_tool_text(content.clone(), budget_tokens, used_tokens);
     if fitted == content {
-        content
-    } else {
-        HTML_READ_REFUSAL.into()
+        return content;
     }
+    if let Some(compact) = compact_embedded_html_data(&content) {
+        let fitted_compact =
+            crate::llm::context::fit_tool_text(compact.clone(), budget_tokens, used_tokens);
+        if fitted_compact == compact {
+            return compact;
+        }
+    }
+    HTML_READ_REFUSAL.into()
+}
+
+fn compact_embedded_html_data(content: &str) -> Option<String> {
+    let start = content.find(crate::llm::create_html::ARGOS_DATA_START)?;
+    let after = start + crate::llm::create_html::ARGOS_DATA_START.len();
+    let end_rel = content[after..].find(crate::llm::create_html::ARGOS_DATA_END)?;
+    let json = content[after..after + end_rel].trim();
+    if json.is_empty() {
+        return None;
+    }
+    let header = content
+        .split(HTML_SOURCE_NOTE)
+        .next()
+        .unwrap_or("")
+        .trim_end();
+    Some(format!("{header}\n\n{HTML_DATA_NOTE}\n{json}"))
 }
 
 fn list_output_files(data_dir: &Path, filter: &str) -> Result<String, String> {
@@ -2012,6 +2036,83 @@ mod tests {
         assert!(!saved.contains("os error"), "{saved}");
         assert_eq!(fs::read(dir.join("甲.docx")).unwrap(), before);
         assert_eq!(fs::read(dir.join("先.docx")).unwrap(), prior);
+    }
+
+    #[test]
+    fn template_html_read_returns_embedded_json_when_the_source_does_not_fit() {
+        let html = format!(
+            "<html><body><p>{}</p><script>var D = {}{{\"decedent\":\"p1\",\"persons\":[{{\"id\":\"p1\",\"name\":\"被相続人\"}}]}}{};</script></body></html>",
+            "あ".repeat(20_000),
+            crate::llm::create_html::ARGOS_DATA_START,
+            crate::llm::create_html::ARGOS_DATA_END
+        );
+        let payload = format!(
+            "ファイル: 相続関係図.html\n種類: HTML\n更新日時: 2026-11-01 00:00\n\n{HTML_SOURCE_NOTE}\n{html}"
+        );
+        let min_ctx = crate::db::MIN_LLM_CONTEXT_TOKENS as usize;
+        let allowance = crate::llm::context::tool_result_allowance_tokens(min_ctx);
+        let compact = deliver_html_read(payload, allowance, 0);
+        assert!(compact.contains(HTML_DATA_NOTE), "{compact}");
+        assert!(compact.contains("\"decedent\":\"p1\""), "{compact}");
+        assert!(!compact.contains(HTML_SOURCE_NOTE), "{compact}");
+        assert!(!compact.contains("<html>"), "{compact}");
+        assert_ne!(compact, HTML_READ_REFUSAL);
+    }
+
+    #[test]
+    fn chart_note_create_and_verify_fit_standard_tool_budgets() {
+        let memo = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../src/features/notes/bundled/sozoku-kankei.md"),
+        )
+        .unwrap();
+        let start = memo.find("```html\n").expect("html") + 8;
+        let end = memo[start..].find("\n```").expect("fence") + start;
+        let template = &memo[start..end];
+        let data = "{\"decedent\":\"p1\",\"persons\":[{\"id\":\"p1\",\"name\":\"被相続人\",\"kind\":\"dec\",\"death\":\"令和7年1月1日\"}]}";
+        let filled = template.replacen(
+            crate::llm::create_html::ARGOS_DATA_MARKER,
+            &format!(
+                "{}{}{}",
+                crate::llm::create_html::ARGOS_DATA_START,
+                data,
+                crate::llm::create_html::ARGOS_DATA_END
+            ),
+            1,
+        );
+        let create = "HTMLファイル『相続関係図.html』を Argos の出力フォルダに保存しました。回答にはこのファイル名を書いてください。";
+        let payload = format!(
+            "ファイル: 相続関係図.html\n種類: HTML\n更新日時: 2026-11-01 00:00\n\n{HTML_SOURCE_NOTE}\n{filled}"
+        );
+        for context in [32_768usize, 65_536, 131_072] {
+            let allowance = crate::llm::context::tool_result_allowance_tokens(context);
+            let note_tokens = crate::llm::context::estimate_tokens(&memo);
+            let create_tokens = crate::llm::context::estimate_tokens(create);
+            let used = note_tokens + create_tokens;
+            let verify_used = if note_tokens < allowance { used } else { 0 };
+            let verify = deliver_html_read(payload.clone(), allowance, verify_used);
+            assert_ne!(verify, HTML_READ_REFUSAL, "{context}: {verify}");
+            assert!(
+                verify.contains("\"decedent\":\"p1\"") || verify.contains(HTML_SOURCE_NOTE),
+                "{context}: {verify}"
+            );
+            let verify_tokens = crate::llm::context::estimate_tokens(&verify);
+            assert!(
+                verify_tokens <= allowance,
+                "{context}: verify {verify_tokens} allowance {allowance}"
+            );
+            if note_tokens + create_tokens < allowance {
+                assert!(
+                    note_tokens + create_tokens + verify_tokens <= allowance,
+                    "{context}: note {note_tokens} create {create_tokens} verify {verify_tokens} allowance {allowance}"
+                );
+            } else {
+                assert!(
+                    verify.contains(HTML_DATA_NOTE),
+                    "{context}: full note does not leave room, verification must return embedded JSON: {verify}"
+                );
+            }
+        }
     }
 }
 
