@@ -2,12 +2,24 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ModelSwitcher from "./ModelSwitcher";
 
-const { mockInvoke } = vi.hoisted(() => ({
+type Handler = () => void;
+
+const { mockInvoke, listeners } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
+  listeners: new Map<string, Handler>(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, cb: Handler) => {
+    listeners.set(name, cb);
+    return () => {
+      if (listeners.get(name) === cb) listeners.delete(name);
+    };
+  },
 }));
 
 const first = { endpoint: 0, url: "http://localhost:1234/v1", models: ["model-a"] };
@@ -35,6 +47,7 @@ describe("ModelSwitcher", () => {
 
   afterEach(() => {
     cleanup();
+    listeners.clear();
   });
 
   it("lists each server's models and saves the picked one", async () => {
@@ -144,5 +157,49 @@ describe("ModelSwitcher", () => {
     await waitFor(() =>
       expect(mockInvoke).toHaveBeenCalledWith("llm_clear_subagent"),
     );
+  });
+
+  it("refreshes the subagent label after a settings update", async () => {
+    let subagentEndpoint: number | null = 0;
+    let subagentModel = "model-c";
+    mockInvoke.mockImplementation(async (cmd: string, args?: { fetch?: boolean }) => {
+      if (cmd !== "llm_model_choices") return null;
+      return {
+        activeEndpoint: 0,
+        activeModel: "model-a",
+        subagentEndpoint,
+        subagentModel,
+        groups: args?.fetch
+          ? [{ ...first, models: ["model-a", "model-c"] }, second]
+          : [first, second],
+      };
+    });
+    render(
+      <ModelSwitcher
+        model="model-a"
+        threadId="t1"
+        disabled={false}
+        onSelected={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    await screen.findByRole("button", {
+      name: "モデルの切り替え（使用中: model-a、サブ: model-c）",
+    });
+    await waitFor(() => expect(listeners.get("settings-updated")).toBeTypeOf("function"));
+
+    subagentEndpoint = null;
+    subagentModel = "";
+    listeners.get("settings-updated")?.();
+    await screen.findByRole("button", { name: "モデルの切り替え（使用中: model-a）" });
+    expect(screen.queryByText(/サブ /)).toBeNull();
+
+    subagentEndpoint = 0;
+    subagentModel = "model-c";
+    listeners.get("settings-updated")?.();
+    await screen.findByRole("button", {
+      name: "モデルの切り替え（使用中: model-a、サブ: model-c）",
+    });
+    expect(screen.getByText("サブ model-c")).toBeTruthy();
   });
 });

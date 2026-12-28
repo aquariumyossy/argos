@@ -2141,6 +2141,8 @@ export default function Settings() {
     const before = settingsRef.current?.llmEndpoints ?? [];
     syncLlmEndpointIds(before, saved.llmEndpoints);
     dirtyChatFields.current.delete("llmEndpoints");
+    dirtyChatFields.current.delete("llmSubagentEndpoint");
+    dirtyChatFields.current.delete("llmSubagentModel");
     setSettings(saved);
     settingsRef.current = saved;
     setLlmModelsByRow((prev) => remapIndexedRecordByEndpoints(prev, before, saved.llmEndpoints));

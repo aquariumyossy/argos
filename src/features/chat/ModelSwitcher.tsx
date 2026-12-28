@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 type ModelChoiceGroup = {
   endpoint: number;
@@ -80,6 +81,33 @@ export default function ModelSwitcher({
         /* keep the last subagent label */
       });
   }, [model, threadId]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    const args = threadId ? { threadId } : {};
+    void listen("settings-updated", () => {
+      void invoke<ModelChoices>("llm_model_choices", { ...args, fetch: false })
+        .then((next) => {
+          if (cancelled) return;
+          setSubagentModel(
+            next.subagentEndpoint == null ? "" : (next.subagentModel || "").trim(),
+          );
+        })
+        .catch(() => {
+          /* keep the last subagent label */
+        });
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [threadId]);
 
   useEffect(() => {
     if (!open) return;
