@@ -421,15 +421,16 @@ pub fn routine_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "search_routine_runs",
-                "description": "過去の行動予定の実行結果を探す・読む。読み取り専用。どの会話からでも使える。run_id を省略すると新しい順の一覧（routine_id、routine_name、query、limit）。run_id を渡すとその実行の全文。過去の行動予定の結果を聞かれたら使う。",
+                "description": "過去の行動予定の実行結果を探す・読む。読み取り専用。どの会話からでも使える。run_id を省略すると新しい順の一覧（routine_id、routine_name、query、limit）。run_id を渡すとその実行の本文。長い本文は offset から続きを読む。過去の行動予定の結果を聞かれたら使う。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "run_id": { "type": "string", "description": "実行の id。指定するとその全文を返す。" },
+                        "run_id": { "type": "string", "description": "実行の id。指定するとその本文を返す。" },
                         "routine_id": { "type": "string", "description": "行動予定の id。完全一致。" },
                         "routine_name": { "type": "string", "description": "行動予定の名前。部分一致。全角半角は区別しない。" },
                         "query": { "type": "string", "description": "空白区切りの語。名前・結果・エラーをすべて含む実行だけ。全角半角は区別しない。" },
-                        "limit": { "type": "integer", "description": "一覧の件数。省略時は 10、最大 20。" }
+                        "limit": { "type": "integer", "description": "一覧の件数。省略時は 10、最大 20。" },
+                        "offset": { "type": "integer", "description": "全文読みの開始位置。文字単位で、省略時は 0。切れた続きは結果の次の offset を使う。" }
                     }
                 }
             }
@@ -575,39 +576,66 @@ fn excerpt_chars(text: &str, max: usize) -> String {
     out
 }
 
+fn nfkc_lower(text: &str) -> String {
+    text.nfkc().flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Whole-string NFKC can compose adjacent characters (`ﾃ` + `ﾞ` → `デ`).
+/// Each folded character maps back to the original character span that produced it.
+fn folded_char_map(text: &str) -> (String, Vec<usize>, Vec<usize>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut folded = String::new();
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut j = i + 1;
+        let mut piece = nfkc_lower(&chars[i..j].iter().collect::<String>());
+        while j < chars.len() {
+            let extended = nfkc_lower(&chars[i..j + 1].iter().collect::<String>());
+            if extended.starts_with(&piece) {
+                break;
+            }
+            j += 1;
+            piece = extended;
+        }
+        for _ in piece.chars() {
+            starts.push(i);
+            ends.push(j);
+        }
+        folded.push_str(&piece);
+        i = j;
+    }
+    (folded, starts, ends)
+}
+
+fn folded_span(text: &str, needle_folded: &str) -> Option<(usize, usize)> {
+    if needle_folded.is_empty() {
+        return None;
+    }
+    let (folded, starts, ends) = folded_char_map(text);
+    let byte = folded.find(needle_folded)?;
+    let start_chars = folded[..byte].chars().count();
+    let needle_chars = needle_folded.chars().count();
+    let end_chars = start_chars + needle_chars;
+    if end_chars == 0 || end_chars > starts.len() {
+        return None;
+    }
+    Some((starts[start_chars], ends[end_chars - 1]))
+}
+
 fn snippet_around(text: &str, terms: &[String]) -> Option<String> {
     if text.trim().is_empty() {
         return None;
     }
     for term in terms {
-        let folded_term = term.as_str();
-        if folded_term.is_empty() {
-            continue;
-        }
-        let mut folded = String::new();
-        let mut map: Vec<usize> = Vec::new();
-        for (i, ch) in text.chars().enumerate() {
-            let piece: String = ch.nfkc().flat_map(|c| c.to_lowercase()).collect();
-            for _ in piece.chars() {
-                map.push(i);
-            }
-            folded.push_str(&piece);
-        }
-        let Some(byte) = folded.find(folded_term) else {
+        let Some((orig_start, orig_end)) = folded_span(text, term) else {
             continue;
         };
-        let start_chars = folded[..byte].chars().count();
-        let needle_chars = folded_term.chars().count();
-        let end_chars = start_chars + needle_chars;
-        if end_chars == 0 || end_chars > map.len() {
-            continue;
-        }
-        let orig_start = map[start_chars];
-        let orig_end = map[end_chars - 1] + 1;
         let chars: Vec<char> = text.chars().collect();
         let radius = RUN_SNIPPET_CHARS / 2;
         let from = orig_start.saturating_sub(radius);
-        let to = (orig_end + radius).min(chars.len());
+        let to = orig_end.saturating_add(radius).min(chars.len());
         let mut body = squash_ws(&chars[from..to].iter().collect::<String>());
         if from > 0 && !body.is_empty() {
             body.insert(0, '…');
@@ -637,20 +665,23 @@ fn run_snippet(row: &RoutineRunJoined, terms: &[String]) -> String {
     excerpt_chars(body, RUN_SNIPPET_CHARS)
 }
 
-fn cap_run_text(text: &str) -> (String, bool) {
-    let n = text.chars().count();
-    if n <= RUN_RESULT_CAP {
-        return (text.to_string(), false);
-    }
-    let mut out: String = text.chars().take(RUN_RESULT_CAP).collect();
-    out.push_str(RUN_TRUNCATED_MARK);
-    (out, true)
+fn run_read_offset(args: &Value) -> usize {
+    json_usize(args.get("offset")).unwrap_or(0)
+}
+
+fn slice_run_text(text: &str, offset: usize) -> (String, usize, usize, bool) {
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(RUN_RESULT_CAP).min(total);
+    let body: String = chars[start..end].iter().collect();
+    (body, start, end, end < total)
 }
 
 fn tool_search_runs(db: &Db, args: &Value) -> String {
     let run_id = arg_trimmed(args, "run_id");
     if !run_id.is_empty() {
-        return read_routine_run(db, run_id);
+        return read_routine_run(db, run_id, run_read_offset(args));
     }
     list_routine_runs_for_tool(db, args)
 }
@@ -668,6 +699,7 @@ fn list_routine_runs_for_tool(db: &Db, args: &Value) -> String {
     let terms = query_terms(arg_trimmed(args, "query"));
     let limit = run_list_limit(args);
     let mut matched = Vec::new();
+    let mut total = 0usize;
     for row in rows {
         if !routine_id.is_empty() && row.run.routine_id != routine_id {
             continue;
@@ -678,18 +710,23 @@ fn list_routine_runs_for_tool(db: &Db, args: &Value) -> String {
         if !run_matches_query(&row, &terms) {
             continue;
         }
-        matched.push(row);
-        if matched.len() >= limit {
-            break;
+        total += 1;
+        if matched.len() < limit {
+            matched.push(row);
         }
     }
     if matched.is_empty() {
         return "一致する実行履歴はありません。".into();
     }
-    let mut lines = vec![format!(
-        "行動予定の実行履歴 {}件（新しい順）",
-        matched.len()
-    )];
+    let header = if total > matched.len() {
+        format!(
+            "行動予定の実行履歴 {total}件中 {}件表示（新しい順）",
+            matched.len()
+        )
+    } else {
+        format!("行動予定の実行履歴 {}件（新しい順）", matched.len())
+    };
+    let mut lines = vec![header];
     for row in matched {
         let snippet = run_snippet(&row, &terms);
         lines.push(format!(
@@ -706,13 +743,14 @@ fn list_routine_runs_for_tool(db: &Db, args: &Value) -> String {
     lines.join("\n")
 }
 
-fn read_routine_run(db: &Db, run_id: &str) -> String {
+fn read_routine_run(db: &Db, run_id: &str, offset: usize) -> String {
     let row = match db.get_routine_run_joined(run_id) {
         Ok(Some(row)) => row,
         Ok(None) => return "実行結果が見つかりません。".into(),
         Err(err) => return format!("実行履歴を読めませんでした（{err}）。"),
     };
-    let (result, truncated) = cap_run_text(&row.run.result);
+    let total = row.run.result.chars().count();
+    let (result, start, end, truncated) = slice_run_text(&row.run.result, offset);
     let mut lines = vec![
         format!("run_id: {}", row.run.id),
         format!("routine_id: {}", row.run.routine_id),
@@ -737,11 +775,28 @@ fn read_routine_run(db: &Db, run_id: &str) -> String {
             }
         ),
     ];
+    if offset > total {
+        lines.push(format!(
+            "result: offset が本文の長さを超えています。全 {total} 文字。"
+        ));
+        return lines.join("\n");
+    }
     if truncated {
         lines.push(format!(
-            "result: 本文が長いため先頭 {} 文字だけ返しています。全 {} 文字。",
-            RUN_RESULT_CAP,
-            row.run.result.chars().count()
+            "result: {}文字目から{}文字目。全{}文字。残り {} 文字。続きは offset={}{}",
+            start + 1,
+            end,
+            total,
+            total - end,
+            end,
+            RUN_TRUNCATED_MARK
+        ));
+    } else if start > 0 {
+        lines.push(format!(
+            "result: {}文字目から{}文字目。全{}文字。",
+            start + 1,
+            end,
+            total
         ));
     } else {
         lines.push("result:".into());
@@ -1134,14 +1189,14 @@ mod tests {
             .unwrap();
         }
         let listed = execute_routine_tool(&db, "", "search_routine_runs", &json!({})).unwrap();
-        assert!(listed.contains("10件"), "{listed}");
+        assert!(listed.contains("29件中 10件表示"), "{listed}");
         let first = listed.lines().nth(1).unwrap_or("");
         assert!(first.contains("run-extra-24"), "{listed}");
         assert!(!listed.contains("run-old"), "{listed}");
 
         let capped =
             execute_routine_tool(&db, "", "search_routine_runs", &json!({ "limit": 50 })).unwrap();
-        assert!(capped.contains("20件"), "{capped}");
+        assert!(capped.contains("29件中 20件表示"), "{capped}");
         assert!(!capped.contains("run-old"), "{capped}");
 
         let two =
@@ -1207,6 +1262,34 @@ mod tests {
     }
 
     #[test]
+    fn search_routine_runs_snippet_centers_on_halfwidth_dakuten() {
+        let (dir, db) = temp_db();
+        db.insert_routine(&sample_routine("r-cal", "予定の確認"))
+            .unwrap();
+        let body = format!("{}ﾃﾞｰﾀを確認{}", "あ".repeat(90), "い".repeat(90));
+        db.insert_routine_run(&sample_run("run-kana", "r-cal", 20, &body, "", "ok"))
+            .unwrap();
+        let listed = execute_routine_tool(
+            &db,
+            "",
+            "search_routine_runs",
+            &json!({ "query": "データ" }),
+        )
+        .unwrap();
+        assert!(listed.contains("run-kana"), "{listed}");
+        let snippet = listed
+            .lines()
+            .find(|line| line.contains("抜粋:"))
+            .unwrap_or("");
+        assert!(snippet.contains("ﾃﾞｰﾀ"), "{listed}");
+        assert!(
+            snippet.contains("抜粋: …"),
+            "snippet should center on the dakuten match, not the start: {listed}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn search_routine_runs_reads_one_run_and_handles_errors_and_caps() {
         let (dir, db) = temp_db();
         seed_runs(&db);
@@ -1260,11 +1343,53 @@ mod tests {
             &json!({ "run_id": "run-huge" }),
         )
         .unwrap();
-        assert!(capped.contains("本文が長いため先頭"), "{capped}");
+        assert!(capped.contains("続きは offset="), "{capped}");
+        assert!(capped.contains("残り 80 文字"), "{capped}");
         assert!(capped.contains(RUN_TRUNCATED_MARK), "{capped}");
         assert!(
             capped.matches('あ').count() <= RUN_RESULT_CAP + 5,
             "huge body should be capped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_routine_runs_reads_past_the_cap_with_offset() {
+        let (dir, db) = temp_db();
+        seed_runs(&db);
+        let huge = format!("{}{}", "あ".repeat(RUN_RESULT_CAP), "い".repeat(80));
+        db.insert_routine_run(&sample_run("run-huge", "r-cal", 50, &huge, "", "ok"))
+            .unwrap();
+
+        let first = execute_routine_tool(
+            &db,
+            "",
+            "search_routine_runs",
+            &json!({ "run_id": "run-huge" }),
+        )
+        .unwrap();
+        assert!(
+            first.contains(&format!("続きは offset={RUN_RESULT_CAP}")),
+            "{first}"
+        );
+        assert!(!first.contains('い'), "{first}");
+
+        let rest = execute_routine_tool(
+            &db,
+            "",
+            "search_routine_runs",
+            &json!({ "run_id": "run-huge", "offset": RUN_RESULT_CAP }),
+        )
+        .unwrap();
+        assert!(rest.contains(&"い".repeat(80)), "{rest}");
+        assert!(!rest.contains("続きは offset="), "{rest}");
+        assert!(
+            rest.contains(&format!(
+                "{}文字目から{}文字目",
+                RUN_RESULT_CAP + 1,
+                RUN_RESULT_CAP + 80
+            )),
+            "{rest}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

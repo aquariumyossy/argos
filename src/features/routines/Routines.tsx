@@ -383,11 +383,16 @@ export default function Routines() {
     };
   }, []);
 
+  const copyText = openRun
+    ? openRun.status === "error"
+      ? openRun.error || openRun.result
+      : openRun.result || openRun.error
+    : "";
+
   async function copyOpenRun() {
-    if (!openRun) return;
-    const text = openRun.result || openRun.error;
+    if (!copyText) return;
     try {
-      await writeText(text);
+      await writeText(copyText);
       setCopied(true);
       if (copyTimer.current) window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCopied(false), 1600);
@@ -586,12 +591,19 @@ export default function Routines() {
                         コピーしました
                       </span>
                     ) : null}
-                    <button type="button" className="routines-btn" onClick={() => void copyOpenRun()}>
+                    <button
+                      type="button"
+                      className="routines-btn"
+                      disabled={!copyText}
+                      onClick={() => void copyOpenRun()}
+                    >
                       コピー
                     </button>
                   </div>
                 </div>
-                {openRun.result ? (
+                {openRun.status === "error" && (openRun.error || openRun.result) ? (
+                  <pre className="routines-result-error">{openRun.error || openRun.result}</pre>
+                ) : openRun.result ? (
                   <RoutineResultBody text={openRun.result} onOpenNote={(id) => void openNote(id)} />
                 ) : openRun.error ? (
                   <pre className="routines-result-error">{openRun.error}</pre>

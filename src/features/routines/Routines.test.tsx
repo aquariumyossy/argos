@@ -142,7 +142,7 @@ describe("行動予定", () => {
       {
         ...pendingRun,
         status: "error",
-        result: "",
+        result: "接続に失敗しました\nstack line",
         error: "接続に失敗しました\nstack line",
       },
     ];
@@ -151,6 +151,7 @@ describe("行動予定", () => {
     const block = await screen.findByText(/接続に失敗しました/);
     expect(block.closest("pre")?.className).toContain("routines-result-error");
     expect(block.closest("pre")?.textContent).toBe("接続に失敗しました\nstack line");
+    expect(block.closest(".routines-result-md")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "コピー" }));
     await waitFor(() => {
       expect(mockWriteText).toHaveBeenCalledWith("接続に失敗しました\nstack line");
@@ -162,6 +163,24 @@ describe("行動予定", () => {
     render(<Routines />);
     fireEvent.click(await screen.findByRole("button", { name: /完了/ }));
     expect(await screen.findByText("（本文なし）")).toBeTruthy();
+    const copy = screen.getByRole("button", { name: "コピー" });
+    expect(copy).toHaveProperty("disabled", true);
+    fireEvent.click(copy);
+    expect(mockWriteText).not.toHaveBeenCalled();
+  });
+
+  it("keeps Markdown heading hierarchy inside the result pane", async () => {
+    runs = [
+      {
+        ...pendingRun,
+        result: "## 結果の見出し\n\n本文です。\n",
+      },
+    ];
+    render(<Routines />);
+    fireEvent.click(await screen.findByRole("button", { name: /完了/ }));
+    const heading = await screen.findByRole("heading", { name: "結果の見出し" });
+    expect(heading.closest(".md-body")).toBeTruthy();
+    expect(heading.closest(".routines-result-head")).toBeNull();
   });
 
   it("can create from the empty form and trigger 今すぐ実行", async () => {

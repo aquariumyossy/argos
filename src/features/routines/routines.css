@@ -1,5 +1,3 @@
-@import "../preview/markdownBody.css";
-
 .routines {
   display: grid;
   grid-template-columns: minmax(168px, 260px) minmax(0, 1fr);
@@ -68,8 +66,11 @@
 }
 
 .routines-sidebar-head h1,
-.routines-main h2,
-.routines-main h3 {
+.routines-main-head h2,
+.routines-prompt h3,
+.routines-main > section > h3,
+.routines-result-head h3,
+.routines-form h2 {
   margin: 0;
   font-size: 1.05rem;
 }
@@ -263,6 +264,27 @@
 
 .routines-result-md .chat-msg-body {
   white-space: normal;
+}
+
+.routines-result-md .md-body h1,
+.routines-result-md .md-body h2 {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.routines-result-md .md-body h1 {
+  font-size: 1.28em;
+  margin: 1.15em 0 0.4em;
+}
+
+.routines-result-md .md-body h2 {
+  font-size: 1.14em;
+  margin: 1.2em 0 0.4em;
+}
+
+.routines-result-md .md-body h3 {
+  font-size: 1.05em;
+  margin: 1em 0 0.35em;
 }
 
 .routines-result-error {
