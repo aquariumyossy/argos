@@ -4035,7 +4035,7 @@ async fn llm_send_inner<R: Runtime>(
                             content
                         } else if (tc.name == crate::llm::output_files::TOOL_OUTPUT_FILE
                             || tc.name == "read_output_file")
-                            && crate::llm::output_files::is_html_source_payload(&content)
+                            && crate::llm::output_files::is_html_read_payload(&content)
                         {
                             crate::llm::output_files::deliver_html_read(
                                 content,

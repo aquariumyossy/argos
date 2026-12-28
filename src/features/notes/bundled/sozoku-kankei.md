@@ -1,53 +1,59 @@
 このノートは手順ノートです。相続関係図を頼まれたら、次を守ってください。
 
 1. このノート全文を `read_note` で読む。手順ノート自体は `write_note` で上書きしない。
-2. 戸籍・住民票・事件資料は `search_index` / `read_unit` / `look_image` で読む。資料に無い氏名・日付・続柄は作らず「要確認」と書く。利用者の個人名は書かず、必要なら「利用者」と書く。
+2. 戸籍・住民票・事件資料は `search_index` / `read_unit` / `look_image` で読む。資料に無い氏名・日付・続柄は作らず「要確認」と書く。利用者の個人名は書かず「利用者」とする。
 3. 図は HTML を書き写さず、`create_html` にこのノートの id を `template_note_id`、下の JSON を `data` として渡す。`filename` は「相続関係図」などにする。
-4. 出力は読みやすく整える。欠けた必須項目は図の側でエラーになるので、渡す前に JSON を揃える。
+4. 欠けた必須項目や参照切れは図の側でエラーになるので、渡す前に JSON を揃える。
+
+## 相続開始時を基準にする
+
+相続人は被相続人の死亡時点で決まる。出生から死亡までの戸籍を読み、配偶者・子・直系尊属・兄弟姉妹の順で確認する。代襲は先死亡などのときに子が代わる制度で、放棄者の子は代襲しない。兄弟姉妹の代襲は甥姪まで。被相続人の死後に相続人が死亡するのは数次相続であり、代襲ではない。
 
 ## JSON スキーマ
 
 ```json
-{
-  "title": "相続関係図",
-  "decedent": "p1",
-  "date": "作成日",
-  "author": "利用者",
-  "layout": "horizontal",
-  "persons": [
-    {
-      "id": "p1",
-      "name": "氏名（資料どおり。不明なら要確認）",
-      "rel": "本人",
-      "kind": "dec",
-      "birth": "",
-      "death": "",
-      "addr": "",
-      "honseki": "",
-      "role": "",
-      "of": "",
-      "note": ""
-    }
-  ],
-  "marriages": [
-    { "id": "m1", "a": "p1", "b": "p2", "note": "", "single": false }
-  ]
-}
+{"title":"相続関係図","decedent":"p1","date":"作成日","author":"利用者","layout":"horizontal","persons":[{"id":"p1","name":"氏名（不明なら要確認）","rel":"本人","kind":"dec","birth":"","death":"","addr":"","honseki":"","role":"","of":"","note":""}],"marriages":[{"id":"m1","a":"p1","b":"p2","note":"","single":false}]}
 ```
 
-- `decedent` は被相続人の `persons.id`。
-- `layout` は省略時または `"horizontal"` で横型（世代を左から右）。`"vertical"` で縦型（世代を上から下）。
-- `kind` は `dec`（被相続人・太枠）、`ren`（相続放棄・灰色）、それ以外は通常。
-- `of` は親の `id`。配列でもよい。
-- `marriages.single` が true なら内縁などの点線。婚姻は二重線。
-- 必須は `persons`（1人以上）と各人の `id`・`name`。
+項目名（`title`、`decedent`、`date`、`author`、`layout`、`persons[]`、`marriages[]`）はそのまま使う。必須は `persons`（1人以上）、各人の `id`・`name`、および `decedent`。
+
+- `decedent` は被相続人の id。欠けるか persons に無いとエラー。
+- `layout` は省略時または `"horizontal"` で横型、`"vertical"` で縦型。
+- `id` は一意。重複するとエラー。
+- `of` は親の id。文字列でも配列でもよい。両親が分かるときは両方書く。無い id や循環はエラー。
+- `marriages` の `a`/`b` は persons.id。法律婚は二重線。離婚は線を残し `note` に書く。再婚は同じ人を含む婚姻を複数書く。内縁は `"single": true` で点線。相続人にはならない。
+- `kind` は `dec`（被相続人・太枠）、`ren`（放棄が確認できた人・灰色）、それ以外は通常。
+- `role` は「相続人」「代襲相続人」「相続放棄」など。放棄していない人に「相続放棄」とだけ書かない。否定・未確認・検討中・撤回は灰色にしない。
+- `birth`/`death` は日付だけ書く。死亡の事実だけなら `死亡`。生死不明なら `要確認`。生存確認済みの `death` は空。
+- `addr`/`honseki` は資料にあるとき書く。誰か1人でもあれば図の下に補足表が出る。
+
+### 架空の記載例
+
+役割名だけで書く。`p1` 被相続人、`p2` 配偶者（相続人）、`p3` 長男（`of: ["p1","p2"]`、相続人）、`p4` 兄（先に死亡）、`p5` 甥（`of: "p4"`、代襲相続人）、`p6`/`p7` 父母。婚姻は `p1`-`p2`（注記「昭和48年婚姻」）と `p6`-`p7`。第1順位の子がいるので兄は相続人にならない。放棄者は `kind` を `ren` にし、その子を代襲相続人にしない。
 
 ## 手順
 
-1. 被相続人と相続人・関係者を資料から拾う。
-2. 婚姻・親子・死亡・放棄を JSON にする。
-3. `create_html` を `template_note_id` と `data` で呼ぶ。
-4. 保存されたファイル名を回答に書く。
+1. 相続開始日を確定する。不明なら「要確認」。
+2. 戸籍から関係者を拾い、生存・死亡、婚姻・離婚・内縁、養子、放棄を JSON にする。
+3. 生成前の仕上げ確認のあと `create_html` を `template_note_id` と `data` で呼ぶ。
+4. `output_file` で読む。全文が返ればソースを確認し、埋め込み JSON だけが返ればその JSON を照合する。誤りは `edit_html` の `data` で直す。
+5. ファイル名と残った要確認を回答に書く。
+
+## 仕上げ確認
+
+生成前:
+- [ ] 資料と氏名・続柄・日付が一致し、相続開始時の順位で漏れがない
+- [ ] id が一意で、`decedent`・`of`・`marriages` が persons と一致している
+- [ ] 代襲と数次相続、放棄者の子、兄弟姉妹の代襲範囲を取り違えていない
+- [ ] 配偶者・離婚・養子・放棄が資料どおりで、不明は「要確認」
+- [ ] 利用者の個人名を書いていない
+
+生成後:
+- [ ] `output_file` で読み直した。全文または埋め込み JSON が渡した data と一致する
+- [ ] 重複 id、参照切れ、親子の循環がない
+- [ ] 警告（被相続人の死亡日なし、代襲の前提となる親の死亡日なし、孤立した人）があれば資料に戻った
+- [ ] 直した点は `edit_html` の `data` で直し、再度 `output_file` で確認した
+- [ ] 解消できない疑問は最終回答に要確認として書いた
 
 ```html
 <!DOCTYPE html>
@@ -56,212 +62,22 @@
 <meta charset="utf-8">
 <title>相続関係図</title>
 <style>
-  @page { size: A4 landscape; margin: 10mm; }
-  html, body { margin: 0; padding: 0; background: #fff; color: #111; }
-  body { font-family: "Yu Mincho","游明朝","Noto Serif CJK JP",serif; }
-  #err { display: none; margin: 16px; padding: 12px; border: 2px solid #a00; color: #a00; font-family: "Yu Gothic","游ゴシック","Noto Sans CJK JP",sans-serif; }
-  #page { width: 277mm; min-height: 190mm; margin: 0 auto; position: relative; overflow: hidden; }
-  header { padding: 4px 8px 8px; }
-  h1 { font-size: 18px; margin: 0 0 4px; text-align: center; letter-spacing: 0.2em; }
-  .meta { font-size: 11px; display: flex; justify-content: space-between; gap: 12px; }
-  #stage { position: relative; transform-origin: top left; }
-  svg.lines { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
-  .person { position: absolute; box-sizing: border-box; width: 132px; min-height: 72px; padding: 4px 6px; border: 1px solid #222; background: #fff; font-size: 11px; line-height: 1.35; }
-  .person.dec { border: 3px solid #111; }
-  .person.ren { background: #e6e6e6; color: #444; border-color: #888; }
-  .person .nm { font-weight: 700; font-size: 13px; }
-  .person .sub { color: #333; }
-  @media print {
-    body { background: #fff; }
-    #page { width: auto; min-height: auto; }
-  }
+@page { size: A4 landscape; margin: 10mm; }html, body { margin: 0; padding: 0; background: #fff; color: #111; }body { font-family: "Yu Mincho","游明朝",serif; }#err, #warn, #scaleNote { display: none; margin: 8px 12px; padding: 8px 12px; font-family: "Yu Gothic","游ゴシック",sans-serif; font-size: 12px; }#err { border: 2px solid #a00; color: #a00; }#warn { border: 1px solid #a67c00; background: #fff8e1; color: #5c4300; }#scaleNote { border: 1px solid #666; background: #f4f4f4; }#page { width: 277mm; min-height: 190mm; margin: 0 auto; box-sizing: border-box; padding: 4px 6px 10px; }h1 { font-size: 18px; margin: 0 0 4px; text-align: center; letter-spacing: 0.2em; }.meta, #legend { font-size: 11px; }.meta { display: flex; justify-content: space-between; gap: 12px; padding: 0 8px 4px; }#legend { padding: 2px 8px 8px; font-family: "Yu Gothic","游ゴシック",sans-serif; }#stageWrap { position: relative; overflow: hidden; }#stage { position: relative; transform-origin: top left; }svg.lines { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }.person { position: absolute; box-sizing: border-box; width: 132px; min-height: 72px; padding: 4px 6px; border: 1px solid #222; background: #fff; font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }.person.dec { border: 3px solid #111; }.person.ren { background: #e6e6e6; color: #444; border-color: #888; }.person .nm { font-weight: 700; font-size: 13px; }#extra { margin: 10px 8px 0; }table.addr { width: 100%; border-collapse: collapse; font-size: 11px; font-family: "Yu Gothic","游ゴシック",sans-serif; }table.addr th, table.addr td { border: 1px solid #333; padding: 3px 6px; text-align: left; }table.addr th { background: #eee; }@media print {html, body, #page, .person, .person.ren, #warn, table.addr th { print-color-adjust: exact; -webkit-print-color-adjust: exact; }#page { width: 277mm; margin: 0; min-height: 0; }#stageWrap { overflow: visible; }#extra:not(:empty) { break-before: page; page-break-before: always; }}
 </style>
 </head>
 <body>
 <div id="err"></div>
+<div id="warn"></div>
+<div id="scaleNote"></div>
 <div id="page">
-  <header>
-    <h1 id="ttl">相続関係図</h1>
-    <div class="meta"><span id="left"></span><span id="right"></span></div>
-  </header>
-  <div id="stage"><svg class="lines" id="svg"></svg></div>
+<h1 id="ttl">相続関係図</h1>
+<div class="meta"><span id="left"></span><span id="right"></span></div>
+<div id="legend">被相続人（太枠）　相続放棄（灰色）　婚姻（二重線）　内縁など（点線）</div>
+<div id="stageWrap"><div id="stage"><svg class="lines" id="svg"></svg></div></div>
+<div id="extra"></div>
 </div>
 <script>
-(function () {
-  var D = /*ARGOS_DATA*/;
-  function fail(msg) {
-    var el = document.getElementById('err');
-    el.style.display = 'block';
-    el.textContent = msg;
-    document.getElementById('page').style.display = 'none';
-  }
-  if (!D || typeof D !== 'object') return fail('データがありません。persons を含む JSON を渡してください。');
-  if (!Array.isArray(D.persons) || D.persons.length === 0) return fail('persons がありません。');
-  var persons = D.persons;
-  var byId = {};
-  for (var i = 0; i < persons.length; i++) {
-    var p = persons[i];
-    if (!p || !p.id || !p.name) return fail('persons の各要素に id と name が必要です。');
-    byId[p.id] = p;
-  }
-  var marriages = Array.isArray(D.marriages) ? D.marriages : [];
-  var decedent = D.decedent || (persons.filter(function (x) { return x.kind === 'dec'; })[0] || {}).id;
-  if (!decedent || !byId[decedent]) return fail('decedent（被相続人の id）が persons にありません。');
-
-  function parentsOf(p) {
-    if (!p || p.of == null || p.of === '') return [];
-    return Array.isArray(p.of) ? p.of : [p.of];
-  }
-  var gen = {};
-  gen[decedent] = 0;
-  var changed = true, guard = 0;
-  while (changed && guard++ < 50) {
-    changed = false;
-    marriages.forEach(function (m) {
-      if (!m || !byId[m.a] || !byId[m.b]) return;
-      if (gen[m.a] != null && gen[m.b] == null) { gen[m.b] = gen[m.a]; changed = true; }
-      if (gen[m.b] != null && gen[m.a] == null) { gen[m.a] = gen[m.b]; changed = true; }
-    });
-    persons.forEach(function (p) {
-      var ps = parentsOf(p);
-      if (gen[p.id] == null && ps.length) {
-        var g = null;
-        ps.forEach(function (id) { if (gen[id] != null) g = g == null ? gen[id] + 1 : Math.max(g, gen[id] + 1); });
-        if (g != null) { gen[p.id] = g; changed = true; }
-      }
-      if (gen[p.id] != null) {
-        ps.forEach(function (id) {
-          if (byId[id] && gen[id] == null) { gen[id] = gen[p.id] - 1; changed = true; }
-        });
-      }
-    });
-  }
-  persons.forEach(function (p) { if (gen[p.id] == null) gen[p.id] = 0; });
-
-  var vertical = D.layout === 'vertical';
-  var gens = {};
-  persons.forEach(function (p) {
-    var g = gen[p.id];
-    (gens[g] || (gens[g] = [])).push(p);
-  });
-  var keys = Object.keys(gens).map(Number).sort(function (a, b) { return a - b; });
-  var boxW = 132, boxH = 78, gapX = 36, gapY = 48, originX = 16, originY = 8;
-  var pos = {};
-  keys.forEach(function (g, gi) {
-    var row = gens[g];
-    row.sort(function (a, b) {
-      if (a.id === decedent) return -1;
-      if (b.id === decedent) return 1;
-      return String(a.name).localeCompare(String(b.name), 'ja');
-    });
-    row.forEach(function (p, pi) {
-      var x, y;
-      if (vertical) {
-        x = originX + pi * (boxW + gapX);
-        y = originY + gi * (boxH + gapY);
-      } else {
-        x = originX + gi * (boxW + gapX + 28);
-        y = originY + pi * (boxH + gapY);
-      }
-      pos[p.id] = { x: x, y: y, cx: x + boxW / 2, cy: y + boxH / 2 };
-    });
-  });
-
-  var stage = document.getElementById('stage');
-  var svg = document.getElementById('svg');
-  var maxX = 0, maxY = 0;
-  persons.forEach(function (p) {
-    var r = pos[p.id];
-    maxX = Math.max(maxX, r.x + boxW);
-    maxY = Math.max(maxY, r.y + boxH);
-    var div = document.createElement('div');
-    var kind = p.kind === 'dec' || p.id === decedent ? 'dec' : (p.kind === 'ren' || /放棄/.test(p.role || '') ? 'ren' : '');
-    div.className = 'person' + (kind ? ' ' + kind : '');
-    div.style.left = r.x + 'px';
-    div.style.top = r.y + 'px';
-    var lines = [];
-    lines.push('<div class="nm"></div>');
-    div.innerHTML = lines.join('');
-    div.querySelector('.nm').textContent = p.name;
-    function add(label, val) {
-      if (!val) return;
-      var s = document.createElement('div');
-      s.className = 'sub';
-      s.textContent = (label ? label : '') + val;
-      div.appendChild(s);
-    }
-    add('', p.rel || '');
-    add('生 ', p.birth || '');
-    add('没 ', p.death || '');
-    add('', p.role || '');
-    add('', p.note || '');
-    stage.appendChild(div);
-  });
-
-  function line(x1, y1, x2, y2, opt) {
-    var el = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-    el.setAttribute('x1', x1); el.setAttribute('y1', y1);
-    el.setAttribute('x2', x2); el.setAttribute('y2', y2);
-    el.setAttribute('stroke', '#222');
-    el.setAttribute('stroke-width', opt && opt.w ? opt.w : 1.4);
-    if (opt && opt.dash) el.setAttribute('stroke-dasharray', '5 4');
-    svg.appendChild(el);
-  }
-  marriages.forEach(function (m) {
-    if (!m || !pos[m.a] || !pos[m.b]) return;
-    var A = pos[m.a], B = pos[m.b];
-    var dash = !!m.single;
-    if (vertical) {
-      var y = Math.min(A.y, B.y) + boxH + 8;
-      line(A.cx, A.y + boxH, A.cx, y, { dash: dash });
-      line(B.cx, B.y + boxH, B.cx, y, { dash: dash });
-      line(A.cx, y, B.cx, y, { dash: dash, w: 1.4 });
-      if (!dash) line(A.cx, y + 3, B.cx, y + 3, { w: 1.4 });
-    } else {
-      var x = Math.min(A.x, B.x) + boxW + 8;
-      line(A.x + boxW, A.cy, x, A.cy, { dash: dash });
-      line(B.x + boxW, B.cy, x, B.cy, { dash: dash });
-      line(x, A.cy, x, B.cy, { dash: dash });
-      if (!dash) line(x + 3, A.cy, x + 3, B.cy, { w: 1.4 });
-    }
-  });
-  persons.forEach(function (p) {
-    parentsOf(p).forEach(function (pid) {
-      if (!pos[pid] || !pos[p.id]) return;
-      var A = pos[pid], B = pos[p.id];
-      if (vertical) {
-        var mid = (A.y + boxH + B.y) / 2;
-        line(A.cx, A.y + boxH, A.cx, mid);
-        line(A.cx, mid, B.cx, mid);
-        line(B.cx, mid, B.cx, B.y);
-      } else {
-        var mid = (A.x + boxW + B.x) / 2;
-        line(A.x + boxW, A.cy, mid, A.cy);
-        line(mid, A.cy, mid, B.cy);
-        line(mid, B.cy, B.x, B.cy);
-      }
-    });
-  });
-  svg.setAttribute('width', maxX + 20);
-  svg.setAttribute('height', maxY + 20);
-  stage.style.width = (maxX + 20) + 'px';
-  stage.style.height = (maxY + 20) + 'px';
-
-  document.getElementById('ttl').textContent = D.title || '相続関係図';
-  document.getElementById('left').textContent = (D.date ? '作成日 ' + D.date : '') ;
-  document.getElementById('right').textContent = (D.author ? '作成者 ' + D.author : '作成者 利用者');
-
-  function fit() {
-    var page = document.getElementById('page');
-    var sw = stage.scrollWidth || maxX, sh = stage.scrollHeight || maxY;
-    var pw = page.clientWidth - 16, ph = Math.max(120, page.clientHeight - 56);
-    var s = Math.min(1, pw / Math.max(sw, 1), ph / Math.max(sh, 1));
-    stage.style.transform = 'scale(' + s + ')';
-    stage.style.height = (sh * s) + 'px';
-  }
-  fit();
-  window.addEventListener('resize', fit);
-})();
+(function(){var D = /*ARGOS_DATA*/;function H(n){var u=document.getElementById("err");u.style.display="block",u.textContent=n,document.getElementById("page").style.display="none"}function g(n){return n==null?"":String(n)}function j(n){return!n||n.of==null||n.of===""?[]:Array.isArray(n.of)?n.of:[n.of]}function Gn(n){if(!n)return!1;if(n.kind==="ren")return!0;var u=g(n.role)+" "+g(n.note);return!/放棄/.test(u)||/ない|無い|なし|なかった|せず|しない|撤回|検討|未確認|要確認|ではない|でない|しておりません/.test(u)?!1:/相続放棄|放棄した|放棄済|放棄済み/.test(u)}function bn(n,u){var t=g(u).replace(/^\s+|\s+$/g,"");return t?t==="\u8981\u78BA\u8A8D"||t==="\u4E0D\u660E"||t==="\u4E0D\u8A73"||/要確認/.test(t)&&!/[0-9０-９]/.test(t)||n==="\u6CA1"&&/死亡|没|死去/.test(t)&&!/[0-9０-９]/.test(t)||t.indexOf(n)===0?t:n+" "+t:""}function Kn(n){var u=g(n&&n.role)+" "+g(n&&n.kind)+" "+g(n&&n.note),t=u.replace(/被相続人/g,"");return/代襲相続人ではない|代襲相続人でない|代襲相続人ではありません|相続人にならない|相続人になりません|相続人ではありません|相続人ではない|相続人でない|非相続人|相続人なし|代襲しない|代襲相続しない/.test(t)?!1:/代襲相続人|相続人/.test(t)}if(!D||typeof D!="object")return H("\u30C7\u30FC\u30BF\u304C\u3042\u308A\u307E\u305B\u3093\u3002persons \u3092\u542B\u3080 JSON \u3092\u6E21\u3057\u3066\u304F\u3060\u3055\u3044\u3002");if(!Array.isArray(D.persons)||!D.persons.length)return H("persons \u304C\u3042\u308A\u307E\u305B\u3093\u3002");var A=D.persons,k={},sn=[],Q;for(Q=0;Q<A.length;Q++){var L=A[Q];if(!L||!L.id||!L.name)return H("persons \u306E\u5404\u8981\u7D20\u306B id \u3068 name \u304C\u5FC5\u8981\u3067\u3059\u3002");k[L.id]&&sn.push(L.id),k[L.id]=L}if(sn.length)return H("persons \u306E id \u304C\u91CD\u8907\u3057\u3066\u3044\u307E\u3059\uFF08"+sn.join("\u3001")+"\uFF09\u3002");var V=Array.isArray(D.marriages)?D.marriages:[];if(!D.decedent)return H("decedent\uFF08\u88AB\u76F8\u7D9A\u4EBA\u306E id\uFF09\u304C\u3042\u308A\u307E\u305B\u3093\u3002");var z=D.decedent;if(!k[z])return H("decedent\uFF08\u88AB\u76F8\u7D9A\u4EBA\u306E id\uFF09\u304C persons \u306B\u3042\u308A\u307E\u305B\u3093\u3002");var Z=[];if(A.forEach(function(n){j(n).forEach(function(u){(!u||!k[u])&&Z.push(n.id+".of\u2192"+u),u===n.id&&Z.push(n.id+" \u304C\u81EA\u5206\u81EA\u8EAB\u3092\u89AA\u306B\u3057\u3066\u3044\u307E\u3059")})}),V.forEach(function(n,u){(!n||!k[n.a]||!k[n.b])&&Z.push("marriages["+u+"]")}),Z.length)return H("\u5B58\u5728\u3057\u306A\u3044 id \u3092\u53C2\u7167\u3057\u3066\u3044\u307E\u3059\uFF08"+Z.join("\u3001")+"\uFF09\u3002");var nn={};A.forEach(function(n){j(n).forEach(function(u){(nn[u]||(nn[u]=[])).push(n.id)})});var Bn=!1,tn={};function gn(n){if(tn[n]===1){Bn=!0;return}tn[n]!==2&&(tn[n]=1,(nn[n]||[]).forEach(gn),tn[n]=2)}if(A.forEach(function(n){gn(n.id)}),Bn)return H("\u89AA\u5B50\u95A2\u4FC2\u304C\u5FAA\u74B0\u3057\u3066\u3044\u307E\u3059\u3002of \u306E\u53C2\u7167\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002");var _={};function Fn(n,u){!n||!u||n===u||((_[n]||(_[n]=[])).push(u),(_[u]||(_[u]=[])).push(n))}V.forEach(function(n){n&&Fn(n.a,n.b)}),A.forEach(function(n){j(n).forEach(function(u){Fn(n.id,u)})});function Cn(n){var u={},t=[n];for(u[n]=!0;t.length;){var a=t.pop();(_[a]||[]).forEach(function(r){u[r]||(u[r]=!0,t.push(r))})}return u}var wn=A.filter(function(n){return!Cn(z)[n.id]}).map(function(n){return n.id}),J=[];if(g(k[z].death).replace(/^\s+|\s+$/g,"")||J.push("\u88AB\u76F8\u7D9A\u4EBA\u306B\u6B7B\u4EA1\u65E5\uFF08death\uFF09\u304C\u3042\u308A\u307E\u305B\u3093\u3002\u76F8\u7D9A\u958B\u59CB\u6642\u306E\u78BA\u8A8D\u306B\u5FC5\u8981\u3067\u3059\u3002"),A.forEach(function(n){if(Kn(n)){var u=j(n);!u.length||u.indexOf(z)>=0||u.some(function(t){var a=k[t];return a&&g(a.death).replace(/^\s+|\s+$/g,"")})||u.forEach(function(t){var a=k[t];a&&!g(a.death).replace(/^\s+|\s+$/g,"")&&J.push(n.name+" \u304C\u76F8\u7D9A\u4EBA\u307E\u305F\u306F\u4EE3\u8972\u76F8\u7D9A\u4EBA\u3067\u3059\u304C\u3001\u89AA\uFF08"+a.name+"\uFF09\u306B\u6B7B\u4EA1\u306E\u8A18\u8F09\u304C\u3042\u308A\u307E\u305B\u3093\u3002\u4EE3\u8972\u76F8\u7D9A\u306E\u524D\u63D0\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002")})}}),wn.length&&J.push("\u88AB\u76F8\u7D9A\u4EBA\u3068\u5A5A\u59FB\u30FB\u89AA\u5B50\u3067\u3064\u306A\u304C\u3063\u3066\u3044\u306A\u3044\u4EBA\u304C\u3044\u307E\u3059\uFF08"+wn.join("\u3001")+"\uFF09\u3002"),J.length){var Dn=document.getElementById("warn");Dn.style.display="block",Dn.textContent="\u78BA\u8A8D\u4E8B\u9805: "+J.join(" ")}var I={};A.forEach(function(n,u){I[n.id]=u});function Un(n,u){var t={},a={};n.forEach(function(f){a[f]=!0}),t[u]=0;function r(f){return j(k[f]).some(function(d){return a[d]})}for(var e=!0,c=0;e&&c++<80;)e=!1,V.forEach(function(f){!f||!a[f.a]||!a[f.b]||(t[f.a]!=null&&t[f.b]==null&&(t[f.b]=t[f.a],e=!0),t[f.b]!=null&&t[f.a]==null&&(t[f.a]=t[f.b],e=!0),r(f.a)&&!r(f.b)&&t[f.a]!=null&&t[f.b]!==t[f.a]&&(t[f.b]=t[f.a],e=!0),r(f.b)&&!r(f.a)&&t[f.b]!=null&&t[f.a]!==t[f.b]&&(t[f.a]=t[f.b],e=!0))}),n.forEach(function(f){var d=j(k[f]).filter(function(l){return a[l]});if(d.length){var h=null;d.forEach(function(l){t[l]!=null&&(h=h==null?t[l]+1:Math.max(h,t[l]+1))}),h!=null&&(t[f]==null||t[f]<h)&&(t[f]=h,e=!0)}t[f]!=null&&d.forEach(function(l){t[l]==null&&(t[l]=t[f]-1,e=!0)})});return n.forEach(function(f){t[f]==null&&(t[f]=0)}),t}var dn=[],kn={};function On(n,u){var t=Cn(n),a=A.filter(function(e){return t[e.id]}).map(function(e){return e.id});a.forEach(function(e){kn[e]=!0});var r=a.filter(function(e){return!j(k[e]).some(function(c){return t[c]})}).sort(function(e,c){return I[e]-I[c]});dn.push({ids:a,gen:Un(a,u?z:r[0]||a[0])})}On(z,!0),A.forEach(function(n){kn[n.id]||On(n.id,!1)});var $={},X={};dn.forEach(function(n,u){n.ids.forEach(function(t){$[t]=n.gen[t],X[t]=u})});var O=D.layout==="vertical",jn=132,R=36,Y=28,un=16,an=16,Vn=8;function mn(n,u){var t=[];return V.forEach(function(a){a&&(a.a===n&&u[a.b]&&t.indexOf(a.b)<0&&t.push(a.b),a.b===n&&u[a.a]&&t.indexOf(a.a)<0&&t.push(a.a))}),t.sort(function(a,r){return I[a]-I[r]})}function Wn(n,u,t){var a={},r={},e=[];n.forEach(function(d){$[d]===u&&(a[d]=!0)}),A.forEach(function(d){if(!(!a[d.id]||r[d.id])){var h=mn(d.id,a),l;if(h.length>=2)l=[h[0],d.id].concat(h.slice(1));else if(h.length===1){l=I[d.id]<=I[h[0]]?[d.id,h[0]]:[h[0],d.id];var p=mn(h[0],a);p.length>=2&&(l=[p[0],h[0]].concat(p.slice(1)))}else l=[d.id];var E=[];l.forEach(function(x){!r[x]&&a[x]&&(r[x]=!0,E.push(x))}),E.length&&e.push(E)}});function c(d){var h=1/0;return d.forEach(function(l){j(k[l]).forEach(function(p){t[p]!=null&&(h=Math.min(h,t[p]))}),h===1/0&&(h=Math.min(h,I[l]))}),h}e.sort(function(d,h){return c(d)-c(h)||I[d[0]]-I[h[0]]});var f=[];return e.forEach(function(d){d.forEach(function(h){f.push(h)})}),f}var rn=document.getElementById("stage"),en=document.getElementById("svg"),on={};A.forEach(function(n){var u=document.createElement("div"),t=n.id===z||n.kind==="dec"?"dec":Gn(n)?"ren":"";u.className="person"+(t?" "+t:""),u.setAttribute("data-pid",n.id);var a=document.createElement("div");a.className="nm",a.textContent=n.name,u.appendChild(a),[n.rel,bn("\u751F",n.birth),bn("\u6CA1",n.death),n.role,n.note].forEach(function(r){if(r){var e=document.createElement("div");e.textContent=r,u.appendChild(e)}}),rn.appendChild(u),on[n.id]=u});var S={};A.forEach(function(n){var u=on[n.id],t=u.offsetWidth||jn,a=u.offsetHeight||Math.max(72,u.scrollHeight||0);S[n.id]={w:t,h:a<72?72:a}});var i={},In=0,En={};dn.forEach(function(n){var u={};n.ids.forEach(function(s){u[n.gen[s]]=!0});var t=Object.keys(u).map(Number).sort(function(s,v){return s-v}),a={};t.forEach(function(s){var v=Wn(n.ids,s,a);v.forEach(function(y,m){a[y]=m,En[y]=m}),n["o"+s]=v});var r=0;n.ids.forEach(function(s){(nn[s]||[]).some(function(v){return n.gen[v]===n.gen[s]+1})&&r++});var e=0;V.forEach(function(s){s&&s.note&&(n.ids.indexOf(s.a)>=0||n.ids.indexOf(s.b)>=0)&&(e=Math.max(e,g(s.note).length*10+16))});var c=Math.max(48,28+r*un,e),f=Vn+In;t.forEach(function(s,v){var y=n["o"+s];if(O){var m=f,o,F;for(o=0;o<v;o++)F=72,n["o"+t[o]].forEach(function(Qx){F=Math.max(F,S[Qx].h)}),m+=F+Y+c;var K=an;y.forEach(function(Qx){i[Qx]={x:K,y:m,w:S[Qx].w,h:S[Qx].h},K+=S[Qx].w+R})}else{var T=an,U,b;for(U=0;U<v;U++)b=jn,n["o"+t[U]].forEach(function(Qx){b=Math.max(b,S[Qx].w)}),T+=b+R+c;var N=f;y.forEach(function(Qx){i[Qx]={x:T,y:N,w:S[Qx].w,h:S[Qx].h},N+=S[Qx].h+Y})}});function d(s){var v={};s.forEach(function(F){v[F]=!0});for(var y=[],m=0;m<s.length;){for(var o=[s[m++]];m<s.length&&o.some(function(F){return mn(F,v).indexOf(s[m])>=0});)o.push(s[m++]);y.push(o)}return y}t.forEach(function(s){if(n["o"+(s+1)]){var v=d(n["o"+(s+1)]);v.forEach(function(b){var N=[];if(b.forEach(function(B){j(k[B]).forEach(function(Mn){n.ids.indexOf(Mn)>=0&&N.indexOf(Mn)<0&&N.push(Mn)})}),!!N.length)if(O){var Qx=Math.min.apply(null,N.map(function(B){return i[B].x})),Tn=Math.max.apply(null,N.map(function(B){return i[B].x+i[B].w})),Qn=Math.min.apply(null,b.map(function(B){return i[B].x})),nt=Math.max.apply(null,b.map(function(B){return i[B].x+i[B].w})),tt=(Qx+Tn)/2-(Qn+nt)/2;b.forEach(function(B){i[B].x+=tt})}else{var ut=Math.min.apply(null,N.map(function(B){return i[B].y})),at=Math.max.apply(null,N.map(function(B){return i[B].y+i[B].h})),rt=Math.min.apply(null,b.map(function(B){return i[B].y})),et=Math.max.apply(null,b.map(function(B){return i[B].y+i[B].h})),it=(ut+at)/2-(rt+et)/2;b.forEach(function(B){i[B].y+=it})}});var y;for(y=1;y<v.length;y++){var m=v[y-1],o=v[y];if(O){var F=Math.max.apply(null,m.map(function(b){return i[b].x+i[b].w})),K=Math.min.apply(null,o.map(function(b){return i[b].x}));K<F+R&&o.forEach(function(b){i[b].x+=F+R-K})}else{var T=Math.max.apply(null,m.map(function(b){return i[b].y+i[b].h})),U=Math.min.apply(null,o.map(function(b){return i[b].y}));U<T+Y&&o.forEach(function(b){i[b].y+=T+Y-U})}}}});var h=1/0,l=0,p=1/0;if(n.ids.forEach(function(s){h=Math.min(h,i[s].y),l=Math.max(l,i[s].y+i[s].h),p=Math.min(p,i[s].x)}),h<f){var E=f-h;n.ids.forEach(function(s){i[s].y+=E}),l+=E,h+=E}if(O&&p<an){var x=an-p;n.ids.forEach(function(s){i[s].x+=x})}if(h<18){var C=18-h;n.ids.forEach(function(s){i[s].y+=C}),l+=C}In=l+56}),A.forEach(function(n){var u=i[n.id];u.cx=u.x+u.w/2,u.cy=u.y+u.h/2,on[n.id].style.left=u.x+"px",on[n.id].style.top=u.y+"px"});function M(n,u,t,a,r){var e=document.createElementNS("http://www.w3.org/2000/svg","line");e.setAttribute("x1",n),e.setAttribute("y1",u),e.setAttribute("x2",t),e.setAttribute("y2",a),e.setAttribute("stroke","#222"),e.setAttribute("stroke-width","1.4"),r&&r.dash&&e.setAttribute("stroke-dasharray","5 4"),r&&r.m&&e.setAttribute("data-marriage",r.m),r&&r.f&&e.setAttribute("data-family",r.f),en.appendChild(e)}function Zn(n,u,t,a){if(t){var r=document.createElementNS("http://www.w3.org/2000/svg","text");r.setAttribute("x",n),r.setAttribute("y",u),r.setAttribute("font-size","10"),r.setAttribute("fill","#333"),r.setAttribute("text-anchor",a||"middle"),r.setAttribute("data-mnote","1"),r.textContent=t,en.appendChild(r)}}var yn=0,pn=0;function fn(n,u,t,a){if(t=g(t),!!t){var r=Math.max(20,t.length*10),e=a||"middle",c=e==="end"?n-r:e==="start"?n:n-r/2;c<2&&(n+=2-c,e="start",c=2);for(var f=0;f++<10;){var d=A.some(function(h){var l=i[h.id];return c<l.x+l.w-1&&c+r>l.x+1&&u>l.y-2&&u-11<l.y+l.h});if(!d)break;u-=12}u<10&&(u=10),Zn(n,u,t,e),yn=Math.max(yn,c+r),pn=Math.max(pn,u+4)}}function _n(n,u){var t=i[n],a=i[u];if(O){if(Math.abs(t.y-a.y)>=12)return!1;var r=t.x<=a.x?n:u,e=r===n?u:n,c=A.some(function(E){if(E.id===n||E.id===u)return!1;var x=i[E.id];return Math.abs(x.y-t.y)<12&&x.x>i[r].x&&x.x<i[e].x}),f=i[e].x-(i[r].x+i[r].w);return!c&&f>=0&&f<=R+8}if(Math.abs(t.x-a.x)>=12)return!1;var d=t.y<=a.y?n:u,h=d===n?u:n,l=A.some(function(E){if(E.id===n||E.id===u)return!1;var x=i[E.id];return Math.abs(x.x-t.x)<12&&x.y>i[d].y&&x.y<i[h].y}),p=i[h].y-(i[d].y+i[d].h);return!l&&p>=0&&p<=Y+8}function xn(n,u){var t=0,a={};return n.forEach(function(r){a[r]=!0}),A.forEach(function(r){X[r.id]===u&&a[$[r.id]]&&(t=Math.max(t,i[r.id].y+i[r.id].h))}),t}var Nn={};V.forEach(function(n){if(!(!n||!i[n.a]||!i[n.b])){var u=i[n.a],t=i[n.b],a=!!n.single,r,e=n.id||n.a+"-"+n.b;if(_n(n.a,n.b))if(O){var c=u.x<=t.x?u:t,f=u.x<=t.x?t:u,d=(c.cy+f.cy)/2;M(c.x+c.w,d,f.x,d,{dash:a,m:e}),a||M(c.x+c.w,d+3,f.x,d+3,{m:e}),r={x:(c.x+c.w+f.x)/2,y:d},n.note&&fn(r.x,Math.min(c.y,f.y)-4,g(n.note))}else{var h=u.y<=t.y?u:t,l=u.y<=t.y?t:u,p=(h.cx+l.cx)/2;M(p,h.y+h.h,p,l.y,{dash:a,m:e}),a||M(p+3,h.y+h.h,p+3,l.y,{m:e}),r={x:p,y:(h.y+h.h+l.y)/2},n.note&&fn(Math.max(h.x+h.w,l.x+l.w)+6,h.y-4,g(n.note),"start")}else if(O){var E=Math.max(u.y+u.h,t.y+t.h,xn([$[n.a],$[n.b]],X[n.a]))+10;M(u.cx,u.y+u.h,u.cx,E,{dash:a,m:e}),M(t.cx,t.y+t.h,t.cx,E,{dash:a,m:e}),M(u.cx,E,t.cx,E,{dash:a,m:e}),a||M(u.cx,E+3,t.cx,E+3,{m:e}),r={x:(u.cx+t.cx)/2,y:E},n.note&&fn(r.x,Math.min(u.y,t.y)-4,g(n.note))}else{var x=Math.max(u.x+u.w,t.x+t.w)+10;M(u.x+u.w,u.cy,x,u.cy,{dash:a,m:e}),M(t.x+t.w,t.cy,x,t.cy,{dash:a,m:e}),M(x,u.cy,x,t.cy,{dash:a,m:e}),a||M(x+3,u.cy,x+3,t.cy,{m:e}),r={x,y:(u.cy+t.cy)/2},n.note&&fn(x+8,r.y-8,g(n.note),"start")}Nn[[n.a,n.b].slice().sort().join("|")]=r}});function Sn(n){return n.length<2?null:Nn[n.slice().sort().join("|")]||null}function Hn(n,u,t,a,r){return A.some(function(e){if(r[e.id])return!1;var c=i[e.id];return Math.abs(u-a)<.5?u>c.y+1&&u<c.y+c.h-1&&Math.max(n,t)>c.x+1&&Math.min(n,t)<c.x+c.w-1:Math.abs(n-t)<.5?n>c.x+1&&n<c.x+c.w-1&&Math.max(u,a)>c.y+1&&Math.min(u,a)<c.y+c.h-1:!1})}function cn(n,u,t,a,r,e){if(!Hn(n,u,t,a,e)){M(n,u,t,a,{f:r});return}var c=0,f=0;if(A.forEach(function(y){c=Math.max(c,i[y.id].y+i[y.id].h),f=Math.max(f,i[y.id].x+i[y.id].w)}),c+=16,f+=16,O&&Math.abs(n-t)<.5){let y=function(m,o,F,K){return!Hn(m,o,F,K,e)};var d=y,h=1/0,l=f,p,E=null,x=null;A.forEach(function(m){var o=i[m.id];Math.abs(o.y+o.h-u)<2&&n>o.x-1&&n<o.x+o.w+1&&(E=X[m.id],x=$[m.id])});var C=Math.max(u,E==null?u:xn([x],E))+6;for(A.forEach(function(m){h=Math.min(h,i[m.id].x)}),p=0;p<2;p++){var s=p?h-16:f;if(y(n,C,s,C)&&y(s,C,s,a)&&y(s,a,t,a)){l=s;break}}M(n,u,n,C,{f:r}),M(n,C,l,C,{f:r}),M(l,C,l,a,{f:r}),M(l,a,t,a,{f:r})}else if(O){var v=Math.max(u,a);A.forEach(function(y){var m=i[y.id];m.y<v+1&&m.y+m.h>Math.min(u,a)-1&&(v=Math.max(v,m.y+m.h))}),v+=16,M(n,u,n,v,{f:r}),M(n,v,t,v,{f:r}),M(t,v,t,a,{f:r})}else M(n,u,n,c,{f:r}),M(n,c,t,c,{f:r}),M(t,c,t,a,{f:r})}var $n={};function Jn(n,u,t){var a=n+":"+u,r=$n[a]||($n[a]={n:0,map:{}});return r.map[t]==null&&(r.map[t]=r.n++),r.map[t]}var P={},W={};A.forEach(function(n){var u=j(n).filter(function(a){return i[a]});if(u.length){var t=u.slice().sort().join("|");(P[t]||(P[t]={parents:u.slice().sort(),children:[]})).children.push(n.id)}});function Ln(n,u){var t=P[n],a=t.parents.length===2?Sn(t.parents):null,r=[];return O?(a?r.push(a.x+u):t.parents.forEach(function(e){r.push(i[e].cx+u)}),t.children.forEach(function(e){r.push(i[e].cx+u)})):(a?r.push(a.y+u):t.parents.forEach(function(e){r.push(i[e].cy+u)}),t.children.forEach(function(e){r.push(i[e].cy+u)})),r}function Xn(n,u){var t=Ln(n,W[n]||0),a=Ln(u,W[u]||0);return t.some(function(r){return a.some(function(e){return Math.abs(r-e)<.6})})}Object.keys(P).forEach(function(n){var u=Object.keys(P),t=[0,6,-6],a=0,r=99,e;for(e=0;e<t.length;e++){W[n]=t[e];var c=0;if(u.forEach(function(f){f!==n&&W[f]!=null&&Xn(n,f)&&c++}),c<r&&(r=c,a=t[e]),!c)break}W[n]=a}),Object.keys(P).forEach(function(n){var u=P[n],t=X[u.parents[0]]||0,a=Math.max.apply(null,u.parents.map(function(o){return $[o]||0})),r=Jn(t,String(a),n),e=W[n]||0,c=u.parents.length===2?Sn(u.parents):null;if(u.children.sort(function(o,F){return(En[o]||0)-(En[F]||0)}),O){var f=Math.max(Math.max.apply(null,u.parents.map(function(o){return i[o].y+i[o].h})),xn(u.parents.map(function(o){return $[o]}),t)),d=f+14+r*un,h=c?[{x:c.x+e,y:c.y}]:u.parents.map(function(o){return{x:i[o].cx+e,y:i[o].y+i[o].h}}),l={};u.children.forEach(function(o){l[o]=!0}),h.forEach(function(o){o.y<f&&cn(o.x,o.y,o.x,f,n,l),cn(o.x,Math.max(o.y,f),o.x,d,n,l)});var p=h[0].x,E=h[0].x;u.children.forEach(function(o){p=Math.min(p,i[o].cx+e),E=Math.max(E,i[o].cx+e)}),h.forEach(function(o){p=Math.min(p,o.x),E=Math.max(E,o.x)}),M(p,d,E,d,{f:n}),u.children.forEach(function(o){M(i[o].cx+e,d,i[o].cx+e,i[o].y,{f:n})})}else{var x=Math.max.apply(null,u.parents.map(function(o){return i[o].x+i[o].w})),C=x+14+r*un;c&&c.x>C&&(C=c.x+14+r*un);var s=c?[{x:c.x,y:c.y+e}]:u.parents.map(function(o){return{x:i[o].x+i[o].w,y:i[o].cy+e}}),v={};u.children.forEach(function(o){v[o]=!0}),s.forEach(function(o){var F=o.x;F<x&&!(c&&Math.abs(o.x-c.x)<1)&&(cn(F,o.y,x,o.y,n,v),F=x),cn(F,o.y,C,o.y,n,v)});var y=s[0].y,m=s[0].y;u.children.forEach(function(o){y=Math.min(y,i[o].cy+e),m=Math.max(m,i[o].cy+e)}),s.forEach(function(o){y=Math.min(y,o.y),m=Math.max(m,o.y)}),M(C,y,C,m,{f:n}),u.children.forEach(function(o){M(C,i[o].cy+e,i[o].x,i[o].cy+e,{f:n})})}});var q=0,G=0;if(A.forEach(function(n){q=Math.max(q,i[n.id].x+i[n.id].w),G=Math.max(G,i[n.id].y+i[n.id].h)}),q=Math.max(q,yn),G=Math.max(G,pn),en.setAttribute("width",q+40),en.setAttribute("height",G+40),rn.style.width=q+40+"px",rn.style.height=G+40+"px",A.some(function(n){return g(n.addr)||g(n.honseki)})){var zn=document.getElementById("extra"),Pn=document.createElement("h2");Pn.textContent="\u4F4F\u6240\u30FB\u672C\u7C4D",zn.appendChild(Pn);var hn=document.createElement("table");hn.className="addr",hn.innerHTML="<thead><tr><th>\u6C0F\u540D</th><th>\u7D9A\u67C4</th><th>\u4F4F\u6240</th><th>\u672C\u7C4D</th></tr></thead>";var qn=document.createElement("tbody");A.forEach(function(n){if(!(!g(n.addr)&&!g(n.honseki))){var u=document.createElement("tr");[n.name,n.rel||"",n.addr||"",n.honseki||""].forEach(function(t){var a=document.createElement("td");a.textContent=g(t),u.appendChild(a)}),qn.appendChild(u)}}),hn.appendChild(qn),zn.appendChild(hn)}document.getElementById("ttl").textContent=D.title||"\u76F8\u7D9A\u95A2\u4FC2\u56F3",document.getElementById("left").textContent=D.date?"\u4F5C\u6210\u65E5 "+D.date:"",document.getElementById("right").textContent=D.author?"\u4F5C\u6210\u8005 "+D.author:"\u4F5C\u6210\u8005 \u5229\u7528\u8005";var vn=q+40,An=G+40,Rn=277*96/25.4,Yn=18240/25.4;function ln(){var n=Rn-20,u=Math.max(80,Yn-86-12),t=Math.min(1,n/Math.max(vn,1),u/Math.max(An,1));(!isFinite(t)||t<=0)&&(t=1),t<.62&&(t=.62),rn.style.transform="scale("+t+")";var a=document.getElementById("stageWrap");a.style.width=vn*t+"px",a.style.height=An*t+"px",a.setAttribute("data-scale",String(t));var r=document.getElementById("scaleNote");vn*t>n+1||An*t>u+1?(r.style.display="block",r.textContent="\u4EBA\u6570\u304C\u591A\u3044\u305F\u3081\u56F3\u306F\u8AAD\u3081\u308B\u5927\u304D\u3055\u306E\u307E\u307E\u306B\u3057\u3001\u5370\u5237\u3067\u306F\u7D9A\u304D\u306E\u30DA\u30FC\u30B8\u306B\u5206\u3051\u307E\u3059\u3002"):r.style.display="none"}ln(),window.addEventListener("resize",ln),window.addEventListener("beforeprint",ln),window.addEventListener("afterprint",ln)})();
 </script>
 </body>
 </html>
