@@ -1064,6 +1064,68 @@ describe("inheritance chart template", () => {
     }
   });
 
+  it("routes a vertical grandchild line below taller spouses on both sides", () => {
+    const proto = HTMLElement.prototype;
+    const original = Object.getOwnPropertyDescriptor(proto, "offsetHeight");
+    Object.defineProperty(proto, "offsetHeight", {
+      configurable: true,
+      get() {
+        const id = this.getAttribute?.("data-pid");
+        if (id === "w1" || id === "w2") return 88;
+        if (this.classList?.contains("person")) return 72;
+        return original?.get ? original.get.call(this) : 72;
+      },
+    });
+    try {
+      renderChart({
+        decedent: "d",
+        layout: "vertical",
+        persons: [
+          { id: "w1", name: "前妻" },
+          { id: "d", name: "被相続人", kind: "dec", death: "令和7年" },
+          { id: "w2", name: "後妻" },
+          { id: "c1", name: "子", of: "d" },
+          { id: "cw", name: "子の配偶者" },
+          { id: "g1", name: "孫養子", of: ["c1", "cw", "d"] },
+        ],
+        marriages: [
+          { id: "m1", a: "d", b: "w1" },
+          { id: "m2", a: "d", b: "w2" },
+          { id: "m3", a: "c1", b: "cw" },
+        ],
+      });
+      expect(pos("w1").h).toBe(88);
+      expect(pos("d").h).toBe(72);
+      expect(pos("w2").h).toBe(88);
+      const boxes = ["w1", "d", "w2", "c1", "cw", "g1"].map((id) => ({ id, ...pos(id) }));
+      for (const line of document.querySelectorAll("#svg line")) {
+        const x1 = Number(line.getAttribute("x1"));
+        const y1 = Number(line.getAttribute("y1"));
+        const x2 = Number(line.getAttribute("x2"));
+        const y2 = Number(line.getAttribute("y2"));
+        for (const box of boxes) {
+          const horizontal = Math.abs(y1 - y2) < 0.5;
+          const vertical = Math.abs(x1 - x2) < 0.5;
+          const hit = horizontal
+            ? y1 > box.y + 1 &&
+              y1 < box.y + box.h - 1 &&
+              Math.max(x1, x2) > box.x + 1 &&
+              Math.min(x1, x2) < box.x + box.w - 1
+            : vertical
+              ? x1 > box.x + 1 &&
+                x1 < box.x + box.w - 1 &&
+                Math.max(y1, y2) > box.y + 1 &&
+                Math.min(y1, y2) < box.y + box.h - 1
+              : false;
+          expect(hit, `${box.id} ${x1},${y1}-${x2},${y2}`).toBe(false);
+        }
+      }
+    } finally {
+      if (original) Object.defineProperty(proto, "offsetHeight", original);
+      else delete (proto as { offsetHeight?: unknown }).offsetHeight;
+    }
+  });
+
   it("keeps tall-box vertical grandchild adoption clear for every person order", () => {
     const proto = HTMLElement.prototype;
     const original = Object.getOwnPropertyDescriptor(proto, "offsetHeight");
