@@ -58,6 +58,9 @@ describe("bundled note templates", () => {
       expect(html, item.id).toContain("@media print");
       expect(item.memo, item.id).toContain("template_note_id");
       expect(item.memo, item.id).toContain("create_html");
+      expect(item.memo, item.id).toContain("仕上げ確認");
+      expect(item.memo, item.id).toContain("output_file");
+      expect(item.memo, item.id).toContain("edit_html");
     }
     for (const item of BUNDLED_NOTE_TEMPLATES.filter((row) => row.kind === "procedure")) {
       expect(htmlFences(item.memo), item.id).toHaveLength(0);

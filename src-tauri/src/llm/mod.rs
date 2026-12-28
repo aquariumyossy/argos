@@ -7,6 +7,7 @@ pub mod commands;
 pub mod completeness;
 pub mod context;
 pub mod create_html;
+pub mod html_data_check;
 pub mod create_office;
 pub mod created_files;
 pub mod endpoints;

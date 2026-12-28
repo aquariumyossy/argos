@@ -63,10 +63,21 @@ pub fn exec_create_with_template(
     template_memo: Option<&str>,
 ) -> OfficeToolResult {
     match write_html_with_template(data_dir, args, template_memo) {
-        Ok(file) => OfficeToolResult {
-            message: html_tool_message(&file),
-            saved: Some(file),
-        },
+        Ok(file) => {
+            let embedded = template_note_id(args).is_some() || template_path_arg(args).is_some();
+            let data = if embedded {
+                crate::llm::html_data_check::data_from_args(args)
+            } else {
+                None
+            };
+            OfficeToolResult {
+                message: crate::llm::html_data_check::with_findings(
+                    &html_tool_message(&file),
+                    data.as_ref(),
+                ),
+                saved: Some(file),
+            }
+        }
         Err(message) => OfficeToolResult {
             message,
             saved: None,
@@ -77,7 +88,14 @@ pub fn exec_create_with_template(
 pub fn exec_edit(data_dir: &Path, args: &Value) -> String {
     let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string();
     match edit_html_at(data_dir, args, &stamp) {
-        Ok(edited) => edited.report,
+        Ok(edited) => {
+            let data = crate::llm::html_data_check::data_from_args(args).or_else(|| {
+                fs::read_to_string(&edited.saved.path)
+                    .ok()
+                    .and_then(|html| crate::llm::html_data_check::data_from_html(&html))
+            });
+            crate::llm::html_data_check::with_findings(&edited.report, data.as_ref())
+        }
         Err(message) => message,
     }
 }
@@ -1052,7 +1070,7 @@ fn create_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_CREATE_HTML,
-            "description": "新しい HTML を作り出力フォルダに保存する。小さな計算アプリに使う。CSS と JavaScript 可。html は完全な文書。既存は上書きしない。ファイル名を回答に書く。ひな形は template_note_id か template_path と data。html と同時不可。崩れたら read_note で説明し、直した HTML は別ファイル。ノートへ戻すのは OK のあと write_note。マーカーは const d = /*ARGOS_DATA*/; 直後に初期値を置かない。",
+            "description": "新しい HTML を作り出力フォルダに保存する。小さな計算アプリに使う。CSS と JavaScript 可。html は完全な文書。既存は上書きしない。ファイル名を回答に書く。ひな形は template_note_id か template_path と data。html と同時不可。崩れたら read_note で説明し、直した HTML は別ファイル。ノートへ戻すのは OK のあと write_note。マーカーは const d = /*ARGOS_DATA*/; 直後に初期値を置かない。data が相続関係図なら重複 id などを結果に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1073,7 +1091,7 @@ fn edit_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_EDIT_HTML,
-            "description": "出力フォルダの HTML を編集し、元は残して新しいファイルを保存する。filename は output_file の名前。html は完全な文書。data だけなら ARGOS_DATA_START/END の JSON だけ差し替える。html と data は同時不可。切れたソースは保存しない。候補が複数なら名前を挙げて聞く。結果のファイル名を回答に書く。",
+            "description": "出力フォルダの HTML を編集し、元は残して新しいファイルを保存する。filename は output_file の名前。html は完全な文書。data だけなら ARGOS_DATA_START/END の JSON だけ差し替える。html と data は同時不可。切れたソースは保存しない。候補が複数なら名前を挙げて聞く。結果のファイル名を回答に書く。data が相続関係図なら重複 id などを結果に書く。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1354,6 +1372,11 @@ mod tests {
         let result = exec_create(&tmp.0, &json!({"filename": "a", "html": page("<p>x</p>")}));
         assert!(result.saved.is_some());
         assert!(!result.message.contains(OFFICE_MARKER));
+        assert!(
+            !result.message.contains("データの確認"),
+            "{}",
+            result.message
+        );
     }
 
     #[test]
@@ -1643,9 +1666,9 @@ mod tests {
         }
         let saved =
             write_html_with_template(&tmp.0, &template_args("空", json!({})), Some(&memo)).unwrap();
-        assert!(fs::read_to_string(&saved.path)
-            .unwrap()
-            .contains(&format!("const data = {ARGOS_DATA_START}{{}}{ARGOS_DATA_END};")));
+        assert!(fs::read_to_string(&saved.path).unwrap().contains(&format!(
+            "const data = {ARGOS_DATA_START}{{}}{ARGOS_DATA_END};"
+        )));
         let listed = write_html_with_template(
             &tmp.0,
             &template_args("列", json!(["甲", "乙"])),
@@ -2015,7 +2038,8 @@ mod tests {
         let search = docs.join("chart.htm");
         fs::write(&search, template).unwrap();
         let from_search =
-            read_html_template_file(&tmp.0, &[docs.clone()], &[], search.to_str().unwrap()).unwrap();
+            read_html_template_file(&tmp.0, &[docs.clone()], &[], search.to_str().unwrap())
+                .unwrap();
         assert_eq!(from_search, template);
         let saved_search = write_html_with_template(
             &tmp.0,
@@ -2043,7 +2067,11 @@ mod tests {
         let txt = read_html_template_file(&tmp.0, &[], &[], "メモ.txt").unwrap_err();
         assert!(txt.contains(".html"), "{txt}");
         let dotted = output.join("..").join("outside.html");
-        fs::write(tmp.0.join("outside.html"), "<script>/*ARGOS_DATA*/</script>").unwrap();
+        fs::write(
+            tmp.0.join("outside.html"),
+            "<script>/*ARGOS_DATA*/</script>",
+        )
+        .unwrap();
         let traversal =
             read_html_template_file(&tmp.0, &[], &[], dotted.to_str().unwrap()).unwrap_err();
         assert!(traversal.contains("外"), "{traversal}");
@@ -2089,13 +2117,9 @@ mod tests {
         fs::write(&hidden, template).unwrap();
         fs::write(&visible, template).unwrap();
         let excludes = vec![secret.to_string_lossy().into_owned()];
-        let hidden_err = read_html_template_file(
-            &tmp.0,
-            &[docs.clone()],
-            &excludes,
-            hidden.to_str().unwrap(),
-        )
-        .unwrap_err();
+        let hidden_err =
+            read_html_template_file(&tmp.0, &[docs.clone()], &excludes, hidden.to_str().unwrap())
+                .unwrap_err();
         assert!(hidden_err.contains("除外"), "{hidden_err}");
         let allowed = read_html_template_file(
             &tmp.0,
@@ -2259,7 +2283,10 @@ mod tests {
         let written = fs::read_to_string(&saved.path).unwrap();
         assert!(written.contains(ARGOS_DATA_START), "{file}: {written}");
         assert!(written.contains(ARGOS_DATA_END), "{file}");
-        assert!(!written.contains(ARGOS_DATA_MARKER), "{file}: leftover marker");
+        assert!(
+            !written.contains(ARGOS_DATA_MARKER),
+            "{file}: leftover marker"
+        );
         let edited = edit_html_at(
             &tmp.0,
             &json!({"filename": saved.name, "data": updated}),
@@ -2272,6 +2299,80 @@ mod tests {
         assert!(again.starts_with(prefix), "{file}");
         assert!(again.ends_with(suffix), "{file}");
         assert_ne!(again, written, "{file}");
+    }
+
+    #[test]
+    fn create_and_edit_html_report_inheritance_chart_findings() {
+        let tmp = Tmp::new();
+        let memo = bundled_memo("sozoku-kankei.md");
+        let created = exec_create_with_template(
+            &tmp.0,
+            &json!({
+                "filename": "相続関係図",
+                "template_note_id": "bundled",
+                "data": {
+                    "decedent": "p1",
+                    "persons": [
+                        {"id": "p1", "name": "被相続人", "kind": "dec"},
+                        {"id": "p1", "name": "別人"}
+                    ]
+                }
+            }),
+            Some(&memo),
+        );
+        assert!(created.saved.is_some(), "{}", created.message);
+        assert!(
+            created.message.contains("データの確認"),
+            "{}",
+            created.message
+        );
+        assert!(created.message.contains("重複"), "{}", created.message);
+        assert!(created.message.contains("edit_html"), "{}", created.message);
+        assert!(!created.message.contains("秀平") && !created.message.contains("吉田"));
+
+        let other = exec_create_with_template(
+            &tmp.0,
+            &json!({
+                "filename": "時系列",
+                "template_note_id": "bundled",
+                "data": {
+                    "title": "時系列表",
+                    "rows": [{"when": "令和5年4月1日", "event": "契約"}]
+                }
+            }),
+            Some(&bundled_memo("jikeiretsu.md")),
+        );
+        assert!(other.saved.is_some(), "{}", other.message);
+        assert!(!other.message.contains("データの確認"), "{}", other.message);
+
+        let raw = exec_create(
+            &tmp.0,
+            &json!({"filename": "計算", "html": page("<p>計算</p>"), "data": {"persons": []}}),
+        );
+        assert!(raw.saved.is_some());
+        assert!(!raw.message.contains("データの確認"), "{}", raw.message);
+
+        let saved = created.saved.unwrap();
+        let edited = exec_edit(
+            &tmp.0,
+            &json!({
+                "filename": saved.name,
+                "data": {
+                    "decedent": "p1",
+                    "persons": [
+                        {"id": "p1", "name": "被相続人", "kind": "dec"},
+                        {"id": "p2", "name": "長男", "of": "p1"},
+                        {"id": "p3", "name": "孫", "of": "p2", "role": "代襲相続人"},
+                        {"id": "p9", "name": "知人"}
+                    ]
+                }
+            }),
+        );
+        assert!(edited.contains("データの確認"), "{edited}");
+        assert!(edited.contains("死亡日"), "{edited}");
+        assert!(edited.contains("代襲相続"), "{edited}");
+        assert!(edited.contains("p9"), "{edited}");
+        assert!(edited.contains(OFFICE_MARKER), "{edited}");
     }
 
     #[test]
