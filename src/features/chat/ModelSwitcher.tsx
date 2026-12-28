@@ -10,6 +10,8 @@ type ModelChoiceGroup = {
 type ModelChoices = {
   activeEndpoint: number | null;
   activeModel: string;
+  subagentEndpoint: number | null;
+  subagentModel: string;
   groups: ModelChoiceGroup[];
 };
 
@@ -20,6 +22,8 @@ type ModelSwitcherProps = {
   onSelected: () => void;
   onError: (message: string) => void;
 };
+
+type ModelTab = "main" | "sub";
 
 const PANEL_WIDTH = 320;
 
@@ -34,6 +38,12 @@ function serverLabel(group: ModelChoiceGroup): string {
   return host ? `${name}（${host}）` : name;
 }
 
+function shortModelLabel(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed.length <= 12) return trimmed;
+  return `${trimmed.slice(0, 11)}…`;
+}
+
 export default function ModelSwitcher({
   model,
   threadId,
@@ -42,7 +52,9 @@ export default function ModelSwitcher({
   onError,
 }: ModelSwitcherProps) {
   const [open, setOpen] = useState(false);
+  const [tab, setTab] = useState<ModelTab>("main");
   const [choices, setChoices] = useState<ModelChoices | null>(null);
+  const [subagentModel, setSubagentModel] = useState("");
   const [loading, setLoading] = useState(false);
   const [alignRight, setAlignRight] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -55,6 +67,19 @@ export default function ModelSwitcher({
   useEffect(() => {
     setOpen(false);
   }, [threadId]);
+
+  useEffect(() => {
+    const args = threadId ? { threadId } : {};
+    void invoke<ModelChoices>("llm_model_choices", { ...args, fetch: false })
+      .then((next) => {
+        setSubagentModel(
+          next.subagentEndpoint == null ? "" : (next.subagentModel || "").trim(),
+        );
+      })
+      .catch(() => {
+        /* keep the last subagent label */
+      });
+  }, [model, threadId]);
 
   useEffect(() => {
     if (!open) return;
@@ -89,6 +114,9 @@ export default function ModelSwitcher({
         });
         if (request.current !== turn) return;
         setChoices(next);
+        setSubagentModel(
+          next.subagentEndpoint == null ? "" : (next.subagentModel || "").trim(),
+        );
       }
     } catch (error) {
       if (request.current === turn) onError(String(error));
@@ -104,6 +132,7 @@ export default function ModelSwitcher({
     }
     const left = rootRef.current?.getBoundingClientRect().left ?? 0;
     setAlignRight(left + PANEL_WIDTH > window.innerWidth);
+    setTab("main");
     setOpen(true);
     void load();
   }
@@ -122,21 +151,60 @@ export default function ModelSwitcher({
     }
   }
 
+  async function pickSubagent(group: ModelChoiceGroup, name: string) {
+    setOpen(false);
+    try {
+      await invoke("llm_select_subagent_model", {
+        endpoint: group.endpoint,
+        url: group.url,
+        model: name,
+      });
+      setSubagentModel(name);
+      onSelected();
+    } catch (error) {
+      onError(String(error));
+    }
+  }
+
+  async function clearSubagent() {
+    setOpen(false);
+    try {
+      await invoke("llm_clear_subagent");
+      setSubagentModel("");
+      onSelected();
+    } catch (error) {
+      onError(String(error));
+    }
+  }
+
   const groups = choices?.groups ?? [];
   const nothing = !loading && choices !== null && groups.every((group) => !group.models.length);
+  const subagentOn = Boolean(subagentModel);
+  const buttonLabel = subagentOn
+    ? `モデルの切り替え（使用中: ${model || "未設定"}、サブ: ${subagentModel}）`
+    : `モデルの切り替え（使用中: ${model || "未設定"}）`;
 
   return (
     <div className="chat-model-wrap" ref={rootRef}>
       <button
         type="button"
         className="chat-tpl chat-model-button"
-        title={model || "モデル未設定"}
-        aria-label={`モデルの切り替え（使用中: ${model || "未設定"}）`}
+        title={
+          subagentOn
+            ? `${model || "モデル未設定"}（サブ: ${subagentModel}）`
+            : model || "モデル未設定"
+        }
+        aria-label={buttonLabel}
         aria-expanded={open}
         disabled={disabled}
         onClick={toggle}
       >
         <span className="chat-model-name">{model || "モデル未設定"}</span>
+        {subagentOn ? (
+          <span className="chat-model-sub" title={`サブ: ${subagentModel}`}>
+            サブ {shortModelLabel(subagentModel)}
+          </span>
+        ) : null}
         <span aria-hidden="true">▾</span>
       </button>
       {open ? (
@@ -145,6 +213,40 @@ export default function ModelSwitcher({
           role="dialog"
           aria-label="モデルの切り替え"
         >
+          <div className="chat-model-tabs" role="tablist" aria-label="メインとサブ">
+            <button
+              type="button"
+              role="tab"
+              className={`chat-model-tab${tab === "main" ? " is-on" : ""}`}
+              aria-selected={tab === "main"}
+              onClick={() => setTab("main")}
+            >
+              メイン
+            </button>
+            <span className="chat-model-tab-sep" aria-hidden="true">
+              ｜
+            </span>
+            <button
+              type="button"
+              role="tab"
+              className={`chat-model-tab${tab === "sub" ? " is-on" : ""}`}
+              aria-selected={tab === "sub"}
+              onClick={() => setTab("sub")}
+            >
+              サブ
+            </button>
+          </div>
+          {tab === "sub" ? (
+            <button
+              type="button"
+              className="chat-model-option"
+              aria-pressed={choices?.subagentEndpoint == null}
+              onClick={() => void clearSubagent()}
+            >
+              <span aria-hidden="true">{choices?.subagentEndpoint == null ? "✓" : ""}</span>
+              <span>使わない</span>
+            </button>
+          ) : null}
           {groups.map((group) => (
             <div key={group.endpoint} role="group" aria-label={serverLabel(group)}>
               {groups.length > 1 ? (
@@ -152,15 +254,20 @@ export default function ModelSwitcher({
               ) : null}
               {group.models.map((name) => {
                 const current =
-                  group.endpoint === choices?.activeEndpoint && name === choices.activeModel;
+                  tab === "main"
+                    ? group.endpoint === choices?.activeEndpoint && name === choices.activeModel
+                    : group.endpoint === choices?.subagentEndpoint &&
+                      name === choices.subagentModel;
                 return (
                   <button
-                    key={name}
+                    key={`${tab}-${name}`}
                     type="button"
                     className="chat-model-option"
                     title={name}
                     aria-pressed={current}
-                    onClick={() => void pick(group, name)}
+                    onClick={() =>
+                      void (tab === "main" ? pick(group, name) : pickSubagent(group, name))
+                    }
                   >
                     <span aria-hidden="true">{current ? "✓" : ""}</span>
                     <span>{name}</span>

@@ -1990,6 +1990,43 @@ body.md-col-resizing {
   white-space: nowrap;
 }
 
+.chat-model-sub {
+  max-width: 8em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 0.85em;
+  opacity: 0.85;
+}
+
+.chat-model-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 6px;
+}
+
+.chat-model-tab {
+  border: none;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.85em;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.chat-model-tab.is-on {
+  color: inherit;
+  font-weight: 600;
+}
+
+.chat-model-tab-sep {
+  color: var(--muted);
+  font-size: 0.85em;
+}
+
 .chat-model-panel {
   position: absolute;
   bottom: calc(100% + 6px);

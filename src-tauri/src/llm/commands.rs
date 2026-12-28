@@ -1382,6 +1382,8 @@ pub struct ModelChoiceGroup {
 pub struct ModelChoices {
     active_endpoint: Option<usize>,
     active_model: String,
+    subagent_endpoint: Option<usize>,
+    subagent_model: String,
     groups: Vec<ModelChoiceGroup>,
 }
 
@@ -1424,6 +1426,18 @@ async fn model_choices(
         .find(|(_, row)| same_url(row) && row.model.trim() == active_model)
         .or_else(|| rows.iter().find(|(_, row)| same_url(row)))
         .map(|(index, _)| *index);
+    let subagent_index = crate::llm::subagent::normalize_endpoint_index(
+        settings.llm_subagent_endpoint,
+        &settings.llm_endpoints,
+    );
+    let subagent_endpoint = if subagent_index < 0 {
+        None
+    } else {
+        Some(subagent_index as usize)
+    };
+    let subagent_model = crate::llm::subagent::resolve_endpoint(&settings)
+        .map(|endpoint| endpoint.model)
+        .unwrap_or_default();
     let groups = rows
         .iter()
         .zip(lists)
@@ -1433,6 +1447,12 @@ async fn model_choices(
                 if !model.is_empty() && !models.contains(&model) {
                     models.push(model);
                 }
+            }
+            if subagent_endpoint == Some(*index)
+                && !subagent_model.is_empty()
+                && !models.contains(&subagent_model)
+            {
+                models.push(subagent_model.clone());
             }
             ModelChoiceGroup {
                 endpoint: *index,
@@ -1444,6 +1464,8 @@ async fn model_choices(
     ModelChoices {
         active_endpoint,
         active_model,
+        subagent_endpoint,
+        subagent_model,
         groups,
     }
 }
@@ -1467,6 +1489,58 @@ fn store_model_choice(
     *live = next.clone();
     llm::endpoints::forget_thread_endpoints(&next);
     Ok(next)
+}
+
+/// Pin the subagent to one connection and an explicit model. The connection's
+/// saved main model and priority flag stay as they are.
+fn store_subagent_choice(
+    state: &AppState,
+    endpoint: usize,
+    url: &str,
+    model: &str,
+) -> Result<crate::db::Settings, String> {
+    let mut live = state.settings.write();
+    let mut next = live.clone();
+    llm::endpoints::sync_settings_endpoints(&mut next);
+    let url = llm::normalize_base_url(url);
+    let model = model.trim();
+    let same_row = !url.is_empty()
+        && next
+            .llm_endpoints
+            .get(endpoint)
+            .is_some_and(|row| llm::normalize_base_url(&row.url) == url);
+    if !same_row || model.is_empty() {
+        return Err("接続先の設定が変わりました。一覧を開き直して選んでください。".into());
+    }
+    next.llm_subagent_endpoint = endpoint as i32;
+    next.llm_subagent_model = model.to_string();
+    crate::llm::subagent::normalize_subagent_settings(&mut next);
+    crate::db::retain_endpoint_contexts(&mut next);
+    crate::commands::commit_settings(state, &next)?;
+    *live = next.clone();
+    Ok(next)
+}
+
+fn store_cleared_subagent(state: &AppState) -> Result<crate::db::Settings, String> {
+    let mut live = state.settings.write();
+    let mut next = live.clone();
+    next.llm_subagent_endpoint = -1;
+    next.llm_subagent_model.clear();
+    crate::llm::subagent::normalize_subagent_settings(&mut next);
+    crate::db::retain_endpoint_contexts(&mut next);
+    crate::commands::commit_settings(state, &next)?;
+    *live = next.clone();
+    Ok(next)
+}
+
+fn probe_subagent_context<R: Runtime + 'static>(
+    app: &AppHandle<R>,
+    state: &Arc<AppState>,
+    settings: &crate::db::Settings,
+) {
+    if let Some((url, api_key, model)) = crate::llm::subagent::resolved_subagent_target(settings) {
+        start_context_probe(app, state, url, api_key, model);
+    }
 }
 
 #[tauri::command]
@@ -1497,6 +1571,30 @@ pub async fn llm_select_model(
             row.model.clone(),
         );
     }
+    let _ = app.emit("settings-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn llm_select_subagent_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    endpoint: usize,
+    url: String,
+    model: String,
+) -> Result<(), String> {
+    let saved = store_subagent_choice(state.inner(), endpoint, &url, &model)?;
+    probe_subagent_context(&app, state.inner(), &saved);
+    let _ = app.emit("settings-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn llm_clear_subagent(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    store_cleared_subagent(state.inner())?;
     let _ = app.emit("settings-updated", ());
     Ok(())
 }
@@ -1588,7 +1686,7 @@ fn store_endpoint_context(state: &AppState, url: &str, model: &str, tokens: Opti
 }
 
 /// Learn the context for the next message. This does not wait, so a send stays responsive.
-fn start_context_probe<R: Runtime + 'static>(
+pub(crate) fn start_context_probe<R: Runtime + 'static>(
     app: &AppHandle<R>,
     state: &Arc<AppState>,
     url: String,
@@ -9653,6 +9751,80 @@ mod tests {
             .load_settings();
         assert_eq!(stored.llm_model, "served-model");
         assert_eq!(stored.llm_endpoints[0].model, "served-model");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn selecting_a_subagent_model_leaves_the_connection_model_and_priority() {
+        let dir = std::env::temp_dir().join(format!("argos-sub-models-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = r#"{"data":[{"id":"test-model"},{"id":"served-model"}]}"#;
+        let (port, _seen) = serve_script(vec![http_status(200, "OK", body)]);
+        let state = test_state(&dir, port, 8);
+        let url = format!("http://127.0.0.1:{port}/v1");
+        {
+            let mut settings = state.settings.write();
+            settings.llm_endpoints = vec![crate::db::LlmEndpoint {
+                url: url.clone(),
+                api_key: String::new(),
+                model: "test-model".into(),
+                priority: true,
+            }];
+            settings.llm_base_url = url.clone();
+            settings.llm_model = "test-model".into();
+        }
+        state
+            .db
+            .save_settings(&state.settings.read().clone())
+            .unwrap();
+
+        store_subagent_choice(&state, 0, &url, "served-model").unwrap();
+        {
+            let live = state.settings.read();
+            assert_eq!(live.llm_endpoints[0].model, "test-model");
+            assert!(live.llm_endpoints[0].priority);
+            assert_eq!(live.llm_model, "test-model");
+            assert_eq!(live.llm_subagent_endpoint, 0);
+            assert_eq!(live.llm_subagent_model, "served-model");
+        }
+        let stored = crate::db::Db::open(&dir.join("argos.db"))
+            .unwrap()
+            .load_settings();
+        assert_eq!(stored.llm_endpoints[0].model, "test-model");
+        assert!(stored.llm_endpoints[0].priority);
+        assert_eq!(stored.llm_subagent_model, "served-model");
+
+        let listed = model_choices(state.settings.read().clone(), "", false).await;
+        assert_eq!(listed.subagent_endpoint, Some(0));
+        assert_eq!(listed.subagent_model, "served-model");
+        assert!(listed.groups[0].models.contains(&"served-model".to_string()));
+        assert!(crate::llm::subagent::subagent_needs_context_probe(
+            &state.settings.read()
+        ));
+
+        store_model_choice(&state, 0, &url, "served-model").unwrap();
+        {
+            let live = state.settings.read();
+            assert_eq!(live.llm_endpoints[0].model, "served-model");
+            assert_eq!(live.llm_subagent_endpoint, 0);
+            assert_eq!(live.llm_subagent_model, "served-model");
+        }
+        store_model_choice(&state, 0, &url, "test-model").unwrap();
+        {
+            let live = state.settings.read();
+            assert_eq!(live.llm_endpoints[0].model, "test-model");
+            assert_eq!(live.llm_subagent_model, "served-model");
+        }
+
+        store_cleared_subagent(&state).unwrap();
+        {
+            let live = state.settings.read();
+            assert_eq!(live.llm_subagent_endpoint, -1);
+            assert!(live.llm_subagent_model.is_empty());
+            assert_eq!(live.llm_endpoints[0].model, "test-model");
+            assert!(live.llm_endpoints[0].priority);
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

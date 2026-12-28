@@ -2,8 +2,11 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Settings from "./Settings";
 
-const { mockInvoke } = vi.hoisted(() => ({
+type Handler = () => void;
+
+const { mockInvoke, listeners } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
+  listeners: new Map<string, Handler>(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -11,7 +14,12 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: async () => () => {},
+  listen: async (name: string, cb: Handler) => {
+    listeners.set(name, cb);
+    return () => {
+      if (listeners.get(name) === cb) listeners.delete(name);
+    };
+  },
 }));
 
 vi.mock("@tauri-apps/api/window", () => ({
@@ -64,6 +72,7 @@ const baseSettings = {
   ],
   llmAutoSwitch: false,
   llmSubagentEndpoint: -1,
+  llmSubagentModel: "",
   llmTimeoutMs: 120000,
   llmMaxContextTokens: 131072,
   llmSystemPrompt: "独自のシステムプロンプトです。",
@@ -79,32 +88,55 @@ const baseSettings = {
   ocrPaused: false,
 };
 
-function mockSettings(initial = baseSettings) {
-  mockInvoke.mockImplementation(async (cmd: string, args?: { settings?: typeof baseSettings }) => {
-    if (cmd === "get_settings") return { ...initial, calendarIcalFeeds: [] };
-    if (cmd === "update_settings") return { ...args?.settings, calendarIcalFeeds: [] };
-    if (
-      cmd === "list_folders" ||
-      cmd === "list_exclude_paths" ||
-      cmd === "list_search_words" ||
-      cmd === "mail_list_folders" ||
-      cmd === "calendar_list_folders"
-    ) {
-      return [];
-    }
-    if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
-    if (cmd === "get_lan_ip_hint") return null;
-    return null;
-  });
+function optionValue(index: number, model: string): string {
+  return `${index}\n${model}`;
+}
+
+function mockSettings(
+  initial: typeof baseSettings = baseSettings,
+  modelsByUrl: Record<string, string[]> = {},
+) {
+  let current = { ...initial, llmEndpoints: initial.llmEndpoints.map((ep) => ({ ...ep })) };
+  mockInvoke.mockImplementation(
+    async (cmd: string, args?: { settings?: typeof baseSettings; endpoint?: { url?: string } }) => {
+      if (cmd === "get_settings") return { ...current, calendarIcalFeeds: [] };
+      if (cmd === "update_settings") {
+        current = { ...(args?.settings ?? current), calendarIcalFeeds: [] };
+        return current;
+      }
+      if (cmd === "llm_list_models") {
+        const url = args?.endpoint?.url ?? "";
+        return (modelsByUrl[url] ?? []).map((id) => ({ id }));
+      }
+      if (
+        cmd === "list_folders" ||
+        cmd === "list_exclude_paths" ||
+        cmd === "list_search_words" ||
+        cmd === "mail_list_folders" ||
+        cmd === "calendar_list_folders"
+      ) {
+        return [];
+      }
+      if (cmd === "mail_indexed_count" || cmd === "calendar_event_count") return 0;
+      if (cmd === "get_lan_ip_hint") return null;
+      return null;
+    },
+  );
+  return {
+    setCurrent(next: typeof baseSettings) {
+      current = { ...next, llmEndpoints: next.llmEndpoints.map((ep) => ({ ...ep })) };
+    },
+  };
 }
 
 describe("subagent endpoint setting", () => {
   afterEach(() => {
     cleanup();
     mockInvoke.mockReset();
+    listeners.clear();
   });
 
-  it("defaults to unused and saves the chosen registered endpoint", async () => {
+  it("defaults to unused and saves the chosen registered model", async () => {
     mockSettings();
     render(<Settings />);
     fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
@@ -113,8 +145,10 @@ describe("subagent endpoint setting", () => {
       name: "サブエージェントの接続先",
     })) as HTMLSelectElement;
     expect(select.value).toBe("");
+    expect(screen.getByRole("group", { name: "接続先 1" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "接続先 2" })).toBeTruthy();
 
-    fireEvent.change(select, { target: { value: "1" } });
+    fireEvent.change(select, { target: { value: optionValue(1, "fast") } });
     fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
 
     await waitFor(() => {
@@ -123,20 +157,38 @@ describe("subagent endpoint setting", () => {
     });
     const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
     const saved = saves[saves.length - 1]?.[1] as {
-      settings: { llmSubagentEndpoint: number };
+      settings: { llmSubagentEndpoint: number; llmSubagentModel: string };
     };
     expect(saved.settings.llmSubagentEndpoint).toBe(1);
+    expect(saved.settings.llmSubagentModel).toBe("fast");
+  });
+
+  it("lists fetched models and keeps a saved subagent model that is no longer listed", async () => {
+    mockSettings(
+      { ...baseSettings, llmSubagentEndpoint: 1, llmSubagentModel: "tiny" },
+      { "http://127.0.0.1:11435/v1": ["fast", "other"] },
+    );
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    const select = (await screen.findByRole("combobox", {
+      name: "サブエージェントの接続先",
+    })) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "other" })).toBeTruthy();
+    });
+    expect(screen.getByRole("option", { name: "tiny" })).toBeTruthy();
+    expect(select.value).toBe(optionValue(1, "tiny"));
   });
 
   it("clears the selection when the chosen endpoint is removed", async () => {
-    mockSettings({ ...baseSettings, llmSubagentEndpoint: 1 });
+    mockSettings({ ...baseSettings, llmSubagentEndpoint: 1, llmSubagentModel: "fast" });
     render(<Settings />);
     fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
 
     const select = (await screen.findByRole("combobox", {
       name: "サブエージェントの接続先",
     })) as HTMLSelectElement;
-    expect(select.value).toBe("1");
+    expect(select.value).toBe(optionValue(1, "fast"));
 
     fireEvent.click(screen.getAllByRole("button", { name: "削除" })[1]);
     expect(
@@ -145,15 +197,35 @@ describe("subagent endpoint setting", () => {
     ).toBe("");
   });
 
+  it("shifts the subagent index when an earlier endpoint is removed", async () => {
+    mockSettings({
+      ...baseSettings,
+      llmEndpoints: [
+        { url: "http://127.0.0.1:11434/v1", apiKey: "", model: "local", priority: false },
+        { url: "http://127.0.0.1:11435/v1", apiKey: "", model: "fast", priority: false },
+        { url: "http://127.0.0.1:11436/v1", apiKey: "", model: "tiny", priority: false },
+      ],
+      llmSubagentEndpoint: 2,
+      llmSubagentModel: "tiny",
+    });
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "削除" })[0]);
+    const select = (await screen.findByRole("combobox", {
+      name: "サブエージェントの接続先",
+    })) as HTMLSelectElement;
+    expect(select.value).toBe(optionValue(1, "tiny"));
+  });
+
   it("clears the selection as soon as the chosen endpoint URL is emptied", async () => {
-    mockSettings({ ...baseSettings, llmSubagentEndpoint: 1 });
+    mockSettings({ ...baseSettings, llmSubagentEndpoint: 1, llmSubagentModel: "fast" });
     render(<Settings />);
     fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
 
     const select = (await screen.findByRole("combobox", {
       name: "サブエージェントの接続先",
     })) as HTMLSelectElement;
-    expect(select.value).toBe("1");
+    expect(select.value).toBe(optionValue(1, "fast"));
 
     fireEvent.change(screen.getByRole("textbox", { name: "接続先 2 のベース URL" }), {
       target: { value: "" },
@@ -165,12 +237,51 @@ describe("subagent endpoint setting", () => {
   });
 
   it("treats a missing saved endpoint as unused", async () => {
-    mockSettings({ ...baseSettings, llmSubagentEndpoint: 4 });
+    mockSettings({ ...baseSettings, llmSubagentEndpoint: 4, llmSubagentModel: "tiny" });
     render(<Settings />);
     fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
     const select = (await screen.findByRole("combobox", {
       name: "サブエージェントの接続先",
     })) as HTMLSelectElement;
     expect(select.value).toBe("");
+  });
+
+  it("refreshes the subagent selection after a chat settings update", async () => {
+    const store = mockSettings({
+      ...baseSettings,
+      llmSubagentEndpoint: 0,
+      llmSubagentModel: "local",
+    });
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    const select = (await screen.findByRole("combobox", {
+      name: "サブエージェントの接続先",
+    })) as HTMLSelectElement;
+    expect(select.value).toBe(optionValue(0, "local"));
+
+    store.setCurrent({
+      ...baseSettings,
+      llmSubagentEndpoint: 1,
+      llmSubagentModel: "fast",
+    });
+    listeners.get("settings-updated")?.();
+    await waitFor(() => {
+      expect(
+        (screen.getByRole("combobox", { name: "サブエージェントの接続先" }) as HTMLSelectElement)
+          .value,
+      ).toBe(optionValue(1, "fast"));
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(() => {
+      const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
+      expect(saves.length).toBeGreaterThan(0);
+    });
+    const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
+    const saved = saves[saves.length - 1]?.[1] as {
+      settings: { llmSubagentEndpoint: number; llmSubagentModel: string };
+    };
+    expect(saved.settings.llmSubagentEndpoint).toBe(1);
+    expect(saved.settings.llmSubagentModel).toBe("fast");
   });
 });

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Settings from "./Settings";
 
@@ -728,7 +728,7 @@ describe("local LLM endpoints", () => {
     expect(picker).toBeTruthy();
     const options = [...picker.querySelectorAll('[role="option"]')].map((node) => node.textContent);
     expect(options).toEqual(["model-a", "model-b", "model-c"]);
-    fireEvent.click(screen.getByRole("option", { name: "model-b" }));
+    fireEvent.click(within(picker).getByRole("option", { name: "model-b" }));
     expect(model.value).toBe("model-b");
   });
 

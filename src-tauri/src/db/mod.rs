@@ -72,6 +72,9 @@ pub struct Settings {
     /// Index into `llm_endpoints` for the subagent. `-1` means unset / disabled.
     #[serde(default = "default_subagent_endpoint")]
     pub llm_subagent_endpoint: i32,
+    /// Model for the subagent. Empty means the chosen connection's saved model.
+    #[serde(default)]
+    pub llm_subagent_model: String,
     pub llm_timeout_ms: u32,
     /// Soft cap for one request, in tokens (not characters).
     /// The settings screen no longer edits this. An old file's value is a cap.
@@ -604,10 +607,14 @@ pub fn reported_context(settings: &Settings, url: &str, model: &str) -> Option<u
 
 /// Drop cached rows whose endpoint or model is no longer saved.
 pub fn retain_endpoint_contexts(settings: &mut Settings) {
+    let subagent = crate::llm::subagent::resolve_endpoint(settings);
     settings.llm_endpoint_contexts.retain(|row| {
         settings.llm_endpoints.iter().any(|endpoint| {
             endpoint_key(&endpoint.url) == row.url && endpoint.model.trim() == row.model
         }) || (endpoint_key(&settings.llm_base_url) == row.url && settings.llm_model.trim() == row.model)
+            || subagent.as_ref().is_some_and(|endpoint| {
+                endpoint_key(&endpoint.url) == row.url && endpoint.model.trim() == row.model
+            })
     });
 }
 
@@ -732,6 +739,7 @@ impl Default for Settings {
             llm_endpoints: Vec::new(),
             llm_auto_switch: false,
             llm_subagent_endpoint: -1,
+            llm_subagent_model: String::new(),
             llm_timeout_ms: DEFAULT_LLM_TIMEOUT_MS,
             llm_max_context_tokens: DEFAULT_LLM_MAX_CONTEXT_TOKENS,
             llm_context_from_server: false,
@@ -2387,6 +2395,7 @@ impl Db {
                     "llm_subagent_endpoint" => {
                         s.llm_subagent_endpoint = row.1.parse().unwrap_or(-1);
                     }
+                    "llm_subagent_model" => s.llm_subagent_model = row.1,
                     "llm_timeout_ms" => {
                         s.llm_timeout_ms = row.1.parse().unwrap_or(DEFAULT_LLM_TIMEOUT_MS)
                     }
@@ -2481,10 +2490,7 @@ impl Db {
                 s.llm_context_user_set = true;
             }
             migrate_llm_endpoints(&mut s, saw_llm_endpoints);
-            s.llm_subagent_endpoint = crate::llm::subagent::normalize_endpoint_index(
-                s.llm_subagent_endpoint,
-                &s.llm_endpoints,
-            );
+            crate::llm::subagent::normalize_subagent_settings(&mut s);
             apply_runtime_llm_limits(&mut s);
         }
         if secrets_need_migrate {
@@ -2585,6 +2591,7 @@ impl Db {
                 "llm_subagent_endpoint",
                 s.llm_subagent_endpoint.to_string(),
             ),
+            ("llm_subagent_model", s.llm_subagent_model.clone()),
             ("llm_timeout_ms", s.llm_timeout_ms.to_string()),
             (
                 "llm_max_context_tokens",
@@ -9920,6 +9927,32 @@ mod folder_index_status_tests {
     }
 
     #[test]
+    fn retain_endpoint_contexts_keeps_a_different_subagent_model() {
+        let mut settings = Settings::default();
+        settings.llm_base_url = "http://127.0.0.1:11434/v1".into();
+        settings.llm_model = "parent".into();
+        settings.llm_endpoints = vec![LlmEndpoint {
+            url: settings.llm_base_url.clone(),
+            api_key: String::new(),
+            model: "parent".into(),
+            priority: false,
+        }];
+        settings.llm_subagent_endpoint = 0;
+        settings.llm_subagent_model = "small".into();
+        let url = settings.llm_base_url.clone();
+        upsert_endpoint_context(&mut settings, &url, "parent", Some(32_000));
+        upsert_endpoint_context(&mut settings, &url, "small", Some(8_192));
+        retain_endpoint_contexts(&mut settings);
+        assert_eq!(reported_context(&settings, &url, "parent"), Some(32_000));
+        assert_eq!(reported_context(&settings, &url, "small"), Some(8_192));
+        settings.llm_subagent_endpoint = -1;
+        crate::llm::subagent::normalize_subagent_settings(&mut settings);
+        retain_endpoint_contexts(&mut settings);
+        assert!(reported_context(&settings, &url, "small").is_none());
+        assert_eq!(reported_context(&settings, &url, "parent"), Some(32_000));
+    }
+
+    #[test]
     fn a_new_setting_proposal_replaces_the_older_one_for_the_same_key() {
         let dir = temp_dir();
         let path = dir.join("argos.db");
@@ -10070,20 +10103,68 @@ mod folder_index_status_tests {
         assert_eq!(again.llm_model, "first");
         assert!(again.llm_endpoints.iter().all(|endpoint| !endpoint.priority));
         assert_eq!(again.llm_subagent_endpoint, -1);
+        assert!(again.llm_subagent_model.is_empty());
 
         let mut picked = again.clone();
         picked.llm_subagent_endpoint = 1;
         db.save_settings(&picked).unwrap();
         let stored = db.load_settings();
         assert_eq!(stored.llm_subagent_endpoint, 1);
+        assert!(stored.llm_subagent_model.is_empty());
 
-        let mut removed = stored.clone();
+        let mut named = stored.clone();
+        named.llm_subagent_model = "tiny".into();
+        db.save_settings(&named).unwrap();
+        let named_stored = db.load_settings();
+        assert_eq!(named_stored.llm_subagent_endpoint, 1);
+        assert_eq!(named_stored.llm_subagent_model, "tiny");
+
+        let mut removed = named_stored.clone();
         removed.llm_endpoints.pop();
         db.save_settings(&removed).unwrap();
         let cleared = db.load_settings();
         assert_eq!(cleared.llm_endpoints.len(), 1);
         assert_eq!(cleared.llm_subagent_endpoint, -1);
+        assert!(cleared.llm_subagent_model.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omitted_subagent_model_keeps_the_connection_model() {
+        let dir = temp_dir();
+        let path = dir.join("argos.db");
+        let db = Db::open(&path).unwrap();
+        put_settings(
+            &db,
+            &[
+                (
+                    "llm_endpoints",
+                    r#"[{"url":"http://127.0.0.1:11434/v1","apiKey":"","model":"first"},{"url":"http://127.0.0.1:1234/v1","apiKey":"","model":"second"}]"#,
+                ),
+                ("llm_subagent_endpoint", "1"),
+            ],
+        );
+        let loaded = db.load_settings();
+        assert_eq!(loaded.llm_subagent_endpoint, 1);
+        assert!(loaded.llm_subagent_model.is_empty());
+        let child = crate::llm::subagent::child_settings(&loaded).unwrap();
+        assert_eq!(child.llm_model, "second");
+
+        put_settings(
+            &db,
+            &[
+                (
+                    "llm_endpoints",
+                    r#"[{"url":"http://127.0.0.1:11434/v1","apiKey":"","model":"first"}]"#,
+                ),
+                ("llm_subagent_endpoint", "-1"),
+                ("llm_subagent_model", "tiny"),
+            ],
+        );
+        let cleared = db.load_settings();
+        assert_eq!(cleared.llm_subagent_endpoint, -1);
+        assert!(cleared.llm_subagent_model.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
