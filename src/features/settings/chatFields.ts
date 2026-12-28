@@ -3,6 +3,8 @@ export const CHAT_EDITABLE_FIELDS = [
   "officeSelfCheck",
   "llmAutoSwitch",
   "llmEndpoints",
+  "llmSubagentEndpoint",
+  "llmSubagentModel",
   "searxngUrl",
   "mailEnabled",
   "calendarEnabled",
@@ -16,6 +18,8 @@ type ChatEditableValues = {
   officeSelfCheck: boolean;
   llmAutoSwitch: boolean;
   llmEndpoints: unknown[];
+  llmSubagentEndpoint: number;
+  llmSubagentModel: string;
   searxngUrl: string;
   mailEnabled: boolean;
   calendarEnabled: boolean;
@@ -35,6 +39,14 @@ export function mergeUntouchedChatFields<T extends ChatEditableValues>(
   if (!dirty.has("officeSelfCheck")) next.officeSelfCheck = fresh.officeSelfCheck;
   if (!dirty.has("llmAutoSwitch")) next.llmAutoSwitch = fresh.llmAutoSwitch;
   if (!dirty.has("llmEndpoints")) next.llmEndpoints = fresh.llmEndpoints;
+  if (
+    !dirty.has("llmEndpoints") &&
+    !dirty.has("llmSubagentEndpoint") &&
+    !dirty.has("llmSubagentModel")
+  ) {
+    next.llmSubagentEndpoint = fresh.llmSubagentEndpoint;
+    next.llmSubagentModel = fresh.llmSubagentModel;
+  }
   if (!dirty.has("searxngUrl")) next.searxngUrl = fresh.searxngUrl;
   if (!dirty.has("mailEnabled")) next.mailEnabled = fresh.mailEnabled;
   if (!dirty.has("calendarEnabled")) next.calendarEnabled = fresh.calendarEnabled;

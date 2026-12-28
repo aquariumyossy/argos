@@ -8,6 +8,8 @@ describe("mergeUntouchedChatFields", () => {
       officeSelfCheck: true,
       llmAutoSwitch: false,
       llmEndpoints: ["saved"],
+      llmSubagentEndpoint: -1,
+      llmSubagentModel: "",
       searxngUrl: "",
       mailEnabled: false,
       calendarEnabled: false,
@@ -18,6 +20,8 @@ describe("mergeUntouchedChatFields", () => {
       officeSelfCheck: false,
       llmAutoSwitch: true,
       llmEndpoints: ["picked in chat"],
+      llmSubagentEndpoint: 1,
+      llmSubagentModel: "small",
       searxngUrl: "http://127.0.0.1:8080",
       mailEnabled: true,
       calendarEnabled: true,
@@ -29,6 +33,8 @@ describe("mergeUntouchedChatFields", () => {
       officeSelfCheck: false,
       llmAutoSwitch: true,
       llmEndpoints: ["picked in chat"],
+      llmSubagentEndpoint: 1,
+      llmSubagentModel: "small",
       searxngUrl: "http://127.0.0.1:8080",
       mailEnabled: true,
       calendarEnabled: true,
@@ -42,6 +48,8 @@ describe("mergeUntouchedChatFields", () => {
       officeSelfCheck: true,
       llmAutoSwitch: false,
       llmEndpoints: ["saved"],
+      llmSubagentEndpoint: -1,
+      llmSubagentModel: "",
       searxngUrl: "",
       mailEnabled: false,
       calendarEnabled: false,
@@ -66,6 +74,8 @@ describe("mergeUntouchedChatFields", () => {
       officeSelfCheck: true,
       llmAutoSwitch: false,
       llmEndpoints: ["typing"],
+      llmSubagentEndpoint: -1,
+      llmSubagentModel: "",
       searxngUrl: "",
       mailEnabled: false,
       calendarEnabled: false,
@@ -77,5 +87,34 @@ describe("mergeUntouchedChatFields", () => {
     expect(mergeUntouchedChatFields(current, fresh, new Set()).llmEndpoints).toEqual([
       "picked in chat",
     ]);
+  });
+
+  it("refreshes the subagent selection unless the user is editing it or the endpoints", () => {
+    const current = {
+      officeRevisionAuthor: "",
+      officeSelfCheck: true,
+      llmAutoSwitch: false,
+      llmEndpoints: ["saved"],
+      llmSubagentEndpoint: 0,
+      llmSubagentModel: "local",
+      searxngUrl: "",
+      mailEnabled: false,
+      calendarEnabled: false,
+      ocrEngine: "windows",
+    };
+    const fresh = {
+      ...current,
+      llmSubagentEndpoint: 1,
+      llmSubagentModel: "small",
+    };
+    expect(mergeUntouchedChatFields(current, fresh, new Set())).toEqual(fresh);
+    expect(
+      mergeUntouchedChatFields(current, fresh, new Set<ChatEditableField>(["llmSubagentModel"]))
+        .llmSubagentModel,
+    ).toBe("local");
+    expect(
+      mergeUntouchedChatFields(current, fresh, new Set<ChatEditableField>(["llmEndpoints"]))
+        .llmSubagentEndpoint,
+    ).toBe(0);
   });
 });

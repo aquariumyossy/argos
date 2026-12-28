@@ -93,6 +93,7 @@ type SettingsData = {
   llmEndpoints: LlmEndpoint[];
   llmAutoSwitch: boolean;
   llmSubagentEndpoint: number;
+  llmSubagentModel: string;
   llmTimeoutMs: number;
   llmMaxContextTokens: number;
   llmSystemPrompt: string;
@@ -234,6 +235,39 @@ function normalizeEndpointPriority(endpoints: LlmEndpoint[]): LlmEndpoint[] {
     if (priority) kept = true;
     return { ...ep, priority };
   });
+}
+
+function subagentOptionValue(index: number, model: string): string {
+  return `${index}\n${model}`;
+}
+
+function parseSubagentOption(raw: string): { endpoint: number; model: string } | null {
+  if (!raw) return null;
+  const split = raw.indexOf("\n");
+  if (split <= 0) return null;
+  const endpoint = Number(raw.slice(0, split));
+  const model = raw.slice(split + 1);
+  if (!Number.isInteger(endpoint) || endpoint < 0 || !model) return null;
+  return { endpoint, model };
+}
+
+function subagentModelsForRow(
+  saved: string,
+  fetched: string[],
+  extra: string,
+): string[] {
+  const models: string[] = [];
+  for (const model of [saved.trim(), ...fetched, extra.trim()]) {
+    if (model && !models.includes(model)) models.push(model);
+  }
+  return models;
+}
+
+function displayedSubagentModel(settings: SettingsData): string {
+  if (settings.llmSubagentEndpoint < 0) return "";
+  const saved = settings.llmSubagentModel.trim();
+  if (saved) return saved;
+  return settings.llmEndpoints[settings.llmSubagentEndpoint]?.model.trim() ?? "";
 }
 
 function withEndpoints(settings: SettingsData, endpoints: LlmEndpoint[]): SettingsData {
@@ -781,6 +815,9 @@ function normalizeSettings(s: SettingsData): SettingsData {
   ) {
     s.llmSubagentEndpoint = -1;
   }
+  if (typeof s.llmSubagentModel !== "string") s.llmSubagentModel = "";
+  else s.llmSubagentModel = s.llmSubagentModel.trim();
+  if (s.llmSubagentEndpoint < 0) s.llmSubagentModel = "";
   if (typeof s.llmTimeoutMs !== "number" || !Number.isFinite(s.llmTimeoutMs)) {
     s.llmTimeoutMs = 120000;
   }
@@ -2023,7 +2060,9 @@ export default function Settings() {
       next.llmSubagentEndpoint >= 0 &&
       !next.llmEndpoints[next.llmSubagentEndpoint]?.url.trim()
     ) {
-      setSettings({ ...next, llmSubagentEndpoint: -1 });
+      dirtyChatFields.current.add("llmSubagentEndpoint");
+      dirtyChatFields.current.add("llmSubagentModel");
+      setSettings({ ...next, llmSubagentEndpoint: -1, llmSubagentModel: "" });
       return;
     }
     setSettings(next);
@@ -2088,9 +2127,12 @@ export default function Settings() {
     const next = withEndpoints(settings, endpoints);
     if (next.llmSubagentEndpoint === index) {
       next.llmSubagentEndpoint = -1;
+      next.llmSubagentModel = "";
     } else if (next.llmSubagentEndpoint > index) {
       next.llmSubagentEndpoint -= 1;
     }
+    dirtyChatFields.current.add("llmSubagentEndpoint");
+    dirtyChatFields.current.add("llmSubagentModel");
     setSettings(next);
     setLlmModelsByRow((prev) => remapIndexedRecord(prev, index));
   }
@@ -3762,34 +3804,54 @@ export default function Settings() {
               <label>
                 <span className="field-label">
                   サブエージェントの接続先
-                  <HelpTip text="調査や文書作業を、登録した接続先の1つへ任せます。使わないときは親の会話だけで動きます。自動切り替えは使わず、選んだ接続先だけへ送ります。接続できないときは親が自分で続けます。" />
+                  <HelpTip text="調査や文書作業を、登録した接続先のモデルへ任せます。同じ接続先でも、親とは別のモデルを選べます。使わないときは親の会話だけで動きます。自動切り替えは使わず、選んだ接続先だけへ送ります。接続できないときは親が自分で続けます。" />
                 </span>
                 <span className="field-leader" aria-hidden="true" />
                 <select
                   aria-label="サブエージェントの接続先"
-                  value={
-                    settings.llmSubagentEndpoint >= 0
-                      ? String(settings.llmSubagentEndpoint)
-                      : ""
-                  }
+                  value={(() => {
+                    const model = displayedSubagentModel(settings);
+                    return settings.llmSubagentEndpoint >= 0 && model
+                      ? subagentOptionValue(settings.llmSubagentEndpoint, model)
+                      : "";
+                  })()}
                   onChange={(e) => {
-                    const raw = e.target.value;
+                    dirtyChatFields.current.add("llmSubagentEndpoint");
+                    dirtyChatFields.current.add("llmSubagentModel");
+                    const picked = parseSubagentOption(e.target.value);
                     setSettings({
                       ...settings,
-                      llmSubagentEndpoint: raw === "" ? -1 : Number(raw),
+                      llmSubagentEndpoint: picked ? picked.endpoint : -1,
+                      llmSubagentModel: picked ? picked.model : "",
                     });
                   }}
                 >
                   <option value="">使わない</option>
-                  {settings.llmEndpoints.map((ep, index) => (
-                    <option
-                      key={`subagent-endpoint-${index}`}
-                      value={String(index)}
-                      disabled={!ep.url.trim()}
-                    >
-                      {`接続先 ${index + 1}${ep.model.trim() ? `（${ep.model.trim()}）` : ""}`}
-                    </option>
-                  ))}
+                  {settings.llmEndpoints.map((ep, index) => {
+                    if (!ep.url.trim()) return null;
+                    const extra =
+                      settings.llmSubagentEndpoint === index
+                        ? displayedSubagentModel(settings)
+                        : "";
+                    const models = subagentModelsForRow(
+                      ep.model,
+                      llmModelsByRow[index] ?? [],
+                      extra,
+                    );
+                    if (!models.length) return null;
+                    return (
+                      <optgroup key={`subagent-endpoint-${index}`} label={`接続先 ${index + 1}`}>
+                        {models.map((model) => (
+                          <option
+                            key={`subagent-model-${index}-${model}`}
+                            value={subagentOptionValue(index, model)}
+                          >
+                            {model}
+                          </option>
+                        ))}
+                      </optgroup>
+                    );
+                  })}
                 </select>
               </label>
             </div>

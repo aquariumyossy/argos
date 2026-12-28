@@ -13,12 +13,14 @@ vi.mock("@tauri-apps/api/core", () => ({
 const first = { endpoint: 0, url: "http://localhost:1234/v1", models: ["model-a"] };
 const second = { endpoint: 1, url: "http://gpu.example:8000/v1", models: ["model-b"] };
 
-function mockChoices() {
+function mockChoices(subagentEndpoint: number | null = null, subagentModel = "") {
   mockInvoke.mockImplementation(async (cmd: string, args?: { fetch?: boolean }) => {
     if (cmd !== "llm_model_choices") return null;
     return {
       activeEndpoint: 0,
       activeModel: "model-a",
+      subagentEndpoint,
+      subagentModel,
       groups: args?.fetch
         ? [{ ...first, models: ["model-a", "model-c"] }, second]
         : [first, second],
@@ -47,10 +49,11 @@ describe("ModelSwitcher", () => {
         onError={vi.fn()}
       />,
     );
-    expect(mockInvoke).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "モデルの切り替え（使用中: model-a）" }));
 
     await screen.findByRole("button", { name: "model-c" });
+    expect(screen.getByRole("tab", { name: "メイン" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "サブ" })).toBeTruthy();
     expect(screen.getByText("接続先 2（gpu.example:8000）")).toBeTruthy();
     expect(
       screen.getByRole("button", { name: "model-a", pressed: true }),
@@ -89,5 +92,57 @@ describe("ModelSwitcher", () => {
     mockInvoke.mockRejectedValueOnce("接続先の設定が変わりました。");
     fireEvent.click(option);
     await waitFor(() => expect(onError).toHaveBeenCalledWith("接続先の設定が変わりました。"));
+  });
+
+  it("switches to the sub tab, saves an explicit subagent model, and can turn it off", async () => {
+    mockChoices();
+    const onSelected = vi.fn();
+    render(
+      <ModelSwitcher
+        model="model-a"
+        threadId="t1"
+        disabled={false}
+        onSelected={onSelected}
+        onError={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "モデルの切り替え（使用中: model-a）" }));
+    await screen.findByRole("tab", { name: "サブ" });
+    fireEvent.click(screen.getByRole("tab", { name: "サブ" }));
+    expect(screen.getByRole("button", { name: "使わない", pressed: true })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "model-c" }));
+    await waitFor(() => expect(onSelected).toHaveBeenCalled());
+    expect(mockInvoke).toHaveBeenCalledWith("llm_select_subagent_model", {
+      endpoint: 0,
+      url: first.url,
+      model: "model-c",
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "llm_select_model",
+      expect.anything(),
+    );
+
+    cleanup();
+    mockChoices(0, "model-c");
+    render(
+      <ModelSwitcher
+        model="model-a"
+        threadId="t1"
+        disabled={false}
+        onSelected={onSelected}
+        onError={vi.fn()}
+      />,
+    );
+    const withSub = await screen.findByRole("button", {
+      name: "モデルの切り替え（使用中: model-a、サブ: model-c）",
+    });
+    fireEvent.click(withSub);
+    fireEvent.click(await screen.findByRole("tab", { name: "サブ" }));
+    expect(screen.getByRole("button", { name: "model-c", pressed: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "使わない" }));
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("llm_clear_subagent"),
+    );
   });
 });

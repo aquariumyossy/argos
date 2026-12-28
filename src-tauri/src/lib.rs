@@ -627,6 +627,8 @@ pub fn run() {
             llm::commands::llm_active_model,
             llm::commands::llm_model_choices,
             llm::commands::llm_select_model,
+            llm::commands::llm_select_subagent_model,
+            llm::commands::llm_clear_subagent,
             llm::commands::llm_list_models,
             notices::read_bundled_notice,
             routines::commands::show_routines_window,

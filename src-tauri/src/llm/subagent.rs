@@ -201,6 +201,34 @@ pub fn normalize_endpoint_index(index: i32, endpoints: &[LlmEndpoint]) -> i32 {
     }
 }
 
+/// Keep the subagent endpoint and model aligned. An unset connection clears the model.
+pub fn normalize_subagent_settings(settings: &mut Settings) {
+    settings.llm_subagent_endpoint =
+        normalize_endpoint_index(settings.llm_subagent_endpoint, &settings.llm_endpoints);
+    if settings.llm_subagent_endpoint < 0 {
+        settings.llm_subagent_model.clear();
+    } else {
+        settings.llm_subagent_model = settings.llm_subagent_model.trim().to_string();
+    }
+}
+
+/// URL, API key, and resolved model for the subagent, when delegation is on.
+pub fn resolved_subagent_target(settings: &Settings) -> Option<(String, String, String)> {
+    let endpoint = resolve_endpoint(settings)?;
+    if endpoint.model.trim().is_empty() {
+        return None;
+    }
+    Some((endpoint.url, endpoint.api_key, endpoint.model))
+}
+
+/// True when the subagent model has no stored context record yet.
+pub fn subagent_needs_context_probe(settings: &Settings) -> bool {
+    let Some((url, _, model)) = resolved_subagent_target(settings) else {
+        return false;
+    };
+    !crate::db::endpoint_context_checked(settings, &url, &model)
+}
+
 pub fn resolve_endpoint(settings: &Settings) -> Option<LlmEndpoint> {
     let index = normalize_endpoint_index(settings.llm_subagent_endpoint, &settings.llm_endpoints);
     if index < 0 {
@@ -211,10 +239,16 @@ pub fn resolve_endpoint(settings: &Settings) -> Option<LlmEndpoint> {
     if url.is_empty() {
         return None;
     }
+    let saved = settings.llm_subagent_model.trim();
+    let model = if saved.is_empty() {
+        endpoint.model.trim().to_string()
+    } else {
+        saved.to_string()
+    };
     Some(LlmEndpoint {
         url,
         api_key: endpoint.api_key.clone(),
-        model: endpoint.model.trim().to_string(),
+        model,
         priority: false,
     })
 }
@@ -825,6 +859,17 @@ async fn run_child<R: Runtime>(
         Ok(settings) => settings,
         Err(message) => return DelegateOutcome::text(message),
     };
+    if let Some(app) = app {
+        if subagent_needs_context_probe(parent_settings) {
+            crate::llm::commands::start_context_probe(
+                app,
+                &state,
+                child_settings.llm_base_url.clone(),
+                child_settings.llm_api_key.clone(),
+                child_settings.llm_model.clone(),
+            );
+        }
+    }
     emit_progress(
         app,
         request_id,
@@ -1622,6 +1667,7 @@ mod tests {
         let child = child_settings(&settings).unwrap();
         assert_eq!(child.llm_base_url, "http://127.0.0.1:11435/v1");
         assert_eq!(child.llm_model, "fast");
+        assert!(settings.llm_subagent_model.is_empty());
         assert!(!child.llm_auto_switch);
         assert_eq!(child.llm_endpoints.len(), 1);
         assert_eq!(child.llm_endpoints[0].url, "http://127.0.0.1:11435/v1");
@@ -1666,6 +1712,65 @@ mod tests {
             ("http://127.0.0.1:11435/v1".into(), "fast".into())
         );
         assert!(!child.llm_endpoints[0].priority);
+    }
+
+    #[test]
+    fn empty_subagent_model_keeps_the_connection_saved_model() {
+        let mut settings = Settings::default();
+        settings.llm_endpoints = vec![
+            endpoint("http://127.0.0.1:11434/v1", "parent"),
+            endpoint("http://127.0.0.1:11435/v1", "fast"),
+        ];
+        settings.llm_subagent_endpoint = 1;
+        settings.llm_subagent_model.clear();
+        let child = child_settings(&settings).unwrap();
+        assert_eq!(child.llm_model, "fast");
+        assert_eq!(child.llm_endpoints[0].model, "fast");
+    }
+
+    #[test]
+    fn same_connection_can_use_a_different_subagent_model() {
+        let mut settings = Settings::default();
+        settings.llm_endpoints = vec![endpoint("http://127.0.0.1:11434/v1", "parent")];
+        settings.llm_subagent_endpoint = 0;
+        settings.llm_subagent_model = "small".into();
+        settings.llm_base_url = "http://127.0.0.1:11434/v1".into();
+        settings.llm_model = "parent".into();
+        let child = child_settings(&settings).unwrap();
+        assert_eq!(child.llm_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(child.llm_model, "small");
+        assert_eq!(child.llm_endpoints[0].model, "small");
+        assert_eq!(settings.llm_endpoints[0].model, "parent");
+    }
+
+    #[test]
+    fn unset_subagent_clears_the_saved_model() {
+        let mut settings = Settings::default();
+        settings.llm_endpoints = vec![endpoint("http://127.0.0.1:11434/v1", "parent")];
+        settings.llm_subagent_endpoint = -1;
+        settings.llm_subagent_model = "small".into();
+        normalize_subagent_settings(&mut settings);
+        assert_eq!(settings.llm_subagent_endpoint, -1);
+        assert!(settings.llm_subagent_model.is_empty());
+    }
+
+    #[test]
+    fn subagent_context_probe_is_needed_until_the_record_exists() {
+        let mut settings = Settings::default();
+        settings.llm_endpoints = vec![endpoint("http://127.0.0.1:11434/v1", "parent")];
+        settings.llm_subagent_endpoint = 0;
+        settings.llm_subagent_model = "small".into();
+        assert!(subagent_needs_context_probe(&settings));
+        crate::db::upsert_endpoint_context(
+            &mut settings,
+            "http://127.0.0.1:11434/v1",
+            "small",
+            Some(8_192),
+        );
+        assert!(!subagent_needs_context_probe(&settings));
+        settings.llm_subagent_endpoint = -1;
+        normalize_subagent_settings(&mut settings);
+        assert!(!subagent_needs_context_probe(&settings));
     }
 
     #[test]
