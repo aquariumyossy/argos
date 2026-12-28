@@ -2065,7 +2065,8 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../src/features/notes/bundled/sozoku-kankei.md"),
         )
-        .unwrap();
+        .unwrap()
+        .replace("\r\n", "\n");
         let start = memo.find("```html\n").expect("html") + 8;
         let end = memo[start..].find("\n```").expect("fence") + start;
         let template = &memo[start..end];
