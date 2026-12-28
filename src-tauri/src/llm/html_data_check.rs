@@ -170,6 +170,12 @@ fn inheritance_findings(data: &Value) -> Vec<String> {
             }
             let child_name = text_field(person, "name");
             let child_id = person.get("id").and_then(Value::as_str).unwrap_or("");
+            let any_parent_death = parents.iter().any(|parent| {
+                lookup(parent).is_some_and(|par| !text_field(par, "death").is_empty())
+            });
+            if any_parent_death {
+                continue;
+            }
             for parent in parents {
                 if let Some(par) = lookup(&parent) {
                     if text_field(par, "death").is_empty() {
@@ -223,17 +229,27 @@ fn marked_heir(person: &Value) -> bool {
         text_field(person, "kind"),
         text_field(person, "note")
     );
-    if blob.contains("代襲相続人") {
-        return true;
-    }
     let stripped = blob.replace("被相続人", "");
-    if ["相続人ではない", "相続人でない", "非相続人", "相続人なし"]
-        .iter()
-        .any(|phrase| stripped.contains(phrase))
+    if [
+        "代襲相続人ではない",
+        "代襲相続人でない",
+        "代襲相続人ではありません",
+        "相続人にならない",
+        "相続人になりません",
+        "相続人ではありません",
+        "相続人ではない",
+        "相続人でない",
+        "非相続人",
+        "相続人なし",
+        "代襲しない",
+        "代襲相続しない",
+    ]
+    .iter()
+    .any(|phrase| stripped.contains(phrase))
     {
         return false;
     }
-    stripped.contains("相続人")
+    stripped.contains("代襲相続人") || stripped.contains("相続人")
 }
 
 fn has_parent_cycle(persons: &[Value]) -> bool {
@@ -415,6 +431,9 @@ mod tests {
             "非相続人",
             "相続人でない",
             "相続人なし",
+            "代襲相続人ではない",
+            "相続人にならない",
+            "相続人ではありません",
         ] {
             let quiet = findings_for_data(&json!({
                 "decedent": "p1",
@@ -430,6 +449,23 @@ mod tests {
                 "{phrase}: {quiet:?}"
             );
         }
+
+        let living_spouse = findings_for_data(&json!({
+            "decedent": "p1",
+            "persons": [
+                {"id": "p1", "name": "被相続人", "kind": "dec", "death": "令和7年12月1日"},
+                {"id": "p2", "name": "長男", "death": "令和6年1月1日", "of": "p1"},
+                {"id": "p3", "name": "長男の妻"},
+                {"id": "p4", "name": "孫", "role": "代襲相続人", "of": ["p2", "p3"]}
+            ],
+            "marriages": [{"id": "m1", "a": "p2", "b": "p3"}]
+        }));
+        assert!(
+            !living_spouse
+                .iter()
+                .any(|item| item.contains("死亡の記載") || item.contains("代襲相続の前提")),
+            "{living_spouse:?}"
+        );
 
         let text = with_findings(
             "保存しました。",

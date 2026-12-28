@@ -364,8 +364,13 @@ fn fit_other_tool_results(turns: &mut [ChatTurn], budget: usize, originals: &[(u
         let cost = turn_tokens(&turns[idx]);
         // A cut HTML source still says to pass it to edit_html, which would save
         // the fragment as a finished file. Refuse the whole result instead.
-        if crate::llm::output_files::is_html_source_payload(&turns[idx].content) && cost > avail {
-            turns[idx].content = crate::llm::output_files::HTML_READ_REFUSAL.into();
+        if crate::llm::output_files::is_html_read_payload(&turns[idx].content) && cost > avail {
+            turns[idx].content =
+                if crate::llm::output_files::is_html_data_payload(&turns[idx].content) {
+                    crate::llm::output_files::HTML_DATA_REFUSAL.into()
+                } else {
+                    crate::llm::output_files::HTML_READ_REFUSAL.into()
+                };
             others = others.saturating_sub(turn_tokens(&turns[idx]));
             continue;
         }
@@ -510,8 +515,13 @@ pub fn cap_tool_results(turns: &mut [ChatTurn], limit_tokens: usize) {
             break;
         }
         let before = turn_tokens(&turns[index]);
-        if crate::llm::output_files::is_html_source_payload(&turns[index].content) {
-            turns[index].content = crate::llm::output_files::HTML_READ_REFUSAL.into();
+        if crate::llm::output_files::is_html_read_payload(&turns[index].content) {
+            turns[index].content =
+                if crate::llm::output_files::is_html_data_payload(&turns[index].content) {
+                    crate::llm::output_files::HTML_DATA_REFUSAL.into()
+                } else {
+                    crate::llm::output_files::HTML_READ_REFUSAL.into()
+                };
         } else {
             turns[index].content = truncate_to_tokens(&turns[index].content, 40);
         }
@@ -1964,8 +1974,13 @@ fn restore_recent_rereads(built: &mut [BuiltTurn], max_tokens: usize) -> bool {
             break;
         };
         let before = char_len(&built[idx].turn.content);
-        if crate::llm::output_files::is_html_source_payload(&built[idx].turn.content) {
-            built[idx].turn.content = crate::llm::output_files::HTML_READ_REFUSAL.into();
+        if crate::llm::output_files::is_html_read_payload(&built[idx].turn.content) {
+            built[idx].turn.content =
+                if crate::llm::output_files::is_html_data_payload(&built[idx].turn.content) {
+                    crate::llm::output_files::HTML_DATA_REFUSAL.into()
+                } else {
+                    crate::llm::output_files::HTML_READ_REFUSAL.into()
+                };
         } else {
             let budget = tokens_of(built).saturating_sub(max_tokens).max(1);
             let keep = turn_tokens(&built[idx].turn).saturating_sub(budget).max(1);
@@ -2320,7 +2335,7 @@ fn early_compress_before_index(built: &[BuiltTurn]) -> Option<usize> {
 }
 
 fn is_raw_html_tool_payload(content: &str) -> bool {
-    if crate::llm::output_files::is_html_source_payload(content) {
+    if crate::llm::output_files::is_html_read_payload(content) {
         return true;
     }
     let trimmed = content.trim_start();
@@ -2755,7 +2770,7 @@ fn force_under_budget(built: &mut [BuiltTurn], max_tokens: usize) -> bool {
                         crate::llm::summary::clip_injected_summary(&row.turn.content, next);
                     return char_len(&clipped) < len;
                 }
-                if crate::llm::output_files::is_html_source_payload(&row.turn.content) {
+                if crate::llm::output_files::is_html_read_payload(&row.turn.content) {
                     return true;
                 }
                 len > 40 && (len / 2).max(40) < len
@@ -2777,8 +2792,13 @@ fn force_under_budget(built: &mut [BuiltTurn], max_tokens: usize) -> bool {
             changed = true;
             continue;
         }
-        if crate::llm::output_files::is_html_source_payload(&built[idx].turn.content) {
-            built[idx].turn.content = crate::llm::output_files::HTML_READ_REFUSAL.into();
+        if crate::llm::output_files::is_html_read_payload(&built[idx].turn.content) {
+            built[idx].turn.content =
+                if crate::llm::output_files::is_html_data_payload(&built[idx].turn.content) {
+                    crate::llm::output_files::HTML_DATA_REFUSAL.into()
+                } else {
+                    crate::llm::output_files::HTML_READ_REFUSAL.into()
+                };
             changed = true;
             continue;
         }

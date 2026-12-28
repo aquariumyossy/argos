@@ -391,7 +391,16 @@ describe("inheritance chart template", () => {
   });
 
   it("does not treat non-heir phrasing as an heir", () => {
-    for (const role of ["被相続人", "相続人ではない", "非相続人", "相続人でない", "相続人なし"]) {
+    for (const role of [
+      "被相続人",
+      "相続人ではない",
+      "非相続人",
+      "相続人でない",
+      "相続人なし",
+      "代襲相続人ではない",
+      "相続人にならない",
+      "相続人ではありません",
+    ]) {
       renderChart({
         decedent: "p1",
         persons: [
@@ -406,7 +415,7 @@ describe("inheritance chart template", () => {
     }
   });
 
-  it("scales a tall chart to A4 and keeps the address table next to the scaled chart", () => {
+  it("keeps a tall chart readable on A4 and sends the address table to the next page", () => {
     const persons: Record<string, unknown>[] = [
       { id: "p1", name: "被相続人", kind: "dec", death: "令和7年1月1日", addr: "住所甲" },
     ];
@@ -415,13 +424,27 @@ describe("inheritance chart template", () => {
     const wrap = document.getElementById("stageWrap");
     const stage = document.getElementById("stage");
     const scale = Number(wrap?.getAttribute("data-scale"));
-    expect(scale).toBeGreaterThan(0);
+    expect(scale).toBeGreaterThanOrEqual(0.62);
     expect(scale).toBeLessThan(1);
     const stageH = parseFloat(stage?.style.height ?? "0");
     const wrapH = parseFloat(wrap?.style.height ?? "0");
     expect(wrapH).toBeCloseTo(stageH * scale, 3);
-    expect(wrapH).toBeLessThan(stageH);
     expect(document.getElementById("extra")?.textContent).toContain("住所甲");
+    expect(htmlFence(memo)).toContain("break-before: page");
+    expect(htmlFence(memo)).toContain("page-break-before: always");
+  });
+
+  it("keeps a small chart on one page when there is no address table", () => {
+    renderChart({
+      decedent: "p1",
+      persons: [
+        { id: "p1", name: "被相続人", kind: "dec", death: "令和7年1月1日" },
+        { id: "p2", name: "配偶者", role: "相続人" },
+      ],
+      marriages: [{ id: "m1", a: "p1", b: "p2" }],
+    });
+    expect(Number(document.getElementById("stageWrap")?.getAttribute("data-scale"))).toBe(1);
+    expect(document.getElementById("extra")?.childElementCount ?? 0).toBe(0);
   });
 
   it("starts a child branch on a non-adjacent marriage line", () => {
@@ -547,6 +570,168 @@ describe("inheritance chart template", () => {
     );
     expect(stem).toBeTruthy();
     expect(Math.abs(noteY - Number(stem?.getAttribute("y1")))).toBeGreaterThan(4);
+  });
+
+  it("does not warn when one of two parents already has a death date", () => {
+    renderChart({
+      decedent: "p1",
+      persons: [
+        { id: "p1", name: "被相続人", kind: "dec", death: "令和7年12月1日" },
+        { id: "p2", name: "長男", death: "令和6年1月1日", of: "p1" },
+        { id: "p3", name: "長男の妻" },
+        { id: "p4", name: "孫", role: "代襲相続人", of: ["p2", "p3"] },
+      ],
+      marriages: [{ id: "m1", a: "p2", b: "p3" }],
+    });
+    expect(document.getElementById("warn")?.textContent ?? "").not.toContain("代襲相続の前提");
+  });
+
+  it("keeps vertical boxes inside the stage when spouses sit to the left", () => {
+    renderChart({
+      decedent: "p1",
+      layout: "vertical",
+      persons: [
+        { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+        { id: "p2", name: "子", of: "p1" },
+        { id: "p3", name: "子の配偶者" },
+        { id: "p4", name: "子の再婚相手" },
+      ],
+      marriages: [
+        { id: "m1", a: "p2", b: "p3" },
+        { id: "m2", a: "p2", b: "p4" },
+      ],
+    });
+    for (const id of ["p1", "p2", "p3", "p4"]) {
+      expect(pos(id).x, id).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("places a grandchild after its parent even when the grandchild is listed first", () => {
+    renderChart({
+      decedent: "p1",
+      layout: "vertical",
+      persons: [
+        { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+        { id: "g1", name: "孫", of: ["c1", "p1"] },
+        { id: "c1", name: "子", of: "p1" },
+      ],
+    });
+    expect(pos("c1").y).toBeGreaterThan(pos("p1").y);
+    expect(pos("g1").y).toBeGreaterThan(pos("c1").y);
+  });
+
+  it("keeps long remarriage notes off person boxes and inside the stage", () => {
+    for (const layout of ["horizontal", "vertical"] as const) {
+      renderChart({
+        decedent: "p1",
+        layout,
+        persons: [
+          { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+          { id: "p2", name: "前妻" },
+          { id: "p3", name: "後妻" },
+          { id: "p4", name: "前妻の子", of: ["p1", "p2"] },
+          { id: "p5", name: "後妻の子", of: ["p1", "p3"] },
+        ],
+        marriages: [
+          { id: "m1", a: "p1", b: "p2", note: "昭和48年婚姻・昭和60年離婚" },
+          { id: "m2", a: "p1", b: "p3", note: "昭和62年婚姻" },
+        ],
+      });
+      const notes = [...document.querySelectorAll("[data-mnote]")];
+      expect(notes.length).toBeGreaterThan(0);
+      const boxes = ["p1", "p2", "p3", "p4", "p5"].map((id) => ({ id, ...pos(id) }));
+      for (const note of notes) {
+        const text = note.textContent ?? "";
+        const anchor = note.getAttribute("text-anchor") ?? "middle";
+        const x = Number(note.getAttribute("x"));
+        const y = Number(note.getAttribute("y"));
+        const w = Math.max(20, text.length * 10);
+        const left = anchor === "end" ? x - w : anchor === "start" ? x : x - w / 2;
+        expect(left, text).toBeGreaterThanOrEqual(0);
+        const band = { x: left, y: y - 11, w, h: 12 };
+        for (const box of boxes) {
+          expect(overlap(band, box), `${layout} ${text} ${box.id}`).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("routes vertical remarriage and grandchild adoption without crossing boxes", () => {
+    const cases = [
+      {
+        layout: "vertical" as const,
+        decedent: "p1",
+        persons: [
+          { id: "p1", name: "被相続人", kind: "dec", death: "令和7年" },
+          { id: "p2", name: "前妻" },
+          { id: "p3", name: "後妻" },
+          { id: "p4", name: "前妻の子", of: ["p1", "p2"] },
+          { id: "p5", name: "後妻の子", of: ["p1", "p3"] },
+        ],
+        marriages: [
+          { id: "m1", a: "p1", b: "p2", note: "離婚" },
+          { id: "m2", a: "p1", b: "p3" },
+        ],
+      },
+      {
+        layout: "horizontal" as const,
+        decedent: "d",
+        persons: [
+          { id: "d", name: "被相続人", kind: "dec", death: "令和7年" },
+          { id: "c1", name: "子", of: "d" },
+          { id: "cw", name: "子の配偶者" },
+          { id: "g1", name: "孫養子", of: ["c1", "cw", "d"] },
+        ],
+        marriages: [{ id: "m1", a: "c1", b: "cw" }],
+      },
+      {
+        layout: "vertical" as const,
+        decedent: "d",
+        persons: [
+          { id: "d", name: "被相続人", kind: "dec", death: "令和7年" },
+          { id: "g1", name: "孫養子", of: ["d"] },
+          { id: "c1", name: "子", of: "d" },
+          { id: "cw", name: "子の配偶者" },
+        ],
+        marriages: [{ id: "m1", a: "c1", b: "cw" }],
+      },
+    ];
+    for (const data of cases) {
+      renderChart(data);
+      const boxes = [...document.querySelectorAll(".person")].map((el) => ({
+        id: (el as HTMLElement).dataset.pid,
+        ...pos((el as HTMLElement).dataset.pid ?? ""),
+      }));
+      const families = new Map<string, Element[]>();
+      for (const line of document.querySelectorAll("#svg line[data-family]")) {
+        const key = line.getAttribute("data-family") ?? "";
+        families.set(key, [...(families.get(key) ?? []), line]);
+        const x1 = Number(line.getAttribute("x1"));
+        const y1 = Number(line.getAttribute("y1"));
+        const x2 = Number(line.getAttribute("x2"));
+        const y2 = Number(line.getAttribute("y2"));
+        for (const box of boxes) {
+          const horizontal = Math.abs(y1 - y2) < 0.5;
+          const vertical = Math.abs(x1 - x2) < 0.5;
+          const hit = horizontal
+            ? y1 > box.y + 1 &&
+              y1 < box.y + box.h - 1 &&
+              Math.max(x1, x2) > box.x + 1 &&
+              Math.min(x1, x2) < box.x + box.w - 1
+            : vertical
+              ? x1 > box.x + 1 &&
+                x1 < box.x + box.w - 1 &&
+                Math.max(y1, y2) > box.y + 1 &&
+                Math.min(y1, y2) < box.y + box.h - 1
+              : false;
+          expect(hit, `${data.layout} ${box.id} ${x1},${y1}-${x2},${y2}`).toBe(false);
+        }
+      }
+      if (data.persons.some((person) => person.id === "p4")) {
+        expect(families.has("p1|p2")).toBe(true);
+        expect(families.has("p1|p3")).toBe(true);
+      }
+    }
   });
 
   it("does not gray uncertain or negative renunciation wording", () => {
