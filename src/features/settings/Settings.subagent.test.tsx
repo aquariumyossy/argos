@@ -108,6 +108,9 @@ function mockSettings(
         const url = args?.endpoint?.url ?? "";
         return (modelsByUrl[url] ?? []).map((id) => ({ id }));
       }
+      if (cmd === "llm_test_connection") {
+        return { message: "接続できました。", loopback: true, models: [] };
+      }
       if (
         cmd === "list_folders" ||
         cmd === "list_exclude_paths" ||
@@ -283,5 +286,101 @@ describe("subagent endpoint setting", () => {
     };
     expect(saved.settings.llmSubagentEndpoint).toBe(1);
     expect(saved.settings.llmSubagentModel).toBe("fast");
+  });
+
+  it("keeps a later chat subagent change after a connection test following a subagent edit", async () => {
+    const store = mockSettings({
+      ...baseSettings,
+      llmSubagentEndpoint: 0,
+      llmSubagentModel: "local",
+    });
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    const select = (await screen.findByRole("combobox", {
+      name: "サブエージェントの接続先",
+    })) as HTMLSelectElement;
+    expect(select.value).toBe(optionValue(0, "local"));
+
+    fireEvent.change(select, { target: { value: optionValue(1, "fast") } });
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 の接続テスト" }));
+    await screen.findByText("接続できました。");
+
+    store.setCurrent({
+      ...baseSettings,
+      llmSubagentEndpoint: 0,
+      llmSubagentModel: "local",
+    });
+    listeners.get("settings-updated")?.();
+    await waitFor(() => {
+      expect(
+        (screen.getByRole("combobox", { name: "サブエージェントの接続先" }) as HTMLSelectElement)
+          .value,
+      ).toBe(optionValue(0, "local"));
+    });
+
+    const savesBefore = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings").length;
+    fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(() => {
+      const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
+      expect(saves.length).toBeGreaterThan(savesBefore);
+    });
+    const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
+    const saved = saves[saves.length - 1]?.[1] as {
+      settings: { llmSubagentEndpoint: number; llmSubagentModel: string };
+    };
+    expect(saved.settings.llmSubagentEndpoint).toBe(0);
+    expect(saved.settings.llmSubagentModel).toBe("local");
+  });
+
+  it("keeps a later chat subagent change after a connection test following an endpoint removal", async () => {
+    const store = mockSettings({
+      ...baseSettings,
+      llmSubagentEndpoint: 1,
+      llmSubagentModel: "fast",
+    });
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "ローカルLLM" }));
+    const select = (await screen.findByRole("combobox", {
+      name: "サブエージェントの接続先",
+    })) as HTMLSelectElement;
+    expect(select.value).toBe(optionValue(1, "fast"));
+
+    fireEvent.click(screen.getAllByRole("button", { name: "削除" })[1]);
+    expect(
+      (screen.getByRole("combobox", { name: "サブエージェントの接続先" }) as HTMLSelectElement)
+        .value,
+    ).toBe("");
+
+    fireEvent.click(screen.getByRole("button", { name: "接続先 1 の接続テスト" }));
+    await screen.findByText("接続できました。");
+
+    store.setCurrent({
+      ...baseSettings,
+      llmEndpoints: [
+        { url: "http://127.0.0.1:11434/v1", apiKey: "", model: "local", priority: false },
+      ],
+      llmSubagentEndpoint: 0,
+      llmSubagentModel: "local",
+    });
+    listeners.get("settings-updated")?.();
+    await waitFor(() => {
+      expect(
+        (screen.getByRole("combobox", { name: "サブエージェントの接続先" }) as HTMLSelectElement)
+          .value,
+      ).toBe(optionValue(0, "local"));
+    });
+
+    const savesBefore = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings").length;
+    fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(() => {
+      const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
+      expect(saves.length).toBeGreaterThan(savesBefore);
+    });
+    const saves = mockInvoke.mock.calls.filter((call) => call[0] === "update_settings");
+    const saved = saves[saves.length - 1]?.[1] as {
+      settings: { llmSubagentEndpoint: number; llmSubagentModel: string };
+    };
+    expect(saved.settings.llmSubagentEndpoint).toBe(0);
+    expect(saved.settings.llmSubagentModel).toBe("local");
   });
 });
