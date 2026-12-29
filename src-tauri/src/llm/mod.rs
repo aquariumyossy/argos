@@ -16,6 +16,7 @@ pub mod files;
 pub mod folder_list;
 pub mod grain;
 pub mod han_fix;
+pub mod harness_metrics;
 pub mod hints;
 pub mod http_error;
 pub mod indexed_office;
@@ -608,6 +609,7 @@ struct StreamParse {
     completion_tokens: Option<u32>,
     predicted_ms: Option<f64>,
     first_output_at: Option<std::time::Instant>,
+    usage: harness_metrics::TokenUsage,
 }
 
 #[derive(Debug, Clone)]
@@ -1228,6 +1230,7 @@ async fn stream_chat_inner(
     }
 
     let client = client_for_stream()?;
+    harness_metrics::llm_call(tools.is_some());
     let mut attempt = 0u32;
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -1498,7 +1501,7 @@ async fn stream_chat_once(
         }
         // The body arrived in one piece, so first-chunk timing is not decode time.
         parse.first_output_at = None;
-        return Ok(parse.into_outcome(tools));
+        return Ok(finish_reply(parse, tools));
     }
 
     let mut stream = resp.bytes_stream();
@@ -1555,7 +1558,20 @@ async fn stream_chat_once(
             }
         }
     }
-    Ok(parse.into_outcome(tools))
+    Ok(finish_reply(parse, tools))
+}
+
+fn finish_reply(parse: StreamParse, tools: Option<&Value>) -> StreamOutcome {
+    let structured = parse.tool_calls.len();
+    let usage = parse.usage;
+    let outcome = parse.into_outcome(tools);
+    let embedded = if structured == 0 {
+        outcome.tool_calls.len()
+    } else {
+        0
+    };
+    harness_metrics::llm_reply(structured, embedded, usage);
+    outcome
 }
 
 fn drain_sse_lines(
@@ -1667,6 +1683,9 @@ fn ingest_payload(
     if let Some(tokens) = answer_metrics::completion_tokens_from_payload(&v) {
         parse.completion_tokens = Some(tokens);
     }
+    parse
+        .usage
+        .update(harness_metrics::TokenUsage::from_payload(&v));
     if let Some(predicted) = answer_metrics::predicted_ms_from_payload(&v) {
         parse.predicted_ms = Some(predicted);
     }
@@ -2076,6 +2095,7 @@ pub async fn ask_vision(
     let data_url = format!("data:{mime};base64,{b64}");
     let url = join_url(&base, "chat/completions");
     let client = client_for_stream()?;
+    harness_metrics::llm_call(false);
     let mut thinking = thinking::thinking_off_param(&base, model, false);
     let mut dropped_thinking_off = false;
     loop {
@@ -2113,6 +2133,7 @@ pub async fn ask_vision(
         }
         let v: Value =
             serde_json::from_str(&text).map_err(|_| "応答の解釈に失敗しました。".to_string())?;
+        harness_metrics::llm_reply(0, 0, harness_metrics::TokenUsage::from_payload(&v));
         if v.get("error").is_some() {
             return Err(
                 "モデルが書き起こしを返しませんでした。画像に対応したモデルか確認してください。"
@@ -4680,6 +4701,7 @@ mod tests {
             completion_tokens: None,
             predicted_ms: None,
             first_output_at: None,
+            usage: Default::default(),
         };
         let out = parse.into_outcome(None);
         assert_eq!(out.reasoning, "検討");
@@ -4701,6 +4723,7 @@ mod tests {
             completion_tokens: None,
             predicted_ms: None,
             first_output_at: None,
+            usage: Default::default(),
         };
         let out = parse.into_outcome(None);
         assert_eq!(out.tool_calls.len(), 1);
@@ -4723,6 +4746,7 @@ mod tests {
             completion_tokens: None,
             predicted_ms: None,
             first_output_at: None,
+            usage: Default::default(),
         };
         let out = parse.into_outcome(None);
         assert!(!out.tool_calls_from_content_or_structured);
@@ -4744,6 +4768,7 @@ mod tests {
             completion_tokens: None,
             predicted_ms: None,
             first_output_at: None,
+            usage: Default::default(),
         };
         let out = structured.into_outcome(None);
         assert!(out.tool_calls_from_content_or_structured);

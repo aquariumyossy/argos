@@ -214,6 +214,8 @@ npm run package
 
 データ保存先: `%APPDATA%\Argos\`
 
+チャットと行動予定の実行1回ごとに、モデル名・呼び出し回数・所要時間などを `%APPDATA%\Argos\logs\harness-metrics.jsonl` へ1行ずつ書きます。質問、回答、文書の本文、ファイル名は書かず、外部へも送りません。約2MBを超えると `harness-metrics.jsonl.1` へ移し、古い `.1` は消えます。
+
 ## 変更履歴
 
 版ごとの変更点は [GitHub Releases](https://github.com/aquariumyossy/argos/releases) にあります。

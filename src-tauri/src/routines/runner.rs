@@ -17,6 +17,7 @@ use crate::llm::context::{
     context_budget, fit_followup_request, reply_headroom_tokens, tool_schema_tokens, turn_tokens,
     ChatTurn, STOP_TOOLS_HINT,
 };
+use crate::llm::harness_metrics::{self, TurnMetrics};
 use crate::llm::tools;
 use crate::state::AppState;
 
@@ -76,7 +77,13 @@ pub async fn run_routine<R: tauri::Runtime>(
         .map_err(|e| e.to_string())?;
 
     report_progress(app, &state, routine_id, "準備しています");
-    let outcome = execute_prompt(app, state.clone(), &routine, cancel.clone(), &request_id).await;
+    let metrics = TurnMetrics::new(harness_metrics::SOURCE_ROUTINE);
+    let outcome = metrics
+        .scope(async {
+            harness_metrics::turn_started();
+            execute_prompt(app, state.clone(), &routine, cancel.clone(), &request_id).await
+        })
+        .await;
     state.routines.clear_progress();
     let user_stopped = state.routines.take_user_stopped(&request_id);
     let cancelled = !user_stopped
@@ -85,6 +92,14 @@ pub async fn run_routine<R: tauri::Runtime>(
                 .as_ref()
                 .err()
                 .is_some_and(|err| routine_run_was_cancelled(err)));
+    let metrics_outcome = if user_stopped || cancelled {
+        harness_metrics::Outcome::Stopped
+    } else if outcome.is_err() {
+        harness_metrics::Outcome::Error
+    } else {
+        harness_metrics::Outcome::Ok
+    };
+    metrics.write(&state.data_dir, metrics_outcome);
     let (status, result, error, failed) = if user_stopped {
         (
             "error".to_string(),
@@ -280,8 +295,10 @@ async fn execute_prompt<R: tauri::Runtime>(
     request_id: &str,
 ) -> Result<String, String> {
     let mut settings = state.settings.read().clone();
+    harness_metrics::set_model(&settings.llm_model);
     report_progress(app, &state, &routine.id, "接続先を確認しています");
     crate::llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await?;
+    harness_metrics::set_model(&settings.llm_model);
 
     let thread = state
         .db
@@ -402,6 +419,7 @@ async fn execute_prompt<R: tauri::Runtime>(
             return Ok(text);
         }
         rounds += 1;
+        harness_metrics::tool_round();
 
         let tool_calls_json = json!(out
             .tool_calls
@@ -441,6 +459,7 @@ async fn execute_prompt<R: tauri::Runtime>(
             "",
         );
 
+        let _tool_timer = harness_metrics::ToolTimer::start();
         for call in out.tool_calls {
             report_progress(app, &state, &routine.id, routine_tool_step(&call.name));
             let content = if !routine_allows_tool(&call.name) {
@@ -649,6 +668,14 @@ mod tests {
             "{}",
             requests[1]
         );
+        let lines = crate::llm::harness_metrics::read_log(&dir);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert_eq!(line["source"], "routine", "{line}");
+            assert_eq!(line["outcome"], "ok", "{line}");
+            assert_eq!(line["llm_calls"], 1, "{line}");
+            assert_eq!(line["zero_tool_turn"], true, "{line}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

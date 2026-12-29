@@ -16,6 +16,7 @@ use crate::llm::commands::{self, LlmChatDelta, ThisSendRead};
 use crate::llm::context::{
     fit_followup_request, tool_schema_tokens, turn_tokens, ChatTurn, STOP_TOOLS_HINT,
 };
+use crate::llm::harness_metrics;
 use crate::llm::tools::{self, ToolExec};
 use crate::state::AppState;
 
@@ -1372,6 +1373,7 @@ async fn stream_child_with_recovery(
         crate::llm::thinking::thinking_enabled(child_settings) && !cut_hold.thinking_off;
     let mut cut = cut_hold.next_cut(thinking_on, use_tools);
     let mut bridge_retried = false;
+    let mut capped = false;
     let mut thinking_off_settings = None;
     loop {
         let request = cut.request();
@@ -1408,6 +1410,10 @@ async fn stream_child_with_recovery(
             _ => {}
         }
         let reply = commands::cut_reply(&streamed);
+        if reply == crate::llm::thinking::CutReply::OverCap {
+            capped = true;
+            harness_metrics::thinking_cut();
+        }
         let step = if cut.in_recovery() || matches!(reply, crate::llm::thinking::CutReply::OverCap)
         {
             cut.observe(reply)
@@ -1421,6 +1427,9 @@ async fn stream_child_with_recovery(
                 let asked_for_tools =
                     request.tools && reply == crate::llm::thinking::CutReply::NeedsTools;
                 cut_hold.observe_answer(tools, asked_for_tools);
+                if capped && asked_for_tools {
+                    harness_metrics::thinking_cut_tool_recovered();
+                }
                 return streamed;
             }
             crate::llm::thinking::CutStep::Stop { over_cap: true } => {

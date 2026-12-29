@@ -16,6 +16,7 @@ use crate::llm::context::{
     thread_sources_cited_in_answer, tool_schema_tokens, with_turn_hints, ChatTurn, ContextBudget,
     PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS, REASONING_CARRY_CAP, STOP_TOOLS_HINT,
 };
+use crate::llm::harness_metrics::{self, TurnMetrics};
 use crate::llm::summary::{self, SummaryAttempt};
 use crate::llm::tools::{self, ToolExec};
 use crate::llm::{self, files, LlmModelInfo};
@@ -2789,6 +2790,31 @@ async fn llm_send_inner<R: Runtime>(
     web_search: Option<bool>,
     reuse: bool,
 ) -> Result<LlmSendResult, String> {
+    let metrics = TurnMetrics::new(harness_metrics::SOURCE_CHAT);
+    let result = metrics
+        .scope(llm_send_turn(
+            app, state, thread_id, content, web_search, reuse,
+        ))
+        .await;
+    let outcome = match &result {
+        Ok(sent) if sent.cancelled => harness_metrics::Outcome::Stopped,
+        Ok(sent) if sent.error.is_some() => harness_metrics::Outcome::Error,
+        Ok(_) => harness_metrics::Outcome::Ok,
+        Err(err) if llm::is_cancelled_error(err) => harness_metrics::Outcome::Stopped,
+        Err(_) => harness_metrics::Outcome::Error,
+    };
+    metrics.write(&state.data_dir, outcome);
+    result
+}
+
+async fn llm_send_turn<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &Arc<AppState>,
+    thread_id: Option<String>,
+    content: String,
+    web_search: Option<bool>,
+    reuse: bool,
+) -> Result<LlmSendResult, String> {
     let web_search = web_search.unwrap_or(false);
     let content = content.trim().to_string();
     let user_text = content.clone();
@@ -2839,6 +2865,7 @@ async fn llm_send_inner<R: Runtime>(
     let state_arc = Arc::clone(state);
     let mut busy: Option<LlmBusyGuard> =
         Some(LlmBusyGuard::new(state_arc.clone(), request_id.clone()));
+    harness_metrics::turn_started();
 
     let partial = Arc::new(Mutex::new(PartialBuf::default()));
     let mut reused_id = None;
@@ -2937,8 +2964,10 @@ async fn llm_send_inner<R: Runtime>(
             kept,
         ));
     }
+    harness_metrics::set_model(&settings.llm_model);
     match llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await {
         Ok(()) => {
+            harness_metrics::set_model(&settings.llm_model);
             llm::endpoints::remember_thread_endpoint(&thread.id, &settings.llm_base_url);
             let _ = app.emit("llm-model-pinned", thread.id.clone());
         }
@@ -3360,6 +3389,7 @@ async fn llm_send_inner<R: Runtime>(
         }
         let turns_now = current_turns.clone();
         let mut bridge_retried = false;
+        let mut capped = false;
         let thinking_on = llm::thinking::thinking_enabled(&settings) && !cut_hold.thinking_off;
         let mut cut = cut_hold.next_cut(thinking_on, with_tools);
         let mut thinking_off_settings = None;
@@ -3409,6 +3439,10 @@ async fn llm_send_inner<R: Runtime>(
                 _ => {}
             }
             let reply = cut_reply(&streamed);
+            if reply == llm::thinking::CutReply::OverCap {
+                capped = true;
+                harness_metrics::thinking_cut();
+            }
             let step = if cut.in_recovery() || matches!(reply, llm::thinking::CutReply::OverCap) {
                 cut.observe(reply)
             } else {
@@ -3427,6 +3461,9 @@ async fn llm_send_inner<R: Runtime>(
                     let asked_for_tools =
                         request.tools && reply == llm::thinking::CutReply::NeedsTools;
                     cut_hold.observe_answer(tools, asked_for_tools);
+                    if capped && asked_for_tools {
+                        harness_metrics::thinking_cut_tool_recovered();
+                    }
                     if !tools {
                         use_tools = false;
                     }
@@ -3836,6 +3873,8 @@ async fn llm_send_inner<R: Runtime>(
                     break;
                 }
                 if use_tools && !out.tool_calls.is_empty() {
+                    harness_metrics::tool_round();
+                    let tool_timer = harness_metrics::ToolTimer::start();
                     produced_work = true;
                     let names: Vec<&str> = out
                         .tool_calls
@@ -4454,6 +4493,7 @@ async fn llm_send_inner<R: Runtime>(
                             let _ = state.db.insert_llm_notice(&thread.id, &notice);
                         }
                     }
+                    drop(tool_timer);
                     if let Some(pick) = show_pick.as_mut() {
                         refresh_shown_files(
                             &state.db,
@@ -6619,6 +6659,7 @@ async fn rewrite_foreign_reply<R: Runtime>(
             kind: "status".into(),
         },
     );
+    harness_metrics::foreign_script_rewrite();
     let mut thinking_off = settings.clone();
     thinking_off.llm_thinking = "off".into();
     let prompt = crate::llm::han_fix::foreign_rewrite_request(&segments);
@@ -6848,6 +6889,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     let app2 = app.clone();
     let req = request_id.to_string();
     let tid = thread_id.to_string();
+    harness_metrics::incomplete_rewrite();
     // The rewrite stream is not the kept answer. Note it only so a later
     // cancel does not treat the rewrite text as a second saved partial.
     let streamed = llm::stream_chat(
@@ -11302,6 +11344,30 @@ mod tests {
         assert!(messages
             .iter()
             .any(|message| message.content == llm::thinking::THINKING_CUT_NOTICE));
+
+        let lines = harness_metrics::read_log(&dir);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        for (key, expected) in [
+            ("llm_calls", 3),
+            ("calls_with_tools", 3),
+            ("calls_without_tools", 0),
+            ("tool_rounds", 1),
+            ("structured_tool_calls", 1),
+            ("embedded_tool_calls", 0),
+            ("thinking_cut_count", 1),
+            ("thinking_cut_tool_recovered_count", 1),
+            ("citation_retry_count", 0),
+        ] {
+            assert_eq!(line[key], expected, "{key}: {line}");
+        }
+        assert_eq!(line["source"], "chat");
+        assert_eq!(line["outcome"], "ok");
+        assert_eq!(line["zero_tool_turn"], false);
+        let logged = std::fs::read_to_string(harness_metrics::log_path(&dir)).unwrap();
+        for text in ["調べて", "OrionContract", "期間", &thread.id] {
+            assert!(!logged.contains(text), "{text} is in the log: {logged}");
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -11333,6 +11399,30 @@ mod tests {
             drop(db);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_is_logged_as_an_error() {
+        let (dir, db, _thread, result, _requests) = send_question(
+            "metrics-error",
+            8,
+            vec![http_status(
+                400,
+                "Bad Request",
+                r#"{"error":{"message":"rejected"}}"#,
+            )],
+            false,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_some());
+        let lines = harness_metrics::read_log(&dir);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["outcome"], "error");
+        assert_eq!(lines[0]["llm_calls"], 1);
+        assert_eq!(lines[0]["zero_tool_turn"], true);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
