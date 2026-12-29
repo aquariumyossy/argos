@@ -2203,12 +2203,17 @@ pub(crate) fn summary_stubs_for_tool(
             return Vec::new();
         }
     }
-    let spans = emitted_header_spans(content, sources);
+    let sources: Vec<LlmSourceRow> = sources
+        .iter()
+        .filter(|source| !source.is_candidate())
+        .cloned()
+        .collect();
+    let spans = emitted_header_spans(content, &sources);
     if spans.is_empty() {
         return Vec::new();
     }
     let mut ledger: HashMap<i64, &LlmSourceRow> = HashMap::new();
-    for source in sources {
+    for source in &sources {
         if source.cite_no > 0 {
             ledger.entry(source.cite_no).or_insert(source);
         }
@@ -3391,6 +3396,26 @@ mod tests {
             .join("\n");
         assert!(body.contains("現在の契約です。"), "{body}");
         assert!(!body.contains('现'), "{body}");
+    }
+
+    #[test]
+    fn a_candidate_source_gets_no_summary_stub() {
+        let mut candidate = src("unused", "tool", 0, "本文");
+        candidate.cite_no = 1;
+        candidate.cited_assistant_message_id = "a1".into();
+        let mut used = src("used", "tool", 1, "本文");
+        used.cite_no = 2;
+        let content = format!(
+            "{}\n本文\n\n{}\n本文\n",
+            citation_header_line(&candidate, 1, false),
+            citation_header_line(&used, 2, false)
+        );
+        let lines = summary_stubs_for_tool(
+            &content,
+            &[candidate, used.clone()],
+            Some(crate::llm::tools::TOOL_SEARCH),
+        );
+        assert_eq!(lines, vec![summary_stub_line(&used)]);
     }
 
     #[test]
