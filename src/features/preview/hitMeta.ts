@@ -17,6 +17,10 @@ export function isVirtualMailHit(hit: SearchHit): boolean {
   return isOutlookHit(hit) || isChatworkHit(hit);
 }
 
+export function isStatutePath(path: string, docKind?: string): boolean {
+  return (docKind ?? "") === "statute" || path.trim().toLowerCase().startsWith("statute:");
+}
+
 /** First virtual mail path (`outlook:` or `chatwork:`) among the candidates, or null. */
 export function outlookOpenPath(
   ...paths: Array<string | null | undefined>

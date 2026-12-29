@@ -294,6 +294,37 @@ export default function Routines() {
     return () => unlisten?.();
   }, [load, loadRuns, selectedId]);
 
+  const applyFocus = useCallback(async () => {
+    try {
+      const focus = await invoke<{ routineId: string; runId: string } | null>(
+        "routine_take_focus",
+      );
+      if (!focus?.routineId || !focus.runId) return;
+      setCreatingMode(false);
+      setEditing(false);
+      setSelectedId(focus.routineId);
+      const opened = await invoke<RoutineRunRow>("routine_open_run", { id: focus.runId });
+      setOpenRun(opened);
+      await loadRuns(focus.routineId);
+    } catch (err) {
+      setError(String(err));
+    }
+  }, [loadRuns]);
+
+  useEffect(() => {
+    void applyFocus();
+  }, [applyFocus]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen("routines-focus", () => {
+      void applyFocus();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => unlisten?.();
+  }, [applyFocus]);
+
   async function saveDraft() {
     setBusy(true);
     setError("");

@@ -107,18 +107,18 @@ describe("Chat unread indicators", () => {
   it("shows an unread dot on unread thread rows", async () => {
     render(<Chat />);
     await waitFor(() => {
-      expect(screen.getByText("会話B")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "会話B" })).toBeTruthy();
     });
-    const row = screen.getByText("会話B").closest("li");
+    const row = screen.getByRole("button", { name: "会話B" }).closest("li");
     expect(row?.querySelector(".chat-thread-unread")).toBeTruthy();
   });
 
   it("clears unread when another thread is selected", async () => {
     render(<Chat />);
     await waitFor(() => {
-      expect(screen.getByText("会話B")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "会話B" })).toBeTruthy();
     });
-    fireEvent.click(screen.getByText("会話B"));
+    fireEvent.click(screen.getByRole("button", { name: "会話B" }));
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("chat_clear_unread_thread", {
         threadId: "thread-b",
@@ -167,9 +167,9 @@ describe("Chat unread indicators", () => {
     });
     render(<Chat />);
     await waitFor(() => {
-      expect(screen.getByText("会話A")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "会話A" })).toBeTruthy();
     });
-    fireEvent.click(screen.getByText("会話A"));
+    fireEvent.click(screen.getByRole("button", { name: "会話A" }));
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("chat_clear_unread_thread", {
         threadId: "thread-a",

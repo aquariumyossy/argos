@@ -110,7 +110,7 @@ async function renderChat() {
   if (ready) {
     await screen.findByText(ready.content);
   } else {
-    await screen.findByText("パソコン内の資料を検索しながら会話できます");
+    await screen.findByRole("button", { name: "タイムライン" });
   }
   return view;
 }
@@ -209,7 +209,7 @@ describe("chat timeline pane", () => {
     const bar = document.querySelector(".chat-main-bar");
     expect(
       [...(bar?.querySelectorAll("button") ?? [])].map((button) => button.textContent),
-    ).toEqual(["タイムライン", "出力フォルダ"]);
+    ).toEqual(["会話一覧", "検索範囲", "対象ノート", "タイムライン", "出力フォルダ"]);
     expect(timelineButton().getAttribute("aria-expanded")).toBe("false");
     expect(pane()).toBeNull();
 

@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -888,11 +888,21 @@ fn send_error(
     base: &str,
     message: &str,
 ) -> LlmSendResult {
+    send_error_kept(thread, user_message, base, message, None)
+}
+
+fn send_error_kept(
+    thread: LlmThreadRow,
+    user_message: LlmMessageRow,
+    base: &str,
+    message: &str,
+    assistant_message: Option<LlmMessageRow>,
+) -> LlmSendResult {
     let (state, tokens) = budget_fields(base);
     LlmSendResult {
         thread,
         user_message,
-        assistant_message: None,
+        assistant_message,
         cancelled: false,
         error: Some(message.to_string()),
         truncated: false,
@@ -904,17 +914,18 @@ fn send_error(
     }
 }
 
-fn send_cancelled(
+fn send_cancelled_kept(
     thread: LlmThreadRow,
     user_message: LlmMessageRow,
     base: &str,
     warning: Option<String>,
+    assistant_message: Option<LlmMessageRow>,
 ) -> LlmSendResult {
     let (state, tokens) = budget_fields(base);
     LlmSendResult {
         thread,
         user_message,
-        assistant_message: None,
+        assistant_message,
         cancelled: true,
         error: None,
         truncated: false,
@@ -923,6 +934,268 @@ fn send_cancelled(
         thinking_budget_tokens: tokens,
         warning,
         note_writes: Vec::new(),
+    }
+}
+
+/// Visible answer text streamed so far. Reset clears it. A tool round moves
+/// the current answer aside so a later cancel still keeps what was on screen.
+#[derive(Default)]
+struct PartialBuf {
+    content: String,
+    reasoning: String,
+    aside: String,
+}
+
+impl PartialBuf {
+    fn note(&mut self, kind: &str, text: &str) {
+        match kind {
+            "reset" => {
+                self.content.clear();
+                self.reasoning.clear();
+                self.aside.clear();
+            }
+            "reasoning" => self.reasoning.push_str(text),
+            "tool" => {
+                if !self.content.trim().is_empty() {
+                    self.aside = std::mem::take(&mut self.content);
+                } else {
+                    self.content.clear();
+                }
+                self.reasoning.clear();
+            }
+            "content" | "" => self.content.push_str(text),
+            _ => {}
+        }
+    }
+
+    fn visible_text(&self) -> &str {
+        if !self.content.trim().is_empty() {
+            self.content.as_str()
+        } else {
+            self.aside.as_str()
+        }
+    }
+}
+
+fn note_partial(partial: &Mutex<PartialBuf>, kind: &str, text: &str) {
+    if let Ok(mut buf) = partial.lock() {
+        buf.note(kind, text);
+    }
+}
+
+fn clear_partial(partial: &Mutex<PartialBuf>) {
+    if let Ok(mut buf) = partial.lock() {
+        *buf = PartialBuf::default();
+    }
+}
+
+fn persist_partial_answer(
+    db: &crate::db::Db,
+    thread_id: &str,
+    partial: &Mutex<PartialBuf>,
+    kind: &str,
+) -> Option<LlmMessageRow> {
+    let (text, reasoning) = {
+        let buf = partial.lock().ok()?;
+        let text = buf.visible_text().trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        (text, buf.reasoning.clone())
+    };
+    save_assistant_answer(db, thread_id, &text, &reasoning, kind, "", "").ok()
+}
+
+fn turn_has_completed_answer(messages: &[crate::db::LlmMessageRow]) -> bool {
+    messages.iter().any(|message| {
+        message.role == "assistant"
+            && message.tool_calls.trim().is_empty()
+            && !crate::db::is_partial_assistant_kind(&message.kind)
+            && message.kind != crate::db::LLM_MESSAGE_QUICK
+            && !message.content.trim().is_empty()
+    })
+}
+
+fn drop_partial_answers_after(db: &crate::db::Db, thread_id: &str, user_id: &str) {
+    let Ok(messages) = db.list_llm_messages(thread_id) else {
+        return;
+    };
+    let Some(pos) = messages.iter().position(|message| message.id == user_id) else {
+        return;
+    };
+    let after: Vec<_> = messages
+        .iter()
+        .skip(pos + 1)
+        .take_while(|message| message.role != "user")
+        .cloned()
+        .collect();
+    let turn_completed = turn_has_completed_answer(&after);
+    for message in after {
+        let partial =
+            message.role == "assistant" && crate::db::is_partial_assistant_kind(&message.kind);
+        let failed_tool_log = !turn_completed
+            && (message.role == "tool"
+                || (message.role == "assistant" && !message.tool_calls.trim().is_empty()));
+        if partial || failed_tool_log {
+            let _ = db.delete_llm_message(&message.id);
+        }
+    }
+}
+
+fn emit_send_delta<R: Runtime>(
+    app: &AppHandle<R>,
+    request_id: &str,
+    thread_id: &str,
+    partial: &Mutex<PartialBuf>,
+    kind: &str,
+    text: &str,
+) {
+    note_partial(partial, kind, text);
+    let _ = app.emit(
+        "llm-chat-delta",
+        LlmChatDelta {
+            request_id: request_id.to_string(),
+            thread_id: thread_id.to_string(),
+            text: text.to_string(),
+            kind: kind.to_string(),
+        },
+    );
+}
+
+#[cfg(test)]
+mod partial_buf_tests {
+    use super::PartialBuf;
+
+    #[test]
+    fn keeps_answer_text_and_resets_on_retry() {
+        let mut buf = PartialBuf::default();
+        buf.note("content", "途中まで");
+        assert_eq!(buf.visible_text(), "途中まで");
+        buf.note("reset", "");
+        assert_eq!(buf.visible_text(), "");
+    }
+
+    #[test]
+    fn keeps_aside_text_after_a_tool_round() {
+        let mut buf = PartialBuf::default();
+        buf.note("content", "先に書いた文");
+        buf.note("tool", "検索");
+        assert_eq!(buf.visible_text(), "先に書いた文");
+        buf.note("content", "続き");
+        assert_eq!(buf.visible_text(), "続き");
+    }
+
+    #[test]
+    fn tool_delta_does_not_concatenate_preamble_and_later_body() {
+        let mut buf = PartialBuf::default();
+        buf.note("content", "調べます。");
+        buf.note("tool", "search_index…");
+        buf.note("content", "結論です。");
+        assert_eq!(buf.visible_text(), "結論です。");
+        assert!(!buf.visible_text().contains("調べます。"));
+    }
+}
+
+#[cfg(test)]
+mod resend_cleanup_tests {
+    use super::drop_partial_answers_after;
+
+    #[test]
+    fn resend_drops_failed_tool_logs_after_the_reused_user() {
+        let dir = std::env::temp_dir().join(format!("argos-resend-tools-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("argos.db")).unwrap();
+        let thread = db.create_llm_thread("再送", true).unwrap();
+        let user = db
+            .insert_llm_message(&thread.id, "user", "資料を調べて")
+            .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "assistant",
+            "",
+            "",
+            r#"[{"id":"c1","type":"function","function":{"name":"search_index","arguments":"{}"}}]"#,
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "tool",
+            "検索結果",
+            "",
+            "",
+            "c1",
+            "search_index",
+            "",
+        )
+        .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "assistant",
+            "途中までの回答",
+            "",
+            "",
+            "",
+            "",
+            crate::db::LLM_MESSAGE_INTERRUPTED,
+        )
+        .unwrap();
+
+        drop_partial_answers_after(&db, &thread.id, &user.id);
+
+        let left = db.list_llm_messages(&thread.id).unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].id, user.id);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resend_keeps_tool_logs_when_the_turn_already_has_a_finished_answer() {
+        let dir = std::env::temp_dir().join(format!("argos-resend-keep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("argos.db")).unwrap();
+        let thread = db.create_llm_thread("再送", true).unwrap();
+        let user = db
+            .insert_llm_message(&thread.id, "user", "資料を調べて")
+            .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "assistant",
+            "",
+            "",
+            r#"[{"id":"c1","type":"function","function":{"name":"search_index","arguments":"{}"}}]"#,
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "tool",
+            "検索結果",
+            "",
+            "",
+            "c1",
+            "search_index",
+            "",
+        )
+        .unwrap();
+        db.insert_llm_message(&thread.id, "assistant", "調べた結果です。")
+            .unwrap();
+
+        drop_partial_answers_after(&db, &thread.id, &user.id);
+
+        let left = db.list_llm_messages(&thread.id).unwrap();
+        assert_eq!(left.len(), 4, "{left:?}");
+        assert_eq!(left[1].role, "assistant");
+        assert!(!left[1].tool_calls.is_empty());
+        assert_eq!(left[2].role, "tool");
+        assert_eq!(left[3].content, "調べた結果です。");
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -2567,6 +2840,7 @@ async fn llm_send_inner<R: Runtime>(
     let mut busy: Option<LlmBusyGuard> =
         Some(LlmBusyGuard::new(state_arc.clone(), request_id.clone()));
 
+    let partial = Arc::new(Mutex::new(PartialBuf::default()));
     let mut reused_id = None;
     let user_message = if reuse {
         let existing = state
@@ -2594,6 +2868,7 @@ async fn llm_send_inner<R: Runtime>(
                     .set_llm_message_created_at(&cleared.id, now)
                     .map_err(|e| e.to_string())?;
                 cleared.created_at = now;
+                drop_partial_answers_after(&state.db, &thread.id, &cleared.id);
                 cleared
             } else {
                 state
@@ -2648,11 +2923,18 @@ async fn llm_send_inner<R: Runtime>(
         .map_err(|e| e.to_string())?;
     let mut settings = state.settings.read().clone();
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-        return Ok(send_cancelled(
+        let kept = persist_partial_answer(
+            &state.db,
+            &thread.id,
+            &partial,
+            crate::db::LLM_MESSAGE_STOPPED,
+        );
+        return Ok(send_cancelled_kept(
             thread,
             user_message,
             &settings.llm_base_url,
             warning,
+            kept,
         ));
     }
     match llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await {
@@ -2661,11 +2943,18 @@ async fn llm_send_inner<R: Runtime>(
             let _ = app.emit("llm-model-pinned", thread.id.clone());
         }
         Err(message) if llm::is_cancelled_error(&message) => {
-            return Ok(send_cancelled(
+            let kept = persist_partial_answer(
+                &state.db,
+                &thread.id,
+                &partial,
+                crate::db::LLM_MESSAGE_STOPPED,
+            );
+            return Ok(send_cancelled_kept(
                 thread,
                 user_message,
                 &settings.llm_base_url,
                 warning,
+                kept,
             ));
         }
         Err(message) => {
@@ -2679,11 +2968,18 @@ async fn llm_send_inner<R: Runtime>(
             );
             busy.take().map(|mut guard| guard.finish());
             kick_pending_ocr(app, Arc::clone(state));
-            return Ok(send_error(
+            let kept = persist_partial_answer(
+                &state.db,
+                &thread.id,
+                &partial,
+                crate::db::LLM_MESSAGE_INTERRUPTED,
+            );
+            return Ok(send_error_kept(
                 thread,
                 user_message,
                 &settings.llm_base_url,
                 &message,
+                kept,
             ));
         }
     }
@@ -2824,11 +3120,17 @@ async fn llm_send_inner<R: Runtime>(
                         .get_llm_thread(&thread.id)
                         .map_err(|err| err.to_string())?
                         .unwrap_or(thread);
+                    let kept = persist_partial_answer(
+                        &state.db,
+                        &thread.id,
+                        &partial,
+                        crate::db::LLM_MESSAGE_STOPPED,
+                    );
                     let _ = persist_steers(state, &thread.id);
                     return Ok(LlmSendResult {
                         thread,
                         user_message,
-                        assistant_message: None,
+                        assistant_message: kept,
                         cancelled: true,
                         error: None,
                         truncated: false,
@@ -2994,11 +3296,17 @@ async fn llm_send_inner<R: Runtime>(
                 .get_llm_thread(&thread.id)
                 .map_err(|err| err.to_string())?
                 .unwrap_or(thread);
+            let kept = persist_partial_answer(
+                &state.db,
+                &thread.id,
+                &partial,
+                crate::db::LLM_MESSAGE_STOPPED,
+            );
             let _ = persist_steers(state, &thread.id);
             return Ok(LlmSendResult {
                 thread,
                 user_message,
-                assistant_message: None,
+                assistant_message: kept,
                 cancelled: true,
                 error: None,
                 truncated,
@@ -3009,7 +3317,9 @@ async fn llm_send_inner<R: Runtime>(
                 note_writes: note_write_notices(state.as_ref(), &wrote_note_ids),
             });
         }
-        apply_steers(app, state, &thread.id, &mut current_turns, None, None)?;
+        if apply_steers(app, state, &thread.id, &mut current_turns, None, None)? {
+            clear_partial(&partial);
+        }
         if cut_hold.tools_off {
             use_tools = false;
         }
@@ -3041,6 +3351,7 @@ async fn llm_send_inner<R: Runtime>(
             }
             crate::llm::office_check::set_page_image_action(&mut current_turns, false);
             emit_chat_reset(&app, &request_id, &thread.id);
+            clear_partial(&partial);
             continue;
         }
         let with_tools = use_tools;
@@ -3075,6 +3386,7 @@ async fn llm_send_inner<R: Runtime>(
                 &settings
             };
             let schema = &tools_schema;
+            let partial_delta = Arc::clone(&partial);
             let streamed = llm::stream_chat(
                 call_settings,
                 &turns_now,
@@ -3084,15 +3396,7 @@ async fn llm_send_inner<R: Runtime>(
                 None,
                 None,
                 move |kind, delta| {
-                    let _ = app2.emit(
-                        "llm-chat-delta",
-                        LlmChatDelta {
-                            request_id: req.clone(),
-                            thread_id: tid.clone(),
-                            text: delta.to_string(),
-                            kind: kind.to_string(),
-                        },
-                    );
+                    emit_send_delta(&app2, &req, &tid, &partial_delta, kind, delta);
                 },
             )
             .await;
@@ -3100,6 +3404,7 @@ async fn llm_send_inner<R: Runtime>(
                 Err(e) if e == llm::thinking::THINKING_BRIDGE_ERROR && !bridge_retried => {
                     bridge_retried = true;
                     emit_chat_reset(&app, &request_id, &thread.id);
+                    clear_partial(&partial);
                     continue;
                 }
                 Err(e) if e == llm::thinking::THINKING_BRIDGE_ERROR => {
@@ -3119,6 +3424,7 @@ async fn llm_send_inner<R: Runtime>(
                     // The cap stopped this thinking stream. Ask again from the
                     // materials already in the turn. This is not a tool round.
                     emit_chat_reset(&app, &request_id, &thread.id);
+                    clear_partial(&partial);
                     continue;
                 }
                 llm::thinking::CutStep::Answer { tools } => {
@@ -3154,11 +3460,17 @@ async fn llm_send_inner<R: Runtime>(
                     .get_llm_thread(&thread.id)
                     .map_err(|e| e.to_string())?
                     .unwrap_or(thread);
+                let kept = persist_partial_answer(
+                    &state.db,
+                    &thread.id,
+                    &partial,
+                    crate::db::LLM_MESSAGE_STOPPED,
+                );
                 let _ = persist_steers(state, &thread.id);
                 return Ok(LlmSendResult {
                     thread,
                     user_message,
-                    assistant_message: None,
+                    assistant_message: kept,
                     cancelled: true,
                     error: None,
                     truncated,
@@ -3217,6 +3529,7 @@ async fn llm_send_inner<R: Runtime>(
                     note_write_after_read = true;
                 }
                 emit_chat_reset(&app, &request_id, &thread.id);
+                clear_partial(&partial);
                 continue;
             }
             Err(e) if round_limit_final => {
@@ -3249,6 +3562,7 @@ async fn llm_send_inner<R: Runtime>(
                     Some(result_text.as_str()),
                     Some(final_reasoning.as_str()),
                 )? {
+                    clear_partial(&partial);
                     continue;
                 }
                 break;
@@ -3286,6 +3600,7 @@ async fn llm_send_inner<R: Runtime>(
                     Some(result_text.as_str()),
                     Some(final_reasoning.as_str()),
                 )? {
+                    clear_partial(&partial);
                     continue;
                 }
                 break;
@@ -3316,6 +3631,7 @@ async fn llm_send_inner<R: Runtime>(
                     }
                 });
                 current_turns = turns_for_plain.clone();
+                clear_partial(&partial);
                 continue;
             }
             Err(e) => {
@@ -3346,10 +3662,16 @@ async fn llm_send_inner<R: Runtime>(
                     .get_llm_thread(&thread.id)
                     .map_err(|err| err.to_string())?
                     .unwrap_or(thread);
+                let kept = persist_partial_answer(
+                    &state.db,
+                    &thread.id,
+                    &partial,
+                    crate::db::LLM_MESSAGE_INTERRUPTED,
+                );
                 return Ok(LlmSendResult {
                     thread,
                     user_message,
-                    assistant_message: None,
+                    assistant_message: kept,
                     cancelled: false,
                     error: Some(e),
                     truncated,
@@ -3434,6 +3756,7 @@ async fn llm_send_inner<R: Runtime>(
                         Some(result_text.as_str()),
                         Some(final_reasoning.as_str()),
                     )? {
+                        clear_partial(&partial);
                         continue;
                     }
                     break;
@@ -3458,6 +3781,7 @@ async fn llm_send_inner<R: Runtime>(
                         Some(result_text.as_str()),
                         Some(final_reasoning.as_str()),
                     )? {
+                        clear_partial(&partial);
                         continue;
                     }
                     break;
@@ -3475,6 +3799,7 @@ async fn llm_send_inner<R: Runtime>(
                         note_write_after_read = true;
                     }
                     emit_chat_reset(&app, &request_id, &thread.id);
+                    clear_partial(&partial);
                     continue;
                 }
                 // Leave before the citation retries, which would replace the notice.
@@ -3505,6 +3830,7 @@ async fn llm_send_inner<R: Runtime>(
                         Some(result_text.as_str()),
                         Some(final_reasoning.as_str()),
                     )? {
+                        clear_partial(&partial);
                         continue;
                     }
                     empty_reply = notice_only;
@@ -3728,14 +4054,13 @@ async fn llm_send_inner<R: Runtime>(
                         } else {
                             format!("{}…", tc.name)
                         };
-                        let _ = app.emit(
-                            "llm-chat-delta",
-                            LlmChatDelta {
-                                request_id: request_id.clone(),
-                                thread_id: thread.id.clone(),
-                                text: hint,
-                                kind: "tool".into(),
-                            },
+                        emit_send_delta(
+                            app,
+                            &request_id,
+                            &thread.id,
+                            &partial,
+                            "tool",
+                            &hint,
                         );
                         if tc.name == tools::TOOL_READ_URL
                             && read_url_in_round >= tools::MAX_READ_URL_PER_ROUND
@@ -3875,6 +4200,7 @@ async fn llm_send_inner<R: Runtime>(
                                     let app_status = app.clone();
                                     let status_req = request_id.clone();
                                     let status_thread = thread.id.clone();
+                                    let status_partial = Arc::clone(&partial);
                                     let plan = crate::llm::office_check::pages_for_saved(
                                         &state_arc,
                                         &target,
@@ -3887,14 +4213,13 @@ async fn llm_send_inner<R: Runtime>(
                                         page_attachments,
                                         cancel.as_ref(),
                                         move |text| {
-                                            let _ = app_status.emit(
-                                                "llm-chat-delta",
-                                                LlmChatDelta {
-                                                    request_id: status_req.clone(),
-                                                    thread_id: status_thread.clone(),
-                                                    text: text.to_string(),
-                                                    kind: "tool".into(),
-                                                },
+                                            emit_send_delta(
+                                                &app_status,
+                                                &status_req,
+                                                &status_thread,
+                                                &status_partial,
+                                                "tool",
+                                                text,
                                             );
                                         },
                                     )
@@ -4207,11 +4532,17 @@ async fn llm_send_inner<R: Runtime>(
                             .get_llm_thread(&thread.id)
                             .map_err(|err| err.to_string())?
                             .unwrap_or(thread);
+                        let kept = persist_partial_answer(
+                            &state.db,
+                            &thread.id,
+                            &partial,
+                            crate::db::LLM_MESSAGE_STOPPED,
+                        );
                         let _ = persist_steers(state, &thread.id);
                         return Ok(LlmSendResult {
                             thread,
                             user_message,
-                            assistant_message: None,
+                            assistant_message: kept,
                             cancelled: true,
                             error: None,
                             truncated,
@@ -4279,6 +4610,7 @@ async fn llm_send_inner<R: Runtime>(
                                 &all,
                             );
                             emit_chat_reset(&app, &request_id, &thread.id);
+                            clear_partial(&partial);
                             continue;
                         }
                     }
@@ -4306,6 +4638,7 @@ async fn llm_send_inner<R: Runtime>(
                             &all,
                         );
                         emit_chat_reset(&app, &request_id, &thread.id);
+                        clear_partial(&partial);
                         continue;
                     }
                 }
@@ -4351,6 +4684,7 @@ async fn llm_send_inner<R: Runtime>(
                     Some(result_text.as_str()),
                     Some(final_reasoning.as_str()),
                 )? {
+                    clear_partial(&partial);
                     continue;
                 }
                 break;
@@ -4386,6 +4720,7 @@ async fn llm_send_inner<R: Runtime>(
             empty_reply,
             produced_work,
             &mut answer_tokens,
+            &partial,
         )
         .await
     };
@@ -6447,6 +6782,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     empty_reply: bool,
     produced_work: bool,
     answer_tokens: &mut crate::llm::answer_metrics::AnswerTokenTally,
+    partial: &Mutex<PartialBuf>,
 ) -> Rewrite {
     let problem = llm::completeness::finished_answer_problem(
         question,
@@ -6488,6 +6824,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     }
     crate::llm::context::fit_followup_request(turns, inject_budget);
     emit_chat_reset(app, request_id, thread_id);
+    clear_partial(partial);
     let _ = app.emit(
         "llm-chat-delta",
         LlmChatDelta {
@@ -6510,6 +6847,8 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     let app2 = app.clone();
     let req = request_id.to_string();
     let tid = thread_id.to_string();
+    // The rewrite stream is not the kept answer. Note it only so a later
+    // cancel does not treat the rewrite text as a second saved partial.
     let streamed = llm::stream_chat(
         &thinking_off,
         turns,
@@ -6534,6 +6873,8 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     if let Err(error) = &streamed {
         // The call failed, so the instruction stays queued for a later call or the job end.
         pop_unsent_steer(turns);
+        // Keep the first answer. Drop any rewrite text so it is not saved again.
+        clear_partial(partial);
         return kept_original(
             content,
             reasoning,
@@ -8591,6 +8932,87 @@ mod tests {
 
     /// Scripted replies, then one more connection that is accepted and not answered.
     /// `held` flips once that last request has been read, so the test can cancel it.
+    fn serve_partial_then_hold(
+        text: &str,
+        on_hold: impl FnOnce() + Send + 'static,
+    ) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = serde_json::json!({
+            "choices": [{ "delta": { "content": text } }]
+        });
+        let body = format!("data: {payload}\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+        )
+        .into_bytes();
+        std::thread::spawn(move || {
+            loop {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = read_http_request(&mut sock);
+                let _ = std::io::Write::write_all(&mut sock, &response);
+                let _ = std::io::Write::flush(&mut sock);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                on_hold();
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                drop(sock);
+                break;
+            }
+        });
+        port
+    }
+
+    /// First reply finishes, the next request is held so the test can stop it.
+    /// `partial_after_steer` is written before the hold when the second generation
+    /// should already have visible text.
+    fn serve_steer_then_hold(
+        first: Vec<u8>,
+        partial_after_steer: Option<&str>,
+        on_first: impl FnOnce() + Send + 'static,
+        on_hold: impl FnOnce() + Send + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let held = partial_after_steer.map(|text| {
+            let payload = serde_json::json!({
+                "choices": [{ "delta": { "content": text } }]
+            });
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {payload}\n\n"
+            )
+            .into_bytes()
+        });
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let buf = read_http_request(&mut sock);
+            record.lock().unwrap().push(http_body(&buf));
+            on_first();
+            let _ = std::io::Write::write_all(&mut sock, &first);
+            let _ = std::io::Write::flush(&mut sock);
+            drop(sock);
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let buf = read_http_request(&mut sock);
+            record.lock().unwrap().push(http_body(&buf));
+            if let Some(response) = held {
+                let _ = std::io::Write::write_all(&mut sock, &response);
+                let _ = std::io::Write::flush(&mut sock);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            on_hold();
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            drop(sock);
+        });
+        (port, seen)
+    }
+
     fn serve_script_hold_last(
         script: Vec<Vec<u8>>,
         on_last: impl FnOnce() + Send + 'static,
@@ -9160,6 +9582,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    async fn stop_after_steer(partial_after_steer: Option<&str>) -> Vec<crate::db::LlmMessageRow> {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-steer-stop-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot_for_first = std::sync::Arc::clone(&slot);
+        let slot_for_hold = std::sync::Arc::clone(&slot);
+        let (port, seen) = serve_steer_then_hold(
+            content_stop("最初の答えです。"),
+            partial_after_steer,
+            move || {
+                let state: std::sync::Arc<crate::state::AppState> = slot_for_first
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("state is installed before the model call");
+                let thread_id = state
+                    .llm_job
+                    .read()
+                    .as_ref()
+                    .expect("send is running")
+                    .thread_id
+                    .clone();
+                state
+                    .push_llm_steer(&thread_id, "結論を先に書いて")
+                    .expect("steer");
+            },
+            move || {
+                if let Some(state) = slot_for_hold.lock().unwrap().clone() {
+                    state.cancel_llm();
+                }
+            },
+        );
+        let state = test_state(&dir, port, 4);
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+        }
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "解除はできますか？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.cancelled, "{:?}", result.error);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].contains("最初の答えです。"), "{}", requests[1]);
+        assert!(requests[1].contains("結論を先に書いて"), "{}", requests[1]);
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+        messages
+    }
+
+    #[tokio::test]
+    async fn stopping_after_a_steer_keeps_only_the_post_steer_partial() {
+        let before_text = stop_after_steer(None).await;
+        let first = before_text
+            .iter()
+            .find(|message| message.role == "assistant" && message.content == "最初の答えです。")
+            .expect("kept first answer");
+        assert!(first.kind.is_empty(), "{first:?}");
+        assert!(
+            before_text.iter().all(|message| {
+                message.kind != crate::db::LLM_MESSAGE_STOPPED
+                    || !message.content.contains("最初の答えです。")
+            }),
+            "{before_text:?}"
+        );
+        assert!(
+            before_text
+                .iter()
+                .all(|message| message.kind != crate::db::LLM_MESSAGE_STOPPED),
+            "stopping before post-steer text must not save a partial: {before_text:?}"
+        );
+
+        let after_text = stop_after_steer(Some("指示後の途中")).await;
+        let first = after_text
+            .iter()
+            .find(|message| message.role == "assistant" && message.content == "最初の答えです。")
+            .expect("kept first answer");
+        assert!(first.kind.is_empty(), "{first:?}");
+        let stopped = after_text
+            .iter()
+            .find(|message| message.kind == crate::db::LLM_MESSAGE_STOPPED)
+            .expect("post-steer partial");
+        assert_eq!(stopped.content, "指示後の途中");
+        assert!(
+            !stopped.content.contains("最初の答えです。"),
+            "{}",
+            stopped.content
+        );
+    }
+
     #[test]
     fn stopping_during_the_connection_check_keeps_the_instruction() {
         let dir = std::env::temp_dir().join(format!("argos-steer-cancel-{}", uuid::Uuid::new_v4()));
@@ -9317,6 +9843,44 @@ mod tests {
             "再送 uses the row as a normal prompt"
         );
         assert_eq!(final_answer(&messages).content, "送り直した答えです。");
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_cancel_keeps_the_partial_answer() {
+        let dir = std::env::temp_dir().join(format!("argos-send-cancel-partial-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot_for_server = std::sync::Arc::clone(&slot);
+        let port = serve_partial_then_hold("途中までの回答です。", move || {
+            if let Some(state) = slot_for_server.lock().unwrap().clone() {
+                state.cancel_llm();
+            }
+        });
+        let state = test_state(&dir, port, 4);
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+        }
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "解除条件は？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.cancelled, "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        let answer = final_answer(&messages);
+        assert_eq!(answer.content, "途中までの回答です。");
+        assert_eq!(answer.kind, crate::db::LLM_MESSAGE_STOPPED);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -850,6 +850,15 @@ pub const LLM_MESSAGE_UNAPPLIED: &str = "unapplied";
 /// Replayed on a later send, but not counted as its own completed user turn.
 pub const LLM_MESSAGE_STEER: &str = "steer";
 
+/// Assistant text kept after the user stopped generation. Shown as 「途中で停止」.
+pub const LLM_MESSAGE_STOPPED: &str = "stopped";
+/// Assistant text kept after generation failed mid-stream. Shown as 「途中で中断」.
+pub const LLM_MESSAGE_INTERRUPTED: &str = "interrupted";
+
+pub fn is_partial_assistant_kind(kind: &str) -> bool {
+    kind == LLM_MESSAGE_STOPPED || kind == LLM_MESSAGE_INTERRUPTED
+}
+
 /// A file `edit_office` wrote in one chat. Not sent to the model.
 #[derive(Debug, Clone)]
 pub(crate) struct LlmOfficeEdit {

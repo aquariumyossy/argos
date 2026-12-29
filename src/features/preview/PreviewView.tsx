@@ -30,6 +30,7 @@ import {
   formatMailScopeLabel,
   isChatworkHit,
   isOutlookHit,
+  isStatutePath,
   outlookOpenPath,
   parentDir,
   scopeChipLabel,
@@ -1031,6 +1032,13 @@ export default function PreviewView({
     }
   }, [target?.sourceId, showKeepNotice, confirm]);
 
+  const previewPath = preview?.path || target?.path || "";
+  const hideFolder =
+    (preview ? isOutlookHit(preview) || isChatworkHit(preview) : false) ||
+    previewPath.toLowerCase().startsWith("outlook:") ||
+    previewPath.toLowerCase().startsWith("chatwork:") ||
+    isStatutePath(previewPath, preview?.docKind);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const root = rootRef.current;
@@ -1067,7 +1075,7 @@ export default function PreviewView({
       }
       if (e.key === "Enter" && e.shiftKey) {
         e.preventDefault();
-        void openFolder();
+        if (!hideFolder) void openFolder();
         return;
       }
       if (e.key === "Enter") {
@@ -1085,7 +1093,7 @@ export default function PreviewView({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [closePreview, embedded, openFile, openFolder, preview, stepMatch]);
+  }, [closePreview, embedded, hideFolder, openFile, openFolder, preview, stepMatch]);
 
   const frameClass = embedded
     ? "preview-window preview-window--embedded"
@@ -1201,14 +1209,20 @@ export default function PreviewView({
           </div>
         )}
         {(ocrMarks ?? []).some((mark) => mark.skipReason) ? (
-          <p className="preview-path">
+          <p
+            className="preview-ocr-skip"
+            title={(ocrMarks ?? [])
+              .filter((mark) => mark.skipReason)
+              .map((mark) => `${mark.page}ページ: ${mark.skipReason}`)
+              .join(" ")}
+          >
             {(ocrMarks ?? [])
               .filter((mark) => mark.skipReason)
               .map((mark) => `${mark.page}ページ: ${mark.skipReason}`)
               .join(" ")}
           </p>
         ) : null}
-        <div className="preview-path" title={target.path}>
+        <div className="preview-path" title={preview?.path || target.path}>
           {preview && (mail || chatwork)
             ? [
                 preview.mailFolder
@@ -1233,26 +1247,27 @@ export default function PreviewView({
             >
               {appLabel}
             </button>
-          ) : null}
-          <button
-            type="button"
-            className="hit-action-btn"
-            title={
-              chatwork
-                ? "Chatworkで開く (Enter)"
-                : mail
-                  ? "Outlookで開く (Enter)"
-                  : "ファイルを開く (Enter)"
-            }
-            aria-label={
-              chatwork ? "Chatworkで開く" : mail ? "Outlookで開く" : "ファイルを開く"
-            }
-            onClick={() => void openFile()}
-            disabled={!preview}
-          >
-            <IconOpenFile />
-          </button>
-          {preview ? (
+          ) : (
+            <button
+              type="button"
+              className="hit-action-btn"
+              title={
+                chatwork
+                  ? "Chatworkで開く (Enter)"
+                  : mail
+                    ? "Outlookで開く (Enter)"
+                    : "ファイルを開く (Enter)"
+              }
+              aria-label={
+                chatwork ? "Chatworkで開く" : mail ? "Outlookで開く" : "ファイルを開く"
+              }
+              onClick={() => void openFile()}
+              disabled={!preview}
+            >
+              <IconOpenFile />
+            </button>
+          )}
+          {preview && !hideFolder ? (
             <button
               type="button"
               className="hit-action-btn"
@@ -1261,6 +1276,39 @@ export default function PreviewView({
               onClick={() => void openFolder()}
             >
               <IconFolder />
+            </button>
+          ) : null}
+          {showOffice && office && (office.limitNotice || textMode) ? (
+            <button
+              type="button"
+              className="preview-open-app"
+              onClick={() => {
+                setTextMode((current) => {
+                  const next = !current;
+                  preferLayout.current = !next;
+                  return next;
+                });
+              }}
+            >
+              {textMode ? "レイアウトで表示" : "テキストで表示"}
+            </button>
+          ) : null}
+          {windows && isPdf && !remote && !isImage && !pdfError && previewFile ? (
+            <button
+              type="button"
+              className="preview-open-app"
+              onClick={() => setPdfMode(pdfToggleToImages ? "image" : "text")}
+            >
+              {pdfToggleToImages ? "ページ画像で表示" : "文字で表示"}
+            </button>
+          ) : null}
+          {showHtml ? (
+            <button
+              type="button"
+              className="preview-open-app"
+              onClick={() => setTextMode((current) => !current)}
+            >
+              {textMode ? "HTMLで表示" : "テキストで表示"}
             </button>
           ) : null}
           {fromSearch ? (
@@ -1353,50 +1401,17 @@ export default function PreviewView({
         {!richOffice && layoutNotice ? (
           <div className="preview-excerpt-note">{layoutNotice}</div>
         ) : null}
-        {showOffice && office && (office.limitNotice || textMode) ? (
+        {showOffice && office?.limitNotice ? (
           <div className="preview-excerpt-note">
-            {office.limitNotice ? <span>{office.limitNotice}</span> : null}
-            <button
-              type="button"
-              className="preview-open-app"
-              onClick={() => {
-                setTextMode((current) => {
-                  const next = !current;
-                  preferLayout.current = !next;
-                  return next;
-                })
-              }}
-            >
-              {textMode ? "レイアウトで表示" : "テキストで表示"}
-            </button>
-          </div>
-        ) : null}
-        {windows && isPdf && !remote && !isImage && !pdfError && previewFile ? (
-          <div className="preview-excerpt-note">
-            <button
-              type="button"
-              className="preview-open-app"
-              onClick={() => setPdfMode(pdfToggleToImages ? "image" : "text")}
-            >
-              {pdfToggleToImages ? "ページ画像で表示" : "文字で表示"}
-            </button>
+            <span>{office.limitNotice}</span>
           </div>
         ) : null}
         {pdfError ? (
           <div className="preview-excerpt-note">{pdfError}</div>
         ) : null}
-        {showHtml ? (
+        {showHtml && !textMode ? (
           <div className="preview-excerpt-note">
-            {!textMode ? (
-              <span>外部の画像・スタイル・スクリプトは読み込みません</span>
-            ) : null}
-            <button
-              type="button"
-              className="preview-open-app"
-              onClick={() => setTextMode((current) => !current)}
-            >
-              {textMode ? "HTMLで表示" : "テキストで表示"}
-            </button>
+            <span>外部の画像・スタイル・スクリプトは読み込みません</span>
           </div>
         ) : null}
         {previewFile?.excerpt &&

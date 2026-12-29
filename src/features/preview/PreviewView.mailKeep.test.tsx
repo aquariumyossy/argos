@@ -42,6 +42,6 @@ describe("preview actions for a kept mail", () => {
       />,
     );
     expect(await screen.findByRole("button", { name: "Outlookで開く" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "フォルダを開く" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "フォルダを開く" })).toBeNull();
   });
 });

@@ -19,4 +19,9 @@ describe("answerCompletenessLabel", () => {
     expect(answerCompletenessLabel(undefined)).toBe("");
     expect(answerCompletenessLabel("notice")).toBe("");
   });
+
+  it("marks a stopped or interrupted partial answer", () => {
+    expect(answerCompletenessLabel("stopped")).toBe("途中で停止");
+    expect(answerCompletenessLabel("interrupted")).toBe("途中で中断");
+  });
 });
