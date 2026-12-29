@@ -5,8 +5,10 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type Dispatch,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
+  type SetStateAction,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -21,6 +23,7 @@ import { usePendingCount } from "../routines/usePendingCount";
 import "../routines/pendingBadge.css";
 import { SettingsNumberInput } from "./SettingsNumberInput";
 import { LlmEndpointModelField } from "./LlmEndpointModelField";
+import { ConnectionTestResult, type ConnectionTest } from "./ConnectionTestResult";
 import { useConfirm } from "../../components/ConfirmDialog";
 import {
   applyNumberDrafts,
@@ -861,6 +864,14 @@ function normalizeSettings(s: SettingsData): SettingsData {
   return clampSettingsData(s);
 }
 
+function searxngTestKey(s: SettingsData): string {
+  return s.searxngUrl;
+}
+
+function remoteTestKey(s: SettingsData): string {
+  return JSON.stringify([s.remoteUrl, s.remoteToken, s.remoteTimeoutMs]);
+}
+
 /** Wait for AppState to be managed; startup can race the hidden main WebView. */
 async function invokeGetSettingsWithRetry(
   maxAttempts = 50,
@@ -918,9 +929,9 @@ export default function Settings() {
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [lanIp, setLanIp] = useState<string | null>(null);
-  const [testing, setTesting] = useState(false);
+  const [remoteTest, setRemoteTest] = useState<ConnectionTest | null>(null);
   const [llmTestByRow, setLlmTestByRow] = useState<Record<string, LlmRowTestState>>({});
-  const [testingSearxng, setTestingSearxng] = useState(false);
+  const [searxngTest, setSearxngTest] = useState<ConnectionTest | null>(null);
   const { confirm, confirmDialog } = useConfirm();
   const [llmModelsByRow, setLlmModelsByRow] = useState<Record<number, string[]>>({});
   const [llmEndpointIds, setLlmEndpointIds] = useState<string[]>([]);
@@ -2279,37 +2290,41 @@ export default function Settings() {
     }
   }
 
-  async function testSearxng() {
-    if (!settings) return;
-    setTestingSearxng(true);
-    setMessage("SearXNG 接続テスト中…");
+  async function runConnectionTest(
+    key: string,
+    setTest: Dispatch<SetStateAction<ConnectionTest | null>>,
+    run: () => Promise<string>,
+  ) {
+    setTest({ key, phase: "testing", message: "接続しています…" });
+    let done: ConnectionTest;
     try {
-      const saved = await invoke<SettingsData>("update_settings", { settings });
-      setSettings(saved);
-      const msg = await invoke<string>("test_searxng_connection");
-      setMessage(msg);
+      done = { key, phase: "ok", message: await run() };
     } catch (e) {
-      setMessage(`SearXNG 接続テスト失敗: ${formatInvokeError(e)}`);
-    } finally {
-      setTestingSearxng(false);
+      done = { key, phase: "error", message: formatInvokeError(e) };
     }
+    // A newer test of other values may have started meanwhile.
+    setTest((prev) => (prev?.key === key ? done : prev));
+  }
+
+  // The tests send the values on screen and save nothing.
+  async function testSearxng() {
+    const current = settingsRef.current;
+    if (!current) return;
+    await runConnectionTest(searxngTestKey(current), setSearxngTest, () =>
+      invoke<string>("test_searxng_connection", { url: current.searxngUrl }),
+    );
   }
 
   async function testRemote() {
-    if (!settings) return;
-    setTesting(true);
-    setMessage("接続テスト中…");
-    try {
-      // Persist current form values first so the backend uses them
-      const saved = await invoke<SettingsData>("update_settings", { settings });
-      setSettings(saved);
-      const msg = await invoke<string>("test_remote_connection");
-      setMessage(msg);
-    } catch (e) {
-      setMessage(`接続テスト失敗: ${String(e)}`);
-    } finally {
-      setTesting(false);
-    }
+    const current = settingsRef.current;
+    if (!current) return;
+    await runConnectionTest(remoteTestKey(current), setRemoteTest, () =>
+      invoke<string>("test_remote_connection", {
+        url: current.remoteUrl,
+        token: current.remoteToken,
+        timeoutMs: current.remoteTimeoutMs,
+      }),
+    );
   }
 
   useEffect(() => {
@@ -2414,6 +2429,12 @@ export default function Settings() {
       setMessage(formatInvokeError(e));
     }
   }
+
+  // A result is shown only while the inputs still hold the values it tested.
+  const shownSearxngTest =
+    settings && searxngTest?.key === searxngTestKey(settings) ? searxngTest : null;
+  const shownRemoteTest =
+    settings && remoteTest?.key === remoteTestKey(settings) ? remoteTest : null;
 
   const clientUrlHint =
     lanIp && settings
@@ -4026,14 +4047,17 @@ export default function Settings() {
                 />
               </label>
             </div>
-            <div className="row" style={{ marginTop: 12 }}>
+            <div className="connection-test" style={{ marginTop: 12 }}>
               <button
                 type="button"
-                disabled={testingSearxng}
+                disabled={shownSearxngTest?.phase === "testing"}
                 onClick={() => void testSearxng()}
               >
-                {testingSearxng ? "テスト中…" : "SearXNG 接続テスト"}
+                {shownSearxngTest?.phase === "testing" ? "テスト中…" : "SearXNG 接続テスト"}
               </button>
+              {shownSearxngTest ? (
+                <ConnectionTestResult test={shownSearxngTest} label="SearXNG 接続テスト結果" />
+              ) : null}
               <button
                 type="button"
                 onClick={() => void invoke("show_chat_window")}
@@ -4178,14 +4202,17 @@ export default function Settings() {
                 {renderNumberInput("remoteTimeoutMs")}
               </label>
             </div>
-            <div className="row">
+            <div className="connection-test">
               <button
                 type="button"
-                disabled={testing}
+                disabled={shownRemoteTest?.phase === "testing"}
                 onClick={() => void testRemote()}
               >
-                {testing ? "テスト中…" : "接続テスト"}
+                {shownRemoteTest?.phase === "testing" ? "テスト中…" : "接続テスト"}
               </button>
+              {shownRemoteTest ? (
+                <ConnectionTestResult test={shownRemoteTest} label="ホスト接続テスト結果" />
+              ) : null}
             </div>
           
 </SettingsSection>
