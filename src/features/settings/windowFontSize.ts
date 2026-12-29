@@ -11,17 +11,25 @@ export function readWindowFontSize(value: unknown): number | null {
   return clampSettingsNumber(value, SETTINGS_NUMBER_BOUNDS.fontSize);
 }
 
+let fontSizeUsers = 0;
+
 /**
  * Font size for a Tauri window. Loads it on open and again when settings are saved.
  * `rem` in that window follows the same number, so text written in rem scales with it.
+ * Nested views (for example an embedded preview) share the document size and only
+ * clear it when the last user unmounts.
  */
 export function useWindowFontSize(): number {
   const [fontSize, setFontSize] = useState(DEFAULT_WINDOW_FONT_SIZE);
 
   useLayoutEffect(() => {
+    fontSizeUsers += 1;
     document.documentElement.style.fontSize = `${fontSize}px`;
     return () => {
-      document.documentElement.style.fontSize = "";
+      fontSizeUsers = Math.max(0, fontSizeUsers - 1);
+      if (fontSizeUsers === 0) {
+        document.documentElement.style.fontSize = "";
+      }
     };
   }, [fontSize]);
 

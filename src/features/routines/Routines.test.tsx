@@ -74,6 +74,12 @@ beforeEach(() => {
         return [];
       case "routine_pending_count":
         return pendingCount;
+      case "routine_pending_runs":
+        return pendingCount
+          ? [{ id: "run1", routineId: "r1", routineName: routine.name, startedAt: 1, pending: true }]
+          : [];
+      case "routine_running_progress":
+        return runningId ? { routineId: runningId, step: "索引を検索しています" } : null;
       case "routine_list_runs":
         return runs.map((row) => ({ ...row }));
       case "routine_open_run": {
@@ -251,6 +257,10 @@ describe("行動予定", () => {
           return [];
         case "routine_pending_count":
           return pendingCount;
+        case "routine_pending_runs":
+          return [];
+        case "routine_running_progress":
+          return null;
         case "routine_list_runs":
           return runs.map((row) => ({ ...row }));
         case "routine_take_focus": {
@@ -297,6 +307,7 @@ describe("行動予定", () => {
     runningId = "r1";
     render(<Routines />);
     await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    expect(await screen.findByText(/索引を検索しています/)).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "停止" }));
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("routine_cancel_running");
@@ -304,6 +315,60 @@ describe("行動予定", () => {
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
     });
+  });
+
+  it("opens the latest unread result when a routine is selected", async () => {
+    render(<Routines />);
+    expect(await screen.findByText("新着が1件あります。")).toBeTruthy();
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("routine_open_run", { id: "run1" });
+    });
+  });
+
+  it("shows an unread count on the routine row", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return [routine];
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return 2;
+        case "routine_pending_runs":
+          return [
+            { id: "run1", routineId: "r1", routineName: routine.name, startedAt: 1, pending: true },
+            { id: "run2", routineId: "r1", routineName: routine.name, startedAt: 2, pending: true },
+          ];
+        case "routine_list_runs":
+          return runs.map((row) => ({ ...row }));
+        case "routine_open_run":
+          return { ...(runs[0] ?? pendingRun), pending: false, readAt: 1 };
+        case "routine_take_focus":
+          return null;
+        case "routine_running_id":
+          return runningId;
+        case "routine_running_progress":
+          return null;
+        default:
+          return null;
+      }
+    });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    expect(await screen.findByLabelText("未読 2")).toBeTruthy();
+  });
+
+  it("notes the read-only tool scope on the create form", async () => {
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    expect(
+      screen.getByText(
+        "使える道具は、読み取り専用の検索とファイル閲覧、ノートへの書き込みです。原本ファイルは変更しません。",
+      ),
+    ).toBeTruthy();
   });
 });
 

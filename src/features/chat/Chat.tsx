@@ -113,6 +113,7 @@ import {
 } from "./chatReadability";
 import { ProcessDisclosure, SearchResultDisclosure } from "./chatTranscript";
 import { answerMetricsLabel } from "./answerMetrics";
+import { useWindowFontSize } from "../settings/windowFontSize";
 import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
 import { usePendingCount } from "../routines/usePendingCount";
 import "../routines/pendingBadge.css";
@@ -856,7 +857,7 @@ export default function Chat() {
   const [followBottom, setFollowBottom] = useState(true);
   const [detailsHold, setDetailsHold] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
-  const [fontSize, setFontSize] = useState(14);
+  const fontSize = useWindowFontSize();
   const [maxContextTokens, setMaxContextTokens] = useState(131_072);
   const [thinkingBudget, setThinkingBudget] = useState<ThinkingBudgetStatus>({
     state: "unknown",
@@ -1107,9 +1108,6 @@ export default function Chat() {
   const listSearching = listQuery.trim().length > 0 && contentHitIds === null;
 
   const applySettings = useCallback((s: SettingsData) => {
-    if (typeof s.fontSize === "number" && s.fontSize > 0) {
-      setFontSize(s.fontSize);
-    }
     if (typeof s.llmMaxContextTokens === "number" && s.llmMaxContextTokens > 0) {
       setMaxContextTokens(s.llmMaxContextTokens);
     }

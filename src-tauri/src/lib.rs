@@ -643,6 +643,7 @@ pub fn run() {
             routines::commands::routine_delete,
             routines::commands::routine_run_now,
             routines::commands::routine_running_id,
+            routines::commands::routine_running_progress,
             routines::commands::routine_cancel_running,
             routines::commands::routine_list_runs,
             routines::commands::routine_open_run,

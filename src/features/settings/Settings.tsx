@@ -22,6 +22,7 @@ import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
 import { usePendingCount } from "../routines/usePendingCount";
 import "../routines/pendingBadge.css";
 import { SettingsNumberInput } from "./SettingsNumberInput";
+import { useWindowFontSize } from "./windowFontSize";
 import { LlmEndpointModelField } from "./LlmEndpointModelField";
 import { ConnectionTestResult, type ConnectionTest } from "./ConnectionTestResult";
 import { useConfirm } from "../../components/ConfirmDialog";
@@ -893,6 +894,7 @@ async function invokeGetSettingsWithRetry(
 }
 
 export default function Settings() {
+  const fontSize = useWindowFontSize();
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [folders, setFolders] = useState<FolderRow[]>([]);
@@ -2445,7 +2447,7 @@ export default function Settings() {
 
   if (!settings) {
     return (
-      <div className="settings loading">
+      <div className="settings loading" style={{ fontSize: `${fontSize}px` }}>
         {loadError ? (
           <div className="loading-error">
             <p>設定の読み込みに失敗しました。</p>
@@ -2474,6 +2476,7 @@ export default function Settings() {
         .filter(Boolean)
         .join(" ")}
       style={{
+        fontSize: `${fontSize}px`,
         gridTemplateColumns: `${sidebarWidth}px 5px minmax(0, 1fr)`,
       }}
     >

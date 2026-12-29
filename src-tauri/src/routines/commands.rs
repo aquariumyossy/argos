@@ -190,6 +190,13 @@ pub fn routine_running_id(state: State<'_, Arc<AppState>>) -> Option<String> {
 }
 
 #[tauri::command]
+pub fn routine_running_progress(
+    state: State<'_, Arc<AppState>>,
+) -> Option<crate::routines::runtime::RoutineProgress> {
+    state.routines.progress()
+}
+
+#[tauri::command]
 pub fn routine_cancel_running(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,

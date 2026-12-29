@@ -1769,7 +1769,7 @@ body.md-col-resizing {
   background: var(--bg);
   color: var(--muted);
   font: inherit;
-  font-size: 15px;
+  font-size: calc(15 * 1rem / 14);
   font-weight: 600;
   line-height: 1;
   cursor: pointer;

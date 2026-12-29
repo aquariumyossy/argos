@@ -1,3 +1,5 @@
+/* Text sizes are rem so 設定のフォントサイズ scales them.
+   The 14 in each calc() is the pixel size these rules were written at. */
 .settings {
   display: grid;
   grid-template-columns: 220px 5px minmax(0, 1fr);
@@ -155,7 +157,7 @@
 
 .settings-main h2 {
   margin: 0 0 10px;
-  font-size: 16px;
+  font-size: calc(16 * 1rem / 14);
 }
 
 h2.settings-heading,
@@ -177,12 +179,12 @@ h3.settings-heading {
 }
 
 h2.settings-heading {
-  font-size: 16px;
+  font-size: calc(16 * 1rem / 14);
 }
 
 h3.settings-heading {
   margin-top: 16px;
-  font-size: 14px;
+  font-size: 1rem;
 }
 
 .settings-heading-text {
@@ -384,7 +386,7 @@ h3.settings-heading {
 
 .field-hint {
   margin: 8px 0 14px;
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   color: var(--muted);
 }
 
@@ -412,7 +414,7 @@ h3.settings-heading {
 .settings-fold > summary::before {
   content: "▸";
   color: var(--muted);
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
 }
 
 .settings-fold[open] > summary::before {
@@ -456,7 +458,7 @@ h3.settings-heading {
   border-radius: 50%;
   background: var(--bg-elevated);
   color: var(--muted);
-  font-size: 13px;
+  font-size: calc(13 * 1rem / 14);
   font-weight: 600;
   line-height: 1;
   letter-spacing: 0;
@@ -476,7 +478,7 @@ h3.settings-heading {
   background: var(--bg-elevated, #fffdf8);
   border: 1px solid var(--line);
   border-radius: 8px;
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   font-weight: 400;
   line-height: 1.5;
   color: var(--ink);
@@ -491,7 +493,7 @@ h3.settings-heading {
 
 .field-status {
   margin: 8px 0 14px;
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   color: var(--muted);
 }
 

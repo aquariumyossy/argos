@@ -1,9 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useWindowFontSize } from "../settings/windowFontSize";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
+import ChatDestPicker, { attachToChat } from "../chat/ChatDestPicker";
+import NoteDestPicker, { keepToNote } from "../notes/NoteDestPicker";
 import { noteIdFromArgosHref } from "../chat/assistantMd";
 import { useChatUnread } from "../chat/useChatUnread";
 import { pendingAriaLabel, pendingBadgeLabel } from "./pendingBadge";
@@ -25,6 +35,16 @@ type RoutineRow = {
   pendingMode: string;
   nextRunAt: number;
   lastRunAt: number;
+  chatThreadId?: string;
+};
+
+type RoutineProgress = {
+  routineId: string;
+  step: string;
+};
+
+type PendingRunSummary = {
+  routineId: string;
 };
 
 type RoutineRunRow = {
@@ -150,6 +170,20 @@ function describeSchedule(row: RoutineRow): string {
   }
 }
 
+function latestUnreadOrLatest(runs: RoutineRunRow[]): RoutineRunRow | null {
+  return runs.find((run) => run.pending) ?? runs[0] ?? null;
+}
+
+function pendingCountsByRoutine(rows: PendingRunSummary[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const row of rows) {
+    const id = (row.routineId ?? "").trim();
+    if (!id) continue;
+    counts[id] = (counts[id] ?? 0) + 1;
+  }
+  return counts;
+}
+
 function formatUnix(ts: number): string {
   if (!ts) return "—";
   const d = new Date(ts * 1000);
@@ -237,9 +271,19 @@ export default function Routines() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
+  const [runningStep, setRunningStep] = useState("");
+  const [pendingByRoutine, setPendingByRoutine] = useState<Record<string, number>>({});
+  const [promptExpanded, setPromptExpanded] = useState(false);
+  const [promptOverflow, setPromptOverflow] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [resultNotice, setResultNotice] = useState("");
   const { confirm, confirmDialog } = useConfirm();
   const copyTimer = useRef<number | null>(null);
+  const promptRef = useRef<HTMLParagraphElement | null>(null);
+  const skipAutoOpenRef = useRef(false);
+  const autoOpenSeq = useRef(0);
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedId;
 
   const setCreatingMode = (value: boolean) => {
     creatingRef.current = value;
@@ -250,6 +294,24 @@ export default function Routines() {
     [routines, selectedId],
   );
 
+  const loadPendingByRoutine = useCallback(async () => {
+    try {
+      const rows = await invoke<PendingRunSummary[]>("routine_pending_runs");
+      setPendingByRoutine(Array.isArray(rows) ? pendingCountsByRoutine(rows) : {});
+    } catch {
+      setPendingByRoutine({});
+    }
+  }, []);
+
+  const loadProgress = useCallback(async () => {
+    try {
+      const progress = await invoke<RoutineProgress | null>("routine_running_progress");
+      setRunningStep(progress?.step?.trim() ?? "");
+    } catch {
+      setRunningStep("");
+    }
+  }, []);
+
   const load = useCallback(async () => {
     const [list, folderRows, running] = await Promise.all([
       invoke<RoutineRow[]>("routine_list"),
@@ -259,20 +321,24 @@ export default function Routines() {
     setRoutines(list);
     setFolders(folderRows.filter((folder) => folder.enabled));
     setRunningId(running);
+    if (!running) setRunningStep("");
+    await Promise.all([loadPendingByRoutine(), running ? loadProgress() : Promise.resolve()]);
     setSelectedId((current) => {
       if (creatingRef.current) return null;
       if (current && list.some((row) => row.id === current)) return current;
       return list[0]?.id ?? null;
     });
-  }, []);
+  }, [loadPendingByRoutine, loadProgress]);
 
   const loadRuns = useCallback(async (routineId: string | null) => {
     if (!routineId) {
       setRuns([]);
-      return;
+      return [];
     }
     const rows = await invoke<RoutineRunRow[]>("routine_list_runs", { routineId });
-    setRuns(rows);
+    const list = Array.isArray(rows) ? rows : [];
+    setRuns(list);
+    return list;
   }, []);
 
   useEffect(() => {
@@ -280,8 +346,43 @@ export default function Routines() {
   }, [load]);
 
   useEffect(() => {
-    void loadRuns(selectedId).catch((err) => setError(String(err)));
-  }, [loadRuns, selectedId]);
+    setPromptExpanded(false);
+    setResultNotice("");
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!selectedId || editing || creatingRef.current) {
+      if (!selectedId) {
+        setRuns([]);
+        setOpenRun(null);
+      }
+      return;
+    }
+    if (skipAutoOpenRef.current) {
+      skipAutoOpenRef.current = false;
+      void loadRuns(selectedId).catch((err) => setError(String(err)));
+      return;
+    }
+    const seq = ++autoOpenSeq.current;
+    void (async () => {
+      try {
+        const rows = await loadRuns(selectedId);
+        if (seq !== autoOpenSeq.current) return;
+        const target = latestUnreadOrLatest(rows);
+        if (!target) {
+          setOpenRun(null);
+          return;
+        }
+        const opened = await invoke<RoutineRunRow>("routine_open_run", { id: target.id });
+        if (seq !== autoOpenSeq.current) return;
+        setOpenRun(opened);
+        await loadRuns(selectedId);
+        await loadPendingByRoutine();
+      } catch (err) {
+        if (seq === autoOpenSeq.current) setError(String(err));
+      }
+    })();
+  }, [editing, loadPendingByRoutine, loadRuns, selectedId]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -300,16 +401,21 @@ export default function Routines() {
         "routine_take_focus",
       );
       if (!focus?.routineId || !focus.runId) return;
+      autoOpenSeq.current += 1;
+      if (selectedIdRef.current !== focus.routineId) {
+        skipAutoOpenRef.current = true;
+      }
       setCreatingMode(false);
       setEditing(false);
       setSelectedId(focus.routineId);
       const opened = await invoke<RoutineRunRow>("routine_open_run", { id: focus.runId });
       setOpenRun(opened);
       await loadRuns(focus.routineId);
+      await loadPendingByRoutine();
     } catch (err) {
       setError(String(err));
     }
-  }, [loadRuns]);
+  }, [loadPendingByRoutine, loadRuns]);
 
   useEffect(() => {
     void applyFocus();
@@ -324,6 +430,17 @@ export default function Routines() {
     });
     return () => unlisten?.();
   }, [applyFocus]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen<RoutineProgress>("routine-progress", (event) => {
+      const step = event.payload?.step?.trim() ?? "";
+      if (step) setRunningStep(step);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => unlisten?.();
+  }, []);
 
   async function saveDraft() {
     setBusy(true);
@@ -409,6 +526,7 @@ export default function Routines() {
       const opened = await invoke<RoutineRunRow>("routine_open_run", { id: run.id });
       setOpenRun(opened);
       await loadRuns(selectedId);
+      await loadPendingByRoutine();
     } catch (err) {
       setError(String(err));
     }
@@ -453,6 +571,91 @@ export default function Routines() {
     }
   }
 
+  async function sendOpenRunToNote(noteId: "new" | string) {
+    if (!selected || !openRun || !copyText) return;
+    setError("");
+    try {
+      const result = await keepToNote(
+        {
+          query: "",
+          body: copyText,
+          snippet: copyText,
+          path: `routine:${selected.id}:${openRun.id}`,
+          title: selected.name,
+          source: "routine",
+          docKind: "routine",
+          paragraphId: openRun.id,
+          label: "行動予定の結果",
+        },
+        noteId,
+      );
+      const dest = result.note?.title?.trim() || "無題のノート";
+      setResultNotice(
+        result.created
+          ? result.createdNote
+            ? "新しいノートにキープした"
+            : `『${dest}』にキープした`
+          : `『${dest}』にすでにキープ済み`,
+      );
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function sendOpenRunToChat(threadId: "new" | string) {
+    if (!selected || !openRun || !copyText) return;
+    setError("");
+    try {
+      const result = await attachToChat(
+        [
+          {
+            path: `routine:${selected.id}:${openRun.id}`,
+            title: selected.name,
+            paragraphId: openRun.id,
+            body: copyText,
+            query: "",
+            origin: "attach",
+          },
+        ],
+        selected.name,
+        threadId,
+      );
+      const dest = result.thread?.title?.trim() || "新しい会話";
+      if (result.added > 0) {
+        setResultNotice(
+          result.createdThread ? "新しいチャットに送った" : `『${dest}』に追加した`,
+        );
+      } else if (result.skipped > 0) {
+        setResultNotice("同じ出典がすでに読込前にあります");
+      } else {
+        setResultNotice("本文が空のため送れませんでした");
+      }
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function openOriginChat(threadId: string) {
+    const id = threadId.trim();
+    if (!id) return;
+    setError("");
+    try {
+      await invoke("llm_set_active_thread", { id });
+      await invoke("show_chat_window");
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  useLayoutEffect(() => {
+    const el = promptRef.current;
+    if (!el || promptExpanded) {
+      setPromptOverflow(false);
+      return;
+    }
+    setPromptOverflow(el.scrollHeight > el.clientHeight + 1);
+  }, [promptExpanded, selected?.prompt, selectedId]);
+
   const badge = pendingBadgeLabel(pendingCount);
 
   return (
@@ -494,11 +697,20 @@ export default function Routines() {
                     setCreatingMode(false);
                     setSelectedId(row.id);
                     setEditing(false);
-                    setOpenRun(null);
                     setDraft(parseSchedule(row));
                   }}
                 >
-                  <span className="routines-item-name">{row.name}</span>
+                  <span className="routines-item-name">
+                    {row.name}
+                    {pendingByRoutine[row.id] ? (
+                      <span
+                        className="routines-badge"
+                        aria-label={`未読 ${pendingBadgeLabel(pendingByRoutine[row.id])}`}
+                      >
+                        {pendingBadgeLabel(pendingByRoutine[row.id])}
+                      </span>
+                    ) : null}
+                  </span>
                   <span className="routines-item-meta">
                     {describeSchedule(row)} ・ {row.enabled ? "オン" : "オフ"}
                   </span>
@@ -550,6 +762,15 @@ export default function Routines() {
 
       <main className="routines-main">
         {error ? <p className="routines-error">{error}</p> : null}
+        {runningId ? (
+          <p className="routines-running" role="status">
+            実行中
+            {routines.find((row) => row.id === runningId)?.name
+              ? `（${routines.find((row) => row.id === runningId)?.name}）`
+              : ""}
+            : {runningStep || "処理しています"}
+          </p>
+        ) : null}
         {selected && !editing && selectedId ? (
           <>
             <header className="routines-main-head">
@@ -574,6 +795,15 @@ export default function Routines() {
                     停止
                   </button>
                 ) : null}
+                {selected.chatThreadId?.trim() ? (
+                  <button
+                    type="button"
+                    className="routines-btn"
+                    onClick={() => void openOriginChat(selected.chatThreadId ?? "")}
+                  >
+                    元のチャットを開く
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="routines-btn"
@@ -595,7 +825,21 @@ export default function Routines() {
             </header>
             <section className="routines-prompt">
               <h3>指示</h3>
-              <p>{selected.prompt}</p>
+              <p
+                ref={promptRef}
+                className={promptExpanded ? "routines-prompt-text" : "routines-prompt-text is-clamped"}
+              >
+                {selected.prompt}
+              </p>
+              {promptOverflow || promptExpanded ? (
+                <button
+                  type="button"
+                  className="routines-prompt-toggle"
+                  onClick={() => setPromptExpanded((open) => !open)}
+                >
+                  {promptExpanded ? "折りたたむ" : "全文を表示"}
+                </button>
+              ) : null}
               {selected.pathPrefix ? (
                 <p className="routines-muted">検索範囲: {selected.pathPrefix.replace(/\n/g, "、")}</p>
               ) : (
@@ -632,6 +876,11 @@ export default function Routines() {
                         コピーしました
                       </span>
                     ) : null}
+                    {resultNotice ? (
+                      <span className="routines-muted" role="status">
+                        {resultNotice}
+                      </span>
+                    ) : null}
                     <button
                       type="button"
                       className="routines-btn"
@@ -640,6 +889,24 @@ export default function Routines() {
                     >
                       コピー
                     </button>
+                    <NoteDestPicker
+                      buttonClassName="routines-btn"
+                      title="ノートへ"
+                      ariaLabel="ノートへ"
+                      disabled={!copyText}
+                      onPick={(id) => void sendOpenRunToNote(id)}
+                    >
+                      ノートへ
+                    </NoteDestPicker>
+                    <ChatDestPicker
+                      buttonClassName="routines-btn"
+                      title="チャットへ"
+                      ariaLabel="チャットへ"
+                      disabled={!copyText}
+                      onPick={(id) => void sendOpenRunToChat(id)}
+                    >
+                      チャットへ
+                    </ChatDestPicker>
                   </div>
                 </div>
                 {openRun.status === "error" && (openRun.error || openRun.result) ? (
@@ -667,6 +934,9 @@ export default function Routines() {
             }}
           >
             <h2>{editing ? "行動予定を編集" : "行動予定を作成"}</h2>
+            <p className="routines-muted">
+              使える道具は、読み取り専用の検索とファイル閲覧、ノートへの書き込みです。原本ファイルは変更しません。
+            </p>
             <label>
               名前
               <input
