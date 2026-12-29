@@ -13,6 +13,7 @@ import {
   titleFromBody,
 } from "./savedPrompts";
 import { isImeEnter } from "./imeEnter";
+import { useConfirm } from "../../components/ConfirmDialog";
 
 type LibraryMode = "list" | "name" | "edit" | "confirm";
 
@@ -31,6 +32,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
   const [pending, setPending] = useState<SavedPrompt | null>(null);
   const [tooLong, setTooLong] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const { confirm, confirmDialog } = useConfirm();
 
   useEffect(() => {
     if (disabled) setOpen(false);
@@ -118,6 +120,19 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
     setPrompts(result.prompts);
     setTooLong(false);
     showList();
+  }
+
+  async function removePrompt(prompt: SavedPrompt) {
+    const ok = await confirm({
+      title: "保存したプロンプトを削除",
+      target: prompt.title,
+      message: "このプロンプトを一覧から削除します。\n原本ファイルは変わりません。",
+      confirmLabel: "削除",
+      destructive: true,
+    });
+    if (!ok) return;
+    setPrompts(forgetSavedPrompt(prompt.id));
+    if (pending?.id === prompt.id) showList();
   }
 
   function restoreDefaults() {
@@ -280,10 +295,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
                           type="button"
                           className="chat-prompt-drop"
                           aria-label={`${prompt.title} を削除`}
-                          onClick={() => {
-                            setPrompts(forgetSavedPrompt(prompt.id));
-                            if (pending?.id === prompt.id) showList();
-                          }}
+                          onClick={() => void removePrompt(prompt)}
                         >
                           削除
                         </button>
@@ -304,6 +316,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
           )}
         </div>
       ) : null}
+      {confirmDialog}
     </div>
   );
 }

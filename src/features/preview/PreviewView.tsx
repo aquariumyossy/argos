@@ -57,6 +57,7 @@ import {
   IconRescope,
   IconSave,
 } from "./previewIcons";
+import { useConfirm } from "../../components/ConfirmDialog";
 import type { PreviewFileResult, PreviewTarget, SearchHit } from "./types";
 import "./preview.css";
 
@@ -219,6 +220,7 @@ export default function PreviewView({
   const [loading, setLoading] = useState(false);
   const [actionError, setActionError] = useState("");
   const [keepNotice, setKeepNotice] = useState("");
+  const { confirm, confirmDialog } = useConfirm();
   const [fontSize, setFontSize] = useState(14);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imagePages, setImagePages] = useState<ImagePageView[]>([]);
@@ -1013,9 +1015,14 @@ export default function PreviewView({
         overwrite: false,
       });
       if (result.existed && !result.written) {
-        const ok = window.confirm(
-          `${result.path}\n既に同名のファイルがあります。上書きしますか？`,
-        );
+        const ok = await confirm({
+          title: "書き起こしを上書き",
+          target: result.path,
+          message:
+            "同じ名前のファイルがすでにあります。今の内容は、新しい書き起こしに置き換わります。",
+          confirmLabel: "上書き",
+          destructive: true,
+        });
         if (!ok) return;
         result = await invoke<LlmSaveTranscript>("llm_save_source_transcript", {
           sourceId,
@@ -1028,7 +1035,7 @@ export default function PreviewView({
     } catch (e) {
       setActionError(String(e));
     }
-  }, [target?.sourceId, showKeepNotice]);
+  }, [target?.sourceId, showKeepNotice, confirm]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1522,6 +1529,7 @@ export default function PreviewView({
             : "Esc で閉じる"}
         </div>
       </section>
+      {confirmDialog}
     </div>
   );
 }

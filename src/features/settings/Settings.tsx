@@ -21,6 +21,7 @@ import { usePendingCount } from "../routines/usePendingCount";
 import "../routines/pendingBadge.css";
 import { SettingsNumberInput } from "./SettingsNumberInput";
 import { LlmEndpointModelField } from "./LlmEndpointModelField";
+import { useConfirm } from "../../components/ConfirmDialog";
 import {
   applyNumberDrafts,
   clampSettingsData,
@@ -920,6 +921,7 @@ export default function Settings() {
   const [testing, setTesting] = useState(false);
   const [llmTestByRow, setLlmTestByRow] = useState<Record<string, LlmRowTestState>>({});
   const [testingSearxng, setTestingSearxng] = useState(false);
+  const { confirm, confirmDialog } = useConfirm();
   const [llmModelsByRow, setLlmModelsByRow] = useState<Record<number, string[]>>({});
   const [llmEndpointIds, setLlmEndpointIds] = useState<string[]>([]);
   const llmEndpointIdsRef = useRef<string[]>([]);
@@ -1778,8 +1780,18 @@ export default function Settings() {
     }
   }
 
-  async function removeFolder(id: number) {
-    await invoke("remove_folder", { id });
+  async function removeFolder(folder: FolderRow, returnFocus: HTMLElement | null) {
+    const ok = await confirm({
+      title: "登録フォルダを削除",
+      target: folder.path,
+      message:
+        "このフォルダの検索インデックスと OCR 結果を削除します。もう一度追加すると、インデックスの作り直しが必要です。\n原本ファイルは変わりません。",
+      confirmLabel: "削除",
+      destructive: true,
+      returnFocus,
+    });
+    if (!ok) return;
+    await invoke("remove_folder", { id: folder.id });
     await reload();
   }
 
@@ -1897,9 +1909,12 @@ export default function Settings() {
 
   async function clearAllSearchWords() {
     if (searchWords.length === 0) return;
-    const ok = window.confirm(
-      `登録済みの検索ワード ${searchWords.length} 件をすべて削除しますか？\nこの操作は取り消せません。`,
-    );
+    const ok = await confirm({
+      title: "検索ワードをすべて削除",
+      message: `登録済みの検索ワード ${searchWords.length} 件をすべて削除します。この操作は取り消せません。\n原本ファイルは変わりません。`,
+      confirmLabel: "削除",
+      destructive: true,
+    });
     if (!ok) return;
     try {
       const n = await invoke<number>("clear_search_words");
@@ -1913,9 +1928,13 @@ export default function Settings() {
   }
 
   async function clearSearchHistory() {
-    const ok = window.confirm(
-      "検索履歴をすべて削除しますか？\nこの操作は取り消せません。",
-    );
+    const ok = await confirm({
+      title: "検索履歴をすべて削除",
+      message:
+        "検索履歴をすべて削除します。この操作は取り消せません。\n原本ファイルは変わりません。",
+      confirmLabel: "削除",
+      destructive: true,
+    });
     if (!ok) return;
     try {
       await invoke("clear_search_term_history");
@@ -2796,8 +2815,9 @@ export default function Settings() {
                                   disabled={indexing}
                                   title="このフォルダを検索対象から削除する"
                                   onClick={() => {
+                                    const menuButton = folderMenuBtnRef.current;
                                     setFolderMenuId(null);
-                                    void removeFolder(f.id);
+                                    void removeFolder(f, menuButton);
                                   }}
                                 >
                                   削除
@@ -4252,6 +4272,7 @@ export default function Settings() {
         </div>
       ) : null}
       </main>
+      {confirmDialog}
     </div>
   );
 }

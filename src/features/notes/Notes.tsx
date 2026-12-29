@@ -41,6 +41,7 @@ import {
 import { noteHeadings, scrollTextareaToOffset, type NoteHeading } from "./noteToc";
 import { useWindowFontSize } from "../settings/windowFontSize";
 import NotesImportDialog from "./NotesImportDialog";
+import { useConfirm } from "../../components/ConfirmDialog";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
 import { useChatUnread } from "../chat/useChatUnread";
 import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
@@ -356,6 +357,7 @@ export default function Notes() {
   const chatUnreadBadge = chatUnreadBadgeLabel(chatUnreadCount);
   const [notes, setNotes] = useState<NoteRow[]>([]);
   const [importOpen, setImportOpen] = useState(false);
+  const { confirm, confirmDialog } = useConfirm();
   const [active, setActive] = useState<NoteRow | null>(null);
   const [items, setItems] = useState<NoteItemRow[]>([]);
   const [error, setError] = useState("");
@@ -974,17 +976,25 @@ export default function Notes() {
   );
 
   const deleteNote = useCallback(
-    async (id: string) => {
-      if (!window.confirm("このノートを削除しますか？")) return;
+    async (note: NoteRow) => {
+      const ok = await confirm({
+        title: "ノートを削除",
+        target: note.title.trim() || "無題のノート",
+        message:
+          "このノートのメモ、キープした項目、版の履歴を削除します。\n原本ファイルは変わりません。",
+        confirmLabel: "削除",
+        destructive: true,
+      });
+      if (!ok) return;
       try {
         await flushNoteMemo();
-        await invoke("delete_note", { id });
+        await invoke("delete_note", { id: note.id });
         await refresh();
       } catch (e) {
         setError(String(e));
       }
     },
-    [flushNoteMemo, refresh],
+    [confirm, flushNoteMemo, refresh],
   );
 
   const commitRename = useCallback(
@@ -1590,7 +1600,7 @@ export default function Notes() {
                     className="notes-icon-btn danger"
                     title="削除"
                     aria-label="削除"
-                    onClick={() => void deleteNote(n.id)}
+                    onClick={() => void deleteNote(n)}
                   >
                     <IconTrash />
                   </button>
@@ -1929,6 +1939,7 @@ export default function Notes() {
           onCreateNote={createImportedNote}
         />
       ) : null}
+      {confirmDialog}
     </div>
   );
 }

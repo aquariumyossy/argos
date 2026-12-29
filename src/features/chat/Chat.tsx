@@ -23,6 +23,7 @@ import ChatScopePicker from "./ChatScopePicker";
 import ChatNotePicker from "./ChatNotePicker";
 import ModelSwitcher from "./ModelSwitcher";
 import PromptLibrary from "./PromptLibrary";
+import { useConfirm } from "../../components/ConfirmDialog";
 import { applyComposerHeight } from "./composerSize";
 import { isImeEnter } from "./imeEnter";
 import { AssistantBody } from "./AssistantBody";
@@ -778,6 +779,7 @@ export default function Chat() {
   const [sources, setSources] = useState<LlmSourceRow[]>([]);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
+  const { confirm, confirmDialog } = useConfirm();
   const [notice, setNotice] = useState("");
   const [summaryNoteId, setSummaryNoteId] = useState("");
   function setChatNotice(text: string, noteId = "") {
@@ -1854,8 +1856,23 @@ export default function Chat() {
     })();
   };
 
-  async function deleteThread(id: string) {
+  async function deleteThread(thread: LlmThreadRow) {
     if (blocked) return;
+    const ok = await confirm({
+      title: "会話を削除",
+      target: threadListTitle(thread),
+      message:
+        "この会話と、添付ファイルの作業コピーを削除します。\n原本ファイルは変わりません。",
+      confirmLabel: "削除",
+      destructive: true,
+    });
+    if (!ok) return;
+    // Generation can start from outside this window while the dialog is open.
+    if (busyRef.current || ocrBusyRef.current || attachingRef.current) {
+      setError("処理中のため、会話を削除しませんでした。");
+      return;
+    }
+    const id = thread.id;
     try {
       await invoke("llm_delete_thread", { id });
       if (liveRef.current?.threadId === id) {
@@ -2095,6 +2112,7 @@ export default function Chat() {
         setSources(result.sources);
         return;
       }
+      const shownThreadId = activeIdRef.current;
       // Reject a missing or oversized file before asking.
       await invoke<LlmFilePreview>("llm_preview_source_file", {
         id: s.id,
@@ -2106,10 +2124,14 @@ export default function Chat() {
         webSearch: webSearch && !!searxngUrl,
       });
       if (measured.bodyTrimmed) {
-        const ok = window.confirm(
-          fileGrainConfirmMessage(measured.tokens, maxContextTokens),
-        );
-        if (!ok) return;
+        const ok = await confirm({
+          title: "全文を読み込む",
+          target: fileLabel(s),
+          message: fileGrainConfirmMessage(measured.tokens, maxContextTokens),
+          confirmLabel: "読み込む",
+        });
+        // A shortcut can switch threads while the dialog is open.
+        if (!ok || activeIdRef.current !== shownThreadId) return;
       }
       const result = await invoke<LlmGrainResult>("llm_set_source_grain", {
         id: s.id,
@@ -2890,7 +2912,7 @@ export default function Chat() {
                     title="削除"
                     aria-label="会話を削除"
                     disabled={blocked}
-                    onClick={() => void deleteThread(t.id)}
+                    onClick={() => void deleteThread(t)}
                   >
                     <IconTrash />
                   </button>
@@ -3845,6 +3867,7 @@ export default function Chat() {
           </aside>
         </>
       ) : null}
+      {confirmDialog}
     </div>
   );
 }

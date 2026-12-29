@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Routines from "./Routines";
+import { answerConfirm } from "../../components/confirmDialogTestHelpers";
 
 const { mockInvoke, listeners, mockWriteText } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
@@ -260,5 +261,40 @@ describe("行動予定", () => {
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
     });
+  });
+});
+
+describe("行動予定の削除", () => {
+  async function askToDelete() {
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "削除" }));
+    return screen.getByRole("alertdialog", { name: "行動予定を削除" });
+  }
+
+  function deleted() {
+    return mockInvoke.mock.calls.filter((call) => call[0] === "routine_delete");
+  }
+
+  it("names the routine and the run history", async () => {
+    const dialog = await askToDelete();
+    expect(dialog.textContent).toContain("毎朝のメール確認");
+    expect(dialog.textContent).toContain("すべての実行履歴");
+    expect(dialog.textContent).toContain("原本ファイルは変わりません。");
+    expect(deleted()).toHaveLength(0);
+  });
+
+  it.each(["キャンセル", "Escape"] as const)("keeps the routine on %s", async (answer) => {
+    await askToDelete();
+    await answerConfirm(answer);
+    expect(deleted()).toHaveLength(0);
+  });
+
+  it("deletes the routine on 削除", async () => {
+    await askToDelete();
+    await answerConfirm("削除");
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("routine_delete", { id: "r1" }),
+    );
   });
 });
