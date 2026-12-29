@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PreviewView from "./PreviewView";
 
@@ -44,7 +44,26 @@ beforeEach(() => {
         matchIds: ["p1"],
       };
     }
-    if (cmd === "ocr_page_marks") return [];
+    if (cmd === "ocr_page_marks") {
+      const path = args?.path || "";
+      if (path.endsWith("skip.pdf")) {
+        return [
+          {
+            page: 1,
+            aiCorrected: false,
+            skipReason: "ページが大きすぎるため読み取りを省略しました",
+            status: "skipped",
+          },
+          {
+            page: 2,
+            aiCorrected: false,
+            skipReason: "文字が少なく読み取り対象外です",
+            status: "skipped",
+          },
+        ];
+      }
+      return [];
+    }
     return null;
   });
 });
@@ -110,5 +129,58 @@ describe("preview open actions", () => {
     );
     expect(await screen.findByText("本文")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "フォルダを開く" })).toBeNull();
+  });
+
+  it("uses the same hideFolder check for the folder button and Shift+Enter", async () => {
+    const { rerender } = render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/契約書.txt",
+          title: "契約書",
+          query: "",
+        }}
+      />,
+    );
+    expect(await screen.findByRole("button", { name: "フォルダを開く" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Enter", shiftKey: true });
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.map((call) => call[0])).toContain("open_containing_folder");
+    });
+
+    mockInvoke.mockClear();
+    rerender(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "outlook:store/entry",
+          title: "受信メール",
+          query: "",
+        }}
+      />,
+    );
+    expect(await screen.findByRole("button", { name: "Outlookで開く" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "フォルダを開く" })).toBeNull();
+    fireEvent.keyDown(window, { key: "Enter", shiftKey: true });
+    expect(mockInvoke.mock.calls.map((call) => call[0])).not.toContain("open_containing_folder");
+  });
+
+  it("keeps multi-page OCR skip reasons readable instead of truncating them as a path", async () => {
+    render(
+      <PreviewView
+        target={{
+          origin: "search",
+          path: "C:/docs/skip.pdf",
+          title: "skip",
+          query: "",
+        }}
+      />,
+    );
+    const reason = await screen.findByText(
+      "1ページ: ページが大きすぎるため読み取りを省略しました 2ページ: 文字が少なく読み取り対象外です",
+    );
+    expect(reason.className).toContain("preview-ocr-skip");
+    expect(reason.className).not.toContain("preview-path");
+    expect(reason.getAttribute("title")).toContain("2ページ: 文字が少なく読み取り対象外です");
   });
 });

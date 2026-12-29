@@ -51,6 +51,14 @@
   white-space: nowrap;
 }
 
+.preview-ocr-skip {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 4px 0 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .preview-actions {
   display: flex;
   flex-wrap: wrap;

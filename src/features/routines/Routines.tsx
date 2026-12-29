@@ -301,6 +301,7 @@ export default function Routines() {
       );
       if (!focus?.routineId || !focus.runId) return;
       setCreatingMode(false);
+      setEditing(false);
       setSelectedId(focus.routineId);
       const opened = await invoke<RoutineRunRow>("routine_open_run", { id: focus.runId });
       setOpenRun(opened);

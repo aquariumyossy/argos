@@ -87,6 +87,8 @@ beforeEach(() => {
       case "routine_run_now":
         runningId = "r1";
         return null;
+      case "routine_take_focus":
+        return null;
       case "routine_running_id":
         return runningId;
       case "routine_cancel_running":
@@ -235,6 +237,47 @@ describe("行動予定", () => {
     expect((screen.getByPlaceholderText("新着メールをまとめて") as HTMLTextAreaElement).value).toBe(
       "書きかけの指示",
     );
+  });
+
+  it("leaves edit mode and shows the focused run from chat", async () => {
+    let focus: { routineId: string; runId: string } | null = null;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return [routine];
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return pendingCount;
+        case "routine_list_runs":
+          return runs.map((row) => ({ ...row }));
+        case "routine_take_focus": {
+          const next = focus;
+          focus = null;
+          return next;
+        }
+        case "routine_open_run": {
+          pendingCount = 0;
+          const opened = { ...(runs[0] ?? pendingRun), pending: false, readAt: 1 };
+          runs = [opened];
+          return opened;
+        }
+        case "routine_running_id":
+          return runningId;
+        default:
+          return null;
+      }
+    });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    expect(await screen.findByText("行動予定を編集")).toBeTruthy();
+    focus = { routineId: "r1", runId: "run1" };
+    listeners.get("routines-focus")?.();
+    expect(await screen.findByText("新着が1件あります。")).toBeTruthy();
+    expect(screen.queryByText("行動予定を編集")).toBeNull();
   });
 
   it("keeps header actions on one line", async () => {

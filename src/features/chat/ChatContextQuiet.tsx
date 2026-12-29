@@ -41,7 +41,6 @@ export function ChatContextQuiet({ used, limit, nearBudget, thinkingBudget }: Pr
       </button>
       {showDetail ? (
         <span className="chat-context-detail">
-          <span className={nearBudget ? "chat-char-meter warn" : "chat-char-meter"}>{meter}</span>
           <span className="chat-thinking-budget">{thinking}</span>
           {nearBudget ? (
             <span className="chat-char-meter warn">

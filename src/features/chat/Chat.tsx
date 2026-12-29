@@ -331,7 +331,15 @@ function livePartialText(live: LiveGeneration | null, threadId: string): string 
   return "";
 }
 
-function keepLivePartial(
+function nextLivePartialId(threadId: string, kind: "stopped" | "interrupted"): string {
+  const nonce =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `partial-${threadId}-${kind}-${nonce}`;
+}
+
+export function keepLivePartial(
   messages: LlmMessageRow[],
   threadId: string,
   text: string,
@@ -344,10 +352,17 @@ function keepLivePartial(
   if (messages.some((row) => row.role === "assistant" && isPartialAssistantKind(row.kind) && row.content.trim() === trimmed)) {
     return messages;
   }
+  // A completeness rewrite can leave a different live string after the first
+  // answer was already saved. Do not add a second bubble for that turn.
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const row = messages[index];
+    if (row?.role === "user") break;
+    if (row?.role === "assistant" && row.content.trim()) return messages;
+  }
   return [
     ...messages,
     {
-      id: `partial-${threadId}-${kind}`,
+      id: nextLivePartialId(threadId, kind),
       threadId,
       role: "assistant",
       content: trimmed,
@@ -1218,6 +1233,7 @@ export default function Chat() {
           return;
         }
         void bootstrap().finally(() => {
+          void refreshContinue();
           if (shortcutFocusPending.current) focusComposer();
         });
       })
@@ -1257,6 +1273,15 @@ export default function Chat() {
       if (cancelled) fn();
       else unlistenFolders = fn;
     });
+    let unlistenContinue: Array<() => void> = [];
+    for (const eventName of ["routines-updated", "note-updated", "notes-updated"]) {
+      void listen(eventName, () => {
+        void refreshContinue();
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlistenContinue.push(fn);
+      });
+    }
     return () => {
       cancelled = true;
       unlistenFocus?.();
@@ -1265,12 +1290,14 @@ export default function Chat() {
       unlistenSettings?.();
       unlistenModel?.();
       unlistenFolders?.();
+      for (const unlisten of unlistenContinue) unlisten();
     };
   }, [
     applySettings,
     bootstrap,
     focusComposer,
     refreshActiveModel,
+    refreshContinue,
     refreshIndexedFolders,
     refreshThinkingBudget,
     syncChatViewport,
@@ -3707,7 +3734,10 @@ export default function Chat() {
                 type="button"
                 className="chat-error-retry"
                 disabled={blocked}
-                onClick={() => void send(retryPrompt, "resend")}
+                onClick={() => {
+                  if (draft.trim() === retryPrompt.trim()) setDraft("");
+                  void send(retryPrompt, "resend");
+                }}
               >
                 再送
               </button>

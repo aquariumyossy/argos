@@ -1111,7 +1111,6 @@ export default function PreviewView({
 
   const mail = preview ? isOutlookHit(preview) : false;
   const chatwork = preview ? isChatworkHit(preview) : false;
-  const statute = isStatutePath(preview?.path || target.path, preview?.docKind);
   const fromSearch = target.origin === "search";
   const isImage = (target.kind ?? "").toLowerCase() === "image";
   const remote = (target.source || "").toLowerCase() === "remote";
@@ -1210,7 +1209,13 @@ export default function PreviewView({
           </div>
         )}
         {(ocrMarks ?? []).some((mark) => mark.skipReason) ? (
-          <p className="preview-path">
+          <p
+            className="preview-ocr-skip"
+            title={(ocrMarks ?? [])
+              .filter((mark) => mark.skipReason)
+              .map((mark) => `${mark.page}ページ: ${mark.skipReason}`)
+              .join(" ")}
+          >
             {(ocrMarks ?? [])
               .filter((mark) => mark.skipReason)
               .map((mark) => `${mark.page}ページ: ${mark.skipReason}`)
@@ -1262,7 +1267,7 @@ export default function PreviewView({
               <IconOpenFile />
             </button>
           )}
-          {preview && !mail && !chatwork && !statute ? (
+          {preview && !hideFolder ? (
             <button
               type="button"
               className="hit-action-btn"

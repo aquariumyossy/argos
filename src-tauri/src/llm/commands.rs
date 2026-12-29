@@ -1006,6 +1006,16 @@ fn persist_partial_answer(
     save_assistant_answer(db, thread_id, &text, &reasoning, kind, "", "").ok()
 }
 
+fn turn_has_completed_answer(messages: &[crate::db::LlmMessageRow]) -> bool {
+    messages.iter().any(|message| {
+        message.role == "assistant"
+            && message.tool_calls.trim().is_empty()
+            && !crate::db::is_partial_assistant_kind(&message.kind)
+            && message.kind != crate::db::LLM_MESSAGE_QUICK
+            && !message.content.trim().is_empty()
+    })
+}
+
 fn drop_partial_answers_after(db: &crate::db::Db, thread_id: &str, user_id: &str) {
     let Ok(messages) = db.list_llm_messages(thread_id) else {
         return;
@@ -1013,8 +1023,20 @@ fn drop_partial_answers_after(db: &crate::db::Db, thread_id: &str, user_id: &str
     let Some(pos) = messages.iter().position(|message| message.id == user_id) else {
         return;
     };
-    for message in messages.iter().skip(pos + 1) {
-        if message.role == "assistant" && crate::db::is_partial_assistant_kind(&message.kind) {
+    let after: Vec<_> = messages
+        .iter()
+        .skip(pos + 1)
+        .take_while(|message| message.role != "user")
+        .cloned()
+        .collect();
+    let turn_completed = turn_has_completed_answer(&after);
+    for message in after {
+        let partial =
+            message.role == "assistant" && crate::db::is_partial_assistant_kind(&message.kind);
+        let failed_tool_log = !turn_completed
+            && (message.role == "tool"
+                || (message.role == "assistant" && !message.tool_calls.trim().is_empty()));
+        if partial || failed_tool_log {
             let _ = db.delete_llm_message(&message.id);
         }
     }
@@ -1061,6 +1083,119 @@ mod partial_buf_tests {
         assert_eq!(buf.visible_text(), "先に書いた文");
         buf.note("content", "続き");
         assert_eq!(buf.visible_text(), "続き");
+    }
+
+    #[test]
+    fn tool_delta_does_not_concatenate_preamble_and_later_body() {
+        let mut buf = PartialBuf::default();
+        buf.note("content", "調べます。");
+        buf.note("tool", "search_index…");
+        buf.note("content", "結論です。");
+        assert_eq!(buf.visible_text(), "結論です。");
+        assert!(!buf.visible_text().contains("調べます。"));
+    }
+}
+
+#[cfg(test)]
+mod resend_cleanup_tests {
+    use super::drop_partial_answers_after;
+
+    #[test]
+    fn resend_drops_failed_tool_logs_after_the_reused_user() {
+        let dir = std::env::temp_dir().join(format!("argos-resend-tools-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("argos.db")).unwrap();
+        let thread = db.create_llm_thread("再送", true).unwrap();
+        let user = db
+            .insert_llm_message(&thread.id, "user", "資料を調べて")
+            .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "assistant",
+            "",
+            "",
+            r#"[{"id":"c1","type":"function","function":{"name":"search_index","arguments":"{}"}}]"#,
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "tool",
+            "検索結果",
+            "",
+            "",
+            "c1",
+            "search_index",
+            "",
+        )
+        .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "assistant",
+            "途中までの回答",
+            "",
+            "",
+            "",
+            "",
+            crate::db::LLM_MESSAGE_INTERRUPTED,
+        )
+        .unwrap();
+
+        drop_partial_answers_after(&db, &thread.id, &user.id);
+
+        let left = db.list_llm_messages(&thread.id).unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].id, user.id);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resend_keeps_tool_logs_when_the_turn_already_has_a_finished_answer() {
+        let dir = std::env::temp_dir().join(format!("argos-resend-keep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("argos.db")).unwrap();
+        let thread = db.create_llm_thread("再送", true).unwrap();
+        let user = db
+            .insert_llm_message(&thread.id, "user", "資料を調べて")
+            .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "assistant",
+            "",
+            "",
+            r#"[{"id":"c1","type":"function","function":{"name":"search_index","arguments":"{}"}}]"#,
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        db.insert_llm_message_full(
+            &thread.id,
+            "tool",
+            "検索結果",
+            "",
+            "",
+            "c1",
+            "search_index",
+            "",
+        )
+        .unwrap();
+        db.insert_llm_message(&thread.id, "assistant", "調べた結果です。")
+            .unwrap();
+
+        drop_partial_answers_after(&db, &thread.id, &user.id);
+
+        let left = db.list_llm_messages(&thread.id).unwrap();
+        assert_eq!(left.len(), 4, "{left:?}");
+        assert_eq!(left[1].role, "assistant");
+        assert!(!left[1].tool_calls.is_empty());
+        assert_eq!(left[2].role, "tool");
+        assert_eq!(left[3].content, "調べた結果です。");
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -3492,6 +3627,7 @@ async fn llm_send_inner<R: Runtime>(
                     }
                 });
                 current_turns = turns_for_plain.clone();
+                clear_partial(&partial);
                 continue;
             }
             Err(e) => {
@@ -3911,14 +4047,13 @@ async fn llm_send_inner<R: Runtime>(
                         } else {
                             format!("{}…", tc.name)
                         };
-                        let _ = app.emit(
-                            "llm-chat-delta",
-                            LlmChatDelta {
-                                request_id: request_id.clone(),
-                                thread_id: thread.id.clone(),
-                                text: hint,
-                                kind: "tool".into(),
-                            },
+                        emit_send_delta(
+                            app,
+                            &request_id,
+                            &thread.id,
+                            &partial,
+                            "tool",
+                            &hint,
                         );
                         if tc.name == tools::TOOL_READ_URL
                             && read_url_in_round >= tools::MAX_READ_URL_PER_ROUND
@@ -4058,6 +4193,7 @@ async fn llm_send_inner<R: Runtime>(
                                     let app_status = app.clone();
                                     let status_req = request_id.clone();
                                     let status_thread = thread.id.clone();
+                                    let status_partial = Arc::clone(&partial);
                                     let plan = crate::llm::office_check::pages_for_saved(
                                         &state_arc,
                                         &target,
@@ -4070,14 +4206,13 @@ async fn llm_send_inner<R: Runtime>(
                                         page_attachments,
                                         cancel.as_ref(),
                                         move |text| {
-                                            let _ = app_status.emit(
-                                                "llm-chat-delta",
-                                                LlmChatDelta {
-                                                    request_id: status_req.clone(),
-                                                    thread_id: status_thread.clone(),
-                                                    text: text.to_string(),
-                                                    kind: "tool".into(),
-                                                },
+                                            emit_send_delta(
+                                                &app_status,
+                                                &status_req,
+                                                &status_thread,
+                                                &status_partial,
+                                                "tool",
+                                                text,
                                             );
                                         },
                                     )
@@ -4577,6 +4712,7 @@ async fn llm_send_inner<R: Runtime>(
             empty_reply,
             produced_work,
             &mut answer_tokens,
+            &partial,
         )
         .await
     };
@@ -6638,6 +6774,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     empty_reply: bool,
     produced_work: bool,
     answer_tokens: &mut crate::llm::answer_metrics::AnswerTokenTally,
+    partial: &Mutex<PartialBuf>,
 ) -> Rewrite {
     let problem = llm::completeness::finished_answer_problem(
         question,
@@ -6679,6 +6816,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     }
     crate::llm::context::fit_followup_request(turns, inject_budget);
     emit_chat_reset(app, request_id, thread_id);
+    clear_partial(partial);
     let _ = app.emit(
         "llm-chat-delta",
         LlmChatDelta {
@@ -6701,6 +6839,8 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     let app2 = app.clone();
     let req = request_id.to_string();
     let tid = thread_id.to_string();
+    // The rewrite stream is not the kept answer. Note it only so a later
+    // cancel does not treat the rewrite text as a second saved partial.
     let streamed = llm::stream_chat(
         &thinking_off,
         turns,
@@ -6725,6 +6865,8 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     if let Err(error) = &streamed {
         // The call failed, so the instruction stays queued for a later call or the job end.
         pop_unsent_steer(turns);
+        // Keep the first answer. Drop any rewrite text so it is not saved again.
+        clear_partial(partial);
         return kept_original(
             content,
             reasoning,

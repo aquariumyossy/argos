@@ -124,6 +124,10 @@ describe("chat toolbar", () => {
     expect(screen.queryByText("思考の上限は未設定")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /コンテキストの目安/ }));
     expect(screen.getByText("思考の上限は未設定")).toBeTruthy();
+    const meter = screen.getByRole("button", { name: /コンテキストの目安/ }).textContent ?? "";
+    const detail = document.querySelector(".chat-context-detail");
+    expect(detail?.textContent).toContain("思考の上限は未設定");
+    expect(detail?.textContent).not.toContain(meter);
   });
 
   it("shows web search when SearXNG is configured and dims scope when index search is off", async () => {

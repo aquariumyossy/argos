@@ -43,8 +43,10 @@ export default function ChatNotePicker({
   const [filter, setFilter] = useState("");
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const filterRef = useRef<HTMLInputElement | null>(null);
+  const loadedNoteKey = useRef("");
 
-  const bound = notes.find((n) => n.id === noteId);
+  const noteList = Array.isArray(notes) ? notes : [];
+  const bound = noteList.find((n) => n.id === noteId);
   const label = bound
     ? `ノート: ${bound.title.trim() || "無題のノート"}`
     : noteId
@@ -61,7 +63,7 @@ export default function ChatNotePicker({
     setLoading(true);
     try {
       const list = await invoke<NoteRow[]>("list_notes");
-      setNotes(list);
+      setNotes(Array.isArray(list) ? list : []);
     } catch (e) {
       onError(formatInvokeError(e));
       close();
@@ -73,6 +75,18 @@ export default function ChatNotePicker({
   useEffect(() => {
     close();
   }, [threadId, close]);
+
+  useEffect(() => {
+    if (!noteId) {
+      loadedNoteKey.current = "";
+      return;
+    }
+    if (noteList.some((note) => note.id === noteId)) return;
+    const key = `${threadId ?? ""}:${noteId}`;
+    if (loadedNoteKey.current === key) return;
+    loadedNoteKey.current = key;
+    void load();
+  }, [noteId, noteList, load, threadId]);
 
   useEffect(() => {
     if (!open) return;
@@ -116,8 +130,8 @@ export default function ChatNotePicker({
 
   const q = filter.trim().toLowerCase();
   const filtered = q
-    ? notes.filter((n) => (n.title || "無題のノート").toLowerCase().includes(q))
-    : notes;
+    ? noteList.filter((n) => (n.title || "無題のノート").toLowerCase().includes(q))
+    : noteList;
 
   return (
     <div className="chat-scope" ref={wrapRef}>
@@ -177,7 +191,7 @@ export default function ChatNotePicker({
               <div className="chat-scope-empty">読み込み中…</div>
             ) : filtered.length === 0 ? (
               <div className="chat-scope-empty">
-                {notes.length === 0
+                {noteList.length === 0
                   ? "ノートがありません。"
                   : "一致するノートがありません。"}
               </div>
