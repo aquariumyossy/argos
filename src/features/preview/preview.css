@@ -380,15 +380,16 @@
 }
 
 .preview-open-app {
-  height: 26px;
-  padding: 0 10px;
+  min-height: 26px;
+  height: auto;
+  padding: 4px 10px;
   border: 1px solid var(--line);
   background: var(--bg-elevated);
   border-radius: 5px;
   color: var(--ink);
   cursor: pointer;
   font-size: calc(12 * 1rem / 14);
-  line-height: 24px;
+  line-height: 1.2;
 }
 
 .preview-open-app:hover {

@@ -9,6 +9,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useWindowFontSize } from "../settings/windowFontSize";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
@@ -171,7 +172,23 @@ function describeSchedule(row: RoutineRow): string {
 }
 
 function latestUnreadOrLatest(runs: RoutineRunRow[]): RoutineRunRow | null {
-  return runs.find((run) => run.pending) ?? runs[0] ?? null;
+  const unread = runs.find((run) => run.pending);
+  if (unread) return unread;
+  const completed = runs.find((run) => run.status !== "running");
+  return completed ?? runs[0] ?? null;
+}
+
+async function isRoutinesWindowVisible(): Promise<boolean> {
+  try {
+    const win = getCurrentWindow();
+    if (typeof win.isVisible === "function") {
+      const visible = await win.isVisible();
+      if (!visible) return false;
+    }
+  } catch {
+    /* jsdom and missing window APIs fall back to document visibility */
+  }
+  return typeof document === "undefined" || document.visibilityState !== "hidden";
 }
 
 function pendingCountsByRoutine(rows: PendingRunSummary[]): Record<string, number> {
@@ -284,6 +301,16 @@ export default function Routines() {
   const autoOpenSeq = useRef(0);
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
+  const openRunRef = useRef<RoutineRunRow | null>(null);
+  openRunRef.current = openRun;
+  const [windowVisible, setWindowVisible] = useState(false);
+  const windowVisibleRef = useRef(false);
+  windowVisibleRef.current = windowVisible;
+  const [focusReady, setFocusReady] = useState(false);
+  const focusReadyRef = useRef(false);
+  const [selectionEpoch, setSelectionEpoch] = useState(0);
+  const editingRef = useRef(false);
+  editingRef.current = editing;
 
   const setCreatingMode = (value: boolean) => {
     creatingRef.current = value;
@@ -335,10 +362,19 @@ export default function Routines() {
       setRuns([]);
       return [];
     }
-    const rows = await invoke<RoutineRunRow[]>("routine_list_runs", { routineId });
-    const list = Array.isArray(rows) ? rows : [];
-    setRuns(list);
-    return list;
+    try {
+      const rows = await invoke<RoutineRunRow[]>("routine_list_runs", { routineId });
+      const list = Array.isArray(rows) ? rows : [];
+      if (selectedIdRef.current && selectedIdRef.current !== routineId) return list;
+      setRuns(list);
+      return list;
+    } catch (err) {
+      if (!selectedIdRef.current || selectedIdRef.current === routineId) {
+        setRuns([]);
+        setOpenRun(null);
+      }
+      throw err;
+    }
   }, []);
 
   useEffect(() => {
@@ -348,25 +384,20 @@ export default function Routines() {
   useEffect(() => {
     setPromptExpanded(false);
     setResultNotice("");
+    setOpenRun((current) => (current && current.routineId === selectedId ? current : null));
   }, [selectedId]);
 
-  useEffect(() => {
-    if (!selectedId || editing || creatingRef.current) {
-      if (!selectedId) {
-        setRuns([]);
-        setOpenRun(null);
+  const openLatestForSelection = useCallback(
+    async (routineId: string | null) => {
+      if (!routineId || editingRef.current || creatingRef.current) return;
+      if (!focusReadyRef.current) return;
+      if (!(await isRoutinesWindowVisible())) {
+        await loadRuns(routineId);
+        return;
       }
-      return;
-    }
-    if (skipAutoOpenRef.current) {
-      skipAutoOpenRef.current = false;
-      void loadRuns(selectedId).catch((err) => setError(String(err)));
-      return;
-    }
-    const seq = ++autoOpenSeq.current;
-    void (async () => {
+      const seq = ++autoOpenSeq.current;
       try {
-        const rows = await loadRuns(selectedId);
+        const rows = await loadRuns(routineId);
         if (seq !== autoOpenSeq.current) return;
         const target = latestUnreadOrLatest(rows);
         if (!target) {
@@ -376,24 +407,116 @@ export default function Routines() {
         const opened = await invoke<RoutineRunRow>("routine_open_run", { id: target.id });
         if (seq !== autoOpenSeq.current) return;
         setOpenRun(opened);
-        await loadRuns(selectedId);
+        await loadRuns(routineId);
         await loadPendingByRoutine();
       } catch (err) {
         if (seq === autoOpenSeq.current) setError(String(err));
       }
-    })();
-  }, [editing, loadPendingByRoutine, loadRuns, selectedId]);
+    },
+    [loadPendingByRoutine, loadRuns],
+  );
 
   useEffect(() => {
+    let cancelled = false;
+    const syncVisible = async () => {
+      const visible = await isRoutinesWindowVisible();
+      if (!cancelled) setWindowVisible(visible);
+    };
+    void syncVisible();
+    const onVisibility = () => {
+      void syncVisible();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    let unlistenFocus: (() => void) | undefined;
+    try {
+      void getCurrentWindow()
+        .onFocusChanged((event) => {
+          if (event.payload) {
+            setWindowVisible(true);
+            void openLatestForSelection(selectedIdRef.current);
+          } else {
+            void syncVisible();
+          }
+        })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlistenFocus = fn;
+        });
+    } catch {
+      /* tests may omit the window API */
+    }
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      unlistenFocus?.();
+    };
+  }, [openLatestForSelection]);
+
+  useEffect(() => {
+    if (!focusReady) return;
+    if (!selectedId || creatingRef.current) {
+      if (!selectedId) {
+        setRuns([]);
+        setOpenRun(null);
+      }
+      return;
+    }
+    if (editingRef.current) {
+      void loadRuns(selectedId).catch((err) => setError(String(err)));
+      return;
+    }
+    if (skipAutoOpenRef.current) {
+      skipAutoOpenRef.current = false;
+      void loadRuns(selectedId).catch((err) => setError(String(err)));
+      return;
+    }
+    if (!windowVisible) {
+      void loadRuns(selectedId).catch((err) => setError(String(err)));
+      return;
+    }
+    void openLatestForSelection(selectedId);
+  }, [focusReady, loadRuns, openLatestForSelection, selectedId, selectionEpoch, windowVisible]);
+
+  useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void listen("routines-updated", () => {
+      if (cancelled) return;
       void load();
-      void loadRuns(selectedId);
+      void (async () => {
+        const rows = await loadRuns(selectedIdRef.current);
+        if (cancelled) return;
+        const current = openRunRef.current;
+        if (!current) return;
+        if (current.routineId !== selectedIdRef.current) {
+          setOpenRun(null);
+          return;
+        }
+        const fresh = rows.find((row) => row.id === current.id);
+        if (!fresh) return;
+        if (windowVisibleRef.current && fresh.pending && !editingRef.current) {
+          try {
+            const opened = await invoke<RoutineRunRow>("routine_open_run", { id: fresh.id });
+            if (cancelled) return;
+            if (opened.routineId !== selectedIdRef.current) return;
+            setOpenRun(opened);
+            await loadPendingByRoutine();
+            return;
+          } catch (err) {
+            setError(String(err));
+          }
+        }
+        setOpenRun(fresh);
+      })().catch((err) => setError(String(err)));
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
-  }, [load, loadRuns, selectedId]);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [load, loadPendingByRoutine, loadRuns]);
 
   const applyFocus = useCallback(async () => {
     try {
@@ -402,18 +525,21 @@ export default function Routines() {
       );
       if (!focus?.routineId || !focus.runId) return;
       autoOpenSeq.current += 1;
-      if (selectedIdRef.current !== focus.routineId) {
-        skipAutoOpenRef.current = true;
-      }
+      skipAutoOpenRef.current = true;
       setCreatingMode(false);
       setEditing(false);
       setSelectedId(focus.routineId);
+      setSelectionEpoch((value) => value + 1);
       const opened = await invoke<RoutineRunRow>("routine_open_run", { id: focus.runId });
+      if (opened.routineId !== focus.routineId) return;
       setOpenRun(opened);
       await loadRuns(focus.routineId);
       await loadPendingByRoutine();
     } catch (err) {
       setError(String(err));
+    } finally {
+      focusReadyRef.current = true;
+      setFocusReady(true);
     }
   }, [loadPendingByRoutine, loadRuns]);
 
@@ -422,24 +548,38 @@ export default function Routines() {
   }, [applyFocus]);
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void listen("routines-focus", () => {
+      if (cancelled) return;
       void applyFocus();
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [applyFocus]);
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void listen<RoutineProgress>("routine-progress", (event) => {
+      if (cancelled) return;
+      const routineId = event.payload?.routineId?.trim() ?? "";
+      if (routineId) setRunningId(routineId);
       const step = event.payload?.step?.trim() ?? "";
       if (step) setRunningStep(step);
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, []);
 
   async function saveDraft() {
@@ -534,6 +674,7 @@ export default function Routines() {
 
   useEffect(() => {
     setCopied(false);
+    setResultNotice("");
   }, [openRun?.id]);
 
   useEffect(() => {
@@ -573,6 +714,7 @@ export default function Routines() {
 
   async function sendOpenRunToNote(noteId: "new" | string) {
     if (!selected || !openRun || !copyText) return;
+    if (openRun.routineId !== selected.id) return;
     setError("");
     try {
       const result = await keepToNote(
@@ -604,6 +746,7 @@ export default function Routines() {
 
   async function sendOpenRunToChat(threadId: "new" | string) {
     if (!selected || !openRun || !copyText) return;
+    if (openRun.routineId !== selected.id) return;
     setError("");
     try {
       const result = await attachToChat(
@@ -649,12 +792,23 @@ export default function Routines() {
 
   useLayoutEffect(() => {
     const el = promptRef.current;
-    if (!el || promptExpanded) {
-      setPromptOverflow(false);
-      return;
+    const measure = () => {
+      if (!el || promptExpanded) {
+        setPromptOverflow(false);
+        return;
+      }
+      setPromptOverflow(el.scrollHeight > el.clientHeight + 1);
+    };
+    measure();
+    if (!el || promptExpanded) return;
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
     }
-    setPromptOverflow(el.scrollHeight > el.clientHeight + 1);
-  }, [promptExpanded, selected?.prompt, selectedId]);
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [fontSize, promptExpanded, selected?.prompt, selectedId]);
 
   const badge = pendingBadgeLabel(pendingCount);
 
@@ -695,9 +849,16 @@ export default function Routines() {
                   className={row.id === selectedId ? "routines-item active" : "routines-item"}
                   onClick={() => {
                     setCreatingMode(false);
-                    setSelectedId(row.id);
                     setEditing(false);
                     setDraft(parseSchedule(row));
+                    if (row.id === selectedId) {
+                      void openLatestForSelection(row.id);
+                      return;
+                    }
+                    autoOpenSeq.current += 1;
+                    setOpenRun(null);
+                    setRuns([]);
+                    setSelectedId(row.id);
                   }}
                 >
                   <span className="routines-item-name">

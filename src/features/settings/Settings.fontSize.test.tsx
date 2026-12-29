@@ -34,6 +34,12 @@ afterEach(() => {
 describe("settings font size", () => {
   it("scales settings text with rem and applies the window font size", async () => {
     expect(settingsCss).not.toMatch(/font-size:\s*\d+px/);
+    expect(settingsCss).toMatch(
+      /button\.help-tip-btn\s*\{[^}]*width:\s*calc\(22 \* 1rem \/ 14\)/s,
+    );
+    expect(settingsCss).toMatch(
+      /button\.help-tip-btn\s*\{[^}]*font-size:\s*calc\(13 \* 1rem \/ 14\)/s,
+    );
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "get_settings") {
         return {

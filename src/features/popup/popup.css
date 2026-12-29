@@ -1311,6 +1311,7 @@
 }
 
 .popup-keep-notice-action {
+  flex-shrink: 0;
   padding: 0;
   border: none;
   background: transparent;
@@ -1320,6 +1321,7 @@
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
+  white-space: nowrap;
 }
 
 .popup-keep-notice-action:hover {

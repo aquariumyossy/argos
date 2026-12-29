@@ -927,6 +927,9 @@ pub fn show_chat(app: &AppHandle) {
     if let Err(e) = w.set_focus() {
         eprintln!("argos: focus chat window failed: {e}");
     }
+    if let Err(e) = app.emit_to("chat", "chat-window-shown", ()) {
+        eprintln!("argos: emit chat-window-shown failed: {e}");
+    }
     crate::routines::badge::refresh_from_db(app);
 }
 

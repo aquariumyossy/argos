@@ -5643,12 +5643,10 @@ pub async fn llm_attach_sources(
             .ok_or_else(|| "会話が見つかりません".to_string())?
     };
 
-    if !state.is_llm_busy() {
-        state
-            .db
-            .set_active_llm_thread_id(Some(&thread.id))
-            .map_err(|e| e.to_string())?;
-    }
+    state
+        .db
+        .set_active_llm_thread_id(Some(&thread.id))
+        .map_err(|e| e.to_string())?;
 
     let mut added = 0usize;
     let mut skipped = 0usize;

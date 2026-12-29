@@ -448,10 +448,10 @@ h3.settings-heading {
   justify-content: center;
   flex: 0 0 auto;
   box-sizing: border-box;
-  width: 22px;
-  height: 22px;
-  min-width: 22px;
-  min-height: 22px;
+  width: calc(22 * 1rem / 14);
+  height: calc(22 * 1rem / 14);
+  min-width: calc(22 * 1rem / 14);
+  min-height: calc(22 * 1rem / 14);
   margin: 0;
   padding: 0;
   border: 1px solid var(--line);

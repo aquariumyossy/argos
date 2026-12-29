@@ -1761,8 +1761,10 @@ body.md-col-resizing {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 24px;
-  height: 24px;
+  width: calc(24 * 1rem / 14);
+  height: calc(24 * 1rem / 14);
+  min-width: calc(24 * 1rem / 14);
+  min-height: calc(24 * 1rem / 14);
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 4px;

@@ -426,7 +426,10 @@ export default function Popup() {
   const [searching, setSearching] = useState(false);
   const [actionError, setActionError] = useState("");
   const [keepNotice, setKeepNotice] = useState<KeepNotice | null>(null);
+  const keepNoticeRef = useRef<KeepNotice | null>(null);
+  keepNoticeRef.current = keepNotice;
   const keepNoticeHoverRef = useRef(false);
+  const keepNoticeWindowHoldRef = useRef(false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [extPickerOpen, setExtPickerOpen] = useState(false);
   const [datePickerOpen, setDatePickerOpen] = useState(false);
@@ -842,7 +845,7 @@ export default function Popup() {
   const armKeepNoticeTimer = useCallback(() => {
     if (keepTimerRef.current) clearTimeout(keepTimerRef.current);
     keepTimerRef.current = setTimeout(() => {
-      if (keepNoticeHoverRef.current) return;
+      if (keepNoticeHoverRef.current || keepNoticeWindowHoldRef.current) return;
       setKeepNotice(null);
     }, KEEP_TOAST_MS);
   }, []);
@@ -851,6 +854,7 @@ export default function Popup() {
     (text: string, action: KeepNoticeAction | null = null) => {
       setKeepNotice({ text, action });
       keepNoticeHoverRef.current = false;
+      keepNoticeWindowHoldRef.current = false;
       armKeepNoticeTimer();
     },
     [armKeepNoticeTimer],
@@ -866,6 +870,7 @@ export default function Popup() {
 
   const releaseKeepNotice = useCallback(() => {
     keepNoticeHoverRef.current = false;
+    if (keepNoticeWindowHoldRef.current) return;
     if (keepNotice) armKeepNoticeTimer();
   }, [armKeepNoticeTimer, keepNotice]);
 
@@ -874,6 +879,35 @@ export default function Popup() {
       if (keepTimerRef.current) clearTimeout(keepTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (shotSeed) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    try {
+      void getCurrentWindow()
+        .onFocusChanged((event) => {
+          if (!keepNoticeRef.current) return;
+          if (!event.payload) {
+            keepNoticeWindowHoldRef.current = true;
+            holdKeepNotice();
+            return;
+          }
+          keepNoticeWindowHoldRef.current = false;
+          if (!keepNoticeHoverRef.current) releaseKeepNotice();
+        })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        });
+    } catch {
+      /* tests may omit the window API */
+    }
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [holdKeepNotice, releaseKeepNotice, shotSeed]);
 
   const hideHint = useCallback(() => {
     if (hintTimerRef.current) {
@@ -1812,6 +1846,11 @@ export default function Popup() {
                 className="popup-keep-notice"
                 onMouseEnter={holdKeepNotice}
                 onMouseLeave={releaseKeepNotice}
+                onFocus={holdKeepNotice}
+                onBlur={(event) => {
+                  if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                  releaseKeepNotice();
+                }}
               >
                 <span>{keepNotice.text}</span>
                 {keepNotice.action ? (

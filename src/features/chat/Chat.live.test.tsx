@@ -496,6 +496,35 @@ describe("background generation", () => {
     expect(screen.queryByText("別スレッドの発言")).toBeNull();
     expect(screen.queryByText("生成中…")).toBeNull();
   }, 15000);
+
+  it("honors an external thread switch while a reply is generating", async () => {
+    let active = threadA;
+    const previous = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "llm_get_active_thread") return active;
+      if (cmd === "llm_set_active_thread") {
+        active = args?.id === threadB.id ? threadB : threadA;
+        return active;
+      }
+      return previous?.(cmd, args);
+    });
+    await renderChat();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    active = threadB;
+    const shown = listeners.get("chat-window-shown");
+    if (!shown) throw new Error("chat-window-shown is not listening");
+    await act(async () => {
+      shown({ payload: {} });
+    });
+    expect(await screen.findByText("別スレッドの発言")).toBeTruthy();
+    expect(screen.queryByText("生成中…")).toBeNull();
+    expect(document.querySelector('[data-thread-id="thread-a"]')?.textContent).toContain("生成中");
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "llm_cancel")).toBe(false);
+    await act(async () => {
+      releaseSend();
+    });
+  });
 });
 
 describe("instructions", () => {

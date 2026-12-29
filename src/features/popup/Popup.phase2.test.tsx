@@ -19,6 +19,7 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     isMaximized: async () => false,
     onResized: async () => () => {},
+    onFocusChanged: async () => () => {},
     minimize: async () => {},
     toggleMaximize: async () => {},
     startDragging: async () => {},
@@ -138,5 +139,28 @@ describe("Popup Phase 2 H4", () => {
     await waitFor(() => {
       expect(mockInvoke.mock.calls.map((call) => call[0])).toContain("show_notes_window");
     });
+  });
+
+  it("holds the keep notice while the open button is focused", async () => {
+    expect(popupCss).toMatch(/\.popup-keep-notice-action\s*\{[^}]*flex-shrink:\s*0/s);
+    expect(popupCss).toMatch(/\.popup-keep-notice-action\s*\{[^}]*white-space:\s*nowrap/s);
+    await search();
+    fireEvent.click(screen.getAllByRole("button", { name: "ノートにキープ" })[0]);
+    const menu = await screen.findByRole("menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "新しいノート" }));
+    expect(await screen.findByText("新しいノートにキープした")).toBeTruthy();
+    const open = screen.getByRole("button", { name: "ノートを開く" });
+    fireEvent.focus(open);
+    vi.useFakeTimers();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(screen.getByRole("button", { name: "ノートを開く" })).toBeTruthy();
+    fireEvent.blur(open);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(screen.queryByRole("button", { name: "ノートを開く" })).toBeNull();
+    vi.useRealTimers();
   });
 });

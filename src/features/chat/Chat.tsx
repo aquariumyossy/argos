@@ -924,6 +924,8 @@ export default function Chat() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const shortcutFocusPending = useRef(false);
   const openFromShortcutRef = useRef<(threadId: string) => void>(() => {});
+  const selectThreadRef = useRef<(id: string) => Promise<void>>(async () => {});
+  const honorExternalActiveThreadRef = useRef<() => Promise<void>>(async () => {});
   const threadsRef = useRef(threads);
   const messagesRef = useRef(messages);
   const seenMessageKeyRef = useRef("");
@@ -1227,6 +1229,7 @@ export default function Chat() {
         const idle =
           !busyRef.current && !ocrBusyRef.current && !attachingRef.current;
         if (!idle) {
+          void honorExternalActiveThreadRef.current();
           if (shortcutFocusPending.current) focusComposer();
           return;
         }
@@ -1308,15 +1311,25 @@ export default function Chat() {
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let unlistenShown: (() => void) | undefined;
     void listen<{ threadId?: string }>("chat-shortcut-open", (event) => {
       openFromShortcutRef.current(event.payload?.threadId ?? "");
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
     });
+    void listen("chat-window-shown", () => {
+      const idle =
+        !busyRef.current && !ocrBusyRef.current && !attachingRef.current;
+      if (!idle) void honorExternalActiveThreadRef.current();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenShown = fn;
+    });
     return () => {
       cancelled = true;
       unlisten?.();
+      unlistenShown?.();
     };
   }, []);
 
@@ -1901,6 +1914,18 @@ export default function Chat() {
       }
     }
   }
+
+  selectThreadRef.current = selectThread;
+  honorExternalActiveThreadRef.current = async () => {
+    try {
+      const current = await invoke<LlmThreadRow | null>("llm_get_active_thread");
+      const id = current?.id?.trim() ?? "";
+      if (!id || id === activeIdRef.current) return;
+      await selectThreadRef.current(id);
+    } catch {
+      /* keep the conversation already on screen */
+    }
+  };
 
   async function createThread() {
     if (blocked) return;

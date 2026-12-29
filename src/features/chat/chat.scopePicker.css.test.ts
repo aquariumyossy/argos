@@ -25,4 +25,11 @@ describe("top bar scope picker", () => {
     const block = chatCss.match(/\.chat-main-bar\s*\{[^}]+\}/)?.[0] ?? "";
     expect(block).toContain("flex-wrap: wrap");
   });
+
+  it("scales the scope picker close button with the window font size", () => {
+    const block = chatCss.match(/\.chat-scope-picker-close\s*\{[^}]+\}/)?.[0] ?? "";
+    expect(block).toContain("width: calc(24 * 1rem / 14)");
+    expect(block).toContain("height: calc(24 * 1rem / 14)");
+    expect(block).toContain("font-size: calc(15 * 1rem / 14)");
+  });
 });

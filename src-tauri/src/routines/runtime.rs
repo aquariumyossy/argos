@@ -180,7 +180,11 @@ async fn drain_one(app: &AppHandle) {
             queue.start_next()
         };
         match following {
-            Some(next_id) => id = next_id,
+            Some(next_id) => {
+                id = next_id;
+                refresh_from_db(app);
+                let _ = app.emit("routines-updated", ());
+            }
             None => break,
         }
     }
