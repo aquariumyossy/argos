@@ -309,6 +309,7 @@ export default function Routines() {
   const [focusReady, setFocusReady] = useState(false);
   const focusReadyRef = useRef(false);
   const [selectionEpoch, setSelectionEpoch] = useState(0);
+  const applyFocusInFlightRef = useRef(0);
   const editingRef = useRef(false);
   editingRef.current = editing;
 
@@ -389,20 +390,27 @@ export default function Routines() {
 
   const openLatestForSelection = useCallback(
     async (routineId: string | null, force = false) => {
+      if (applyFocusInFlightRef.current > 0) return;
       if (!routineId || editingRef.current || creatingRef.current) return;
       if (!focusReadyRef.current) return;
+      const seq = ++autoOpenSeq.current;
       if (!force && openRunRef.current) {
         await loadRuns(routineId);
+        if (seq !== autoOpenSeq.current) return;
         return;
       }
-      if (!(await isRoutinesWindowVisible())) {
+      const visible = await isRoutinesWindowVisible();
+      if (seq !== autoOpenSeq.current) return;
+      if (applyFocusInFlightRef.current > 0) return;
+      if (!visible) {
         await loadRuns(routineId);
+        if (seq !== autoOpenSeq.current) return;
         return;
       }
-      const seq = ++autoOpenSeq.current;
       try {
         const rows = await loadRuns(routineId);
         if (seq !== autoOpenSeq.current) return;
+        if (applyFocusInFlightRef.current > 0) return;
         const target = latestUnreadOrLatest(rows);
         if (!target) {
           setOpenRun(null);
@@ -410,8 +418,10 @@ export default function Routines() {
         }
         const opened = await invoke<RoutineRunRow>("routine_open_run", { id: target.id });
         if (seq !== autoOpenSeq.current) return;
+        if (applyFocusInFlightRef.current > 0) return;
         setOpenRun(opened);
         await loadRuns(routineId);
+        if (seq !== autoOpenSeq.current) return;
         await loadPendingByRoutine();
       } catch (err) {
         if (seq === autoOpenSeq.current) setError(String(err));
@@ -468,12 +478,16 @@ export default function Routines() {
       void loadRuns(selectedId).catch((err) => setError(String(err)));
       return;
     }
-    if (skipAutoOpenRef.current) {
-      skipAutoOpenRef.current = false;
+    if (!windowVisible) {
       void loadRuns(selectedId).catch((err) => setError(String(err)));
       return;
     }
-    if (!windowVisible) {
+    if (applyFocusInFlightRef.current > 0) {
+      void loadRuns(selectedId).catch((err) => setError(String(err)));
+      return;
+    }
+    if (skipAutoOpenRef.current) {
+      skipAutoOpenRef.current = false;
       void loadRuns(selectedId).catch((err) => setError(String(err)));
       return;
     }
@@ -527,12 +541,13 @@ export default function Routines() {
   }, [load, loadPendingByRoutine, loadRuns]);
 
   const applyFocus = useCallback(async () => {
+    applyFocusInFlightRef.current += 1;
+    autoOpenSeq.current += 1;
     try {
       const focus = await invoke<{ routineId: string; runId: string } | null>(
         "routine_take_focus",
       );
       if (!focus?.routineId || !focus.runId) return;
-      autoOpenSeq.current += 1;
       skipAutoOpenRef.current = true;
       setCreatingMode(false);
       setEditing(false);
@@ -546,8 +561,12 @@ export default function Routines() {
     } catch (err) {
       setError(String(err));
     } finally {
+      applyFocusInFlightRef.current = Math.max(0, applyFocusInFlightRef.current - 1);
       focusReadyRef.current = true;
       setFocusReady(true);
+      if (applyFocusInFlightRef.current === 0) {
+        setSelectionEpoch((value) => value + 1);
+      }
     }
   }, [loadPendingByRoutine, loadRuns]);
 
