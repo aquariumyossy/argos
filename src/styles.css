@@ -8,8 +8,9 @@
   --accent-soft: #dce8e2;
   --highlight: #ffe566;
   --danger: #8b2e2e;
-  --font-ui: "IBM Plex Sans JP", "Segoe UI", "Hiragino Sans", sans-serif;
-  --font-mono: "IBM Plex Mono", "Consolas", monospace;
+  --font-ui: "Segoe UI Variable", "Segoe UI", "Yu Gothic UI", "Hiragino Sans", "Meiryo",
+    sans-serif;
+  --font-mono: "Consolas", monospace;
   color: var(--ink);
   background: var(--bg);
   font-family: var(--font-ui);
