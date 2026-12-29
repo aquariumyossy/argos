@@ -23,7 +23,11 @@ describe("top bar scope picker", () => {
 
   it("lets the top bar wrap so timeline and output stay reachable on a narrow chat", () => {
     const block = chatCss.match(/\.chat-main-bar\s*\{[^}]+\}/)?.[0] ?? "";
+    const end = chatCss.match(/\.chat-main-bar-end\s*\{[^}]+\}/)?.[0] ?? "";
     expect(block).toContain("flex-wrap: wrap");
+    expect(end).toContain("flex-wrap: wrap");
+    expect(end).toContain("flex: 0 1 auto");
+    expect(end).toContain("min-width: 0");
   });
 
   it("scales the scope picker close button with the window font size", () => {

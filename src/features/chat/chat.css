@@ -405,9 +405,13 @@
 .chat-main-bar-end {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
   margin-left: auto;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chat-main-scope.is-inactive .chat-tpl,
