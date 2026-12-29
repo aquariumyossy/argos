@@ -178,7 +178,7 @@ describe("routine chat result", () => {
   it("does not switch away from another open thread", async () => {
     render(<Chat />);
     await screen.findByText("前の答えです。");
-    fireEvent.click(screen.getByText("別の会話"));
+    fireEvent.click(screen.getByRole("button", { name: "別の会話" }));
     expect(await screen.findByText("別スレッドの発言")).toBeTruthy();
 
     messagesA = [...messagesA, posted];

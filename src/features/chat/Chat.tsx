@@ -75,7 +75,16 @@ import {
 } from "./chatPreviewPane";
 import { parseOfficeFileNotice } from "./officeFile";
 import { parseSettingConfirm } from "./settingConfirm";
-import { contextMeterLabel, fileGrainConfirmMessage } from "./contextEstimate";
+import { fileGrainConfirmMessage } from "./contextEstimate";
+import { ChatContextQuiet } from "./ChatContextQuiet";
+import { ChatEmptyContinue } from "./ChatEmptyContinue";
+import {
+  recentNotesForContinue,
+  unreadRoutineRunsForContinue,
+  type ContinueNote,
+  type ContinueRoutineRun,
+} from "./chatContinuation";
+import { isPartialAssistantKind } from "./answerCompleteness";
 import {
   applyChatDelta,
   dropLastLiveInstruction,
@@ -283,6 +292,7 @@ type ThreadBanner = {
   error: string;
   notice: string;
   restoreDraft: string | null;
+  retryPrompt: string | null;
 };
 
 function bannerFromResult(
@@ -291,18 +301,60 @@ function bannerFromResult(
   result: LlmSendResult,
 ): ThreadBanner {
   if (result.cancelled) {
-    return { error: "生成を停止しました。", notice: "", restoreDraft: null };
+    return {
+      error: "生成を停止しました。",
+      notice: "",
+      restoreDraft: null,
+      retryPrompt: text,
+    };
   }
   if (result.error) {
     return {
       error: result.error,
       notice: "",
       restoreDraft: source === "draft" && shouldRestoreDraft(result.error) ? text : null,
+      retryPrompt: text,
     };
   }
   const note = noticeFromSend(result.warning, !!result.truncated);
-  if (note) return { error: "", notice: note, restoreDraft: null };
-  return { error: "", notice: "", restoreDraft: null };
+  if (note) return { error: "", notice: note, restoreDraft: null, retryPrompt: null };
+  return { error: "", notice: "", restoreDraft: null, retryPrompt: null };
+}
+
+function livePartialText(live: LiveGeneration | null, threadId: string): string {
+  if (!live || live.threadId !== threadId) return "";
+  if (live.stream.trim()) return live.stream;
+  for (let index = live.steps.length - 1; index >= 0; index -= 1) {
+    const step = live.steps[index];
+    if (step?.kind === "aside" && step.text.trim()) return step.text;
+  }
+  return "";
+}
+
+function keepLivePartial(
+  messages: LlmMessageRow[],
+  threadId: string,
+  text: string,
+  kind: "stopped" | "interrupted",
+): LlmMessageRow[] {
+  const trimmed = text.trim();
+  if (!trimmed) return messages;
+  const last = messages[messages.length - 1];
+  if (last?.role === "assistant" && last.content.trim() === trimmed) return messages;
+  if (messages.some((row) => row.role === "assistant" && isPartialAssistantKind(row.kind) && row.content.trim() === trimmed)) {
+    return messages;
+  }
+  return [
+    ...messages,
+    {
+      id: `partial-${threadId}-${kind}`,
+      threadId,
+      role: "assistant",
+      content: trimmed,
+      createdAt: Math.floor(Date.now() / 1000),
+      kind,
+    },
+  ];
 }
 
 const ATTACH_EXTENSIONS = [
@@ -665,14 +717,6 @@ function ForeignReplyFoot({
   );
 }
 
-function thinkingBudgetLabel(status: ThinkingBudgetStatus): string {
-  if (status.state === "set" && typeof status.tokens === "number" && status.tokens > 0) {
-    return `思考の上限 ${status.tokens.toLocaleString()} トークン`;
-  }
-  if (status.state === "unset") return "思考の上限は未設定";
-  return "思考の上限は未確認";
-}
-
 function matchesListQuery(text: string, query: string): boolean {
   const q = query.trim().normalize("NFKC").toLowerCase();
   if (!q) return true;
@@ -779,6 +823,7 @@ export default function Chat() {
   const [sources, setSources] = useState<LlmSourceRow[]>([]);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
+  const [retryPrompt, setRetryPrompt] = useState("");
   const { confirm, confirmDialog } = useConfirm();
   const [notice, setNotice] = useState("");
   const [summaryNoteId, setSummaryNoteId] = useState("");
@@ -806,6 +851,8 @@ export default function Chat() {
   const [searchMode, setSearchMode] = useState("local");
   const [webSearch, setWebSearch] = useState(false);
   const [indexedFolderCount, setIndexedFolderCount] = useState<number | null>(null);
+  const [continueNotes, setContinueNotes] = useState<ContinueNote[]>([]);
+  const [continueRuns, setContinueRuns] = useState<ContinueRoutineRun[]>([]);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
@@ -1084,6 +1131,25 @@ export default function Chat() {
     }
   }, []);
 
+  const refreshContinue = useCallback(async () => {
+    if (indexedFolderCount === 0) {
+      setContinueNotes([]);
+      setContinueRuns([]);
+      return;
+    }
+    try {
+      const [notes, runs] = await Promise.all([
+        invoke<ContinueNote[]>("list_notes"),
+        invoke<ContinueRoutineRun[]>("routine_pending_runs"),
+      ]);
+      setContinueNotes(recentNotesForContinue(Array.isArray(notes) ? notes : []));
+      setContinueRuns(unreadRoutineRunsForContinue(Array.isArray(runs) ? runs : []));
+    } catch {
+      setContinueNotes([]);
+      setContinueRuns([]);
+    }
+  }, [indexedFolderCount]);
+
   const bootstrap = useCallback(async () => {
     if (bootstrappingRef.current) return;
     bootstrappingRef.current = true;
@@ -1262,6 +1328,7 @@ export default function Chat() {
         error: event.payload.message,
         notice: prev?.notice ?? "",
         restoreDraft: prev?.restoreDraft ?? null,
+        retryPrompt: prev?.retryPrompt ?? (generationPromptRef.current || null),
       });
     }).then((fn) => {
       if (cancelled) fn();
@@ -1379,6 +1446,10 @@ export default function Chat() {
       status.length > 0 ||
       liveSteps.length > 0);
   showLiveRef.current = showLive;
+  useEffect(() => {
+    if (messages.length > 0 || showLive) return;
+    void refreshContinue();
+  }, [messages.length, refreshContinue, showLive]);
   useEffect(() => {
     if (showLive) return;
     listRef.current?.classList.remove("chat-log-no-anchor");
@@ -1788,11 +1859,13 @@ export default function Chat() {
       if (held) {
         setError(held.error);
         setChatNotice(held.notice);
+        setRetryPrompt(held.retryPrompt ?? "");
         if (held.restoreDraft) setDraft(held.restoreDraft);
         return;
       }
       setError("");
       setChatNotice("");
+      setRetryPrompt("");
     } catch (e) {
       if (activeIdRef.current === id) {
         activeIdRef.current = prev;
@@ -1824,6 +1897,7 @@ export default function Chat() {
       pinFollow();
       setError("");
       setChatNotice("");
+      setRetryPrompt("");
       textareaRef.current?.focus();
     } catch (e) {
       setError(formatInvokeError(e));
@@ -1955,6 +2029,36 @@ export default function Chat() {
       }
     } finally {
       setSummarizing(false);
+    }
+  }
+
+  async function continueWithNote(note: ContinueNote) {
+    try {
+      let thread = active;
+      if (!thread) {
+        thread = await invoke<LlmThreadRow>("llm_create_thread", { title: "" });
+        outputWatchRef.current = primeOutputWatch(thread.id, []);
+        setActive(thread);
+        activeIdRef.current = thread.id;
+        const created = thread;
+        setThreads((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      }
+      const bound = await invoke<LlmThreadRow>("llm_set_thread_note", {
+        id: thread.id,
+        noteId: note.id,
+      });
+      applyThreadNote(bound);
+    } catch (e) {
+      setError(formatInvokeError(e));
+    }
+  }
+
+  async function openContinueRun(run: ContinueRoutineRun) {
+    try {
+      await invoke("routine_request_focus", { routineId: run.routineId, runId: run.id });
+      await invoke("show_routines_window");
+    } catch (e) {
+      setError(formatInvokeError(e));
     }
   }
 
@@ -2335,10 +2439,11 @@ export default function Chat() {
       heldBanners.current.delete(threadId);
       setError(banner.error);
       setChatNotice(banner.notice);
+      setRetryPrompt(banner.retryPrompt ?? "");
       if (banner.restoreDraft) setDraft(banner.restoreDraft);
       return;
     }
-    if (banner.error || banner.notice || banner.restoreDraft) {
+    if (banner.error || banner.notice || banner.restoreDraft || banner.retryPrompt) {
       heldBanners.current.set(threadId, banner);
     } else {
       heldBanners.current.delete(threadId);
@@ -2389,6 +2494,7 @@ export default function Chat() {
     setBusy(true);
     setError("");
     setChatNotice("");
+    setRetryPrompt("");
     if (source === "draft") setDraft("");
     pinFollow();
     let thread: LlmThreadRow;
@@ -2468,10 +2574,15 @@ export default function Chat() {
         invoke<LlmSourceRow[]>("llm_list_sources", { threadId: finishedId }),
       ]);
       rememberSearchHits(finishedId, msgs);
+      const partialKind = result.cancelled ? "stopped" : result.error ? "interrupted" : null;
+      const kept =
+        partialKind == null
+          ? msgs
+          : keepLivePartial(msgs, finishedId, livePartialText(liveRef.current, finishedId), partialKind);
       if (activeIdRef.current === finishedId) {
         contentEpoch.current += 1;
         setActive(result.thread);
-        setMessages(msgs);
+        setMessages(kept);
         setSources(srcs);
       }
       publishBanner(finishedId, bannerFromResult(text, source, result));
@@ -2482,6 +2593,7 @@ export default function Chat() {
           error: msg,
           notice: "",
           restoreDraft: source === "draft" ? text : null,
+          retryPrompt: text,
         });
       } else if (msg.includes("生成中です")) {
         try {
@@ -2493,9 +2605,15 @@ export default function Chat() {
           error: "前の生成が途中で止まっていました。停止したので、もう一度送信してください。",
           notice: "",
           restoreDraft: source === "draft" ? text : null,
+          retryPrompt: text,
         });
       } else {
-        publishBanner(originId, { error: msg, notice: "", restoreDraft: null });
+        publishBanner(originId, {
+          error: msg,
+          notice: "",
+          restoreDraft: null,
+          retryPrompt: text,
+        });
       }
       if (activeIdRef.current === originId) {
         try {
@@ -2505,7 +2623,14 @@ export default function Chat() {
           rememberSearchHits(originId, msgs);
           if (activeIdRef.current === originId) {
             contentEpoch.current += 1;
-            setMessages(msgs);
+            setMessages(
+              keepLivePartial(
+                msgs,
+                originId,
+                livePartialText(liveRef.current, originId),
+                "interrupted",
+              ),
+            );
           }
         } catch {
           /* keep optimistic */
@@ -2980,22 +3105,57 @@ export default function Chat() {
         <div className="chat-main-bar">
           <button
             type="button"
-            className="chat-btn"
-            aria-expanded={chatPreview?.kind === "timeline"}
-            title="この会話の質問をタイムラインで見る"
-            disabled={!active}
-            onClick={toggleTimeline}
+            className="chat-btn chat-sidebar-toggle"
+            aria-pressed={!sidebarCollapsed}
+            aria-label={sidebarCollapsed ? "会話一覧を表示" : "会話一覧を隠す"}
+            title={sidebarCollapsed ? "会話一覧を表示" : "会話一覧を隠す"}
+            onClick={() => setSidebarCollapsed((value) => !value)}
           >
-            {TIMELINE_PANE_TITLE}
+            会話一覧
           </button>
-          <button
-            type="button"
-            className="chat-btn"
-            title="Argos の出力フォルダを開く"
-            onClick={() => void openOutputFolder()}
+          <div className="chat-main-title" title={active ? threadListTitle(active) : "新しい会話"}>
+            {active ? threadListTitle(active) : "新しい会話"}
+          </div>
+          <div
+            className={
+              indexSearch ? "chat-main-scope" : "chat-main-scope is-inactive"
+            }
           >
-            出力フォルダ
-          </button>
+            <ChatScopePicker
+              disabled={blocked || !active}
+              threadId={active?.id ?? null}
+              pathPrefix={active?.pathPrefix ?? ""}
+              onApplied={applyThreadScope}
+              onError={setError}
+            />
+          </div>
+          <ChatNotePicker
+            disabled={blocked || !active}
+            threadId={active?.id ?? null}
+            noteId={active?.noteId ?? ""}
+            onApplied={applyThreadNote}
+            onError={setError}
+          />
+          <div className="chat-main-bar-end">
+            <button
+              type="button"
+              className="chat-btn"
+              aria-expanded={chatPreview?.kind === "timeline"}
+              title="この会話の質問をタイムラインで見る"
+              disabled={!active}
+              onClick={toggleTimeline}
+            >
+              {TIMELINE_PANE_TITLE}
+            </button>
+            <button
+              type="button"
+              className="chat-btn"
+              title="Argos の出力フォルダを開く"
+              onClick={() => void openOutputFolder()}
+            >
+              出力フォルダ
+            </button>
+          </div>
         </div>
         <div className="chat-log-wrap">
         <div
@@ -3036,10 +3196,17 @@ export default function Chat() {
                   </button>
                 </div>
               </div>
+            ) : indexedFolderCount == null ? (
+              <p className="chat-muted chat-empty chat-empty-quiet"> </p>
             ) : (
-              <p className="chat-muted chat-empty">
-                パソコン内の資料を検索しながら会話できます。ファイルの添付や、設定・使い方の相談もできます。
-              </p>
+              <ChatEmptyContinue
+                notes={continueNotes}
+                runs={continueRuns}
+                modelReady={!!activeModel}
+                onPickNote={(note) => void continueWithNote(note)}
+                onOpenRun={(run) => void openContinueRun(run)}
+                onOpenSettings={() => void openWindow("show_settings_window")}
+              />
             )
           ) : (
             transcript.map((item, itemIndex) => {
@@ -3532,7 +3699,21 @@ export default function Chat() {
           </button>
         ) : null}
         </div>
-        {error ? <p className="chat-error">{error}</p> : null}
+        {error ? (
+          <p className="chat-error">
+            <span>{error}</span>
+            {retryPrompt ? (
+              <button
+                type="button"
+                className="chat-error-retry"
+                disabled={blocked}
+                onClick={() => void send(retryPrompt, "resend")}
+              >
+                再送
+              </button>
+            ) : null}
+          </p>
+        ) : null}
         {notice ? (
           <p className="chat-notice">
             {notice}
@@ -3656,20 +3837,6 @@ export default function Chat() {
             </div>
           ) : null}
           <div className="chat-composer-tools">
-            <ChatScopePicker
-              disabled={blocked || !active}
-              threadId={active?.id ?? null}
-              pathPrefix={active?.pathPrefix ?? ""}
-              onApplied={applyThreadScope}
-              onError={setError}
-            />
-            <ChatNotePicker
-              disabled={blocked || !active}
-              threadId={active?.id ?? null}
-              noteId={active?.noteId ?? ""}
-              onApplied={applyThreadNote}
-              onError={setError}
-            />
             <button
               type="button"
               className="chat-tpl"
@@ -3679,27 +3846,29 @@ export default function Chat() {
             >
               ファイル添付
             </button>
-            <button
-              type="button"
-              className={`chat-tpl chat-web-toggle${webSearch ? " is-active" : ""}`}
-              disabled={busy || !searxngUrl}
-              title={
-                searxngUrl
-                  ? webSearch
+            {searxngUrl ? (
+              <button
+                type="button"
+                className={`chat-tpl chat-web-toggle${webSearch ? " is-active" : ""}`}
+                disabled={busy}
+                title={
+                  webSearch
                     ? indexSearch
-                      ? "インデックス検索時に公開ウェブも使う"
-                      : "公開ウェブだけを検索する"
-                    : "オフ。クリックでウェブ検索を足す"
-                  : "設定のローカルLLMで SearXNG の URL を入れてください"
-              }
-              aria-pressed={webSearch}
-              onClick={() => {
-                if (!searxngUrl) return;
-                setWebSearch((v) => !v);
-              }}
-            >
-              {webSearch ? "ウェブ検索オン" : "ウェブ検索オフ"}
-            </button>
+                      ? "インデックス検索時に公開ウェブも使う。ウェブ検索オン時は検索語のみ外部に送信されます"
+                      : "公開ウェブだけを検索する。ウェブ検索オン時は検索語のみ外部に送信されます"
+                    : "オフ。クリックでウェブ検索を足す。ウェブ検索オン時は検索語のみ外部に送信されます"
+                }
+                aria-pressed={webSearch}
+                aria-label={
+                  webSearch
+                    ? "ウェブ検索オン。ウェブ検索オン時は検索語のみ外部に送信されます"
+                    : "ウェブ検索オフ。ウェブ検索オン時は検索語のみ外部に送信されます"
+                }
+                onClick={() => setWebSearch((v) => !v)}
+              >
+                {webSearch ? "ウェブ検索オン" : "ウェブ検索オフ"}
+              </button>
+            ) : null}
             <button
               type="button"
               className={`chat-tpl chat-web-toggle${indexSearch ? " is-active" : ""}`}
@@ -3724,22 +3893,12 @@ export default function Chat() {
                 onError={setError}
               />
             </div>
-            <span className="chat-context-meter">
-              <span
-                className={nearBudget ? "chat-char-meter warn" : "chat-char-meter"}
-                title="この会話を送るときの目安です。上限を超えると古いやり取りから落ちます。"
-              >
-                {contextMeterLabel(meter.used, meter.limit)}
-              </span>
-              {nearBudget ? (
-                <span className="chat-char-meter warn">
-                  上限に近いので、新しい会話に切り替えてください。
-                </span>
-              ) : null}
-              <span className="chat-thinking-budget" title={thinkingBudgetLabel(thinkingBudget)}>
-                {thinkingBudgetLabel(thinkingBudget)}
-              </span>
-            </span>
+            <ChatContextQuiet
+              used={meter.used}
+              limit={meter.limit}
+              nearBudget={nearBudget}
+              thinkingBudget={thinkingBudget}
+            />
           </div>
           <div className="chat-composer-row">
             <textarea
@@ -3832,7 +3991,7 @@ export default function Chat() {
           >
             <div className="chat-preview-head">
               <div className="chat-preview-title">{previewItemTitle(chatPreview)}</div>
-              {chatPreview.kind === "timeline" || chatPreview.kind === "snippet" ? null : (
+              {chatPreview.kind === "output" ? (
                 <button
                   type="button"
                   className="chat-preview-open"
@@ -3840,7 +3999,7 @@ export default function Chat() {
                 >
                   開く
                 </button>
-              )}
+              ) : null}
               <button
                 type="button"
                 className="chat-preview-close"

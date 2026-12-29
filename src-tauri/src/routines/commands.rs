@@ -1,10 +1,10 @@
 //! Tauri commands for the 行動予定 window.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use super::badge::refresh_from_db;
 use super::manage::{apply_routine_update, create_routine, parse_schedule_value};
@@ -43,6 +43,66 @@ pub fn routine_list(state: State<'_, Arc<AppState>>) -> Result<Vec<RoutineRow>, 
 #[tauri::command]
 pub fn routine_pending_count(state: State<'_, Arc<AppState>>) -> Result<u32, String> {
     state.db.pending_routine_count().map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutinePendingRun {
+    pub id: String,
+    pub routine_id: String,
+    pub routine_name: String,
+    pub started_at: i64,
+    pub pending: bool,
+}
+
+#[tauri::command]
+pub fn routine_pending_runs(state: State<'_, Arc<AppState>>) -> Result<Vec<RoutinePendingRun>, String> {
+    let rows = state
+        .db
+        .list_routine_runs_joined()
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.run.pending)
+        .map(|row| RoutinePendingRun {
+            id: row.run.id,
+            routine_id: row.run.routine_id,
+            routine_name: row.routine_name,
+            started_at: row.run.started_at,
+            pending: row.run.pending,
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineFocus {
+    pub routine_id: String,
+    pub run_id: String,
+}
+
+static ROUTINE_FOCUS: Mutex<Option<RoutineFocus>> = Mutex::new(None);
+
+#[tauri::command]
+pub fn routine_request_focus(
+    app: AppHandle,
+    routine_id: String,
+    run_id: String,
+) -> Result<(), String> {
+    let focus = RoutineFocus {
+        routine_id,
+        run_id,
+    };
+    if let Ok(mut slot) = ROUTINE_FOCUS.lock() {
+        *slot = Some(focus.clone());
+    }
+    let _ = app.emit("routines-focus", focus);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn routine_take_focus() -> Option<RoutineFocus> {
+    ROUTINE_FOCUS.lock().ok().and_then(|mut slot| slot.take())
 }
 
 #[tauri::command]

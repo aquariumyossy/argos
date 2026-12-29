@@ -519,10 +519,11 @@ describe("office file cards", () => {
     await waitFor(() => {
       expect(pane()?.querySelector(".chat-preview-title")?.textContent).toBe("受信メール");
     });
-    fireEvent.click(pane()!.querySelector(".chat-preview-open")!);
+    fireEvent.click(await screen.findByRole("button", { name: "Outlookで開く" }));
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("open_hit", { path: "outlook:store/entry" });
     });
+    expect(pane()?.querySelector(".chat-preview-open")).toBeNull();
     expect(mockInvoke).not.toHaveBeenCalledWith(
       "llm_attached_file_path",
       expect.anything(),

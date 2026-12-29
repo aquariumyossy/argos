@@ -84,6 +84,8 @@ function mockChat(folders: Array<{ id: number; path: string }>, model = "") {
       case "llm_list_sources":
       case "list_notes":
         return [];
+      case "routine_pending_runs":
+        return [];
       case "llm_context_meter":
         return 10;
       case "consume_chat_shortcut_focus":
@@ -156,11 +158,12 @@ describe("empty chat", () => {
   it("hides starter buttons when a search folder is already registered", async () => {
     mockChat([{ id: 1, path: "C:\\cases" }]);
     render(<Chat />);
+    expect(await screen.findByRole("button", { name: "ファイル添付" })).toBeTruthy();
     expect(
-      await screen.findByText(
+      screen.queryByText(
         "パソコン内の資料を検索しながら会話できます。ファイルの添付や、設定・使い方の相談もできます。",
       ),
-    ).toBeTruthy();
+    ).toBeNull();
     expect(screen.queryByRole("button", { name: "初期設定を一緒に進める" })).toBeNull();
     expect(screen.queryByRole("button", { name: "できることを聞く" })).toBeNull();
     expect(
@@ -168,6 +171,65 @@ describe("empty chat", () => {
         "まずは話しかけてみてください。初期設定や使い方も、このままチャットで一緒に進められます。",
       ),
     ).toBeNull();
+    expect(screen.queryByRole("button", { name: "ウェブ検索オフ" })).toBeNull();
+    expect(await screen.findByRole("button", { name: "設定でモデルを指定" })).toBeTruthy();
+  });
+
+  it("shows recent notes and unread routine results on an empty chat", async () => {
+    mockChat([{ id: 1, path: "C:\\cases" }], "local-model");
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "is_app_ready":
+          return true;
+        case "get_settings":
+          return {
+            fontSize: 14,
+            llmMaxContextTokens: 131_072,
+            searxngUrl: "",
+            searchMode: "local",
+          };
+        case "llm_thinking_budget":
+          return { state: "unset" };
+        case "llm_active_model":
+          return "local-model";
+        case "llm_list_threads":
+          return [];
+        case "llm_get_active_thread":
+          return null;
+        case "llm_list_messages":
+        case "llm_list_sources":
+          return [];
+        case "llm_context_meter":
+          return 10;
+        case "consume_chat_shortcut_focus":
+          return false;
+        case "list_folders":
+          return [{ id: 1, path: "C:\\cases" }];
+        case "list_notes":
+          return [
+            { id: "n-old", title: "古いノート", updatedAt: 1 },
+            { id: "n-new", title: "新しいノート", updatedAt: 9 },
+          ];
+        case "routine_pending_runs":
+          return [
+            {
+              id: "run-1",
+              routineId: "rt-1",
+              routineName: "朝の確認",
+              startedAt: 3,
+              pending: true,
+            },
+          ];
+        default:
+          return null;
+      }
+    });
+    render(<Chat />);
+    expect(await screen.findByRole("button", { name: "新しいノート" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "古いノート" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "朝の確認" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "設定でモデルを指定" })).toBeNull();
+    expect(screen.queryByText("パソコン内の資料を検索しながら会話できます。ファイルの添付や、設定・使い方の相談もできます。")).toBeNull();
   });
 
   it("puts the model switcher right after the prompt button", async () => {
