@@ -44,6 +44,10 @@ import { loadShotSeed } from "./popupShot";
 import { openPreview } from "../preview/openPreview";
 import { IconPreview } from "../preview/previewIcons";
 import { useWindowFontSize } from "../settings/windowFontSize";
+import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
+import { useChatUnread } from "../chat/useChatUnread";
+import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
+import { usePendingCount } from "../routines/usePendingCount";
 import type {
   ParagraphHit,
   PreviewRescopePayload,
@@ -56,6 +60,7 @@ import {
 } from "./queryEdit";
 import { isInteractiveTarget } from "../../components/isInteractiveTarget";
 import "./popup.css";
+import "../routines/pendingBadge.css";
 
 export type { ParagraphHit, SearchHit };
 
@@ -128,6 +133,15 @@ function IconNotes() {
       <path d="M3.5 3.25h9A1.25 1.25 0 0 1 13.75 4.5v7A1.25 1.25 0 0 1 12.5 12.75h-9A1.25 1.25 0 0 1 2.25 11.5v-7A1.25 1.25 0 0 1 3.5 3.25Z" />
       <path d="M5.25 6.25h5.5" />
       <path d="M5.25 8.75h4" />
+    </HitActionIcon>
+  );
+}
+
+function IconRoutines() {
+  return (
+    <HitActionIcon>
+      <circle cx="8" cy="8" r="5.25" />
+      <path d="M8 5.25V8l2 1.25" />
     </HitActionIcon>
   );
 }
@@ -357,7 +371,14 @@ function dateChipLabel(
 
 const SEARCH_DEBOUNCE_MS = 450;
 const HINT_HOVER_MS = 500;
-const KEEP_TOAST_MS = 2200;
+const KEEP_TOAST_MS = 5000;
+
+type KeepNoticeAction = "notes" | "chat";
+
+type KeepNotice = {
+  text: string;
+  action: KeepNoticeAction | null;
+};
 
 const SCOPE_CHIP_LABEL_MAX = 36;
 
@@ -390,6 +411,10 @@ type RelatedEvent = {
 
 export default function Popup() {
   const fontSize = useWindowFontSize();
+  const pendingCount = usePendingCount();
+  const pendingBadge = pendingBadgeLabel(pendingCount);
+  const chatUnreadCount = useChatUnread().count;
+  const chatUnreadBadge = chatUnreadBadgeLabel(chatUnreadCount);
   const [shotSeed] = useState(() => loadShotSeed());
   const [query, setQuery] = useState(shotSeed?.query ?? "");
   const [hits, setHits] = useState<SearchHit[]>(shotSeed?.hits ?? []);
@@ -400,7 +425,11 @@ export default function Popup() {
   const [maximized, setMaximized] = useState(false);
   const [searching, setSearching] = useState(false);
   const [actionError, setActionError] = useState("");
-  const [keepNotice, setKeepNotice] = useState("");
+  const [keepNotice, setKeepNotice] = useState<KeepNotice | null>(null);
+  const keepNoticeRef = useRef<KeepNotice | null>(null);
+  keepNoticeRef.current = keepNotice;
+  const keepNoticeHoverRef = useRef(false);
+  const keepNoticeWindowHoldRef = useRef(false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [extPickerOpen, setExtPickerOpen] = useState(false);
   const [datePickerOpen, setDatePickerOpen] = useState(false);
@@ -813,11 +842,80 @@ export default function Popup() {
     return () => document.removeEventListener("mousedown", onPointerDown);
   }, [folderPickerOpen, extPickerOpen, datePickerOpen, suggestOpen]);
 
-  const showKeepNotice = useCallback((text: string) => {
-    setKeepNotice(text);
+  const armKeepNoticeTimer = useCallback(() => {
     if (keepTimerRef.current) clearTimeout(keepTimerRef.current);
-    keepTimerRef.current = setTimeout(() => setKeepNotice(""), KEEP_TOAST_MS);
+    keepTimerRef.current = setTimeout(() => {
+      if (keepNoticeHoverRef.current || keepNoticeWindowHoldRef.current) return;
+      setKeepNotice(null);
+    }, KEEP_TOAST_MS);
   }, []);
+
+  const showKeepNotice = useCallback(
+    (text: string, action: KeepNoticeAction | null = null) => {
+      setKeepNotice({ text, action });
+      keepNoticeHoverRef.current = false;
+      keepNoticeWindowHoldRef.current = false;
+      armKeepNoticeTimer();
+    },
+    [armKeepNoticeTimer],
+  );
+
+  const pauseKeepNoticeTimer = useCallback(() => {
+    if (keepTimerRef.current) {
+      clearTimeout(keepTimerRef.current);
+      keepTimerRef.current = null;
+    }
+  }, []);
+
+  const resumeKeepNoticeTimer = useCallback(() => {
+    if (keepNoticeHoverRef.current || keepNoticeWindowHoldRef.current) return;
+    if (keepNoticeRef.current) armKeepNoticeTimer();
+  }, [armKeepNoticeTimer]);
+
+  const holdKeepNotice = useCallback(() => {
+    keepNoticeHoverRef.current = true;
+    pauseKeepNoticeTimer();
+  }, [pauseKeepNoticeTimer]);
+
+  const releaseKeepNotice = useCallback(() => {
+    keepNoticeHoverRef.current = false;
+    resumeKeepNoticeTimer();
+  }, [resumeKeepNoticeTimer]);
+
+  useEffect(() => {
+    return () => {
+      if (keepTimerRef.current) clearTimeout(keepTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (shotSeed) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    try {
+      void getCurrentWindow()
+        .onFocusChanged((event) => {
+          if (!keepNoticeRef.current) return;
+          if (!event.payload) {
+            keepNoticeWindowHoldRef.current = true;
+            pauseKeepNoticeTimer();
+            return;
+          }
+          keepNoticeWindowHoldRef.current = false;
+          resumeKeepNoticeTimer();
+        })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        });
+    } catch {
+      /* tests may omit the window API */
+    }
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [pauseKeepNoticeTimer, resumeKeepNoticeTimer, shotSeed]);
 
   const hideHint = useCallback(() => {
     if (hintTimerRef.current) {
@@ -1219,6 +1317,26 @@ export default function Popup() {
     }
   }, []);
 
+  const openRoutines = useCallback(async () => {
+    try {
+      await invoke("show_routines_window");
+      setActionError("");
+    } catch (e) {
+      setActionError(String(e));
+    }
+  }, []);
+
+  const openKeepNoticeDestination = useCallback(async () => {
+    const action = keepNotice?.action;
+    if (!action) return;
+    try {
+      await invoke(action === "notes" ? "show_notes_window" : "show_chat_window");
+      setActionError("");
+    } catch (e) {
+      setActionError(String(e));
+    }
+  }, [keepNotice]);
+
   const keepParagraph = useCallback(
     async (
       opts: {
@@ -1259,9 +1377,10 @@ export default function Popup() {
             result.createdNote
               ? "新しいノートにキープした"
               : `『${dest}』にキープした`,
+            "notes",
           );
         } else {
-          showKeepNotice(`『${dest}』にすでにキープ済み`);
+          showKeepNotice(`『${dest}』にすでにキープ済み`, "notes");
         }
       } catch (e) {
         setActionError(String(e));
@@ -1340,9 +1459,10 @@ export default function Popup() {
             result.createdThread
               ? "新しいチャットに送った"
               : `『${dest}』に追加した`,
+            "chat",
           );
         } else if (result.skipped > 0) {
-          showKeepNotice("同じ出典がすでに読込前にあります");
+          showKeepNotice("同じ出典がすでに読込前にあります", "chat");
         } else {
           showKeepNotice("本文が空のため送れませんでした");
         }
@@ -1729,11 +1849,40 @@ export default function Popup() {
         <div className="popup-kicker">
           検索
           <span className="drag-hint">
-            {keepNotice
-              ? keepNotice
-              : searching
-                ? "検索中…"
-                : "入力で再検索 / 余白ドラッグで移動"}
+            {keepNotice ? (
+              <span
+                className="popup-keep-notice"
+                onMouseEnter={holdKeepNotice}
+                onMouseLeave={releaseKeepNotice}
+                onFocus={holdKeepNotice}
+                onBlur={(event) => {
+                  if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                  releaseKeepNotice();
+                }}
+              >
+                <span>{keepNotice.text}</span>
+                {keepNotice.action ? (
+                  <button
+                    type="button"
+                    className="popup-keep-notice-action"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void openKeepNoticeDestination();
+                    }}
+                  >
+                    {keepNotice.action === "notes" ? "ノートを開く" : "チャットを開く"}
+                  </button>
+                ) : null}
+              </span>
+            ) : searching ? (
+              "検索中…"
+            ) : (
+              "入力で再検索 / 余白ドラッグで移動"
+            )}
           </span>
         </div>
         <div className="popup-query-row" ref={queryRowRef}>
@@ -2482,7 +2631,7 @@ export default function Popup() {
                       {!mailHit && !chatworkHit && !isStatuteHit(hit) ? (
                         <button
                           type="button"
-                          className="hit-action-btn"
+                          className="hit-action-btn hit-action-secondary"
                           title="フォルダを開く (Shift+Enter)"
                           aria-label="フォルダを開く"
                           onClick={(e) => {
@@ -2496,7 +2645,7 @@ export default function Popup() {
                       {isStatuteHit(hit) ? null : (
                       <button
                         type="button"
-                        className="hit-action-btn"
+                        className="hit-action-btn hit-action-secondary"
                         title="このフォルダ内で再検索"
                         aria-label="このフォルダ内で再検索"
                         onClick={(e) => {
@@ -2585,12 +2734,13 @@ export default function Popup() {
         <div className="popup-footer-windows">
           <button
             type="button"
-            className="popup-settings-btn"
+            className="popup-settings-btn chat-nav-link"
             title="チャット"
-            aria-label="チャット"
+            aria-label={chatUnreadAriaLabel(chatUnreadCount)}
             onClick={() => void openChat()}
           >
             <IconChat />
+            {chatUnreadBadge ? <span className="nav-pending-badge">{chatUnreadBadge}</span> : null}
           </button>
           <button
             type="button"
@@ -2600,6 +2750,16 @@ export default function Popup() {
             onClick={() => void openNotes()}
           >
             <IconNotes />
+          </button>
+          <button
+            type="button"
+            className="popup-settings-btn"
+            title="行動予定"
+            aria-label={pendingAriaLabel(pendingCount)}
+            onClick={() => void openRoutines()}
+          >
+            <IconRoutines />
+            {pendingBadge ? <span className="nav-pending-badge">{pendingBadge}</span> : null}
           </button>
           <button
             type="button"

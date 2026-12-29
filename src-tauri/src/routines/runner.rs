@@ -75,7 +75,9 @@ pub async fn run_routine<R: tauri::Runtime>(
         .insert_routine_run(&run)
         .map_err(|e| e.to_string())?;
 
+    report_progress(app, &state, routine_id, "準備しています");
     let outcome = execute_prompt(app, state.clone(), &routine, cancel.clone(), &request_id).await;
+    state.routines.clear_progress();
     let user_stopped = state.routines.take_user_stopped(&request_id);
     let cancelled = !user_stopped
         && (cancel.load(Ordering::SeqCst)
@@ -231,6 +233,36 @@ pub fn notify_routine_note_write<R: tauri::Runtime>(
     crate::llm::commands::after_llm_note_write(app, state, thread_id, note_id);
 }
 
+fn report_progress<R: tauri::Runtime>(
+    app: Option<&tauri::AppHandle<R>>,
+    state: &AppState,
+    routine_id: &str,
+    step: &str,
+) {
+    state.routines.set_progress(routine_id, step);
+    if let Some(app) = app {
+        let _ = tauri::Emitter::emit(
+            app,
+            "routine-progress",
+            serde_json::json!({ "routineId": routine_id, "step": step }),
+        );
+    }
+}
+
+pub fn routine_tool_step(name: &str) -> &'static str {
+    match name {
+        tools::TOOL_SEARCH => "索引を検索しています",
+        crate::llm::folder_list::TOOL_LIST_FOLDERS => "フォルダ一覧を確認しています",
+        tools::TOOL_LAW => "法令を確認しています",
+        tools::TOOL_LIST_CALENDAR => "予定を確認しています",
+        tools::TOOL_READ => "ファイルを読んでいます",
+        tools::TOOL_LIST_NOTES | tools::TOOL_READ_NOTE => "ノートを読んでいます",
+        tools::TOOL_CREATE_NOTE | tools::TOOL_WRITE_NOTE => "ノートに書いています",
+        tools::TOOL_READ_USAGE => "使い方を確認しています",
+        _ => "処理しています",
+    }
+}
+
 async fn execute_prompt<R: tauri::Runtime>(
     app: Option<&tauri::AppHandle<R>>,
     state: Arc<AppState>,
@@ -239,6 +271,7 @@ async fn execute_prompt<R: tauri::Runtime>(
     request_id: &str,
 ) -> Result<String, String> {
     let mut settings = state.settings.read().clone();
+    report_progress(app, &state, &routine.id, "接続先を確認しています");
     crate::llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await?;
 
     let thread = state
@@ -299,6 +332,16 @@ async fn execute_prompt<R: tauri::Runtime>(
         if rounds > 0 {
             fit_followup_request(&mut turns, inject_budget);
         }
+        report_progress(
+            app,
+            &state,
+            &routine.id,
+            if rounds == 0 {
+                "回答を作成しています"
+            } else {
+                "結果をまとめています"
+            },
+        );
         let turns_sent = turns.clone();
         let out = crate::llm::stream_chat(
             &settings,
@@ -386,6 +429,7 @@ async fn execute_prompt<R: tauri::Runtime>(
         );
 
         for call in out.tool_calls {
+            report_progress(app, &state, &routine.id, routine_tool_step(&call.name));
             let content = if !routine_allows_tool(&call.name) {
                 routine_blocked_tool_message(&call.name)
             } else {
@@ -1213,5 +1257,13 @@ mod tests {
             "deleted routine must not create a visible chat thread"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routine_tool_step_names_the_work_in_japanese() {
+        assert_eq!(routine_tool_step(tools::TOOL_SEARCH), "索引を検索しています");
+        assert_eq!(routine_tool_step(tools::TOOL_READ), "ファイルを読んでいます");
+        assert_eq!(routine_tool_step(tools::TOOL_WRITE_NOTE), "ノートに書いています");
+        assert_eq!(routine_tool_step("unknown_tool"), "処理しています");
     }
 }

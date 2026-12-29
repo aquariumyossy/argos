@@ -1230,6 +1230,16 @@
   border-color: var(--accent);
 }
 
+.hit:not(.active):not(:hover):not(:focus-within) .hit-action-secondary {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hit-action-secondary:focus {
+  opacity: 1;
+  pointer-events: auto;
+}
+
 .hit-action-icon {
   display: block;
   flex-shrink: 0;
@@ -1293,7 +1303,33 @@
   gap: 2px;
 }
 
+.popup-keep-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.popup-keep-notice-action {
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+}
+
+.popup-keep-notice-action:hover {
+  color: var(--ink);
+}
+
 .popup-settings-btn {
+  position: relative;
   padding: 4px;
   border: none;
   border-radius: 6px;

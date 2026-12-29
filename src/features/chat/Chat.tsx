@@ -113,6 +113,7 @@ import {
 } from "./chatReadability";
 import { ProcessDisclosure, SearchResultDisclosure } from "./chatTranscript";
 import { answerMetricsLabel } from "./answerMetrics";
+import { useWindowFontSize } from "../settings/windowFontSize";
 import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
 import { usePendingCount } from "../routines/usePendingCount";
 import "../routines/pendingBadge.css";
@@ -856,7 +857,7 @@ export default function Chat() {
   const [followBottom, setFollowBottom] = useState(true);
   const [detailsHold, setDetailsHold] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
-  const [fontSize, setFontSize] = useState(14);
+  const fontSize = useWindowFontSize();
   const [maxContextTokens, setMaxContextTokens] = useState(131_072);
   const [thinkingBudget, setThinkingBudget] = useState<ThinkingBudgetStatus>({
     state: "unknown",
@@ -923,6 +924,8 @@ export default function Chat() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const shortcutFocusPending = useRef(false);
   const openFromShortcutRef = useRef<(threadId: string) => void>(() => {});
+  const selectThreadRef = useRef<(id: string) => Promise<void>>(async () => {});
+  const honorExternalActiveThreadRef = useRef<() => Promise<void>>(async () => {});
   const threadsRef = useRef(threads);
   const messagesRef = useRef(messages);
   const seenMessageKeyRef = useRef("");
@@ -1054,9 +1057,14 @@ export default function Chat() {
       });
   }, []);
 
-  const loadThreads = useCallback(async () => {
+  const refreshThreadList = useCallback(async () => {
     const list = await invoke<LlmThreadRow[]>("llm_list_threads");
     setThreads(list);
+    return list;
+  }, []);
+
+  const loadThreads = useCallback(async () => {
+    const list = await refreshThreadList();
     let current = await invoke<LlmThreadRow | null>("llm_get_active_thread");
     if (!current && list.length > 0) {
       current = await invoke<LlmThreadRow>("llm_set_active_thread", {
@@ -1071,7 +1079,7 @@ export default function Chat() {
     }
     await loadThreadContent(current);
     return current?.id ?? null;
-  }, [loadThreadContent, refreshActiveModel]);
+  }, [loadThreadContent, refreshActiveModel, refreshThreadList]);
 
   useEffect(() => {
     const q = listQuery.trim();
@@ -1107,9 +1115,6 @@ export default function Chat() {
   const listSearching = listQuery.trim().length > 0 && contentHitIds === null;
 
   const applySettings = useCallback((s: SettingsData) => {
-    if (typeof s.fontSize === "number" && s.fontSize > 0) {
-      setFontSize(s.fontSize);
-    }
     if (typeof s.llmMaxContextTokens === "number" && s.llmMaxContextTokens > 0) {
       setMaxContextTokens(s.llmMaxContextTokens);
     }
@@ -1229,6 +1234,7 @@ export default function Chat() {
         const idle =
           !busyRef.current && !ocrBusyRef.current && !attachingRef.current;
         if (!idle) {
+          void honorExternalActiveThreadRef.current();
           if (shortcutFocusPending.current) focusComposer();
           return;
         }
@@ -1310,15 +1316,25 @@ export default function Chat() {
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let unlistenShown: (() => void) | undefined;
     void listen<{ threadId?: string }>("chat-shortcut-open", (event) => {
       openFromShortcutRef.current(event.payload?.threadId ?? "");
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
     });
+    void listen("chat-window-shown", () => {
+      const idle =
+        !busyRef.current && !ocrBusyRef.current && !attachingRef.current;
+      if (!idle) void honorExternalActiveThreadRef.current();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenShown = fn;
+    });
     return () => {
       cancelled = true;
       unlisten?.();
+      unlistenShown?.();
     };
   }, []);
 
@@ -1364,6 +1380,9 @@ export default function Chat() {
     void listen<{ threadId: string }>("llm-sources-updated", (event) => {
       const tid = event.payload.threadId;
       if (busyRef.current || ocrBusyRef.current || attachingRef.current) {
+        void refreshThreadList().catch(() => {
+          /* keep the conversations already listed */
+        });
         if (tid === activeIdRef.current) {
           void invoke<LlmSourceRow[]>("llm_list_sources", { threadId: tid })
             .then((rows) => {
@@ -1429,7 +1448,7 @@ export default function Chat() {
       unlistenOcr?.();
       unlistenRoutineChat?.();
     };
-  }, [loadThreadContent, loadThreads]);
+  }, [loadThreadContent, loadThreads, refreshThreadList]);
 
   useEffect(() => {
     const batcher = createLiveStreamBatcher({
@@ -1875,6 +1894,11 @@ export default function Chat() {
       }
       closeChatPreview();
       setActive(t);
+      setThreads((prev) =>
+        prev.some((row) => row.id === t.id)
+          ? prev.map((row) => (row.id === t.id ? { ...row, ...t } : row))
+          : [t, ...prev],
+      );
       pendingThreadId.current = null;
       refreshThinkingBudget(id);
       refreshActiveModel(id);
@@ -1903,6 +1927,19 @@ export default function Chat() {
       }
     }
   }
+
+  selectThreadRef.current = selectThread;
+  honorExternalActiveThreadRef.current = async () => {
+    try {
+      await refreshThreadList();
+      const current = await invoke<LlmThreadRow | null>("llm_get_active_thread");
+      const id = current?.id?.trim() ?? "";
+      if (!id || id === activeIdRef.current) return;
+      await selectThreadRef.current(id);
+    } catch {
+      /* keep the conversation already on screen */
+    }
+  };
 
   async function createThread() {
     if (blocked) return;

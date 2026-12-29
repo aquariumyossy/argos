@@ -1,5 +1,8 @@
 @import "./markdownBody.css";
 
+/* Text sizes are rem so 設定のフォントサイズ scales them.
+   The 14 in each calc() is the pixel size these rules were written at. */
+
 .preview-window {
   display: flex;
   flex-direction: column;
@@ -27,7 +30,7 @@
 }
 
 .preview-title {
-  font-size: 16px;
+  font-size: calc(16 * 1rem / 14);
   font-weight: 600;
 }
 
@@ -44,7 +47,7 @@
 
 .preview-path {
   color: var(--muted);
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   margin: 4px 0 8px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -53,7 +56,7 @@
 
 .preview-ocr-skip {
   color: var(--muted);
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   margin: 4px 0 8px;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -72,7 +75,7 @@
   align-items: center;
   gap: 10px;
   margin-bottom: 12px;
-  font-size: 13px;
+  font-size: calc(13 * 1rem / 14);
   color: var(--muted);
 }
 
@@ -102,14 +105,14 @@
 }
 
 .preview-excerpt-note {
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   color: var(--muted);
   margin-bottom: 8px;
 }
 
 .preview-remote-badge {
   display: inline-block;
-  font-size: 11px;
+  font-size: calc(11 * 1rem / 14);
   line-height: 1.4;
   color: var(--muted);
   border: 1px solid color-mix(in srgb, var(--muted) 35%, transparent);
@@ -119,7 +122,7 @@
 }
 
 .preview-notice {
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   color: var(--accent);
   margin: 0 0 8px;
 }
@@ -127,7 +130,7 @@
 .preview-error {
   margin: 0 0 8px;
   padding: 8px 10px;
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   color: #7a2e2e;
   background: #f7e8e4;
   border: 1px solid #e0b8b0;
@@ -166,7 +169,7 @@
 }
 
 .preview-image-page-label {
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   font-weight: 700;
   color: var(--muted);
 }
@@ -197,7 +200,7 @@
 }
 
 .preview-unit-label {
-  font-size: 11px;
+  font-size: calc(11 * 1rem / 14);
   font-weight: 700;
   color: var(--muted);
   margin-bottom: 4px;
@@ -241,7 +244,7 @@
   word-break: keep-all;
   overflow-wrap: break-word;
   line-height: 1.75;
-  font-size: 14px;
+  font-size: 1rem;
 }
 
 .preview-body--prose {
@@ -249,7 +252,7 @@
   word-break: keep-all;
   overflow-wrap: break-word;
   line-height: 1.75;
-  font-size: 14px;
+  font-size: 1rem;
 }
 
 .preview-body--prose > :first-child {
@@ -272,7 +275,7 @@
 
 .preview-body--court {
   white-space: normal;
-  font-size: 14px;
+  font-size: 1rem;
   line-height: 1.65;
 }
 
@@ -322,7 +325,7 @@
 
 .preview-body--json {
   white-space: normal;
-  font-size: 14px;
+  font-size: 1rem;
   line-height: 1.65;
 }
 
@@ -346,7 +349,7 @@
 .preview-hint {
   margin-top: 12px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
 }
 
 .hit-action-btn {
@@ -377,15 +380,16 @@
 }
 
 .preview-open-app {
-  height: 26px;
-  padding: 0 10px;
+  min-height: 26px;
+  height: auto;
+  padding: 4px 10px;
   border: 1px solid var(--line);
   background: var(--bg-elevated);
   border-radius: 5px;
   color: var(--ink);
   cursor: pointer;
-  font-size: 12px;
-  line-height: 24px;
+  font-size: calc(12 * 1rem / 14);
+  line-height: 1.2;
 }
 
 .preview-open-app:hover {
@@ -455,7 +459,7 @@
   margin: 1.4em 0;
   border-top: 1px dashed #b7b1a4;
   color: #8a8478;
-  font-size: 11px;
+  font-size: calc(11 * 1rem / 14);
   text-align: center;
 }
 
@@ -493,7 +497,7 @@
 }
 
 .pdf-page-label {
-  font-size: 11px;
+  font-size: calc(11 * 1rem / 14);
   color: #5c574e;
   margin: 0 0 6px;
   text-align: center;
@@ -556,7 +560,7 @@
 .office-grid {
   border-collapse: collapse;
   table-layout: fixed;
-  font-size: 12px;
+  font-size: calc(12 * 1rem / 14);
   font-family: "Yu Gothic UI", "Segoe UI", "Meiryo", sans-serif;
 }
 

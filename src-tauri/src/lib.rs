@@ -643,6 +643,7 @@ pub fn run() {
             routines::commands::routine_delete,
             routines::commands::routine_run_now,
             routines::commands::routine_running_id,
+            routines::commands::routine_running_progress,
             routines::commands::routine_cancel_running,
             routines::commands::routine_list_runs,
             routines::commands::routine_open_run,
@@ -925,6 +926,9 @@ pub fn show_chat(app: &AppHandle) {
     }
     if let Err(e) = w.set_focus() {
         eprintln!("argos: focus chat window failed: {e}");
+    }
+    if let Err(e) = app.emit_to("chat", "chat-window-shown", ()) {
+        eprintln!("argos: emit chat-window-shown failed: {e}");
     }
     crate::routines::badge::refresh_from_db(app);
 }

@@ -1,12 +1,16 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Routines from "./Routines";
 import { answerConfirm } from "../../components/confirmDialogTestHelpers";
 
-const { mockInvoke, listeners, mockWriteText } = vi.hoisted(() => ({
+const { mockInvoke, listeners, mockWriteText, windowState } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
-  listeners: new Map<string, () => void>(),
+  listeners: new Map<string, (event?: { payload?: unknown }) => void>(),
   mockWriteText: vi.fn(),
+  windowState: {
+    visible: true,
+    focusHandlers: [] as Array<(event: { payload: boolean }) => void>,
+  },
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -24,6 +28,18 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
   writeText: (...args: unknown[]) => mockWriteText(...args),
+}));
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    isVisible: async () => windowState.visible,
+    onFocusChanged: async (cb: (event: { payload: boolean }) => void) => {
+      windowState.focusHandlers.push(cb);
+      return () => {
+        windowState.focusHandlers = windowState.focusHandlers.filter((handler) => handler !== cb);
+      };
+    },
+  }),
 }));
 
 const routine = {
@@ -60,11 +76,17 @@ beforeEach(() => {
   pendingCount = 1;
   runs = [{ ...pendingRun }];
   runningId = null;
+  windowState.visible = true;
+  windowState.focusHandlers = [];
   listeners.clear();
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => (windowState.visible ? "visible" : "hidden"),
+  });
   mockInvoke.mockReset();
   mockWriteText.mockReset();
   mockWriteText.mockResolvedValue(undefined);
-  mockInvoke.mockImplementation(async (cmd: string) => {
+  mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string }) => {
     switch (cmd) {
       case "get_settings":
         return { fontSize: 14 };
@@ -74,12 +96,19 @@ beforeEach(() => {
         return [];
       case "routine_pending_count":
         return pendingCount;
+      case "routine_pending_runs":
+        return pendingCount
+          ? [{ id: "run1", routineId: "r1", routineName: routine.name, startedAt: 1, pending: true }]
+          : [];
+      case "routine_running_progress":
+        return runningId ? { routineId: runningId, step: "索引を検索しています" } : null;
       case "routine_list_runs":
         return runs.map((row) => ({ ...row }));
       case "routine_open_run": {
         pendingCount = 0;
-        const opened = { ...(runs[0] ?? pendingRun), pending: false, readAt: 1 };
-        runs = [opened];
+        const current = runs.find((row) => row.id === args?.id) ?? runs[0] ?? pendingRun;
+        const opened = { ...current, pending: false, readAt: 1 };
+        runs = runs.map((row) => (row.id === opened.id ? opened : row));
         return opened;
       }
       case "routine_set_enabled":
@@ -251,6 +280,10 @@ describe("行動予定", () => {
           return [];
         case "routine_pending_count":
           return pendingCount;
+        case "routine_pending_runs":
+          return [];
+        case "routine_running_progress":
+          return null;
         case "routine_list_runs":
           return runs.map((row) => ({ ...row }));
         case "routine_take_focus": {
@@ -280,7 +313,7 @@ describe("行動予定", () => {
     expect(screen.queryByText("行動予定を編集")).toBeNull();
   });
 
-  it("keeps header actions on one line", async () => {
+  it("keeps header actions in the heading row", async () => {
     render(<Routines />);
     await screen.findByRole("heading", { name: "毎朝のメール確認" });
     const header = document.querySelector(".routines-main-head");
@@ -297,6 +330,7 @@ describe("行動予定", () => {
     runningId = "r1";
     render(<Routines />);
     await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    expect(await screen.findByText(/索引を検索しています/)).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "停止" }));
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("routine_cancel_running");
@@ -304,6 +338,608 @@ describe("行動予定", () => {
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
     });
+  });
+
+  it("opens the latest unread result when a routine is selected", async () => {
+    render(<Routines />);
+    expect(await screen.findByText("新着が1件あります。")).toBeTruthy();
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("routine_open_run", { id: "run1" });
+    });
+  });
+
+  it("does not mark unread results read while the window is hidden", async () => {
+    windowState.visible = false;
+    render(<Routines />);
+    expect(await screen.findByRole("heading", { name: "毎朝のメール確認" })).toBeTruthy();
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.some((call) => call[0] === "routine_list_runs")).toBe(true);
+    });
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "routine_open_run")).toBe(false);
+    expect(screen.getByLabelText("未読 1")).toBeTruthy();
+    expect(pendingCount).toBe(1);
+  });
+
+  it("opens a newer unread result when the selected row is clicked again", async () => {
+    render(<Routines />);
+    expect(await screen.findByText("新着が1件あります。")).toBeTruthy();
+    runs = [
+      {
+        ...pendingRun,
+        id: "run2",
+        startedAt: pendingRun.startedAt + 60,
+        result: "新しい未読結果です。",
+        pending: true,
+      },
+      { ...pendingRun, pending: false, readAt: 1 },
+    ];
+    pendingCount = 1;
+    fireEvent.click(screen.getByRole("button", { name: /毎朝のメール確認/ }));
+    expect(await screen.findByText("新しい未読結果です。")).toBeTruthy();
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("routine_open_run", { id: "run2" });
+    });
+  });
+
+  it("refreshes an opened running result after it completes", async () => {
+    runs = [
+      {
+        ...pendingRun,
+        status: "running",
+        result: "",
+        pending: false,
+        finishedAt: 0,
+      },
+    ];
+    pendingCount = 0;
+    runningId = "r1";
+    render(<Routines />);
+    expect(await screen.findByText("（本文なし）")).toBeTruthy();
+    runs = [
+      {
+        ...pendingRun,
+        status: "ok",
+        result: "実行が終わりました。",
+        pending: true,
+      },
+    ];
+    pendingCount = 1;
+    runningId = null;
+    listeners.get("routines-updated")?.();
+    expect(await screen.findByText("実行が終わりました。")).toBeTruthy();
+    await waitFor(() => {
+      expect(document.querySelector(".routines-runs .routines-badge")).toBeNull();
+    });
+  });
+
+  it("keeps an already open historical run after the window loses and regains focus", async () => {
+    pendingCount = 0;
+    runs = [{ ...pendingRun, pending: false, readAt: 1, result: "以前の結果です。" }];
+    render(<Routines />);
+    expect(await screen.findByText("以前の結果です。")).toBeTruthy();
+    runs = [
+      {
+        ...pendingRun,
+        id: "run2",
+        startedAt: pendingRun.startedAt + 60,
+        result: "新しい未読結果です。",
+        pending: true,
+      },
+      { ...pendingRun, pending: false, readAt: 1, result: "以前の結果です。" },
+    ];
+    pendingCount = 1;
+    await act(async () => {
+      for (const handler of windowState.focusHandlers) handler({ payload: false });
+    });
+    windowState.visible = true;
+    await act(async () => {
+      for (const handler of windowState.focusHandlers) handler({ payload: true });
+    });
+    expect(screen.getByText("以前の結果です。")).toBeTruthy();
+    expect(screen.queryByText("新しい未読結果です。")).toBeNull();
+    expect(
+      mockInvoke.mock.calls.some(
+        (call) => call[0] === "routine_open_run" && (call[1] as { id?: string })?.id === "run2",
+      ),
+    ).toBe(false);
+    expect(pendingCount).toBe(1);
+  });
+
+  it("keeps an explicit focus target when the window becomes visible", async () => {
+    const oldRun = {
+      ...pendingRun,
+      id: "old",
+      startedAt: pendingRun.startedAt - 60,
+      result: "以前の未読結果です。",
+      pending: true,
+    };
+    const newRun = {
+      ...pendingRun,
+      id: "new",
+      result: "新しい未読結果です。",
+      pending: true,
+    };
+    runs = [newRun, oldRun];
+    pendingCount = 2;
+    windowState.visible = false;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string }) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return [routine];
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return pendingCount;
+        case "routine_pending_runs":
+          return runs
+            .filter((row) => row.pending)
+            .map((row) => ({
+              id: row.id,
+              routineId: row.routineId,
+              routineName: routine.name,
+              startedAt: row.startedAt,
+              pending: true,
+            }));
+        case "routine_running_progress":
+          return null;
+        case "routine_list_runs":
+          return runs.map((row) => ({ ...row }));
+        case "routine_open_run": {
+          const current = runs.find((row) => row.id === args?.id) ?? runs[0] ?? pendingRun;
+          const opened = { ...current, pending: false, readAt: 1 };
+          runs = runs.map((row) => (row.id === opened.id ? opened : row));
+          pendingCount = runs.filter((row) => row.pending).length;
+          return opened;
+        }
+        case "routine_take_focus":
+          return { routineId: "r1", runId: "old" };
+        case "routine_running_id":
+          return runningId;
+        default:
+          return null;
+      }
+    });
+    render(<Routines />);
+    expect(await screen.findByText("以前の未読結果です。")).toBeTruthy();
+    windowState.visible = true;
+    await act(async () => {
+      for (const handler of windowState.focusHandlers) handler({ payload: true });
+    });
+    expect(screen.getByText("以前の未読結果です。")).toBeTruthy();
+    expect(screen.queryByText("新しい未読結果です。")).toBeNull();
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "routine_open_run")).toEqual([
+      ["routine_open_run", { id: "old" }],
+    ]);
+  });
+
+  it("opens only the requested run when focus IPC is still pending as the window appears", async () => {
+    const other = { ...routine, id: "r2", name: "夕方の確認" };
+    const runA = {
+      ...pendingRun,
+      id: "a-new",
+      routineId: "r1",
+      result: "予定Aの新しい未読です。",
+      pending: true,
+    };
+    const runBOld = {
+      ...pendingRun,
+      id: "b-old",
+      routineId: "r2",
+      startedAt: pendingRun.startedAt - 60,
+      result: "予定Bの以前の未読です。",
+      pending: true,
+    };
+    const runBNew = {
+      ...pendingRun,
+      id: "b-new",
+      routineId: "r2",
+      result: "予定Bの新しい未読です。",
+      pending: true,
+    };
+    let runsA = [runA];
+    let runsB = [runBNew, runBOld];
+    pendingCount = 3;
+    windowState.visible = false;
+    let takeFocusCalls = 0;
+    let releaseTakeFocus: (value: { routineId: string; runId: string } | null) => void = () => {};
+    let releaseOpenRun: () => void = () => {};
+    const takeFocusPending = new Promise<{ routineId: string; runId: string } | null>((resolve) => {
+      releaseTakeFocus = resolve;
+    });
+    const openRunPending = new Promise<void>((resolve) => {
+      releaseOpenRun = resolve;
+    });
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; routineId?: string }) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return [routine, other];
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return pendingCount;
+        case "routine_pending_runs":
+          return [...runsA, ...runsB]
+            .filter((row) => row.pending)
+            .map((row) => ({
+              id: row.id,
+              routineId: row.routineId,
+              routineName: row.routineId === "r2" ? other.name : routine.name,
+              startedAt: row.startedAt,
+              pending: true,
+            }));
+        case "routine_running_progress":
+          return null;
+        case "routine_list_runs":
+          return (args?.routineId === "r2" ? runsB : runsA).map((row) => ({ ...row }));
+        case "routine_open_run": {
+          if (args?.id === "b-old") await openRunPending;
+          const source = args?.id === "b-old" || args?.id === "b-new" ? runsB : runsA;
+          const current = source.find((row) => row.id === args?.id) ?? source[0] ?? runA;
+          const opened = { ...current, pending: false, readAt: 1 };
+          if (opened.routineId === "r2") {
+            runsB = runsB.map((row) => (row.id === opened.id ? opened : row));
+          } else {
+            runsA = runsA.map((row) => (row.id === opened.id ? opened : row));
+          }
+          pendingCount = [...runsA, ...runsB].filter((row) => row.pending).length;
+          return opened;
+        }
+        case "routine_take_focus":
+          takeFocusCalls += 1;
+          if (takeFocusCalls === 1) return null;
+          return takeFocusPending;
+        case "routine_running_id":
+          return runningId;
+        default:
+          return null;
+      }
+    });
+    render(<Routines />);
+    expect(await screen.findByRole("heading", { name: "毎朝のメール確認" })).toBeTruthy();
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "routine_open_run")).toBe(false);
+
+    listeners.get("routines-focus")?.();
+    await waitFor(() => {
+      expect(takeFocusCalls).toBeGreaterThan(1);
+    });
+    windowState.visible = true;
+    await act(async () => {
+      for (const handler of windowState.focusHandlers) handler({ payload: true });
+    });
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "routine_open_run")).toBe(false);
+
+    releaseTakeFocus({ routineId: "r2", runId: "b-old" });
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("routine_open_run", { id: "b-old" });
+    });
+    expect(screen.queryByText("予定Aの新しい未読です。")).toBeNull();
+    expect(screen.queryByText("予定Bの新しい未読です。")).toBeNull();
+
+    releaseOpenRun();
+    expect(await screen.findByText("予定Bの以前の未読です。")).toBeTruthy();
+    expect(screen.queryByText("予定Aの新しい未読です。")).toBeNull();
+    expect(screen.queryByText("予定Bの新しい未読です。")).toBeNull();
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "routine_open_run")).toEqual([
+      ["routine_open_run", { id: "b-old" }],
+    ]);
+    expect(runsA[0]?.pending).toBe(true);
+    expect(runsB.find((row) => row.id === "b-new")?.pending).toBe(true);
+    expect(runsB.find((row) => row.id === "b-old")?.pending).toBe(false);
+  });
+
+  it("shows 全文を表示 after the instruction box is measured again", async () => {
+    const original = routine.prompt;
+    routine.prompt = "毎朝のメールを確認して、期限が近いものをまとめてください。".repeat(4);
+    const observers: Array<() => void> = [];
+    class FakeResizeObserver {
+      callback: () => void;
+      constructor(callback: () => void) {
+        this.callback = callback;
+      }
+      observe() {
+        observers.push(this.callback);
+      }
+      disconnect() {}
+      unobserve() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+    try {
+      render(<Routines />);
+      const prompt = await screen.findByText(routine.prompt);
+      Object.defineProperty(prompt, "scrollHeight", { configurable: true, value: 96 });
+      Object.defineProperty(prompt, "clientHeight", { configurable: true, value: 32 });
+      observers.forEach((notify) => notify());
+      expect(await screen.findByRole("button", { name: "全文を表示" })).toBeTruthy();
+    } finally {
+      routine.prompt = original;
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores 全文を表示 after leaving edit mode", async () => {
+    const original = routine.prompt;
+    routine.prompt = "毎朝のメールを確認して、期限が近いものをまとめてください。".repeat(4);
+    const observers: Array<() => void> = [];
+    class FakeResizeObserver {
+      callback: () => void;
+      constructor(callback: () => void) {
+        this.callback = callback;
+      }
+      observe() {
+        observers.push(this.callback);
+      }
+      disconnect() {}
+      unobserve() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+    const measure = () => {
+      const prompt = screen.getByText(routine.prompt);
+      Object.defineProperty(prompt, "scrollHeight", { configurable: true, value: 96 });
+      Object.defineProperty(prompt, "clientHeight", { configurable: true, value: 32 });
+      observers.forEach((notify) => notify());
+    };
+    try {
+      render(<Routines />);
+      await screen.findByText(routine.prompt);
+      measure();
+      expect(await screen.findByRole("button", { name: "全文を表示" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "編集" }));
+      expect(await screen.findByText("行動予定を編集")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+      await screen.findByText(routine.prompt);
+      measure();
+      expect(await screen.findByRole("button", { name: "全文を表示" })).toBeTruthy();
+    } finally {
+      routine.prompt = original;
+      vi.unstubAllGlobals();
+    }
+  });
+
+
+  it("shows an unread count on the routine row", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return [routine];
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return 2;
+        case "routine_pending_runs":
+          return [
+            { id: "run1", routineId: "r1", routineName: routine.name, startedAt: 1, pending: true },
+            { id: "run2", routineId: "r1", routineName: routine.name, startedAt: 2, pending: true },
+          ];
+        case "routine_list_runs":
+          return runs.map((row) => ({ ...row }));
+        case "routine_open_run":
+          return { ...(runs[0] ?? pendingRun), pending: false, readAt: 1 };
+        case "routine_take_focus":
+          return null;
+        case "routine_running_id":
+          return runningId;
+        case "routine_running_progress":
+          return null;
+        default:
+          return null;
+      }
+    });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    expect(await screen.findByLabelText("未読 2")).toBeTruthy();
+  });
+
+  it("does not auto-open the first routine before take_focus resolves", async () => {
+    const other = { ...routine, id: "r2", name: "夕方の確認" };
+    const otherRun = {
+      ...pendingRun,
+      id: "run-b",
+      routineId: "r2",
+      result: "夕方の未読結果です。",
+    };
+    let releaseFocus: (value: { routineId: string; runId: string } | null) => void = () => {};
+    const pendingFocus = new Promise<{ routineId: string; runId: string } | null>((resolve) => {
+      releaseFocus = resolve;
+    });
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; routineId?: string }) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return [routine, other];
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return pendingCount;
+        case "routine_pending_runs":
+          return pendingCount
+            ? [
+                { id: "run1", routineId: "r1", routineName: routine.name, startedAt: 1, pending: true },
+                {
+                  id: "run-b",
+                  routineId: "r2",
+                  routineName: other.name,
+                  startedAt: 2,
+                  pending: true,
+                },
+              ]
+            : [];
+        case "routine_running_progress":
+          return null;
+        case "routine_list_runs":
+          return args?.routineId === "r2" ? [{ ...otherRun }] : runs.map((row) => ({ ...row }));
+        case "routine_open_run": {
+          pendingCount = Math.max(0, pendingCount - 1);
+          if (args?.id === "run-b") {
+            return { ...otherRun, pending: false, readAt: 1 };
+          }
+          const current = runs.find((row) => row.id === args?.id) ?? runs[0] ?? pendingRun;
+          const opened = { ...current, pending: false, readAt: 1 };
+          runs = runs.map((row) => (row.id === opened.id ? opened : row));
+          return opened;
+        }
+        case "routine_take_focus":
+          return pendingFocus;
+        case "routine_running_id":
+          return runningId;
+        default:
+          return null;
+      }
+    });
+    pendingCount = 2;
+    render(<Routines />);
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.some((call) => call[0] === "routine_take_focus")).toBe(true);
+    });
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "routine_open_run")).toBe(false);
+    releaseFocus({ routineId: "r2", runId: "run-b" });
+    expect(await screen.findByText("夕方の未読結果です。")).toBeTruthy();
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "routine_open_run")).toEqual([
+      ["routine_open_run", { id: "run-b" }],
+    ]);
+  });
+
+  it("does not mark a newer unread result read after leaving edit mode", async () => {
+    render(<Routines />);
+    expect(await screen.findByText("新着が1件あります。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    expect(await screen.findByText("行動予定を編集")).toBeTruthy();
+    runs = [
+      {
+        ...pendingRun,
+        id: "run2",
+        startedAt: pendingRun.startedAt + 60,
+        result: "編集中に届いた未読です。",
+        pending: true,
+      },
+      { ...pendingRun, pending: false, readAt: 1 },
+    ];
+    pendingCount = 1;
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    expect(await screen.findByRole("heading", { name: "毎朝のメール確認" })).toBeTruthy();
+    listeners.get("routines-updated")?.();
+    expect(await screen.findByLabelText("未読 1")).toBeTruthy();
+    expect(screen.queryByText("編集中に届いた未読です。")).toBeNull();
+    expect(
+      mockInvoke.mock.calls.some(
+        (call) => call[0] === "routine_open_run" && (call[1] as { id?: string })?.id === "run2",
+      ),
+    ).toBe(false);
+  });
+
+  it("clears the previous result as soon as another routine is selected", async () => {
+    const other = { ...routine, id: "r2", name: "夕方の確認" };
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; routineId?: string }) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return [routine, other];
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return 0;
+        case "routine_pending_runs":
+          return [];
+        case "routine_running_progress":
+          return null;
+        case "routine_list_runs":
+          if (args?.routineId === "r2") {
+            return [
+              {
+                ...pendingRun,
+                id: "run-b",
+                routineId: "r2",
+                result: "夕方の結果です。",
+                pending: false,
+                readAt: 1,
+              },
+            ];
+          }
+          return [{ ...pendingRun, pending: false, readAt: 1 }];
+        case "routine_open_run":
+          if (args?.id === "run-b") {
+            return {
+              ...pendingRun,
+              id: "run-b",
+              routineId: "r2",
+              result: "夕方の結果です。",
+              pending: false,
+              readAt: 1,
+            };
+          }
+          return { ...pendingRun, pending: false, readAt: 1 };
+        case "routine_take_focus":
+          return null;
+        case "routine_running_id":
+          return null;
+        default:
+          return null;
+      }
+    });
+    pendingCount = 0;
+    runs = [{ ...pendingRun, pending: false, readAt: 1 }];
+    render(<Routines />);
+    expect(await screen.findByText("新着が1件あります。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /夕方の確認/ }));
+    expect(screen.queryByText("新着が1件あります。")).toBeNull();
+    expect(await screen.findByText("夕方の結果です。")).toBeTruthy();
+  });
+
+  it("shows progress for a queued routine from routine-progress", async () => {
+    const other = { ...routine, id: "r2", name: "夕方の確認" };
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return [routine, other];
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return 0;
+        case "routine_pending_runs":
+          return [];
+        case "routine_running_progress":
+          return runningId ? { routineId: runningId, step: "索引を検索しています" } : null;
+        case "routine_list_runs":
+          return [];
+        case "routine_take_focus":
+          return null;
+        case "routine_running_id":
+          return runningId;
+        default:
+          return null;
+      }
+    });
+    pendingCount = 0;
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
+    runningId = "r2";
+    listeners.get("routine-progress")?.({
+      payload: { routineId: "r2", step: "ノートを書いています" },
+    });
+    expect(await screen.findByText(/実行中（夕方の確認）/)).toBeTruthy();
+    expect(screen.getByText(/ノートを書いています/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
+  });
+
+  it("notes the read-only tool scope on the create form", async () => {
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    expect(
+      screen.getByText(
+        "使える道具は、読み取り専用の検索とファイル閲覧、ノートへの書き込みです。原本ファイルは変更しません。",
+      ),
+    ).toBeTruthy();
   });
 });
 

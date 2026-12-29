@@ -14,11 +14,19 @@ use super::runner::run_routine;
 use super::schedule::missed_run_fires_once;
 use crate::state::AppState;
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineProgress {
+    pub routine_id: String,
+    pub step: String,
+}
+
 pub struct Runtime {
     pub queue: Mutex<RoutineQueue>,
     triggers: Mutex<HashMap<String, String>>,
     worker_started: AtomicBool,
     stopped_request: Mutex<Option<String>>,
+    progress: Mutex<Option<RoutineProgress>>,
 }
 
 impl Runtime {
@@ -28,7 +36,23 @@ impl Runtime {
             triggers: Mutex::new(HashMap::new()),
             worker_started: AtomicBool::new(false),
             stopped_request: Mutex::new(None),
+            progress: Mutex::new(None),
         }
+    }
+
+    pub fn set_progress(&self, routine_id: &str, step: &str) {
+        *self.progress.lock() = Some(RoutineProgress {
+            routine_id: routine_id.to_string(),
+            step: step.to_string(),
+        });
+    }
+
+    pub fn clear_progress(&self) {
+        *self.progress.lock() = None;
+    }
+
+    pub fn progress(&self) -> Option<RoutineProgress> {
+        self.progress.lock().clone()
     }
 
     pub fn mark_user_stopped(&self, request_id: &str) {
@@ -156,7 +180,11 @@ async fn drain_one(app: &AppHandle) {
             queue.start_next()
         };
         match following {
-            Some(next_id) => id = next_id,
+            Some(next_id) => {
+                id = next_id;
+                refresh_from_db(app);
+                let _ = app.emit("routines-updated", ());
+            }
             None => break,
         }
     }

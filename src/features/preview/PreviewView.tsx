@@ -9,6 +9,7 @@ import {
 import { emit, listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useWindowFontSize } from "../settings/windowFontSize";
 import ChatDestPicker, { attachToChat } from "../chat/ChatDestPicker";
 import NoteDestPicker, { keepToNote } from "../notes/NoteDestPicker";
 import { formatExportBody } from "../notes/exportNoteText";
@@ -194,8 +195,6 @@ function usesChatAttachedBody(target: PreviewTarget): boolean {
   return !(target.paragraphId ?? "").trim();
 }
 
-type SettingsData = { fontSize: number };
-
 export default function PreviewView({
   target,
   embedded = false,
@@ -216,7 +215,7 @@ export default function PreviewView({
   const [actionError, setActionError] = useState("");
   const [keepNotice, setKeepNotice] = useState("");
   const { confirm, confirmDialog } = useConfirm();
-  const [fontSize, setFontSize] = useState(14);
+  const fontSize = useWindowFontSize();
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imagePages, setImagePages] = useState<ImagePageView[]>([]);
   const [canSaveTranscript, setCanSaveTranscript] = useState(false);
@@ -306,16 +305,6 @@ export default function PreviewView({
   const preferLayout = useRef(false);
   const previewSeq = useRef(0);
   const keepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    void invoke<SettingsData>("get_settings")
-      .then((s) => {
-        if (typeof s.fontSize === "number" && s.fontSize > 0) {
-          setFontSize(s.fontSize);
-        }
-      })
-      .catch(() => {});
-  }, []);
 
   useEffect(() => {
     if (!target) {
