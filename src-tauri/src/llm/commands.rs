@@ -3317,7 +3317,9 @@ async fn llm_send_inner<R: Runtime>(
                 note_writes: note_write_notices(state.as_ref(), &wrote_note_ids),
             });
         }
-        apply_steers(app, state, &thread.id, &mut current_turns, None, None)?;
+        if apply_steers(app, state, &thread.id, &mut current_turns, None, None)? {
+            clear_partial(&partial);
+        }
         if cut_hold.tools_off {
             use_tools = false;
         }
@@ -3560,6 +3562,7 @@ async fn llm_send_inner<R: Runtime>(
                     Some(result_text.as_str()),
                     Some(final_reasoning.as_str()),
                 )? {
+                    clear_partial(&partial);
                     continue;
                 }
                 break;
@@ -3597,6 +3600,7 @@ async fn llm_send_inner<R: Runtime>(
                     Some(result_text.as_str()),
                     Some(final_reasoning.as_str()),
                 )? {
+                    clear_partial(&partial);
                     continue;
                 }
                 break;
@@ -3752,6 +3756,7 @@ async fn llm_send_inner<R: Runtime>(
                         Some(result_text.as_str()),
                         Some(final_reasoning.as_str()),
                     )? {
+                        clear_partial(&partial);
                         continue;
                     }
                     break;
@@ -3776,6 +3781,7 @@ async fn llm_send_inner<R: Runtime>(
                         Some(result_text.as_str()),
                         Some(final_reasoning.as_str()),
                     )? {
+                        clear_partial(&partial);
                         continue;
                     }
                     break;
@@ -3824,6 +3830,7 @@ async fn llm_send_inner<R: Runtime>(
                         Some(result_text.as_str()),
                         Some(final_reasoning.as_str()),
                     )? {
+                        clear_partial(&partial);
                         continue;
                     }
                     empty_reply = notice_only;
@@ -4677,6 +4684,7 @@ async fn llm_send_inner<R: Runtime>(
                     Some(result_text.as_str()),
                     Some(final_reasoning.as_str()),
                 )? {
+                    clear_partial(&partial);
                     continue;
                 }
                 break;
@@ -8956,6 +8964,55 @@ mod tests {
         port
     }
 
+    /// First reply finishes, the next request is held so the test can stop it.
+    /// `partial_after_steer` is written before the hold when the second generation
+    /// should already have visible text.
+    fn serve_steer_then_hold(
+        first: Vec<u8>,
+        partial_after_steer: Option<&str>,
+        on_first: impl FnOnce() + Send + 'static,
+        on_hold: impl FnOnce() + Send + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let held = partial_after_steer.map(|text| {
+            let payload = serde_json::json!({
+                "choices": [{ "delta": { "content": text } }]
+            });
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {payload}\n\n"
+            )
+            .into_bytes()
+        });
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let buf = read_http_request(&mut sock);
+            record.lock().unwrap().push(http_body(&buf));
+            on_first();
+            let _ = std::io::Write::write_all(&mut sock, &first);
+            let _ = std::io::Write::flush(&mut sock);
+            drop(sock);
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let buf = read_http_request(&mut sock);
+            record.lock().unwrap().push(http_body(&buf));
+            if let Some(response) = held {
+                let _ = std::io::Write::write_all(&mut sock, &response);
+                let _ = std::io::Write::flush(&mut sock);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            on_hold();
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            drop(sock);
+        });
+        (port, seen)
+    }
+
     fn serve_script_hold_last(
         script: Vec<Vec<u8>>,
         on_last: impl FnOnce() + Send + 'static,
@@ -9523,6 +9580,110 @@ mod tests {
         assert_eq!(final_answer(&messages).content, "反映した答えです。");
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn stop_after_steer(partial_after_steer: Option<&str>) -> Vec<crate::db::LlmMessageRow> {
+        let dir = std::env::temp_dir().join(format!(
+            "argos-steer-stop-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot_for_first = std::sync::Arc::clone(&slot);
+        let slot_for_hold = std::sync::Arc::clone(&slot);
+        let (port, seen) = serve_steer_then_hold(
+            content_stop("最初の答えです。"),
+            partial_after_steer,
+            move || {
+                let state: std::sync::Arc<crate::state::AppState> = slot_for_first
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("state is installed before the model call");
+                let thread_id = state
+                    .llm_job
+                    .read()
+                    .as_ref()
+                    .expect("send is running")
+                    .thread_id
+                    .clone();
+                state
+                    .push_llm_steer(&thread_id, "結論を先に書いて")
+                    .expect("steer");
+            },
+            move || {
+                if let Some(state) = slot_for_hold.lock().unwrap().clone() {
+                    state.cancel_llm();
+                }
+            },
+        );
+        let state = test_state(&dir, port, 4);
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+        }
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "解除はできますか？".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.cancelled, "{:?}", result.error);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].contains("最初の答えです。"), "{}", requests[1]);
+        assert!(requests[1].contains("結論を先に書いて"), "{}", requests[1]);
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+        messages
+    }
+
+    #[tokio::test]
+    async fn stopping_after_a_steer_keeps_only_the_post_steer_partial() {
+        let before_text = stop_after_steer(None).await;
+        let first = before_text
+            .iter()
+            .find(|message| message.role == "assistant" && message.content == "最初の答えです。")
+            .expect("kept first answer");
+        assert!(first.kind.is_empty(), "{first:?}");
+        assert!(
+            before_text.iter().all(|message| {
+                message.kind != crate::db::LLM_MESSAGE_STOPPED
+                    || !message.content.contains("最初の答えです。")
+            }),
+            "{before_text:?}"
+        );
+        assert!(
+            before_text
+                .iter()
+                .all(|message| message.kind != crate::db::LLM_MESSAGE_STOPPED),
+            "stopping before post-steer text must not save a partial: {before_text:?}"
+        );
+
+        let after_text = stop_after_steer(Some("指示後の途中")).await;
+        let first = after_text
+            .iter()
+            .find(|message| message.role == "assistant" && message.content == "最初の答えです。")
+            .expect("kept first answer");
+        assert!(first.kind.is_empty(), "{first:?}");
+        let stopped = after_text
+            .iter()
+            .find(|message| message.kind == crate::db::LLM_MESSAGE_STOPPED)
+            .expect("post-steer partial");
+        assert_eq!(stopped.content, "指示後の途中");
+        assert!(
+            !stopped.content.contains("最初の答えです。"),
+            "{}",
+            stopped.content
+        );
     }
 
     #[test]
