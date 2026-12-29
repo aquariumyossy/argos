@@ -1609,7 +1609,7 @@ fn merge_tool_calls(parse: &mut StreamParse, arr: &[Value]) {
             if let Some(args) = item.pointer("/function/arguments") {
                 if let Some(s) = args.as_str() {
                     slot.arguments.push_str(s);
-                } else {
+                } else if !args.is_null() {
                     slot.arguments.push_str(&args.to_string());
                 }
             }
@@ -4763,6 +4763,26 @@ mod tests {
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].name, "read_unit");
         assert!(out.tool_calls[0].arguments.contains("u1"));
+    }
+
+    #[test]
+    fn a_null_arguments_delta_does_not_append_to_the_call() {
+        let chunks = [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"search_index","arguments":"{\"query\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":null}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":null}}]},"finish_reason":"tool_calls"}]}"#,
+        ];
+        let mut buf: String = chunks
+            .iter()
+            .map(|chunk| format!("data: {chunk}\n"))
+            .collect();
+        let mut parse = StreamParse::default();
+        drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
+        let out = parse.into_outcome(None);
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].arguments, r#"{"query":"x"}"#);
     }
 
     fn offered_tools() -> Value {
