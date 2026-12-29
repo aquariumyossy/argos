@@ -1356,7 +1356,8 @@ h3.settings-heading {
   background: rgba(61, 107, 79, 0.12);
 }
 
-.llm-endpoint-test {
+.llm-endpoint-test,
+.connection-test {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1375,4 +1376,37 @@ h3.settings-heading {
 
 .llm-endpoint-test-result.is-error {
   color: var(--danger);
+}
+
+.connection-test-result {
+  display: flex;
+  flex: 1 1 12em;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  font-size: 0.9em;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.connection-test-result.is-testing {
+  color: var(--muted);
+}
+
+.connection-test-result.is-ok {
+  color: var(--accent);
+}
+
+.connection-test-result.is-error {
+  color: var(--danger);
+}
+
+.connection-test-label {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font-weight: 600;
+  white-space: nowrap;
 }

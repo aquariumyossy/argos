@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Chat from "./Chat";
 
@@ -122,6 +122,11 @@ function askedFor(threadId: string) {
   );
 }
 
+function confirmDeletion() {
+  const dialog = screen.getByRole("alertdialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "削除" }));
+}
+
 describe("active model in the composer", () => {
   beforeEach(() => {
     mockInvoke.mockReset();
@@ -147,9 +152,11 @@ describe("active model in the composer", () => {
     await shownModel("model-a");
 
     fireEvent.click(screen.getAllByRole("button", { name: "会話を削除" })[0]);
+    confirmDeletion();
     await shownModel("model-b");
 
     fireEvent.click(screen.getByRole("button", { name: "会話を削除" }));
+    confirmDeletion();
     await shownModel("model-default");
   });
 
@@ -159,6 +166,7 @@ describe("active model in the composer", () => {
     await askedFor("a");
 
     fireEvent.click(await screen.findByRole("button", { name: "会話を削除" }));
+    confirmDeletion();
     await shownModel("model-default");
     await chat.answerHeld("model-a");
 

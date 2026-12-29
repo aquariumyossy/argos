@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { BUNDLED_NOTE_TEMPLATES, type BundledNoteTemplate } from "./bundled/catalog";
 import {
   formatBundledAddResult,
@@ -23,6 +23,24 @@ export default function NotesImportDialog({ existingTitles, onClose, onCreateNot
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    // Capture phase, so Esc closes only this dialog and not the window behind it.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onCloseRef.current();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      if (previous?.isConnected) previous.focus();
+    };
+  }, []);
 
   const existing = useMemo(
     () => new Set(existingTitles.map((title) => title.trim()).filter(Boolean)),

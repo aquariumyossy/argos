@@ -1,0 +1,92 @@
+.argos-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(28, 26, 22, 0.42);
+}
+
+.argos-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(30rem, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 18px 20px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--ink);
+  font-size: 1rem;
+  box-shadow: 0 12px 40px rgba(28, 26, 22, 0.28);
+}
+
+.argos-confirm:focus {
+  outline: none;
+}
+
+.argos-confirm-title {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.argos-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.argos-confirm-target {
+  margin: 0;
+  max-height: 8em;
+  overflow: auto;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--bg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.argos-confirm-message {
+  margin: 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.argos-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.argos-confirm-btn {
+  min-width: 6.5rem;
+  padding: 6px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--ink);
+}
+
+.argos-confirm-btn.is-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #f7faf8;
+}
+
+.argos-confirm-btn.is-danger {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #fff;
+}
+
+.argos-confirm-btn:focus {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}

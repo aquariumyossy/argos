@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PromptLibrary from "./PromptLibrary";
 import { INITIAL_PROMPTS } from "./savedPrompts";
+import { answerConfirm } from "../../components/confirmDialogTestHelpers";
 
 describe("PromptLibrary", () => {
   beforeEach(() => {
@@ -18,6 +19,11 @@ describe("PromptLibrary", () => {
     render(<PromptLibrary text={text} disabled={false} onRecall={onRecall} />);
     fireEvent.click(screen.getByRole("button", { name: "プロンプトの保存と呼出" }));
     return onRecall;
+  }
+
+  async function deletePrompt(title: string) {
+    fireEvent.click(screen.getByRole("button", { name: `${title} を削除` }));
+    await answerConfirm("削除");
   }
 
   it("names the library プロンプト and recalls an initial prompt", () => {
@@ -37,11 +43,11 @@ describe("PromptLibrary", () => {
     expect(onRecall).toHaveBeenCalledWith(INITIAL_PROMPTS[0].body);
   });
 
-  it("edits and deletes an initial prompt, then restore keeps a prompt the user saved", () => {
+  it("edits and deletes an initial prompt, then restore keeps a prompt the user saved", async () => {
     openLibrary("自分用の依頼");
     fireEvent.click(screen.getByRole("button", { name: "このプロンプトを保存" }));
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    fireEvent.click(screen.getByRole("button", { name: "要約 を削除" }));
+    await deletePrompt("要約");
     fireEvent.click(screen.getByRole("button", { name: "要点 を編集" }));
     fireEvent.change(screen.getByRole("textbox", { name: "プロンプト" }), {
       target: { value: "書き換えた要点" },
@@ -56,7 +62,7 @@ describe("PromptLibrary", () => {
     expect(screen.getByText(INITIAL_PROMPTS[1].body)).toBeTruthy();
     expect(screen.getByText("自分用の依頼")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "時系列 を削除" }));
+    await deletePrompt("時系列");
     fireEvent.click(screen.getByRole("button", { name: "プロンプトの保存と呼出" }));
     fireEvent.click(screen.getByRole("button", { name: "プロンプトの保存と呼出" }));
     expect(screen.queryByText("時系列")).toBeNull();
@@ -64,10 +70,22 @@ describe("PromptLibrary", () => {
     expect(screen.getByText("要約")).toBeTruthy();
   });
 
-  it("shows an empty library after every prompt is deleted, and restore brings the initial prompts back", () => {
+  it.each(["キャンセル", "Escape"] as const)(
+    "keeps the prompt and the library open on %s",
+    async (answer) => {
+      openLibrary();
+      fireEvent.click(screen.getByRole("button", { name: "要約 を削除" }));
+      expect(screen.getByRole("alertdialog").textContent).toContain("要約");
+      await answerConfirm(answer);
+      expect(screen.getByRole("dialog", { name: "プロンプト" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "要約 を削除" })).toBeTruthy();
+    },
+  );
+
+  it("shows an empty library after every prompt is deleted, and restore brings the initial prompts back", async () => {
     openLibrary();
     for (const spec of INITIAL_PROMPTS) {
-      fireEvent.click(screen.getByRole("button", { name: `${spec.title} を削除` }));
+      await deletePrompt(spec.title);
     }
     expect(screen.getByText("保存したプロンプトはまだありません。")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "初期状態に戻す" }));

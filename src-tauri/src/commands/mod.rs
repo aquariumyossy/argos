@@ -1131,15 +1131,36 @@ pub fn write_text_file(path: String, contents: String) -> Result<(), String> {
     std::fs::write(p, contents.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// The connection tests take the values on screen and never save them.
 #[tauri::command]
-pub fn test_remote_connection(state: State<'_, Arc<AppState>>) -> Result<String, String> {
-    let settings = state.settings.read().clone();
+pub fn test_remote_connection(
+    state: State<'_, Arc<AppState>>,
+    url: Option<String>,
+    token: Option<String>,
+    timeout_ms: Option<u32>,
+) -> Result<String, String> {
+    let mut settings = state.settings.read().clone();
+    if let Some(url) = url {
+        settings.remote_url = url;
+    }
+    if let Some(token) = token {
+        settings.remote_token = token;
+    }
+    if let Some(timeout_ms) = timeout_ms {
+        settings.remote_timeout_ms = timeout_ms;
+    }
     search::RemoteArgosBackend::test_connection(&settings)
 }
 
 #[tauri::command]
-pub fn test_searxng_connection(state: State<'_, Arc<AppState>>) -> Result<String, String> {
-    let settings = state.settings.read().clone();
+pub fn test_searxng_connection(
+    state: State<'_, Arc<AppState>>,
+    url: Option<String>,
+) -> Result<String, String> {
+    let mut settings = state.settings.read().clone();
+    if let Some(url) = url {
+        settings.searxng_url = url;
+    }
     crate::llm::searxng::test_connection(&settings)
 }
 

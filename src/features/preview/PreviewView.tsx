@@ -57,6 +57,8 @@ import {
   IconRescope,
   IconSave,
 } from "./previewIcons";
+import { useConfirm } from "../../components/ConfirmDialog";
+import { isInteractiveTarget } from "../../components/isInteractiveTarget";
 import type { PreviewFileResult, PreviewTarget, SearchHit } from "./types";
 import "./preview.css";
 
@@ -162,13 +164,6 @@ function destMenuOpen(root: ParentNode): boolean {
   return Boolean(root.querySelector('[aria-expanded="true"]'));
 }
 
-function shortcutFromControl(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  return Boolean(
-    target.closest("button, a, input, textarea, select, [role='button']"),
-  );
-}
-
 function previewNavIds(file: PreviewFileResult | null): string[] {
   if (!file) return [];
   const present = new Set(file.units.map((u) => u.id));
@@ -219,6 +214,7 @@ export default function PreviewView({
   const [loading, setLoading] = useState(false);
   const [actionError, setActionError] = useState("");
   const [keepNotice, setKeepNotice] = useState("");
+  const { confirm, confirmDialog } = useConfirm();
   const [fontSize, setFontSize] = useState(14);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imagePages, setImagePages] = useState<ImagePageView[]>([]);
@@ -1013,9 +1009,14 @@ export default function PreviewView({
         overwrite: false,
       });
       if (result.existed && !result.written) {
-        const ok = window.confirm(
-          `${result.path}\n既に同名のファイルがあります。上書きしますか？`,
-        );
+        const ok = await confirm({
+          title: "書き起こしを上書き",
+          target: result.path,
+          message:
+            "同じ名前のファイルがすでにあります。今の内容は、新しい書き起こしに置き換わります。",
+          confirmLabel: "上書き",
+          destructive: true,
+        });
         if (!ok) return;
         result = await invoke<LlmSaveTranscript>("llm_save_source_transcript", {
           sourceId,
@@ -1028,7 +1029,7 @@ export default function PreviewView({
     } catch (e) {
       setActionError(String(e));
     }
-  }, [target?.sourceId, showKeepNotice]);
+  }, [target?.sourceId, showKeepNotice, confirm]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1044,7 +1045,12 @@ export default function PreviewView({
         closePreview();
         return;
       }
-      if (embedded && shortcutFromControl(e.target)) return;
+      const fromControl = isInteractiveTarget(e.target);
+      if (embedded && fromControl) return;
+      // Plain Enter on a button or link belongs to that control.
+      const plainEnter =
+        e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+      if (plainEnter && fromControl) return;
       // Chat headings also use aria-expanded. Only a menu inside this view
       // should swallow the pane shortcuts.
       if (destMenuOpen(embedded ? (scope ?? document) : document)) return;
@@ -1522,6 +1528,7 @@ export default function PreviewView({
             : "Esc で閉じる"}
         </div>
       </section>
+      {confirmDialog}
     </div>
   );
 }

@@ -253,6 +253,8 @@ export type PopupKeyContext = {
   suggestionHighlightActive: boolean;
   /** Query input is the active element. */
   caretInInput: boolean;
+  /** The key comes from a button, link, select or other control, not the query input. */
+  controlFocused?: boolean;
   /**
    * True after Up/Down has moved the result highlight while the overlay is closed,
    * or after that overlay was closed with Enter or Esc.
@@ -345,7 +347,8 @@ export function isSuggestOverlayVisible(ctx: {
  * Enter is handled only while the overlay is actually visible, and never opens the
  * result behind it. On an empty query, Enter searches the history item only after
  * ↑/↓ has moved onto it; otherwise Enter closes the overlay. Ctrl/Shift/Alt/Meta+Enter
- * stay swallowed. Enter during IME composition is ignored.
+ * stay swallowed. Enter during IME composition is ignored. Plain Enter on a focused
+ * control is ignored so the control itself activates.
  */
 export function decidePopupKey(
   event: PopupKeyEvent,
@@ -370,6 +373,9 @@ export function decidePopupKey(
     if (ctx.suggestOpen) return "escape-suggest";
     return "escape-popup";
   }
+
+  // Leave plain Enter to the focused control's native activation.
+  if (event.key === "Enter" && plainKey(event) && ctx.controlFocused) return "ignore";
 
   if (ctx.folderPickerOpen || ctx.extPickerOpen || ctx.datePickerOpen) {
     return "picker-swallow";

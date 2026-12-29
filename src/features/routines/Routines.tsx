@@ -9,6 +9,7 @@ import { useChatUnread } from "../chat/useChatUnread";
 import { pendingAriaLabel, pendingBadgeLabel } from "./pendingBadge";
 import { RoutineResultBody } from "./RoutineResultBody";
 import { usePendingCount } from "./usePendingCount";
+import { useConfirm } from "../../components/ConfirmDialog";
 import "./routines.css";
 
 type ScheduleKind = "daily" | "weekly" | "interval" | "once";
@@ -237,6 +238,7 @@ export default function Routines() {
   const [busy, setBusy] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const { confirm, confirmDialog } = useConfirm();
   const copyTimer = useRef<number | null>(null);
 
   const setCreatingMode = (value: boolean) => {
@@ -331,6 +333,14 @@ export default function Routines() {
   }
 
   async function removeRoutine(row: RoutineRow) {
+    const ok = await confirm({
+      title: "行動予定を削除",
+      target: row.name,
+      message: "この行動予定と、すべての実行履歴を削除します。\n原本ファイルは変わりません。",
+      confirmLabel: "削除",
+      destructive: true,
+    });
+    if (!ok) return;
     setError("");
     try {
       await invoke("routine_delete", { id: row.id });
@@ -782,6 +792,7 @@ export default function Routines() {
           </form>
         )}
       </main>
+      {confirmDialog}
     </div>
   );
 }

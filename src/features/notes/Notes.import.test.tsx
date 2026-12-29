@@ -127,3 +127,21 @@ describe("notes import dialog", () => {
     expect(created[0].memo.trim()).toBe("本文です。");
   });
 });
+
+describe("notes import dialog Esc", () => {
+  it("closes only the dialog and returns focus to the button that opened it", async () => {
+    const behind = vi.fn();
+    document.addEventListener("keydown", behind);
+    render(<Notes />);
+    const trigger = await screen.findByRole("button", { name: "取込" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "ノートを取り込む" });
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "ノートを取り込む" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(behind).not.toHaveBeenCalled();
+    document.removeEventListener("keydown", behind);
+  });
+});

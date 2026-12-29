@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Chat from "./Chat";
 
@@ -195,6 +195,11 @@ function pane(): HTMLElement | null {
 
 function openButtons() {
   return screen.getAllByRole("button", { name: /を開く$/ });
+}
+
+function confirmDeletion() {
+  const dialog = screen.getByRole("alertdialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "削除" }));
 }
 
 describe("office file cards", () => {
@@ -478,6 +483,7 @@ describe("office file cards", () => {
 
     const otherRow = document.querySelector('[data-thread-id="thread-b"]');
     fireEvent.click(otherRow!.querySelector('[aria-label="会話を削除"]')!);
+    confirmDeletion();
     await act(async () => {
       await Promise.resolve();
     });
@@ -485,6 +491,7 @@ describe("office file cards", () => {
 
     const currentRow = document.querySelector('[data-thread-id="thread-a"]');
     fireEvent.click(currentRow!.querySelector('[aria-label="会話を削除"]')!);
+    confirmDeletion();
     await waitFor(() => expect(pane()).toBeNull());
   });
 

@@ -54,6 +54,7 @@ import {
   selectionIsQuoted,
   toggleAdjacentQuotes,
 } from "./queryEdit";
+import { isInteractiveTarget } from "../../components/isInteractiveTarget";
 import "./popup.css";
 
 export type { ParagraphHit, SearchHit };
@@ -1432,6 +1433,8 @@ export default function Popup() {
           query,
           suggestionHighlightActive: suggestHighlightActive,
           caretInInput: document.activeElement === inputRef.current,
+          controlFocused:
+            e.target !== inputRef.current && isInteractiveTarget(e.target),
           resultNavStarted: resultNavStartedRef.current,
           suggestionsReady: suggestionsForQueryRef.current === query,
         },
@@ -1501,10 +1504,13 @@ export default function Popup() {
           return;
         case "result-down":
           resultNavStartedRef.current = true;
+          // Otherwise Enter would act on a button clicked earlier, not on the highlight.
+          inputRef.current?.focus();
           setIndex((i) => Math.min(i + 1, Math.max(hits.length - 1, 0)));
           return;
         case "result-up":
           resultNavStartedRef.current = true;
+          inputRef.current?.focus();
           setIndex((i) => Math.max(i - 1, 0));
           return;
         case "preview": {

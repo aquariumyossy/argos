@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Notes from "./Notes";
+import { answerConfirm } from "../../components/confirmDialogTestHelpers";
 
 const { mockInvoke } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
@@ -160,5 +161,42 @@ describe("note keeps", () => {
     expect(screen.getByRole("button", { name: "争点" })).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "出典 2 件" }));
     expect(screen.getByRole("button", { name: "契約書" })).toBeTruthy();
+  });
+});
+
+describe("note deletion", () => {
+  async function askToDelete() {
+    render(<Notes />);
+    await screen.findByRole("button", { name: "契約書" });
+    const trash = document.querySelector<HTMLButtonElement>(
+      '.notes-list-title ~ button[aria-label="削除"]',
+    );
+    if (!trash) throw new Error("ノートの削除ボタンがありません");
+    fireEvent.click(trash);
+    return screen.getByRole("alertdialog", { name: "ノートを削除" });
+  }
+
+  function deleted() {
+    return mockInvoke.mock.calls.filter((call) => call[0] === "delete_note");
+  }
+
+  it("names the note and what goes with it", async () => {
+    const dialog = await askToDelete();
+    expect(dialog.textContent).toContain("事件");
+    expect(dialog.textContent).toContain("版の履歴");
+    expect(dialog.textContent).toContain("原本ファイルは変わりません。");
+    expect(deleted()).toHaveLength(0);
+  });
+
+  it.each(["キャンセル", "Escape"] as const)("keeps the note on %s", async (answer) => {
+    await askToDelete();
+    await answerConfirm(answer);
+    expect(deleted()).toHaveLength(0);
+  });
+
+  it("deletes the note on 削除", async () => {
+    await askToDelete();
+    await answerConfirm("削除");
+    await vi.waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("delete_note", { id: "n1" }));
   });
 });
