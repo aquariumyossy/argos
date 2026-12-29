@@ -3361,11 +3361,7 @@ async fn llm_send_inner<R: Runtime>(
         let turns_now = current_turns.clone();
         let mut bridge_retried = false;
         let thinking_on = llm::thinking::thinking_enabled(&settings) && !cut_hold.thinking_off;
-        let mut cut = if cut_hold.thinking_off {
-            llm::thinking::ThinkingCut::held(with_tools)
-        } else {
-            llm::thinking::ThinkingCut::start(thinking_on, with_tools)
-        };
+        let mut cut = cut_hold.next_cut(thinking_on, with_tools);
         let mut thinking_off_settings = None;
         // The round-start flag stays true when stage 2 drops tools mid-round.
         // This follows the request that actually produced the response.
@@ -3428,7 +3424,9 @@ async fn llm_send_inner<R: Runtime>(
                     continue;
                 }
                 llm::thinking::CutStep::Answer { tools } => {
-                    cut_hold.observe_answer(tools);
+                    let asked_for_tools =
+                        request.tools && reply == llm::thinking::CutReply::NeedsTools;
+                    cut_hold.observe_answer(tools, asked_for_tools);
                     if !tools {
                         use_tools = false;
                     }
@@ -6418,15 +6416,19 @@ pub fn llm_attached_file_path(
     Err("ファイルが見つかりません。".into())
 }
 
-fn cut_reply(result: &Result<llm::StreamOutcome, String>) -> llm::thinking::CutReply {
+pub(crate) fn cut_reply(
+    result: &Result<llm::StreamOutcome, String>,
+) -> llm::thinking::CutReply {
     match result {
         Err(e) if e.starts_with(llm::thinking::THINKING_RUNAWAY_PREFIX) => {
             llm::thinking::CutReply::OverCap
         }
         Err(e) if llm::is_tools_unsupported_error(e) => llm::thinking::CutReply::ToolsRejected,
         Err(_) => llm::thinking::CutReply::Other,
-        Ok(out) if !out.tool_calls.is_empty() || out.finish_reason == "tool_calls" => {
-            llm::thinking::CutReply::NeedsTools
+        Ok(out) if !out.tool_calls.is_empty() => llm::thinking::CutReply::NeedsTools,
+        // An unclosed tool call has its own single retry, so it is not empty.
+        Ok(out) if out.content.trim().is_empty() && !out.unclosed_tool_call => {
+            llm::thinking::CutReply::Empty
         }
         Ok(_) => llm::thinking::CutReply::Answer,
     }
@@ -7798,7 +7800,16 @@ mod tests {
             finish_reason: "tool_calls".into(),
             ..llm::StreamOutcome::default()
         };
-        assert_eq!(cut_reply(&Ok(finish)), llm::thinking::CutReply::NeedsTools);
+        assert_eq!(
+            cut_reply(&Ok(finish)),
+            llm::thinking::CutReply::Empty,
+            "a tool_calls finish with no call and no text gave nothing to use"
+        );
+        let unclosed = llm::StreamOutcome {
+            unclosed_tool_call: true,
+            ..llm::StreamOutcome::default()
+        };
+        assert_eq!(cut_reply(&Ok(unclosed)), llm::thinking::CutReply::Answer);
     }
 
     #[test]
@@ -7822,7 +7833,7 @@ mod tests {
 
     fn phantom_tools_after(answer_tools: bool, rounds: usize, max_rounds: usize) -> bool {
         let mut hold = llm::thinking::CutHold::default();
-        hold.observe_answer(answer_tools);
+        hold.observe_answer(answer_tools, false);
         phantom_retry_tools_on(false, rounds, max_rounds, hold.tools_off, false)
     }
 
@@ -7896,7 +7907,7 @@ mod tests {
             "a tool-capable citation re-request must still be allowed to restore tools"
         );
         let mut hold = llm::thinking::CutHold::default();
-        hold.observe_answer(tools);
+        hold.observe_answer(tools, false);
         assert!(!hold.tools_off);
         let tools_on = phantom_retry_tools_on(false, 0, 8, hold.tools_off, retried_without_tools);
         assert!(
@@ -8594,7 +8605,7 @@ mod tests {
             panic!("the thinking-off resend should answer");
         };
         let mut hold = llm::thinking::CutHold::default();
-        hold.observe_answer(still);
+        hold.observe_answer(still, false);
         let mut recovered = None;
         remember_recovered_cut(
             &mut recovered,
@@ -8730,6 +8741,10 @@ mod tests {
         assert!(matches!(
             first.observe(llm::thinking::CutReply::OverCap),
             llm::thinking::CutStep::Again(_)
+        ));
+        assert!(matches!(
+            first.observe(llm::thinking::CutReply::OverCap),
+            llm::thinking::CutStep::Again(req) if !req.tools
         ));
         assert_eq!(
             first.observe(llm::thinking::CutReply::OverCap),
@@ -10914,7 +10929,7 @@ mod tests {
             vec![
                 content_stop("根拠は [9] です。"),
                 reasoning_over_cap(),
-                content_and_search("確認します。", "OrionContract"),
+                reasoning_over_cap(),
                 content_stop(embedded),
             ],
             false,
@@ -10946,7 +10961,7 @@ mod tests {
             8,
             vec![
                 reasoning_over_cap(),
-                content_and_search("確認します。", "OrionContract"),
+                reasoning_over_cap(),
                 content_stop(embedded),
             ],
             false,
@@ -10972,7 +10987,7 @@ mod tests {
         vec![
             content_and_search("", "OrionContract"),
             reasoning_over_cap(),
-            content_and_search("確認します。", "OrionContract"),
+            reasoning_over_cap(),
             reasoning_only_tool_call("結論は三か月です。"),
             last,
         ]
@@ -11078,7 +11093,7 @@ mod tests {
             vec![
                 content_stop("根拠は [9] です。"),
                 reasoning_over_cap(),
-                content_and_search("確認します。", "OrionContract"),
+                reasoning_over_cap(),
                 content_and_search("まだ調べます。", "OrionContract"),
             ],
             false,
@@ -11109,7 +11124,7 @@ mod tests {
             8,
             vec![
                 reasoning_over_cap(),
-                content_and_search("確認します。", "OrionContract"),
+                reasoning_over_cap(),
                 content_and_search("まだ調べます。", "OrionContract"),
             ],
             false,
@@ -11129,6 +11144,69 @@ mod tests {
             .any(|message| message.content == llm::thinking::THINKING_CUT_NOTICE));
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_runs_the_tool_call_from_the_thinking_off_retry() {
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-tool-run",
+            8,
+            vec![
+                reasoning_over_cap(),
+                content_and_search("", "OrionContract"),
+                content_stop("期間は三か月です。[1]"),
+            ],
+            true,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[1].contains("\"tools\""), "{}", requests[1]);
+        assert!(
+            requests[2].contains("\"tools\""),
+            "tools stay on after the recovered call: {}",
+            requests[2]
+        );
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().any(|message| {
+            message.role == "tool" && message.content.contains("OrionContract")
+        }));
+        assert_eq!(final_answer(&messages).content, "期間は三か月です。[1]");
+        assert!(messages
+            .iter()
+            .any(|message| message.content == llm::thinking::THINKING_CUT_NOTICE));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_drops_tools_only_when_the_thinking_off_retry_fails() {
+        for (label, failed) in [
+            ("cut-twice", reasoning_over_cap()),
+            ("cut-empty", content_stop("")),
+        ] {
+            let (dir, db, thread, result, requests) = send_question(
+                label,
+                8,
+                vec![
+                    reasoning_over_cap(),
+                    failed,
+                    content_stop("分かる範囲の答えです。"),
+                ],
+                false,
+                "調べて",
+            )
+            .await;
+            assert!(result.error.is_none(), "{label}: {:?}", result.error);
+            assert_eq!(requests.len(), 3, "{label}: {requests:?}");
+            assert!(requests[1].contains("\"tools\""), "{}", requests[1]);
+            assert!(!requests[2].contains("\"tools\""), "{}", requests[2]);
+            let messages = db.list_llm_messages(&thread.id).unwrap();
+            assert_eq!(final_answer(&messages).content, "分かる範囲の答えです。");
+            drop(db);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

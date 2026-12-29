@@ -1356,24 +1356,6 @@ fn user_facing_child_error(error: &str) -> String {
     }
 }
 
-fn child_cut_reply(
-    result: &Result<crate::llm::StreamOutcome, String>,
-) -> crate::llm::thinking::CutReply {
-    match result {
-        Err(error) if error.starts_with(crate::llm::thinking::THINKING_RUNAWAY_PREFIX) => {
-            crate::llm::thinking::CutReply::OverCap
-        }
-        Err(error) if crate::llm::is_tools_unsupported_error(error) => {
-            crate::llm::thinking::CutReply::ToolsRejected
-        }
-        Err(_) => crate::llm::thinking::CutReply::Other,
-        Ok(out) if !out.tool_calls.is_empty() || out.finish_reason == "tool_calls" => {
-            crate::llm::thinking::CutReply::NeedsTools
-        }
-        Ok(_) => crate::llm::thinking::CutReply::Answer,
-    }
-}
-
 /// Same thinking-cap recovery as the parent chat: one thinking-off retry, then
 /// at most one tools-off fallback. Raw `thinking-runaway:*` / `thinking-bridge`
 /// strings are not returned to the parent.
@@ -1388,11 +1370,7 @@ async fn stream_child_with_recovery(
 ) -> Result<crate::llm::StreamOutcome, String> {
     let thinking_on =
         crate::llm::thinking::thinking_enabled(child_settings) && !cut_hold.thinking_off;
-    let mut cut = if cut_hold.thinking_off {
-        crate::llm::thinking::ThinkingCut::held(use_tools)
-    } else {
-        crate::llm::thinking::ThinkingCut::start(thinking_on, use_tools)
-    };
+    let mut cut = cut_hold.next_cut(thinking_on, use_tools);
     let mut bridge_retried = false;
     let mut thinking_off_settings = None;
     loop {
@@ -1429,7 +1407,7 @@ async fn stream_child_with_recovery(
             }
             _ => {}
         }
-        let reply = child_cut_reply(&streamed);
+        let reply = commands::cut_reply(&streamed);
         let step = if cut.in_recovery() || matches!(reply, crate::llm::thinking::CutReply::OverCap)
         {
             cut.observe(reply)
@@ -1440,7 +1418,9 @@ async fn stream_child_with_recovery(
             crate::llm::thinking::CutStep::Pass => return streamed,
             crate::llm::thinking::CutStep::Again(_) => continue,
             crate::llm::thinking::CutStep::Answer { tools } => {
-                cut_hold.observe_answer(tools);
+                let asked_for_tools =
+                    request.tools && reply == crate::llm::thinking::CutReply::NeedsTools;
+                cut_hold.observe_answer(tools, asked_for_tools);
                 return streamed;
             }
             crate::llm::thinking::CutStep::Stop { over_cap: true } => {
@@ -3139,6 +3119,42 @@ mod tests {
             "{}",
             requests[1]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn child_runs_the_tool_call_from_the_thinking_off_retry() {
+        let (dir, state) = test_state();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let (port, seen) = serve_script_recording(vec![
+            reasoning_over_cap(),
+            tool_call("search_index", r#"{"query":"OrionContract"}"#),
+            content_stop("調査結果です。"),
+        ]);
+        point_subagent(&state, port);
+        state.settings.write().llm_thinking = "on".into();
+        let settings = state.settings.read().clone();
+        let outcomes = run_parent_delegates::<tauri::Wry>(
+            None,
+            state.clone(),
+            &settings,
+            &thread.id,
+            None,
+            false,
+            "req",
+            Arc::new(AtomicBool::new(false)),
+            &[(0, r#"{"mode":"research","task":"調べて"}"#.into())],
+        )
+        .await;
+        assert!(
+            outcomes[0].1.exec.content.contains("調査結果です"),
+            "{}",
+            outcomes[0].1.exec.content
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[2].contains("\"role\":\"tool\""), "{}", requests[2]);
+        assert!(requests[2].contains("\"tools\""), "{}", requests[2]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
