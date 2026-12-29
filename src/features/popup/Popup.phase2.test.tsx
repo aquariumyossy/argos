@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import popupCss from "./popup.css?raw";
 import type { SearchHit } from "../preview/types";
 
-const { mockInvoke } = vi.hoisted(() => ({
+const { mockInvoke, focusHandlers } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
+  focusHandlers: [] as Array<(event: { payload: boolean }) => void>,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -19,7 +20,13 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     isMaximized: async () => false,
     onResized: async () => () => {},
-    onFocusChanged: async () => () => {},
+    onFocusChanged: async (cb: (event: { payload: boolean }) => void) => {
+      focusHandlers.push(cb);
+      return () => {
+        const index = focusHandlers.indexOf(cb);
+        if (index >= 0) focusHandlers.splice(index, 1);
+      };
+    },
     minimize: async () => {},
     toggleMaximize: async () => {},
     startDragging: async () => {},
@@ -48,6 +55,7 @@ const fileHit: SearchHit = {
 };
 
 beforeEach(() => {
+  focusHandlers.length = 0;
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (cmd: string) => {
     if (cmd === "suggest_search_terms") return [];
@@ -161,6 +169,33 @@ describe("Popup Phase 2 H4", () => {
       await vi.advanceTimersByTimeAsync(6000);
     });
     expect(screen.queryByRole("button", { name: "ノートを開く" })).toBeNull();
+    vi.useRealTimers();
+  });
+
+  it("dismisses the keep notice after the window loses and regains focus", async () => {
+    await search();
+    fireEvent.click(screen.getAllByRole("button", { name: "ノートにキープ" })[0]);
+    const menu = await screen.findByRole("menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "新しいノート" }));
+    expect(await screen.findByText("新しいノートにキープした")).toBeTruthy();
+    await waitFor(() => {
+      expect(focusHandlers.length).toBeGreaterThan(0);
+    });
+    await act(async () => {
+      for (const handler of focusHandlers) handler({ payload: false });
+    });
+    vi.useFakeTimers();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(screen.getByText("新しいノートにキープした")).toBeTruthy();
+    await act(async () => {
+      for (const handler of focusHandlers) handler({ payload: true });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(screen.queryByText("新しいノートにキープした")).toBeNull();
     vi.useRealTimers();
   });
 });

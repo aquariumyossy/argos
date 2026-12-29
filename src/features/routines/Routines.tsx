@@ -388,9 +388,13 @@ export default function Routines() {
   }, [selectedId]);
 
   const openLatestForSelection = useCallback(
-    async (routineId: string | null) => {
+    async (routineId: string | null, force = false) => {
       if (!routineId || editingRef.current || creatingRef.current) return;
       if (!focusReadyRef.current) return;
+      if (!force && openRunRef.current) {
+        await loadRuns(routineId);
+        return;
+      }
       if (!(await isRoutinesWindowVisible())) {
         await loadRuns(routineId);
         return;
@@ -433,7 +437,6 @@ export default function Routines() {
         .onFocusChanged((event) => {
           if (event.payload) {
             setWindowVisible(true);
-            void openLatestForSelection(selectedIdRef.current);
           } else {
             void syncVisible();
           }
@@ -474,6 +477,10 @@ export default function Routines() {
       void loadRuns(selectedId).catch((err) => setError(String(err)));
       return;
     }
+    if (openRunRef.current) {
+      void loadRuns(selectedId).catch((err) => setError(String(err)));
+      return;
+    }
     void openLatestForSelection(selectedId);
   }, [focusReady, loadRuns, openLatestForSelection, selectedId, selectionEpoch, windowVisible]);
 
@@ -500,6 +507,7 @@ export default function Routines() {
             if (cancelled) return;
             if (opened.routineId !== selectedIdRef.current) return;
             setOpenRun(opened);
+            await loadRuns(selectedIdRef.current);
             await loadPendingByRoutine();
             return;
           } catch (err) {
@@ -808,7 +816,7 @@ export default function Routines() {
     const observer = new ResizeObserver(() => measure());
     observer.observe(el);
     return () => observer.disconnect();
-  }, [fontSize, promptExpanded, selected?.prompt, selectedId]);
+  }, [editing, fontSize, promptExpanded, selected?.prompt, selectedId]);
 
   const badge = pendingBadgeLabel(pendingCount);
 
@@ -852,7 +860,8 @@ export default function Routines() {
                     setEditing(false);
                     setDraft(parseSchedule(row));
                     if (row.id === selectedId) {
-                      void openLatestForSelection(row.id);
+                      skipAutoOpenRef.current = false;
+                      void openLatestForSelection(row.id, true);
                       return;
                     }
                     autoOpenSeq.current += 1;

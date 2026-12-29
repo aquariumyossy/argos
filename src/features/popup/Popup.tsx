@@ -860,19 +860,27 @@ export default function Popup() {
     [armKeepNoticeTimer],
   );
 
-  const holdKeepNotice = useCallback(() => {
-    keepNoticeHoverRef.current = true;
+  const pauseKeepNoticeTimer = useCallback(() => {
     if (keepTimerRef.current) {
       clearTimeout(keepTimerRef.current);
       keepTimerRef.current = null;
     }
   }, []);
 
+  const resumeKeepNoticeTimer = useCallback(() => {
+    if (keepNoticeHoverRef.current || keepNoticeWindowHoldRef.current) return;
+    if (keepNoticeRef.current) armKeepNoticeTimer();
+  }, [armKeepNoticeTimer]);
+
+  const holdKeepNotice = useCallback(() => {
+    keepNoticeHoverRef.current = true;
+    pauseKeepNoticeTimer();
+  }, [pauseKeepNoticeTimer]);
+
   const releaseKeepNotice = useCallback(() => {
     keepNoticeHoverRef.current = false;
-    if (keepNoticeWindowHoldRef.current) return;
-    if (keepNotice) armKeepNoticeTimer();
-  }, [armKeepNoticeTimer, keepNotice]);
+    resumeKeepNoticeTimer();
+  }, [resumeKeepNoticeTimer]);
 
   useEffect(() => {
     return () => {
@@ -890,11 +898,11 @@ export default function Popup() {
           if (!keepNoticeRef.current) return;
           if (!event.payload) {
             keepNoticeWindowHoldRef.current = true;
-            holdKeepNotice();
+            pauseKeepNoticeTimer();
             return;
           }
           keepNoticeWindowHoldRef.current = false;
-          if (!keepNoticeHoverRef.current) releaseKeepNotice();
+          resumeKeepNoticeTimer();
         })
         .then((fn) => {
           if (cancelled) fn();
@@ -907,7 +915,7 @@ export default function Popup() {
       cancelled = true;
       unlisten?.();
     };
-  }, [holdKeepNotice, releaseKeepNotice, shotSeed]);
+  }, [pauseKeepNoticeTimer, resumeKeepNoticeTimer, shotSeed]);
 
   const hideHint = useCallback(() => {
     if (hintTimerRef.current) {

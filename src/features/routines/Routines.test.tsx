@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Routines from "./Routines";
 import { answerConfirm } from "../../components/confirmDialogTestHelpers";
@@ -407,6 +407,111 @@ describe("行動予定", () => {
     runningId = null;
     listeners.get("routines-updated")?.();
     expect(await screen.findByText("実行が終わりました。")).toBeTruthy();
+    await waitFor(() => {
+      expect(document.querySelector(".routines-runs .routines-badge")).toBeNull();
+    });
+  });
+
+  it("keeps an already open historical run after the window loses and regains focus", async () => {
+    pendingCount = 0;
+    runs = [{ ...pendingRun, pending: false, readAt: 1, result: "以前の結果です。" }];
+    render(<Routines />);
+    expect(await screen.findByText("以前の結果です。")).toBeTruthy();
+    runs = [
+      {
+        ...pendingRun,
+        id: "run2",
+        startedAt: pendingRun.startedAt + 60,
+        result: "新しい未読結果です。",
+        pending: true,
+      },
+      { ...pendingRun, pending: false, readAt: 1, result: "以前の結果です。" },
+    ];
+    pendingCount = 1;
+    await act(async () => {
+      for (const handler of windowState.focusHandlers) handler({ payload: false });
+    });
+    windowState.visible = true;
+    await act(async () => {
+      for (const handler of windowState.focusHandlers) handler({ payload: true });
+    });
+    expect(screen.getByText("以前の結果です。")).toBeTruthy();
+    expect(screen.queryByText("新しい未読結果です。")).toBeNull();
+    expect(
+      mockInvoke.mock.calls.some(
+        (call) => call[0] === "routine_open_run" && (call[1] as { id?: string })?.id === "run2",
+      ),
+    ).toBe(false);
+    expect(pendingCount).toBe(1);
+  });
+
+  it("keeps an explicit focus target when the window becomes visible", async () => {
+    const oldRun = {
+      ...pendingRun,
+      id: "old",
+      startedAt: pendingRun.startedAt - 60,
+      result: "以前の未読結果です。",
+      pending: true,
+    };
+    const newRun = {
+      ...pendingRun,
+      id: "new",
+      result: "新しい未読結果です。",
+      pending: true,
+    };
+    runs = [newRun, oldRun];
+    pendingCount = 2;
+    windowState.visible = false;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string }) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return [routine];
+        case "list_folders":
+          return [];
+        case "routine_pending_count":
+          return pendingCount;
+        case "routine_pending_runs":
+          return runs
+            .filter((row) => row.pending)
+            .map((row) => ({
+              id: row.id,
+              routineId: row.routineId,
+              routineName: routine.name,
+              startedAt: row.startedAt,
+              pending: true,
+            }));
+        case "routine_running_progress":
+          return null;
+        case "routine_list_runs":
+          return runs.map((row) => ({ ...row }));
+        case "routine_open_run": {
+          const current = runs.find((row) => row.id === args?.id) ?? runs[0] ?? pendingRun;
+          const opened = { ...current, pending: false, readAt: 1 };
+          runs = runs.map((row) => (row.id === opened.id ? opened : row));
+          pendingCount = runs.filter((row) => row.pending).length;
+          return opened;
+        }
+        case "routine_take_focus":
+          return { routineId: "r1", runId: "old" };
+        case "routine_running_id":
+          return runningId;
+        default:
+          return null;
+      }
+    });
+    render(<Routines />);
+    expect(await screen.findByText("以前の未読結果です。")).toBeTruthy();
+    windowState.visible = true;
+    await act(async () => {
+      for (const handler of windowState.focusHandlers) handler({ payload: true });
+    });
+    expect(screen.getByText("以前の未読結果です。")).toBeTruthy();
+    expect(screen.queryByText("新しい未読結果です。")).toBeNull();
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "routine_open_run")).toEqual([
+      ["routine_open_run", { id: "old" }],
+    ]);
   });
 
   it("shows 全文を表示 after the instruction box is measured again", async () => {
@@ -431,6 +536,45 @@ describe("行動予定", () => {
       Object.defineProperty(prompt, "scrollHeight", { configurable: true, value: 96 });
       Object.defineProperty(prompt, "clientHeight", { configurable: true, value: 32 });
       observers.forEach((notify) => notify());
+      expect(await screen.findByRole("button", { name: "全文を表示" })).toBeTruthy();
+    } finally {
+      routine.prompt = original;
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores 全文を表示 after leaving edit mode", async () => {
+    const original = routine.prompt;
+    routine.prompt = "毎朝のメールを確認して、期限が近いものをまとめてください。".repeat(4);
+    const observers: Array<() => void> = [];
+    class FakeResizeObserver {
+      callback: () => void;
+      constructor(callback: () => void) {
+        this.callback = callback;
+      }
+      observe() {
+        observers.push(this.callback);
+      }
+      disconnect() {}
+      unobserve() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+    const measure = () => {
+      const prompt = screen.getByText(routine.prompt);
+      Object.defineProperty(prompt, "scrollHeight", { configurable: true, value: 96 });
+      Object.defineProperty(prompt, "clientHeight", { configurable: true, value: 32 });
+      observers.forEach((notify) => notify());
+    };
+    try {
+      render(<Routines />);
+      await screen.findByText(routine.prompt);
+      measure();
+      expect(await screen.findByRole("button", { name: "全文を表示" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "編集" }));
+      expect(await screen.findByText("行動予定を編集")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+      await screen.findByText(routine.prompt);
+      measure();
       expect(await screen.findByRole("button", { name: "全文を表示" })).toBeTruthy();
     } finally {
       routine.prompt = original;
