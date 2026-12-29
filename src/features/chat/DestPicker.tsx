@@ -88,6 +88,7 @@ export default function DestPicker({
   const [activeId, setActiveId] = useState("");
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   const load = useCallback(async () => {
     const list = await loadItems();
@@ -115,6 +116,20 @@ export default function DestPicker({
     };
     document.addEventListener("mousedown", onDoc);
     return () => document.removeEventListener("mousedown", onDoc);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    // Capture phase, so the Popup, Preview or pane behind the menu does not close too.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [open]);
 
   useLayoutEffect(() => {
@@ -155,6 +170,7 @@ export default function DestPicker({
       onMouseDown={(e) => e.stopPropagation()}
     >
       <button
+        ref={triggerRef}
         type="button"
         className={buttonClassName}
         title={title}
