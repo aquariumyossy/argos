@@ -290,3 +290,21 @@ describe("filter labels", () => {
     expect(INPUT_SUGGEST_HINT).toBe("↓で履歴候補");
   });
 });
+
+describe("Enter with a control focused", () => {
+  it("leaves plain Enter to the control", () => {
+    expect(decidePopupKey(key({ key: "Enter" }), ctx({ controlFocused: true }))).toBe("ignore");
+  });
+
+  it("keeps Esc and the modified Enter shortcuts", () => {
+    const focused = ctx({ controlFocused: true });
+    const unfocused = ctx();
+    for (const event of [
+      key({ key: "Escape" }),
+      key({ key: "Enter", ctrlKey: true }),
+      key({ key: "Enter", shiftKey: true }),
+    ]) {
+      expect(decidePopupKey(event, focused)).toBe(decidePopupKey(event, unfocused));
+    }
+  });
+});

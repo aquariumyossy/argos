@@ -58,6 +58,7 @@ import {
   IconSave,
 } from "./previewIcons";
 import { useConfirm } from "../../components/ConfirmDialog";
+import { isInteractiveTarget } from "../../components/isInteractiveTarget";
 import type { PreviewFileResult, PreviewTarget, SearchHit } from "./types";
 import "./preview.css";
 
@@ -161,13 +162,6 @@ function pdfPageNo(paragraphId: string | undefined): number | null {
 
 function destMenuOpen(root: ParentNode): boolean {
   return Boolean(root.querySelector('[aria-expanded="true"]'));
-}
-
-function shortcutFromControl(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  return Boolean(
-    target.closest("button, a, input, textarea, select, [role='button']"),
-  );
 }
 
 function previewNavIds(file: PreviewFileResult | null): string[] {
@@ -1051,7 +1045,12 @@ export default function PreviewView({
         closePreview();
         return;
       }
-      if (embedded && shortcutFromControl(e.target)) return;
+      const fromControl = isInteractiveTarget(e.target);
+      if (embedded && fromControl) return;
+      // Plain Enter on a button or link belongs to that control.
+      const plainEnter =
+        e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+      if (plainEnter && fromControl) return;
       // Chat headings also use aria-expanded. Only a menu inside this view
       // should swallow the pane shortcuts.
       if (destMenuOpen(embedded ? (scope ?? document) : document)) return;

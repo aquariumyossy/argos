@@ -54,6 +54,7 @@ import {
   selectionIsQuoted,
   toggleAdjacentQuotes,
 } from "./queryEdit";
+import { isInteractiveTarget } from "../../components/isInteractiveTarget";
 import "./popup.css";
 
 export type { ParagraphHit, SearchHit };
@@ -1432,6 +1433,8 @@ export default function Popup() {
           query,
           suggestionHighlightActive: suggestHighlightActive,
           caretInInput: document.activeElement === inputRef.current,
+          controlFocused:
+            e.target !== inputRef.current && isInteractiveTarget(e.target),
           resultNavStarted: resultNavStartedRef.current,
           suggestionsReady: suggestionsForQueryRef.current === query,
         },

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SearchHit } from "../preview/types";
 
@@ -332,4 +332,110 @@ describe("Popup keyboard", () => {
     fireEvent.change(input, { target: { value: "売掛金請求" } });
     expect(screen.getByText("↓で履歴候補")).toBeTruthy();
   });
+});
+
+describe("Popup Enter on a focused control", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  async function searched() {
+    const { default: Popup } = await import("./Popup");
+    render(<Popup />);
+    const input = await typeQuery("売掛金");
+    return input;
+  }
+
+  async function settle() {
+    await act(async () => {
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(500);
+    });
+  }
+
+  // A browser clicks the focused button unless keydown was cancelled.
+  async function pressEnterOn(button: HTMLElement) {
+    button.focus();
+    const notCancelled = fireEvent.keyDown(button, { key: "Enter" });
+    expect(notCancelled).toBe(true);
+    fireEvent.click(button);
+    await settle();
+  }
+
+  function commands() {
+    return mockInvoke.mock.calls.map((call) => call[0]);
+  }
+
+  it.each([
+    ["設定", "show_settings_window"],
+    ["閉じる", "hide_popup"],
+    ["フォルダを開く", "open_containing_folder"],
+  ])("runs %s and does not open the selected hit", async (name, command) => {
+    await searched();
+    await pressEnterOn(screen.getAllByRole("button", { name })[0]);
+    expect(commands()).toContain(command);
+    expect(commands()).not.toContain("open_hit");
+  });
+
+  it("opens and clears the folder filter without opening the selected hit", async () => {
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_search_scopes") {
+        return { scopes: [{ path: "C:/cases", label: "cases", isRoot: true }] };
+      }
+      return base(cmd, args);
+    });
+    await searched();
+    await pressEnterOn(screen.getByRole("button", { name: "検索対象フォルダを絞る" }));
+    await settle();
+    const picker = screen.getByRole("listbox", { name: "検索対象フォルダ" });
+
+    await pressEnterOn(within(picker).getAllByRole("option")[0]);
+    const clear = screen.getByRole("button", { name: "フォルダ絞り込みを解除" });
+
+    await pressEnterOn(clear);
+    expect(screen.queryByRole("button", { name: "フォルダ絞り込みを解除" })).toBeNull();
+    expect(commands()).not.toContain("open_hit");
+  });
+
+  it("still opens the selected hit from the search input", async () => {
+    const input = await searched();
+    input.focus();
+    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
+    expect(commands().filter((command) => command === "open_hit")).toHaveLength(1);
+  });
+});
+
+describe("Popup Esc with a destination menu open", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  it.each(["ノートにキープ", "チャットに送る"])(
+    "closes only the %s menu and returns focus to its button",
+    async (name) => {
+      const base = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd: string, args?: unknown) =>
+        cmd === "list_notes" || cmd === "llm_list_threads" ? [] : base(cmd, args),
+      );
+      const { default: Popup } = await import("./Popup");
+      render(<Popup />);
+      await typeQuery("売掛金");
+      const trigger = screen.getAllByRole("button", { name })[0];
+      trigger.focus();
+      fireEvent.click(trigger);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const menu = screen.getByRole("menu");
+
+      fireEvent.keyDown(within(menu).getAllByRole("menuitem")[0], { key: "Escape" });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+      expect(mockInvoke.mock.calls.map((call) => call[0])).not.toContain("hide_popup");
+
+      fireEvent.keyDown(trigger, { key: "Escape" });
+      expect(mockInvoke.mock.calls.map((call) => call[0])).toContain("hide_popup");
+    },
+  );
 });
