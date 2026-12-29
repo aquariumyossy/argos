@@ -909,8 +909,16 @@ pub struct LlmSourceRow {
 }
 
 impl LlmSourceRow {
+    /// A tool hit kept under an answer that cited nothing. It is listed with that
+    /// answer only: never pending, and never sent to the model again.
+    pub fn is_candidate(&self) -> bool {
+        self.is_tool_origin()
+            && self.injected_user_message_id.trim().is_empty()
+            && !self.cited_assistant_message_id.trim().is_empty()
+    }
+
     pub fn is_pending(&self) -> bool {
-        self.injected_user_message_id.trim().is_empty()
+        self.injected_user_message_id.trim().is_empty() && !self.is_candidate()
     }
 
     pub fn is_tool_origin(&self) -> bool {
@@ -935,6 +943,9 @@ impl LlmSourceRow {
 
     /// Ready to put into an LLM 出典 block (OCR finished, body present).
     pub fn is_injectable(&self) -> bool {
+        if self.is_candidate() {
+            return false;
+        }
         let st = self.ocr_status.trim();
         if st.eq_ignore_ascii_case("pending") || st.eq_ignore_ascii_case("error") {
             return false;
@@ -6892,7 +6903,7 @@ impl Db {
         let mut find = conn.prepare(
             "SELECT id FROM llm_thread_sources
              WHERE thread_id=?1 AND path=?2 AND paragraph_id=?3
-               AND injected_user_message_id = ''
+               AND injected_user_message_id = '' AND cited_assistant_message_id = ''
              LIMIT 1",
         )?;
         let pending_id: Option<String> = find
@@ -7023,7 +7034,7 @@ impl Db {
         let mut find = conn.prepare(
             "SELECT id FROM llm_thread_sources
              WHERE thread_id=?1 AND lower(path)=lower(?2) AND paragraph_id=?3
-               AND injected_user_message_id = ''
+               AND injected_user_message_id = '' AND cited_assistant_message_id = ''
              LIMIT 1",
         )?;
         let pending_id: Option<String> = find
@@ -7148,7 +7159,7 @@ impl Db {
         let sql = format!(
             "SELECT {LLM_SOURCE_COLS} FROM llm_thread_sources
              WHERE thread_id=?1 AND lower(path)=lower(?2) AND paragraph_id=?3
-               AND injected_user_message_id = ''
+               AND injected_user_message_id = '' AND cited_assistant_message_id = ''
              LIMIT 1"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -7172,7 +7183,7 @@ impl Db {
         let sql = format!(
             "SELECT {LLM_SOURCE_COLS} FROM llm_thread_sources
              WHERE thread_id=?1 AND lower(path)=lower(?2)
-               AND injected_user_message_id = ''
+               AND injected_user_message_id = '' AND cited_assistant_message_id = ''
              ORDER BY sort_order ASC LIMIT 1"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -7355,6 +7366,8 @@ impl Db {
         let sql = format!(
             "SELECT {LLM_SOURCE_COLS} FROM llm_thread_sources
              WHERE thread_id=?1 AND lower(path)=lower(?2) AND paragraph_id=''
+               AND NOT (origin='tool' AND injected_user_message_id=''
+                        AND cited_assistant_message_id!='')
              ORDER BY CASE WHEN injected_user_message_id = '' THEN 0 ELSE 1 END,
                       created_at DESC
              LIMIT 1"
@@ -7379,8 +7392,29 @@ impl Db {
             conn.execute(
                 "UPDATE llm_thread_sources
                  SET injected_user_message_id=?1, cited_assistant_message_id=?2, cite_no=?3
-                 WHERE id=?4 AND injected_user_message_id=''",
+                 WHERE id=?4 AND injected_user_message_id=''
+                   AND cited_assistant_message_id=''",
                 rusqlite::params![user_message_id, assistant_message_id, cite_no, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Keep these uncited tool hits under `assistant_message_id` so
+    /// [`Self::delete_uncited_tool_sources`] leaves them.
+    pub fn keep_llm_source_candidates(
+        &self,
+        ids: &[String],
+        assistant_message_id: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock();
+        for id in ids {
+            conn.execute(
+                "UPDATE llm_thread_sources
+                 SET cited_assistant_message_id=?1
+                 WHERE id=?2 AND origin='tool' AND injected_user_message_id=''
+                   AND cited_assistant_message_id=''",
+                rusqlite::params![assistant_message_id, id],
             )?;
         }
         Ok(())
@@ -7390,7 +7424,8 @@ impl Db {
         let conn = self.conn.lock();
         let n = conn.execute(
             "DELETE FROM llm_thread_sources
-             WHERE thread_id=?1 AND origin='tool' AND injected_user_message_id=''",
+             WHERE thread_id=?1 AND origin='tool' AND injected_user_message_id=''
+               AND cited_assistant_message_id=''",
             [thread_id],
         )?;
         Ok(n)

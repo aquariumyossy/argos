@@ -482,6 +482,82 @@ describe("search result badges", () => {
   });
 });
 
+describe("uncited answer notice", () => {
+  const notice = "引用なし（以下の出典候補を参照してください）";
+  const candidate = () =>
+    src({
+      id: "s1",
+      title: "官報",
+      path: "C:/docs/官報.pdf",
+      citeNo: 1,
+      sortOrder: 1,
+      citedAssistantMessageId: "a",
+      injectedUserMessageId: "",
+    });
+
+  it("lists the stored candidates under an answer that cites nothing", async () => {
+    messages = [
+      row({ id: "u", role: "user", content: "調べて" }),
+      row({ id: "a", role: "assistant", content: "該当する記述はあります。" }),
+    ];
+    sources = [candidate()];
+    await renderChat();
+    const shown = await screen.findByText(notice);
+    expect(shown.classList.contains("chat-answer-flag")).toBe(true);
+    const summary = screen.getByText("検索結果（1件）");
+    expect(shown.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(summary);
+    expect(screen.getByRole("button", { name: "[1] 官報" })).toBeTruthy();
+  });
+
+  it("stays quiet when the answer cites a source", async () => {
+    messages = [
+      row({ id: "u", role: "user", content: "調べて" }),
+      row({ id: "a", role: "assistant", content: "官報にあります [1]" }),
+    ];
+    sources = [{ ...candidate(), injectedUserMessageId: "u" }];
+    await renderChat();
+    expect(await screen.findByRole("button", { name: "[1] 官報" })).toBeTruthy();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it("stays quiet when an uncited answer has no candidates", async () => {
+    messages = [
+      row({ id: "u", role: "user", content: "要約して" }),
+      row({ id: "a", role: "assistant", content: "要約です。" }),
+    ];
+    sources = [
+      src({
+        id: "manual",
+        origin: "attach",
+        title: "契約書.txt",
+        citeNo: 1,
+        citedAssistantMessageId: "a",
+        injectedUserMessageId: "u",
+      }),
+    ];
+    await renderChat();
+    expect(await screen.findByRole("button", { name: "[1] 契約書.txt" })).toBeTruthy();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it("does not list an earlier candidate as a source of the running turn", async () => {
+    messages = [
+      row({ id: "u", role: "user", content: "調べて" }),
+      row({ id: "a", role: "assistant", content: "該当する記述はあります。" }),
+    ];
+    sources = [candidate()];
+    await renderChat();
+    await screen.findByText(notice);
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await screen.findByText("生成中…");
+    const streaming = document.querySelector(".chat-msg.streaming");
+    if (!(streaming instanceof HTMLElement)) throw new Error("streaming message missing");
+    expect(within(streaming).queryByText(/検索結果/)).toBeNull();
+    expect(streaming.textContent).not.toContain("官報");
+  });
+});
+
 describe("thinking and tool history", () => {
   it("collapses a finished multi-step turn and keeps the file notice visible", async () => {
     messages = [

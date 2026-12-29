@@ -9,13 +9,14 @@ use tauri_plugin_opener::OpenerExt;
 use crate::db::{LlmMessageRow, LlmSourceRow, LlmThreadRow, NoteReview};
 use crate::llm::context::{
     answer_has_phantom_cites, assemble_turns, assemble_turns_with_suffix, cap_chars,
-    citation_retry_warranted, consumed_cited_in_answer, context_budget, estimate_tokens,
+    consumed_cited_in_answer, context_budget, estimate_tokens,
     fit_injected_turn, fit_tool_text, is_synthetic_user_turn, meter_question, meter_request_tokens,
     meter_usage_tokens_with_suffix, parse_cited_nos, sent_usage_tokens_with_suffix,
-    silent_end_notice, sources_for_citation_retry, sources_for_consumed, summary_trigger_reached,
+    silent_end_notice, sources_for_consumed, summary_trigger_reached,
     thread_sources_cited_in_answer, tool_schema_tokens, with_turn_hints, ChatTurn, ContextBudget,
     PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS, REASONING_CARRY_CAP, STOP_TOOLS_HINT,
 };
+use crate::llm::harness_metrics::{self, TurnMetrics};
 use crate::llm::summary::{self, SummaryAttempt};
 use crate::llm::tools::{self, ToolExec};
 use crate::llm::{self, files, LlmModelInfo};
@@ -2789,6 +2790,31 @@ async fn llm_send_inner<R: Runtime>(
     web_search: Option<bool>,
     reuse: bool,
 ) -> Result<LlmSendResult, String> {
+    let metrics = TurnMetrics::new(harness_metrics::SOURCE_CHAT);
+    let result = metrics
+        .scope(llm_send_turn(
+            app, state, thread_id, content, web_search, reuse,
+        ))
+        .await;
+    let outcome = match &result {
+        Ok(sent) if sent.cancelled => harness_metrics::Outcome::Stopped,
+        Ok(sent) if sent.error.is_some() => harness_metrics::Outcome::Error,
+        Ok(_) => harness_metrics::Outcome::Ok,
+        Err(err) if llm::is_cancelled_error(err) => harness_metrics::Outcome::Stopped,
+        Err(_) => harness_metrics::Outcome::Error,
+    };
+    metrics.write(&state.data_dir, outcome);
+    result
+}
+
+async fn llm_send_turn<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &Arc<AppState>,
+    thread_id: Option<String>,
+    content: String,
+    web_search: Option<bool>,
+    reuse: bool,
+) -> Result<LlmSendResult, String> {
     let web_search = web_search.unwrap_or(false);
     let content = content.trim().to_string();
     let user_text = content.clone();
@@ -2839,6 +2865,7 @@ async fn llm_send_inner<R: Runtime>(
     let state_arc = Arc::clone(state);
     let mut busy: Option<LlmBusyGuard> =
         Some(LlmBusyGuard::new(state_arc.clone(), request_id.clone()));
+    harness_metrics::turn_started();
 
     let partial = Arc::new(Mutex::new(PartialBuf::default()));
     let mut reused_id = None;
@@ -2937,8 +2964,10 @@ async fn llm_send_inner<R: Runtime>(
             kept,
         ));
     }
+    harness_metrics::set_model(&settings.llm_model);
     match llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await {
         Ok(()) => {
+            harness_metrics::set_model(&settings.llm_model);
             llm::endpoints::remember_thread_endpoint(&thread.id, &settings.llm_base_url);
             let _ = app.emit("llm-model-pinned", thread.id.clone());
         }
@@ -3268,9 +3297,9 @@ async fn llm_send_inner<R: Runtime>(
     let mut empty_reply = false;
     // Once a cut answers, later passes in this turn stay thinking-off.
     let mut cut_hold = llm::thinking::CutHold::default();
-    // First answer kept when a phantom retry (hint or source-block) comes back empty.
+    // First answer kept when a phantom retry comes back empty.
     let mut phantom_fallback: Option<PhantomOriginal> = None;
-    // Cut answer kept when a later phantom or citation retry fails.
+    // Cut answer kept when a later phantom retry fails.
     let mut recovered_cut: Option<RecoveredCut> = None;
     let mut kept_source_ids: Option<std::collections::HashSet<String>> = None;
     let mut result_text;
@@ -3360,12 +3389,9 @@ async fn llm_send_inner<R: Runtime>(
         }
         let turns_now = current_turns.clone();
         let mut bridge_retried = false;
+        let mut capped = false;
         let thinking_on = llm::thinking::thinking_enabled(&settings) && !cut_hold.thinking_off;
-        let mut cut = if cut_hold.thinking_off {
-            llm::thinking::ThinkingCut::held(with_tools)
-        } else {
-            llm::thinking::ThinkingCut::start(thinking_on, with_tools)
-        };
+        let mut cut = cut_hold.next_cut(thinking_on, with_tools);
         let mut thinking_off_settings = None;
         // The round-start flag stays true when stage 2 drops tools mid-round.
         // This follows the request that actually produced the response.
@@ -3413,6 +3439,10 @@ async fn llm_send_inner<R: Runtime>(
                 _ => {}
             }
             let reply = cut_reply(&streamed);
+            if reply == llm::thinking::CutReply::OverCap {
+                capped = true;
+                harness_metrics::thinking_cut();
+            }
             let step = if cut.in_recovery() || matches!(reply, llm::thinking::CutReply::OverCap) {
                 cut.observe(reply)
             } else {
@@ -3428,7 +3458,12 @@ async fn llm_send_inner<R: Runtime>(
                     continue;
                 }
                 llm::thinking::CutStep::Answer { tools } => {
-                    cut_hold.observe_answer(tools);
+                    let asked_for_tools =
+                        request.tools && reply == llm::thinking::CutReply::NeedsTools;
+                    cut_hold.observe_answer(tools, asked_for_tools);
+                    if capped && asked_for_tools {
+                        harness_metrics::thinking_cut_tool_recovered();
+                    }
                     if !tools {
                         use_tools = false;
                     }
@@ -3582,7 +3617,7 @@ async fn llm_send_inner<R: Runtime>(
                         ),
                     )?;
                 }
-                // A later phantom or citation retry failed. Keep the cut answer,
+                // A later phantom retry failed. Keep the cut answer,
                 // and only the sources that existed when it was written.
                 if let Some(kept) = take_kept_answer(&mut phantom_fallback, &mut recovered_cut) {
                     final_reasoning = kept.reasoning;
@@ -3802,7 +3837,7 @@ async fn llm_send_inner<R: Runtime>(
                     clear_partial(&partial);
                     continue;
                 }
-                // Leave before the citation retries, which would replace the notice.
+                // Leave before the phantom-cite retry, which would replace the notice.
                 if cut_again {
                     final_reasoning = out.reasoning;
                     final_finish_reason = out.finish_reason.clone();
@@ -3838,6 +3873,8 @@ async fn llm_send_inner<R: Runtime>(
                     break;
                 }
                 if use_tools && !out.tool_calls.is_empty() {
+                    harness_metrics::tool_round();
+                    let tool_timer = harness_metrics::ToolTimer::start();
                     produced_work = true;
                     let names: Vec<&str> = out
                         .tool_calls
@@ -4456,6 +4493,7 @@ async fn llm_send_inner<R: Runtime>(
                             let _ = state.db.insert_llm_notice(&thread.id, &notice);
                         }
                     }
+                    drop(tool_timer);
                     if let Some(pick) = show_pick.as_mut() {
                         refresh_shown_files(
                             &state.db,
@@ -4582,38 +4620,6 @@ async fn llm_send_inner<R: Runtime>(
                         }
                     }
                     continue;
-                }
-                // Search hits live in `role: tool`. The citation guide only fires for a
-                // user-turn 出典 block, so inject one before accepting a tool-only answer
-                // that did not copy [n]. Note reads stay badges and do not force this.
-                // A note's [n] counts as a citation, so unused index hits do not reset it.
-                if rounds > 0 && !consumed.is_empty() && !source_turn_injected {
-                    let all = state.db.list_llm_sources(&thread.id).unwrap_or_default();
-                    let retry_consumed = sources_for_citation_retry(&consumed, &all);
-                    if citation_retry_warranted(&consumed, &all, &out.content) {
-                        if inject_final_source_turn(
-                            &mut current_turns,
-                            &all,
-                            &retry_consumed,
-                            true,
-                            inject_budget,
-                        ) {
-                            source_turn_injected = true;
-                            use_tools = false;
-                            // This continue is itself a retry. Keep a phantom answer so an
-                            // empty follow-up does not throw it away, and so a source fetched
-                            // on the retry cannot bind to a number in that answer.
-                            remember_phantom_answer(
-                                &mut phantom_fallback,
-                                &out.content,
-                                &out.reasoning,
-                                &all,
-                            );
-                            emit_chat_reset(&app, &request_id, &thread.id);
-                            clear_partial(&partial);
-                            continue;
-                        }
-                    }
                 }
                 if !phantom_retried {
                     let all = state.db.list_llm_sources(&thread.id).unwrap_or_default();
@@ -4931,6 +4937,19 @@ async fn llm_send_inner<R: Runtime>(
                 .db
                 .consume_llm_sources(&cited, &user_message.id, &assistant.id)
                 .map_err(|e| e.to_string())?;
+        }
+        if result_kind != crate::db::LLM_MESSAGE_NOTICE
+            && parse_cited_nos(&result_text).is_empty()
+            && parse_cited_nos(&cited_body).is_empty()
+        {
+            keep_candidate_sources(
+                &state.db,
+                &thread.id,
+                &assistant.id,
+                &consumed,
+                kept_source_ids.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
         }
         if !wrote_note_ids.is_empty() {
             let all = state.db.list_llm_sources(&thread.id).unwrap_or_default();
@@ -6418,15 +6437,19 @@ pub fn llm_attached_file_path(
     Err("ファイルが見つかりません。".into())
 }
 
-fn cut_reply(result: &Result<llm::StreamOutcome, String>) -> llm::thinking::CutReply {
+pub(crate) fn cut_reply(
+    result: &Result<llm::StreamOutcome, String>,
+) -> llm::thinking::CutReply {
     match result {
         Err(e) if e.starts_with(llm::thinking::THINKING_RUNAWAY_PREFIX) => {
             llm::thinking::CutReply::OverCap
         }
         Err(e) if llm::is_tools_unsupported_error(e) => llm::thinking::CutReply::ToolsRejected,
         Err(_) => llm::thinking::CutReply::Other,
-        Ok(out) if !out.tool_calls.is_empty() || out.finish_reason == "tool_calls" => {
-            llm::thinking::CutReply::NeedsTools
+        Ok(out) if !out.tool_calls.is_empty() => llm::thinking::CutReply::NeedsTools,
+        // An unclosed tool call has its own single retry, so it is not empty.
+        Ok(out) if out.content.trim().is_empty() && !out.unclosed_tool_call => {
+            llm::thinking::CutReply::Empty
         }
         Ok(_) => llm::thinking::CutReply::Answer,
     }
@@ -6439,8 +6462,8 @@ fn phantom_retry_enables_tools(unlimited_rounds: bool, rounds: usize, max_rounds
 }
 
 /// Tools stay off when this turn already learned the server rejects them, and
-/// when cut recovery itself removed them. A tool-less citation re-request on a
-/// tool-capable server does not set `tools_locked_off`, so rounds may restore tools.
+/// when cut recovery itself removed them. A tool-less call on a tool-capable
+/// server does not set `tools_locked_off`, so rounds may restore tools.
 fn phantom_retry_tools_on(
     unlimited_rounds: bool,
     rounds: usize,
@@ -6636,6 +6659,7 @@ async fn rewrite_foreign_reply<R: Runtime>(
             kind: "status".into(),
         },
     );
+    harness_metrics::foreign_script_rewrite();
     let mut thinking_off = settings.clone();
     thinking_off.llm_thinking = "off".into();
     let prompt = crate::llm::han_fix::foreign_rewrite_request(&segments);
@@ -6721,6 +6745,26 @@ fn citations_kept_for_answer(
         }
     }
     cited
+}
+
+/// For an answer with no `[n]`: list this turn's search hits under it, so the
+/// reader can check them. Note reads stay badges and are not candidates.
+fn keep_candidate_sources(
+    db: &crate::db::Db,
+    thread_id: &str,
+    assistant_message_id: &str,
+    consumed: &[(String, i64)],
+    existed: Option<&std::collections::HashSet<String>>,
+) -> Result<(), rusqlite::Error> {
+    let ids: Vec<String> = db
+        .list_llm_sources(thread_id)?
+        .into_iter()
+        .filter(|row| row.is_tool_origin() && row.is_pending() && !row.is_note())
+        .filter(|row| consumed.iter().any(|(id, _)| id == &row.id))
+        .filter(|row| existed.is_none_or(|ids| ids.contains(&row.id)))
+        .map(|row| row.id)
+        .collect();
+    db.keep_llm_source_candidates(&ids, assistant_message_id)
 }
 
 struct RewrittenAnswer {
@@ -6845,6 +6889,7 @@ async fn rewrite_incomplete_answer<R: Runtime>(
     let app2 = app.clone();
     let req = request_id.to_string();
     let tid = thread_id.to_string();
+    harness_metrics::incomplete_rewrite();
     // The rewrite stream is not the kept answer. Note it only so a later
     // cancel does not treat the rewrite text as a second saved partial.
     let streamed = llm::stream_chat(
@@ -7798,7 +7843,16 @@ mod tests {
             finish_reason: "tool_calls".into(),
             ..llm::StreamOutcome::default()
         };
-        assert_eq!(cut_reply(&Ok(finish)), llm::thinking::CutReply::NeedsTools);
+        assert_eq!(
+            cut_reply(&Ok(finish)),
+            llm::thinking::CutReply::Empty,
+            "a tool_calls finish with no call and no text gave nothing to use"
+        );
+        let unclosed = llm::StreamOutcome {
+            unclosed_tool_call: true,
+            ..llm::StreamOutcome::default()
+        };
+        assert_eq!(cut_reply(&Ok(unclosed)), llm::thinking::CutReply::Answer);
     }
 
     #[test]
@@ -7822,7 +7876,7 @@ mod tests {
 
     fn phantom_tools_after(answer_tools: bool, rounds: usize, max_rounds: usize) -> bool {
         let mut hold = llm::thinking::CutHold::default();
-        hold.observe_answer(answer_tools);
+        hold.observe_answer(answer_tools, false);
         phantom_retry_tools_on(false, rounds, max_rounds, hold.tools_off, false)
     }
 
@@ -7893,10 +7947,10 @@ mod tests {
         };
         assert!(
             tools,
-            "a tool-capable citation re-request must still be allowed to restore tools"
+            "a tool-capable re-request must still be allowed to restore tools"
         );
         let mut hold = llm::thinking::CutHold::default();
-        hold.observe_answer(tools);
+        hold.observe_answer(tools, false);
         assert!(!hold.tools_off);
         let tools_on = phantom_retry_tools_on(false, 0, 8, hold.tools_off, retried_without_tools);
         assert!(
@@ -8594,7 +8648,7 @@ mod tests {
             panic!("the thinking-off resend should answer");
         };
         let mut hold = llm::thinking::CutHold::default();
-        hold.observe_answer(still);
+        hold.observe_answer(still, false);
         let mut recovered = None;
         remember_recovered_cut(
             &mut recovered,
@@ -8731,6 +8785,10 @@ mod tests {
             first.observe(llm::thinking::CutReply::OverCap),
             llm::thinking::CutStep::Again(_)
         ));
+        assert!(matches!(
+            first.observe(llm::thinking::CutReply::OverCap),
+            llm::thinking::CutStep::Again(req) if !req.tools
+        ));
         assert_eq!(
             first.observe(llm::thinking::CutReply::OverCap),
             llm::thinking::CutStep::Stop { over_cap: true }
@@ -8747,29 +8805,6 @@ mod tests {
         assert!(
             recovered_cut_to_keep(&none).is_none(),
             "the first thinking-off resend still fails when it hits the cap"
-        );
-    }
-
-    #[test]
-    fn citation_rerequest_cap_keeps_the_uncited_cut_body() {
-        let body = "三か月以内です。";
-        let (hold, recovered) = cut_then_answer(true, body);
-        let mut phantom = None;
-        remember_phantom_answer(&mut phantom, body, "", &[]);
-        assert!(
-            phantom.is_none(),
-            "this body has no [n], so the phantom slot does not keep it"
-        );
-        let mut retry = llm::thinking::ThinkingCut::held(false);
-        assert_eq!(
-            retry.observe(llm::thinking::CutReply::OverCap),
-            llm::thinking::CutStep::Stop { over_cap: true }
-        );
-        let kept = recovered_cut_to_keep(&recovered).expect("the uncited body is saved");
-        assert_eq!(kept.content, body);
-        assert_eq!(
-            hold.notice(false, &kept.content),
-            Some(llm::thinking::THINKING_CUT_NOTICE)
         );
     }
 
@@ -10449,7 +10484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_cut_call_after_a_tool_round_skips_the_citation_retry() {
+    async fn second_cut_call_after_a_tool_round_ends_with_the_notice() {
         let said = "検索結果を踏まえて、続けて本文を確認します。";
         let (dir, db, thread, result, requests) = send_question(
             "cut-rounds",
@@ -10914,7 +10949,7 @@ mod tests {
             vec![
                 content_stop("根拠は [9] です。"),
                 reasoning_over_cap(),
-                content_and_search("確認します。", "OrionContract"),
+                reasoning_over_cap(),
                 content_stop(embedded),
             ],
             false,
@@ -10946,7 +10981,7 @@ mod tests {
             8,
             vec![
                 reasoning_over_cap(),
-                content_and_search("確認します。", "OrionContract"),
+                reasoning_over_cap(),
                 content_stop(embedded),
             ],
             false,
@@ -10966,16 +11001,6 @@ mod tests {
             .any(|message| message.content == llm::thinking::THINKING_CUT_NOTICE));
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    fn stage2_reasoning_body_then(last: Vec<u8>) -> Vec<Vec<u8>> {
-        vec![
-            content_and_search("", "OrionContract"),
-            reasoning_over_cap(),
-            content_and_search("確認します。", "OrionContract"),
-            reasoning_only_tool_call("結論は三か月です。"),
-            last,
-        ]
     }
 
     fn assert_stage2_reasoning_body_kept(messages: &[crate::db::LlmMessageRow]) {
@@ -10999,57 +11024,215 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llm_send_keeps_a_stage2_reasoning_body_when_the_source_retry_fails() {
-        let (dir, db, thread, result) = send_script(
-            "stage2-reason-500",
+    async fn llm_send_keeps_a_stage2_reasoning_body_without_asking_for_citations() {
+        let (dir, db, thread, result, requests) = send_question(
+            "stage2-reason",
             8,
-            stage2_reasoning_body_then(http_status(
-                500,
-                "Internal Server Error",
-                r#"{"error":"failed"}"#,
-            )),
+            vec![
+                content_and_search("", "OrionContract"),
+                reasoning_over_cap(),
+                reasoning_over_cap(),
+                reasoning_only_tool_call("結論は三か月です。"),
+                content_stop("書き直しました。[1]"),
+            ],
             true,
+            "調べて",
         )
         .await;
         assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 4, "{requests:?}");
         let messages = db.list_llm_messages(&thread.id).unwrap();
         assert_stage2_reasoning_body_kept(&messages);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn index_text(state: &crate::state::AppState, dir: &std::path::Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        state
+            .backend
+            .index_file(
+                &path,
+                &path.to_string_lossy(),
+                "",
+                1,
+                20,
+                &crate::extractor::ExtractedDoc {
+                    title: name.into(),
+                    pages: vec![body.into()],
+                },
+            )
+            .unwrap();
+    }
+
     #[tokio::test]
-    async fn llm_send_keeps_a_stage2_reasoning_body_when_the_source_retry_is_empty() {
-        let (dir, db, thread, result) = send_script(
-            "stage2-reason-empty",
+    async fn an_uncited_answer_is_not_rewritten_and_keeps_its_candidate_sources() {
+        let (dir, db, thread, result, requests) = send_question(
+            "uncited",
             8,
-            stage2_reasoning_body_then(content_stop("")),
+            vec![
+                content_and_search("", "OrionContract"),
+                content_stop("期間は三か月です。"),
+                content_stop("期間は三か月です。[1]"),
+            ],
             true,
+            "調べて",
         )
         .await;
         assert!(result.error.is_none(), "{:?}", result.error);
-        let messages = db.list_llm_messages(&thread.id).unwrap();
-        assert_stage2_reasoning_body_kept(&messages);
+        assert_eq!(requests.len(), 2, "no citation retry: {requests:?}");
+        let answer = final_answer(&db.list_llm_messages(&thread.id).unwrap()).clone();
+        assert_eq!(answer.content, "期間は三か月です。");
+        // `db` is a fresh connection to the same file, so this is what a reload reads.
+        let sources = db.list_llm_sources(&thread.id).unwrap();
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(sources[0].cited_assistant_message_id, answer.id);
+        assert!(sources[0].injected_user_message_id.is_empty());
+        assert!(sources[0].is_candidate());
+        assert!(!sources[0].is_pending());
+        assert!(!sources[0].is_injectable());
+        db.delete_uncited_tool_sources(&thread.id).unwrap();
+        assert_eq!(db.list_llm_sources(&thread.id).unwrap().len(), 1);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn llm_send_keeps_a_stage2_reasoning_body_when_the_source_retry_embeds_a_tool_call() {
-        let (dir, db, thread, result) = send_script(
-            "stage2-reason-embed",
-            8,
-            stage2_reasoning_body_then(content_stop(
-                "まだ調べます。<tool_call>{\"name\":\"search_index\",\"arguments\":{\"query\":\"OrionContract\"}}</tool_call>",
-            )),
-            true,
-        )
-        .await;
-        assert!(result.error.is_none(), "{:?}", result.error);
-        let messages = db.list_llm_messages(&thread.id).unwrap();
-        assert_stage2_reasoning_body_kept(&messages);
-        drop(db);
+    async fn a_later_turn_neither_sends_nor_reuses_an_earlier_candidate() {
+        let dir = std::env::temp_dir().join(format!("argos-candidate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(vec![
+            content_and_search("", "OrionContract"),
+            content_stop("期間は三か月です。"),
+            content_stop("はい。"),
+            content_and_search("", "OrionContract"),
+            content_stop("根拠は [2] です。"),
+        ]);
+        let state = test_state(&dir, port, 8);
+        index_text(&state, &dir, "contract.txt", "OrionContract の期間は三か月です。");
+        let app = tauri::test::mock_app();
+        let mut thread_id = None;
+        let mut answers = Vec::new();
+        for question in ["調べて", "確認した", "根拠を付けて"] {
+            let result = llm_send_inner(
+                app.handle(),
+                &state,
+                thread_id.clone(),
+                question.to_string(),
+                Some(false),
+                false,
+            )
+            .await
+            .expect("llm_send");
+            assert!(result.error.is_none(), "{:?}", result.error);
+            thread_id = Some(result.thread.id.clone());
+            answers.push(result.assistant_message.expect("answer").id);
+        }
+        let thread_id = thread_id.unwrap();
+        let requests = seen.lock().unwrap().clone();
+        let body: serde_json::Value = serde_json::from_str(&requests[2]).unwrap();
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .all(|message| !message["content"].to_string().contains("三か月")),
+            "a candidate must not return as a 出典 block: {}",
+            requests[2]
+        );
+        let sources = state.db.list_llm_sources(&thread_id).unwrap();
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        let candidate = sources.iter().find(|row| row.is_candidate()).expect("kept");
+        assert_eq!(candidate.cite_no, 1);
+        assert_eq!(candidate.cited_assistant_message_id, answers[0]);
+        let cited = sources.iter().find(|row| !row.is_candidate()).expect("new");
+        assert_eq!(cited.cite_no, 2);
+        assert_eq!(cited.cited_assistant_message_id, answers[2]);
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_cited_answer_still_drops_the_unused_tool_sources() {
+        let dir = std::env::temp_dir().join(format!("argos-cited-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(vec![
+            content_and_search("", "OrionContract"),
+            content_stop("期間は三か月です。[1]"),
+        ]);
+        let state = test_state(&dir, port, 8);
+        index_text(&state, &dir, "contract.txt", "OrionContract の期間は三か月です。");
+        index_text(&state, &dir, "memo.txt", "OrionContract の更新の覚え書きです。");
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "調べて".to_string(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[1].contains("contract.txt") && requests[1].contains("memo.txt"),
+            "both hits were retrieved: {}",
+            requests[1]
+        );
+        let sources = state.db.list_llm_sources(&result.thread.id).unwrap();
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(sources[0].cite_no, 1);
+        assert!(!sources[0].injected_user_message_id.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn candidate_sources_skip_notes_and_are_not_reused_as_pending() {
+        let (dir, db) = temp_db("candidates");
+        let thread = db.create_llm_thread("会話", true).unwrap();
+        let add = |path: &str, kind: &str| {
+            db.insert_llm_source_full(
+                &thread.id, "tool", path, "題", "", "本文", "", "unit", kind, "", "", None,
+            )
+            .unwrap()
+            .0
+        };
+        let web = add("https://example.com/a", "web");
+        let note = add("note:n1", "note");
+        let consumed = vec![
+            (web.id.clone(), web.cite_no),
+            (note.id.clone(), note.cite_no),
+        ];
+        keep_candidate_sources(&db, &thread.id, "answer-1", &consumed, None).unwrap();
+        db.delete_uncited_tool_sources(&thread.id).unwrap();
+        let left = db.list_llm_sources(&thread.id).unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].id, web.id);
+        assert!(db
+            .find_llm_source_by_path(&thread.id, "https://example.com/a")
+            .unwrap()
+            .is_none());
+        db.consume_llm_sources(&consumed, "user-2", "answer-2")
+            .unwrap();
+        assert_eq!(
+            db.list_llm_sources(&thread.id).unwrap()[0].cited_assistant_message_id,
+            "answer-1"
+        );
+        assert!(!answer_has_phantom_cites("本文", &left));
+        assert!(answer_has_phantom_cites(
+            &format!("根拠 [{}]", web.cite_no),
+            &left
+        ));
+        let again = add("https://example.com/a", "web");
+        assert_ne!(again.id, web.id);
+        assert!(again.cite_no > web.cite_no);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -11078,7 +11261,7 @@ mod tests {
             vec![
                 content_stop("根拠は [9] です。"),
                 reasoning_over_cap(),
-                content_and_search("確認します。", "OrionContract"),
+                reasoning_over_cap(),
                 content_and_search("まだ調べます。", "OrionContract"),
             ],
             false,
@@ -11109,7 +11292,7 @@ mod tests {
             8,
             vec![
                 reasoning_over_cap(),
-                content_and_search("確認します。", "OrionContract"),
+                reasoning_over_cap(),
                 content_and_search("まだ調べます。", "OrionContract"),
             ],
             false,
@@ -11127,6 +11310,117 @@ mod tests {
         assert!(!messages
             .iter()
             .any(|message| message.content == llm::thinking::THINKING_CUT_NOTICE));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_runs_the_tool_call_from_the_thinking_off_retry() {
+        let (dir, db, thread, result, requests) = send_question(
+            "cut-tool-run",
+            8,
+            vec![
+                reasoning_over_cap(),
+                content_and_search("", "OrionContract"),
+                content_stop("期間は三か月です。[1]"),
+            ],
+            true,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[1].contains("\"tools\""), "{}", requests[1]);
+        assert!(
+            requests[2].contains("\"tools\""),
+            "tools stay on after the recovered call: {}",
+            requests[2]
+        );
+        let messages = db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().any(|message| {
+            message.role == "tool" && message.content.contains("OrionContract")
+        }));
+        assert_eq!(final_answer(&messages).content, "期間は三か月です。[1]");
+        assert!(messages
+            .iter()
+            .any(|message| message.content == llm::thinking::THINKING_CUT_NOTICE));
+
+        let lines = harness_metrics::read_log(&dir);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        for (key, expected) in [
+            ("llm_calls", 3),
+            ("calls_with_tools", 3),
+            ("calls_without_tools", 0),
+            ("tool_rounds", 1),
+            ("structured_tool_calls", 1),
+            ("embedded_tool_calls", 0),
+            ("thinking_cut_count", 1),
+            ("thinking_cut_tool_recovered_count", 1),
+            ("citation_retry_count", 0),
+        ] {
+            assert_eq!(line[key], expected, "{key}: {line}");
+        }
+        assert_eq!(line["source"], "chat");
+        assert_eq!(line["outcome"], "ok");
+        assert_eq!(line["zero_tool_turn"], false);
+        let logged = std::fs::read_to_string(harness_metrics::log_path(&dir)).unwrap();
+        for text in ["調べて", "OrionContract", "期間", &thread.id] {
+            assert!(!logged.contains(text), "{text} is in the log: {logged}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_send_drops_tools_only_when_the_thinking_off_retry_fails() {
+        for (label, failed) in [
+            ("cut-twice", reasoning_over_cap()),
+            ("cut-empty", content_stop("")),
+        ] {
+            let (dir, db, thread, result, requests) = send_question(
+                label,
+                8,
+                vec![
+                    reasoning_over_cap(),
+                    failed,
+                    content_stop("分かる範囲の答えです。"),
+                ],
+                false,
+                "調べて",
+            )
+            .await;
+            assert!(result.error.is_none(), "{label}: {:?}", result.error);
+            assert_eq!(requests.len(), 3, "{label}: {requests:?}");
+            assert!(requests[1].contains("\"tools\""), "{}", requests[1]);
+            assert!(!requests[2].contains("\"tools\""), "{}", requests[2]);
+            let messages = db.list_llm_messages(&thread.id).unwrap();
+            assert_eq!(final_answer(&messages).content, "分かる範囲の答えです。");
+            drop(db);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_is_logged_as_an_error() {
+        let (dir, db, _thread, result, _requests) = send_question(
+            "metrics-error",
+            8,
+            vec![http_status(
+                400,
+                "Bad Request",
+                r#"{"error":{"message":"rejected"}}"#,
+            )],
+            false,
+            "調べて",
+        )
+        .await;
+        assert!(result.error.is_some());
+        let lines = harness_metrics::read_log(&dir);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["outcome"], "error");
+        assert_eq!(lines[0]["llm_calls"], 1);
+        assert_eq!(lines[0]["zero_tool_turn"], true);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1,0 +1,416 @@
+//! Counters and timings of one chat turn or routine run, appended as one JSON line
+//! to `<data_dir>/logs/harness-metrics.jsonl`.
+//!
+//! Only numbers, the outcome, the source, the time, and the model name are written.
+//! No prompt, answer, document text, or file name goes into this log.
+
+use std::future::Future;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::Value;
+
+pub const LOG_FILE: &str = "harness-metrics.jsonl";
+/// Past this size the file moves to `.1`, so both together stay near twice this.
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+pub const SOURCE_CHAT: &str = "chat";
+pub const SOURCE_ROUTINE: &str = "routine";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Ok,
+    Stopped,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub prompt: Option<u64>,
+    pub cached: Option<u64>,
+    pub completion: Option<u64>,
+}
+
+impl TokenUsage {
+    /// OpenAI-compatible `usage`. A missing or null field stays `None`.
+    pub fn from_payload(value: &Value) -> Self {
+        let read = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64);
+        Self {
+            prompt: read("/usage/prompt_tokens"),
+            cached: read("/usage/prompt_tokens_details/cached_tokens"),
+            completion: read("/usage/completion_tokens"),
+        }
+    }
+
+    /// Later chunks of one stream repeat or complete earlier ones.
+    pub fn update(&mut self, newer: Self) {
+        self.prompt = newer.prompt.or(self.prompt);
+        self.cached = newer.cached.or(self.cached);
+        self.completion = newer.completion.or(self.completion);
+    }
+
+    fn add(&mut self, other: Self) {
+        let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, b) => a.or(b),
+        };
+        self.prompt = sum(self.prompt, other.prompt);
+        self.cached = sum(self.cached, other.cached);
+        self.completion = sum(self.completion, other.completion);
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Counters {
+    /// Completions asked of the model. Transport retries of one request are not counted.
+    pub llm_calls: u32,
+    /// Replies of the main loop whose tool calls were run.
+    pub tool_rounds: u32,
+    pub structured_tool_calls: u32,
+    pub embedded_tool_calls: u32,
+    pub calls_with_tools: u32,
+    pub calls_without_tools: u32,
+    /// The citation retry was removed, so this stays 0.
+    pub citation_retry_count: u32,
+    pub incomplete_rewrite_count: u32,
+    pub foreign_script_rewrite_count: u32,
+    pub thinking_cut_count: u32,
+    pub thinking_cut_tool_recovered_count: u32,
+    pub tool_ms: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    started_turn: bool,
+    model: String,
+    counters: Counters,
+    usage: TokenUsage,
+}
+
+#[derive(Serialize)]
+struct Record<'a> {
+    timestamp: String,
+    source: &'a str,
+    model: &'a str,
+    outcome: Outcome,
+    zero_tool_turn: bool,
+    #[serde(flatten)]
+    counters: &'a Counters,
+    elapsed_ms: u64,
+    prompt_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+}
+
+pub struct TurnMetrics {
+    source: &'static str,
+    started: Instant,
+    inner: Mutex<Inner>,
+}
+
+tokio::task_local! {
+    static CURRENT: Arc<TurnMetrics>;
+}
+
+impl TurnMetrics {
+    pub fn new(source: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            started: Instant::now(),
+            inner: Mutex::new(Inner::default()),
+        })
+    }
+
+    /// Run `future` so that the record calls in this module count toward this turn.
+    pub async fn scope<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
+        CURRENT.scope(Arc::clone(self), future).await
+    }
+
+    /// Append the line. A send that never became a turn writes nothing, and a
+    /// write failure never fails the turn.
+    pub fn write(&self, data_dir: &Path, outcome: Outcome) {
+        let inner = self.inner.lock();
+        if !inner.started_turn {
+            return;
+        }
+        let record = Record {
+            timestamp: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+            source: self.source,
+            model: model_label(&inner.model),
+            outcome,
+            zero_tool_turn: inner.counters.tool_rounds == 0,
+            counters: &inner.counters,
+            elapsed_ms: elapsed_ms(self.started),
+            prompt_tokens: inner.usage.prompt,
+            cached_tokens: inner.usage.cached,
+            completion_tokens: inner.usage.completion,
+        };
+        let Ok(line) = serde_json::to_string(&record) else {
+            return;
+        };
+        if let Err(err) = append_line(&log_path(data_dir), &line, MAX_LOG_BYTES) {
+            eprintln!("argos: harness metrics write failed: {err}");
+        }
+    }
+}
+
+pub fn log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs").join(LOG_FILE)
+}
+
+/// Some servers report a local model file as the model name. Keep only its last part.
+fn model_label(model: &str) -> &str {
+    let model = model.trim();
+    let is_path = model.starts_with('/')
+        || model.starts_with('~')
+        || model.contains('\\')
+        || model.get(1..3) == Some(":/");
+    if !is_path {
+        return model;
+    }
+    model
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+}
+
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn append_line(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _guard = WRITE.lock();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if size > 0 && size + line.len() as u64 + 1 > max_bytes {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        std::fs::rename(path, PathBuf::from(old))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(format!("{line}\n").as_bytes())
+}
+
+/// No-op outside [`TurnMetrics::scope`].
+fn with_current(update: impl FnOnce(&mut Inner)) {
+    let _ = CURRENT.try_with(|turn| update(&mut turn.inner.lock()));
+}
+
+/// The send was accepted, so it is logged however it ends.
+pub fn turn_started() {
+    with_current(|inner| inner.started_turn = true);
+}
+
+pub fn set_model(model: &str) {
+    with_current(|inner| inner.model = model.to_string());
+}
+
+pub fn llm_call(tools_sent: bool) {
+    with_current(|inner| {
+        inner.counters.llm_calls += 1;
+        if tools_sent {
+            inner.counters.calls_with_tools += 1;
+        } else {
+            inner.counters.calls_without_tools += 1;
+        }
+    });
+}
+
+/// What one completion returned: the calls by delivery, and the reported tokens.
+pub fn llm_reply(structured_calls: usize, embedded_calls: usize, usage: TokenUsage) {
+    with_current(|inner| {
+        inner.counters.structured_tool_calls += structured_calls as u32;
+        inner.counters.embedded_tool_calls += embedded_calls as u32;
+        inner.usage.add(usage);
+    });
+}
+
+pub fn tool_round() {
+    with_current(|inner| inner.counters.tool_rounds += 1);
+}
+
+pub fn incomplete_rewrite() {
+    with_current(|inner| inner.counters.incomplete_rewrite_count += 1);
+}
+
+pub fn foreign_script_rewrite() {
+    with_current(|inner| inner.counters.foreign_script_rewrite_count += 1);
+}
+
+pub fn thinking_cut() {
+    with_current(|inner| inner.counters.thinking_cut_count += 1);
+}
+
+pub fn thinking_cut_tool_recovered() {
+    with_current(|inner| inner.counters.thinking_cut_tool_recovered_count += 1);
+}
+
+/// Adds the time until it is dropped to the tool execution total.
+pub struct ToolTimer(Instant);
+
+impl ToolTimer {
+    pub fn start() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Drop for ToolTimer {
+    fn drop(&mut self) {
+        let spent = elapsed_ms(self.0);
+        with_current(|inner| inner.counters.tool_ms += spent);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn read_log(data_dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log_path(data_dir))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("argos-metrics-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn one_line_sums_the_calls_of_a_turn() {
+        let dir = temp_dir();
+        let turn = TurnMetrics::new(SOURCE_CHAT);
+        turn.scope(async {
+            turn_started();
+            set_model("test-model");
+            llm_call(true);
+            llm_reply(
+                2,
+                0,
+                TokenUsage {
+                    prompt: Some(100),
+                    cached: None,
+                    completion: Some(7),
+                },
+            );
+            tool_round();
+            drop(ToolTimer::start());
+            llm_call(false);
+            llm_reply(
+                0,
+                1,
+                TokenUsage {
+                    prompt: Some(150),
+                    cached: Some(90),
+                    completion: None,
+                },
+            );
+        })
+        .await;
+        turn.write(&dir, Outcome::Ok);
+
+        let lines = read_log(&dir);
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert_eq!(line["source"], "chat");
+        assert_eq!(line["model"], "test-model");
+        assert_eq!(line["outcome"], "ok");
+        assert_eq!(line["llm_calls"], 2);
+        assert_eq!(line["calls_with_tools"], 1);
+        assert_eq!(line["calls_without_tools"], 1);
+        assert_eq!(line["structured_tool_calls"], 2);
+        assert_eq!(line["embedded_tool_calls"], 1);
+        assert_eq!(line["tool_rounds"], 1);
+        assert_eq!(line["zero_tool_turn"], false);
+        assert_eq!(line["citation_retry_count"], 0);
+        assert_eq!(line["prompt_tokens"], 250);
+        assert_eq!(line["cached_tokens"], 90);
+        assert_eq!(line["completion_tokens"], 7);
+        assert!(line["timestamp"]
+            .as_str()
+            .is_some_and(|ts| chrono::DateTime::parse_from_rfc3339(ts).is_ok()));
+        assert!(line["elapsed_ms"].is_u64() && line["tool_ms"].is_u64());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn unreported_tokens_are_null_and_a_refused_send_writes_nothing() {
+        let dir = temp_dir();
+        let refused = TurnMetrics::new(SOURCE_CHAT);
+        refused.scope(async {}).await;
+        refused.write(&dir, Outcome::Error);
+        assert!(!log_path(&dir).exists());
+
+        let turn = TurnMetrics::new(SOURCE_ROUTINE);
+        turn.scope(async { turn_started() }).await;
+        turn.write(&dir, Outcome::Stopped);
+        let line = &read_log(&dir)[0];
+        assert_eq!(line["source"], "routine");
+        assert_eq!(line["outcome"], "stopped");
+        assert_eq!(line["zero_tool_turn"], true);
+        assert!(line["prompt_tokens"].is_null());
+        assert!(line["cached_tokens"].is_null());
+        assert!(line["completion_tokens"].is_null());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_full_log_moves_aside_once() {
+        let dir = temp_dir();
+        let path = log_path(&dir);
+        for line in ["aaaa", "bbbb", "cccc", "dddd", "eeee"] {
+            append_line(&path, line, 12).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "eeee\n");
+        let old = path.with_file_name(format!("{LOG_FILE}.1"));
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "cccc\ndddd\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_model_file_path_is_logged_as_its_last_part() {
+        assert_eq!(model_label("qwen3-30b"), "qwen3-30b");
+        assert_eq!(model_label("Qwen/Qwen3-30B"), "Qwen/Qwen3-30B");
+        assert_eq!(model_label("/home/someone/models/q.gguf"), "q.gguf");
+        assert_eq!(model_label(r"C:\Users\someone\models\q.gguf"), "q.gguf");
+        assert_eq!(model_label("D:/models/q.gguf"), "q.gguf");
+    }
+
+    #[test]
+    fn usage_reads_the_openai_fields() {
+        let usage = TokenUsage::from_payload(&json!({
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 3,
+                "prompt_tokens_details": { "cached_tokens": 8 }
+            }
+        }));
+        assert_eq!(
+            usage,
+            TokenUsage {
+                prompt: Some(12),
+                cached: Some(8),
+                completion: Some(3),
+            }
+        );
+        assert_eq!(
+            TokenUsage::from_payload(&json!({ "usage": null })),
+            TokenUsage::default()
+        );
+    }
+}

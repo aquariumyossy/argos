@@ -1278,7 +1278,7 @@ pub fn thread_has_indexed_scan(sources: &[crate::db::LlmSourceRow]) -> bool {
 }
 
 fn is_indexed_scan_source(row: &crate::db::LlmSourceRow) -> bool {
-    if row.is_image() {
+    if row.is_image() || row.is_candidate() {
         return false;
     }
     let ext = scan_ext(&row.path);
@@ -3280,8 +3280,8 @@ fn read_saved_selection(
         Ok(articles) => articles,
         Err(message) => return ToolExec::text(message),
     };
-    let rows = match db.list_llm_sources_by_cite(thread_id, cite_no) {
-        Ok(rows) => rows,
+    let rows: Vec<_> = match db.list_llm_sources_by_cite(thread_id, cite_no) {
+        Ok(rows) => rows.into_iter().filter(|row| !row.is_candidate()).collect(),
         Err(e) => return ToolExec::text(format!("出典を読めません: {e}")),
     };
     if rows.is_empty() {
@@ -5382,6 +5382,26 @@ mod tests {
             kind: kind.into(),
             stored_relpath: String::new(),
             ocr_status: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_candidate_scan_is_not_offered_to_the_next_turn() {
+        let mut candidate = source_row("text", r"C:\scans\旧.pdf", 1);
+        candidate.title = "旧.pdf（OCR 1ページ目）".into();
+        candidate.cited_assistant_message_id = "a1".into();
+        assert!(candidate.is_candidate());
+        let attached = stored_image("new", 2, "新.png", None);
+        let sources = [candidate, attached];
+
+        assert!(!thread_has_indexed_scan(&sources));
+        for args in [
+            json!({"focus": "金額"}),
+            json!({"focus": "金額", "cite_no": 1}),
+            json!({"focus": "金額", "paragraph_id": "p"}),
+        ] {
+            let resolved = resolve_indexed_scan_look(&sources, &args).unwrap();
+            assert!(resolved.is_none(), "{args}: {resolved:?}");
         }
     }
 

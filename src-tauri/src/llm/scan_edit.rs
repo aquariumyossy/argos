@@ -1053,10 +1053,11 @@ fn format_report(saved: &SavedOfficeFile, source_name: &str, report: &EditReport
 }
 
 fn load_from_tool(state: &AppState, thread_id: &str, args: &Value) -> Result<LoadedDoc, String> {
-    let sources = state
+    let mut sources = state
         .db
         .list_llm_sources(thread_id)
         .map_err(|err| err.to_string())?;
+    sources.retain(|row| !row.is_candidate());
     if let Some(path) = resolve_tool_path(state, &sources, args)? {
         let stored = stored_pages_for_path(state, &sources, &path);
         let mut loaded = if file_ext(&path) == "pdf" && !path.is_file() {
@@ -1084,6 +1085,8 @@ fn resolve_tool_path(
         .and_then(|value| value.as_str())
         .map(str::trim)
         .filter(|path| !path.is_empty());
+    let sources: Vec<&crate::db::LlmSourceRow> =
+        sources.iter().filter(|row| !row.is_candidate()).collect();
     if let Some(cite_no) = cite {
         let row = sources
             .iter()
@@ -1097,6 +1100,7 @@ fn resolve_tool_path(
         }
         let matches: Vec<&crate::db::LlmSourceRow> = sources
             .iter()
+            .copied()
             .filter(|row| source_matches_name(row, &name) && is_scan_source(row))
             .collect();
         if matches.len() > 1 {
@@ -2655,6 +2659,92 @@ mod tests {
             "{}",
             result.message
         );
+    }
+
+    #[test]
+    fn a_candidate_scan_does_not_compete_with_the_attached_one() {
+        let tmp = Tmp::new();
+        let state = test_state(&tmp.0);
+        let thread = state.db.create_llm_thread("候補", false).unwrap();
+        let jpeg = encode_jpeg(&marker_page(40, 30)).unwrap();
+        let pdf = write_pdf_from_jpegs(std::slice::from_ref(&jpeg)).unwrap();
+
+        let cases = tmp.0.join("cases");
+        fs::create_dir_all(&cases).unwrap();
+        let old = cases.join("旧.pdf");
+        fs::write(&old, &pdf).unwrap();
+        let folder = state.db.add_folder(cases.to_str().unwrap(), "").unwrap();
+        state
+            .db
+            .upsert_file(folder.id, old.to_str().unwrap(), "pdf", 1, 1, "h")
+            .unwrap();
+        let (found, _) = state
+            .db
+            .insert_llm_source(
+                &thread.id,
+                "tool",
+                old.to_str().unwrap(),
+                "旧.pdf（OCR 1ページ目）",
+                "p1",
+                "本文",
+                "旧",
+            )
+            .unwrap();
+
+        let new = tmp.0.join("新.pdf");
+        fs::write(&new, &pdf).unwrap();
+        let rel = crate::llm::files::stored_relpath(&thread.id, "new-p1", "jpg");
+        crate::llm::files::write_bytes_into_store(&tmp.0, &rel, &jpeg).unwrap();
+        state
+            .db
+            .insert_llm_source_full(
+                &thread.id,
+                "attach",
+                new.to_str().unwrap(),
+                "新.pdf",
+                "pdf-page:1",
+                "",
+                "",
+                "file",
+                "image",
+                &rel,
+                "done",
+                Some("new-p1"),
+            )
+            .unwrap();
+
+        let args = json!({"rotate": 180, "format": "pdf", "fit_a4": false});
+        let both = state.db.list_llm_sources(&thread.id).unwrap();
+        let ambiguous = resolve_tool_path(&state, &both, &args).unwrap_err();
+        assert!(ambiguous.contains("スキャンが複数あります"), "{ambiguous}");
+
+        let answer = state
+            .db
+            .insert_llm_message(&thread.id, "assistant", "引用の無い回答")
+            .unwrap();
+        state
+            .db
+            .keep_llm_source_candidates(std::slice::from_ref(&found.id), &answer.id)
+            .unwrap();
+        let sources = state.db.list_llm_sources(&thread.id).unwrap();
+        assert!(sources.iter().any(|row| row.is_candidate()));
+
+        assert_eq!(
+            resolve_tool_path(&state, &sources, &args).unwrap(),
+            Some(new.clone())
+        );
+        let by_cite = json!({"cite_no": found.cite_no, "rotate": 180});
+        for err in [
+            resolve_tool_path(&state, &sources, &by_cite).unwrap_err(),
+            edit_from_tool(&state, &thread.id, &by_cite).unwrap_err(),
+        ] {
+            assert!(err.contains("この会話にありません"), "{err}");
+        }
+        let by_name = resolve_tool_path(&state, &sources, &json!({"filename": "旧.pdf"}));
+        assert!(by_name.is_err(), "{by_name:?}");
+        let result = edit_from_tool(&state, &thread.id, &args).unwrap();
+        let saved = result.saved.expect("saved");
+        assert!(saved.name.starts_with('新'), "{}", saved.name);
     }
 
     fn content_bounds(image: &RgbImage) -> (u32, u32, u32, u32) {

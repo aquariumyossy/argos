@@ -213,6 +213,8 @@ pub enum CutReply {
     OverCap,
     /// The model asked for another tool call.
     NeedsTools,
+    /// Neither text nor a tool call came back.
+    Empty,
     /// The server rejected the request because tools are enabled.
     ToolsRejected,
     /// A finished answer with no tool call.
@@ -226,8 +228,8 @@ pub enum CutReply {
 pub enum CutStep {
     /// Ask again. The session's [`ThinkingCut::request`] matches this.
     Again(CutRequest),
-    /// The retry produced an answer. `tools` is false only when this recovery
-    /// stripped tools (stage 2). A call that was already tool-less stays `true`,
+    /// The retry produced an answer or a tool call to run. `tools` is false only
+    /// when this recovery stripped tools (stage 2). A call that was already tool-less stays `true`,
     /// so a later phantom retry can turn tools back on while rounds remain.
     Answer { tools: bool },
     /// Give up. `over_cap` selects the existing runaway error.
@@ -279,6 +281,19 @@ impl ThinkingCut {
         }
     }
 
+    /// The request after a recovery retry ran tools and before it answered in
+    /// text. Thinking stays off, and a failed call can still drop the tools.
+    pub fn resume(tools: bool) -> Self {
+        Self {
+            thinking_was_on: false,
+            request: CutRequest {
+                thinking_off: true,
+                tools,
+            },
+            stage: 1,
+        }
+    }
+
     pub fn request(&self) -> CutRequest {
         self.request
     }
@@ -300,21 +315,29 @@ impl ThinkingCut {
             return CutStep::Again(self.request);
         }
         if self.stage == 1 {
+            // A tool call here is normal work. Tools are removed only when this
+            // call gives neither text nor a call.
             return match reply {
-                CutReply::OverCap => CutStep::Stop { over_cap: true },
-                CutReply::NeedsTools | CutReply::ToolsRejected if self.request.tools => {
+                CutReply::OverCap | CutReply::ToolsRejected | CutReply::Empty
+                    if self.request.tools =>
+                {
                     self.stage = 2;
                     self.request.tools = false;
                     CutStep::Again(self.request)
                 }
                 // Already tool-less for this one call. That is not the recovery
                 // removing tools, so later passes may enable them again.
-                CutReply::Answer | CutReply::NeedsTools => CutStep::Answer { tools: true },
+                CutReply::Answer | CutReply::NeedsTools | CutReply::Empty => {
+                    CutStep::Answer { tools: true }
+                }
+                CutReply::OverCap => CutStep::Stop { over_cap: true },
                 CutReply::ToolsRejected | CutReply::Other => CutStep::Stop { over_cap: false },
             };
         }
         match reply {
-            CutReply::Answer | CutReply::NeedsTools => CutStep::Answer { tools: false },
+            CutReply::Answer | CutReply::NeedsTools | CutReply::Empty => {
+                CutStep::Answer { tools: false }
+            }
             CutReply::OverCap => CutStep::Stop { over_cap: true },
             CutReply::ToolsRejected | CutReply::Other => CutStep::Stop { over_cap: false },
         }
@@ -328,13 +351,27 @@ pub struct CutHold {
     /// Set only when cut recovery itself stripped tools, not when the one
     /// call was already tool-less.
     pub tools_off: bool,
+    /// The recovery asked for tools and has not answered in text yet.
+    pub awaiting_answer: bool,
 }
 
 impl CutHold {
-    pub fn observe_answer(&mut self, tools_still_on: bool) {
+    pub fn observe_answer(&mut self, tools_still_on: bool, asked_for_tools: bool) {
         self.thinking_off = true;
         if !tools_still_on {
             self.tools_off = true;
+        }
+        self.awaiting_answer = asked_for_tools;
+    }
+
+    /// The cut session for the next request of this turn.
+    pub fn next_cut(self, thinking_on: bool, tools: bool) -> ThinkingCut {
+        if self.awaiting_answer {
+            ThinkingCut::resume(tools)
+        } else if self.thinking_off {
+            ThinkingCut::held(tools)
+        } else {
+            ThinkingCut::start(thinking_on, tools)
         }
     }
 
@@ -524,10 +561,10 @@ mod tests {
     }
 
     #[test]
-    fn runaway_is_retried_once_and_a_second_cap_fails_without_a_notice() {
+    fn a_second_cap_without_tools_fails_without_a_notice() {
         let (seen, step) = replay(
             true,
-            true,
+            false,
             &[CutReply::OverCap, CutReply::OverCap, CutReply::Answer],
         );
         assert_eq!(seen.len(), 2, "a third call must not be made");
@@ -535,7 +572,7 @@ mod tests {
             seen[1],
             CutRequest {
                 thinking_off: true,
-                tools: true
+                tools: false
             }
         );
         assert_eq!(step, CutStep::Stop { over_cap: true });
@@ -546,31 +583,72 @@ mod tests {
     }
 
     #[test]
-    fn tools_off_fallback_when_the_thinking_off_retry_still_needs_tools() {
+    fn a_tool_call_from_the_thinking_off_retry_is_run_with_tools_on() {
         let (seen, step) = replay(
             true,
             true,
             &[CutReply::OverCap, CutReply::NeedsTools, CutReply::Answer],
         );
+        assert_eq!(seen.len(), 2, "tools must not be stripped: {seen:?}");
+        assert_eq!(step, CutStep::Answer { tools: true });
+    }
+
+    #[test]
+    fn a_thinking_off_retry_that_gives_nothing_drops_tools() {
+        for failed in [CutReply::OverCap, CutReply::Empty, CutReply::ToolsRejected] {
+            let (seen, step) = replay(true, true, &[CutReply::OverCap, failed, CutReply::Answer]);
+            assert_eq!(
+                seen,
+                vec![
+                    CutRequest {
+                        thinking_off: false,
+                        tools: true
+                    },
+                    CutRequest {
+                        thinking_off: true,
+                        tools: true
+                    },
+                    CutRequest {
+                        thinking_off: true,
+                        tools: false
+                    },
+                ],
+                "{failed:?}"
+            );
+            assert_eq!(step, CutStep::Answer { tools: false }, "{failed:?}");
+            assert_eq!(step.notice(), Some(THINKING_CUT_NOTICE));
+        }
+    }
+
+    #[test]
+    fn the_pass_after_a_recovered_tool_call_can_still_drop_tools() {
+        let mut hold = CutHold::default();
+        hold.observe_answer(true, true);
+        let mut next = hold.next_cut(false, true);
         assert_eq!(
-            seen,
-            vec![
-                CutRequest {
-                    thinking_off: false,
-                    tools: true
-                },
-                CutRequest {
-                    thinking_off: true,
-                    tools: true
-                },
-                CutRequest {
-                    thinking_off: true,
-                    tools: false
-                },
-            ]
+            next.request(),
+            CutRequest {
+                thinking_off: true,
+                tools: true
+            }
         );
-        assert_eq!(step, CutStep::Answer { tools: false });
-        assert_eq!(step.notice(), Some(THINKING_CUT_NOTICE));
+        assert!(next.in_recovery());
+        assert_eq!(
+            next.observe(CutReply::OverCap),
+            CutStep::Again(CutRequest {
+                thinking_off: true,
+                tools: false
+            })
+        );
+
+        // A text answer ends the recovery. Later passes only hold thinking off.
+        hold.observe_answer(true, false);
+        let mut later = hold.next_cut(false, true);
+        assert!(!later.in_recovery());
+        assert_eq!(
+            later.observe(CutReply::OverCap),
+            CutStep::Stop { over_cap: true }
+        );
     }
 
     #[test]
@@ -599,7 +677,7 @@ mod tests {
             true,
             &[
                 CutReply::OverCap,
-                CutReply::NeedsTools,
+                CutReply::OverCap,
                 CutReply::OverCap,
                 CutReply::Answer,
             ],
@@ -639,9 +717,9 @@ mod tests {
             })
         );
         assert_eq!(cut.observe(CutReply::Answer), CutStep::Answer { tools: true });
-        hold.observe_answer(true);
+        hold.observe_answer(true, false);
         let (thinking, tools) = hold.allow(true, true);
-        assert!(!thinking, "a source-block retry must not think again");
+        assert!(!thinking, "a later retry must not think again");
         assert!(tools, "tools stay available when the cut did not force them off");
         let later = ThinkingCut::held(tools);
         assert_eq!(
@@ -664,7 +742,7 @@ mod tests {
         let mut cut = ThinkingCut::start(true, true);
         assert!(matches!(cut.observe(CutReply::OverCap), CutStep::Again(_)));
         assert_eq!(
-            cut.observe(CutReply::NeedsTools),
+            cut.observe(CutReply::OverCap),
             CutStep::Again(CutRequest {
                 thinking_off: true,
                 tools: false
@@ -675,7 +753,7 @@ mod tests {
             CutStep::Answer { tools: false }
         );
         let mut hold = CutHold::default();
-        hold.observe_answer(false);
+        hold.observe_answer(false, false);
         let (thinking, tools) = hold.allow(true, true);
         assert!(!thinking);
         assert!(!tools, "phantom must not open a new tool round");
@@ -690,7 +768,7 @@ mod tests {
 
     #[test]
     fn cut_on_a_tool_less_rerequest_leaves_phantom_tools_on() {
-        // The source-block re-request, and the final call after the tool-round
+        // A tool-less re-request, and the final call after the tool-round
         // budget, are sent without tools for that one call.
         let mut cut = ThinkingCut::start(true, false);
         assert_eq!(
@@ -702,7 +780,7 @@ mod tests {
         );
         assert_eq!(cut.observe(CutReply::Answer), CutStep::Answer { tools: true });
         let mut hold = CutHold::default();
-        hold.observe_answer(true);
+        hold.observe_answer(true, false);
         // Rounds remain, so the phantom retry asks for tools again.
         let (thinking, tools) = hold.allow(true, true);
         assert!(!thinking, "thinking stays off for the rest of the turn");
@@ -721,7 +799,7 @@ mod tests {
     fn cut_notice_is_only_for_a_non_empty_model_answer() {
         let mut hold = CutHold::default();
         assert!(hold.notice(false, "答え").is_none());
-        hold.observe_answer(false);
+        hold.observe_answer(false, false);
         assert_eq!(hold.notice(false, "集めた結論"), Some(THINKING_CUT_NOTICE));
         assert!(hold.notice(false, "").is_none());
         assert!(hold.notice(false, " \n").is_none());

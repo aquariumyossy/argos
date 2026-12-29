@@ -17,6 +17,7 @@ use crate::llm::context::{
     context_budget, fit_followup_request, reply_headroom_tokens, tool_schema_tokens, turn_tokens,
     ChatTurn, STOP_TOOLS_HINT,
 };
+use crate::llm::harness_metrics::{self, TurnMetrics};
 use crate::llm::tools;
 use crate::state::AppState;
 
@@ -76,7 +77,13 @@ pub async fn run_routine<R: tauri::Runtime>(
         .map_err(|e| e.to_string())?;
 
     report_progress(app, &state, routine_id, "準備しています");
-    let outcome = execute_prompt(app, state.clone(), &routine, cancel.clone(), &request_id).await;
+    let metrics = TurnMetrics::new(harness_metrics::SOURCE_ROUTINE);
+    let outcome = metrics
+        .scope(async {
+            harness_metrics::turn_started();
+            execute_prompt(app, state.clone(), &routine, cancel.clone(), &request_id).await
+        })
+        .await;
     state.routines.clear_progress();
     let user_stopped = state.routines.take_user_stopped(&request_id);
     let cancelled = !user_stopped
@@ -85,6 +92,14 @@ pub async fn run_routine<R: tauri::Runtime>(
                 .as_ref()
                 .err()
                 .is_some_and(|err| routine_run_was_cancelled(err)));
+    let metrics_outcome = if user_stopped || cancelled {
+        harness_metrics::Outcome::Stopped
+    } else if outcome.is_err() {
+        harness_metrics::Outcome::Error
+    } else {
+        harness_metrics::Outcome::Ok
+    };
+    metrics.write(&state.data_dir, metrics_outcome);
     let (status, result, error, failed) = if user_stopped {
         (
             "error".to_string(),
@@ -249,6 +264,15 @@ fn report_progress<R: tauri::Runtime>(
     }
 }
 
+/// The time window of this run, so the model does not have to search for it.
+fn routine_time_context(today: &str, last_run_at: Option<i64>) -> String {
+    let previous = match last_run_at.and_then(tools::local_send_stamp) {
+        Some(stamp) => format!("{stamp}（ローカル時刻）"),
+        None => "なし（今回が初回）".to_string(),
+    };
+    format!("\n本日は {today}（ローカル日付）です。この行動予定の前回の実行: {previous}。")
+}
+
 pub fn routine_tool_step(name: &str) -> &'static str {
     match name {
         tools::TOOL_SEARCH => "索引を検索しています",
@@ -271,8 +295,10 @@ async fn execute_prompt<R: tauri::Runtime>(
     request_id: &str,
 ) -> Result<String, String> {
     let mut settings = state.settings.read().clone();
+    harness_metrics::set_model(&settings.llm_model);
     report_progress(app, &state, &routine.id, "接続先を確認しています");
     crate::llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await?;
+    harness_metrics::set_model(&settings.llm_model);
 
     let thread = state
         .db
@@ -294,6 +320,10 @@ async fn execute_prompt<R: tauri::Runtime>(
             "毎回確認待ち"
         },
         QUIET_SENTINEL
+    ));
+    system.push_str(&routine_time_context(
+        &crate::search::today_ymd(),
+        (routine.last_run_at > 0).then_some(routine.last_run_at),
     ));
 
     let user = format!(
@@ -389,6 +419,7 @@ async fn execute_prompt<R: tauri::Runtime>(
             return Ok(text);
         }
         rounds += 1;
+        harness_metrics::tool_round();
 
         let tool_calls_json = json!(out
             .tool_calls
@@ -428,6 +459,7 @@ async fn execute_prompt<R: tauri::Runtime>(
             "",
         );
 
+        let _tool_timer = harness_metrics::ToolTimer::start();
         for call in out.tool_calls {
             report_progress(app, &state, &routine.id, routine_tool_step(&call.name));
             let content = if !routine_allows_tool(&call.name) {
@@ -576,6 +608,75 @@ mod tests {
             "",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn time_context_says_today_and_that_there_is_no_previous_run() {
+        let text = routine_time_context("2026-03-06", None);
+        assert!(text.contains("本日は 2026-03-06（ローカル日付）"), "{text}");
+        assert!(text.contains("前回の実行: なし（今回が初回）"), "{text}");
+    }
+
+    #[test]
+    fn time_context_says_the_previous_run_in_local_time() {
+        use chrono::TimeZone;
+        let last = chrono::Local
+            .with_ymd_and_hms(2026, 3, 5, 9, 7, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let text = routine_time_context("2026-03-06", Some(last));
+        assert!(text.contains("本日は 2026-03-06（ローカル日付）"), "{text}");
+        assert!(
+            text.contains("前回の実行: 2026-03-05 09:07（ローカル時刻）"),
+            "{text}"
+        );
+        assert!(!text.contains("今回が初回"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn each_run_sends_today_and_the_previous_run_to_the_model() {
+        let (dir, state) = test_state();
+        let row = sample_routine(&state);
+        let (port, seen) = serve_script(vec![
+            content_stop("該当はありません。"),
+            content_stop("該当はありません。"),
+        ]);
+        point_at(&state, port);
+        let today = crate::search::today_ymd();
+
+        run_routine::<tauri::Wry>(None, state.clone(), &row.id, "manual")
+            .await
+            .expect("first run");
+        let first_finished = state.db.get_routine(&row.id).unwrap().unwrap().last_run_at;
+        assert!(first_finished > 0);
+        run_routine::<tauri::Wry>(None, state.clone(), &row.id, "manual")
+            .await
+            .expect("second run");
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0].contains(&today), "{}", requests[0]);
+        assert!(
+            requests[0].contains("前回の実行: なし（今回が初回）"),
+            "{}",
+            requests[0]
+        );
+        let stamp = tools::local_send_stamp(first_finished).unwrap();
+        assert!(
+            requests[1].contains(&format!("前回の実行: {stamp}（ローカル時刻）")),
+            "{}",
+            requests[1]
+        );
+        let lines = crate::llm::harness_metrics::read_log(&dir);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert_eq!(line["source"], "routine", "{line}");
+            assert_eq!(line["outcome"], "ok", "{line}");
+            assert_eq!(line["llm_calls"], 1, "{line}");
+            assert_eq!(line["zero_tool_turn"], true, "{line}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
