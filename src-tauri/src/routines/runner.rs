@@ -249,6 +249,15 @@ fn report_progress<R: tauri::Runtime>(
     }
 }
 
+/// The time window of this run, so the model does not have to search for it.
+fn routine_time_context(today: &str, last_run_at: Option<i64>) -> String {
+    let previous = match last_run_at.and_then(tools::local_send_stamp) {
+        Some(stamp) => format!("{stamp}（ローカル時刻）"),
+        None => "なし（今回が初回）".to_string(),
+    };
+    format!("\n本日は {today}（ローカル日付）です。この行動予定の前回の実行: {previous}。")
+}
+
 pub fn routine_tool_step(name: &str) -> &'static str {
     match name {
         tools::TOOL_SEARCH => "索引を検索しています",
@@ -294,6 +303,10 @@ async fn execute_prompt<R: tauri::Runtime>(
             "毎回確認待ち"
         },
         QUIET_SENTINEL
+    ));
+    system.push_str(&routine_time_context(
+        &crate::search::today_ymd(),
+        (routine.last_run_at > 0).then_some(routine.last_run_at),
     ));
 
     let user = format!(
@@ -576,6 +589,67 @@ mod tests {
             "",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn time_context_says_today_and_that_there_is_no_previous_run() {
+        let text = routine_time_context("2026-03-06", None);
+        assert!(text.contains("本日は 2026-03-06（ローカル日付）"), "{text}");
+        assert!(text.contains("前回の実行: なし（今回が初回）"), "{text}");
+    }
+
+    #[test]
+    fn time_context_says_the_previous_run_in_local_time() {
+        use chrono::TimeZone;
+        let last = chrono::Local
+            .with_ymd_and_hms(2026, 3, 5, 9, 7, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let text = routine_time_context("2026-03-06", Some(last));
+        assert!(text.contains("本日は 2026-03-06（ローカル日付）"), "{text}");
+        assert!(
+            text.contains("前回の実行: 2026-03-05 09:07（ローカル時刻）"),
+            "{text}"
+        );
+        assert!(!text.contains("今回が初回"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn each_run_sends_today_and_the_previous_run_to_the_model() {
+        let (dir, state) = test_state();
+        let row = sample_routine(&state);
+        let (port, seen) = serve_script(vec![
+            content_stop("該当はありません。"),
+            content_stop("該当はありません。"),
+        ]);
+        point_at(&state, port);
+        let today = crate::search::today_ymd();
+
+        run_routine::<tauri::Wry>(None, state.clone(), &row.id, "manual")
+            .await
+            .expect("first run");
+        let first_finished = state.db.get_routine(&row.id).unwrap().unwrap().last_run_at;
+        assert!(first_finished > 0);
+        run_routine::<tauri::Wry>(None, state.clone(), &row.id, "manual")
+            .await
+            .expect("second run");
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0].contains(&today), "{}", requests[0]);
+        assert!(
+            requests[0].contains("前回の実行: なし（今回が初回）"),
+            "{}",
+            requests[0]
+        );
+        let stamp = tools::local_send_stamp(first_finished).unwrap();
+        assert!(
+            requests[1].contains(&format!("前回の実行: {stamp}（ローカル時刻）")),
+            "{}",
+            requests[1]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
