@@ -1504,10 +1504,13 @@ export default function Popup() {
           return;
         case "result-down":
           resultNavStartedRef.current = true;
+          // Otherwise Enter would act on a button clicked earlier, not on the highlight.
+          inputRef.current?.focus();
           setIndex((i) => Math.min(i + 1, Math.max(hits.length - 1, 0)));
           return;
         case "result-up":
           resultNavStartedRef.current = true;
+          inputRef.current?.focus();
           setIndex((i) => Math.max(i - 1, 0));
           return;
         case "preview": {

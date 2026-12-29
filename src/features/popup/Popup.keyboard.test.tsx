@@ -439,3 +439,54 @@ describe("Popup Esc with a destination menu open", () => {
     },
   );
 });
+
+describe("Popup arrows after a result button was clicked", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  // Keys go to the focused element, as they do in a browser.
+  function press(key: string) {
+    return fireEvent.keyDown(document.activeElement!, { key });
+  }
+
+  function calls(command: string) {
+    return mockInvoke.mock.calls.filter((call) => call[0] === command);
+  }
+
+  async function clickResultButton(selector: string) {
+    const { default: Popup } = await import("./Popup");
+    render(<Popup />);
+    const input = await typeQuery("売掛金");
+    const button = document.querySelector<HTMLButtonElement>(selector)!;
+    button.focus();
+    fireEvent.click(button);
+    expect(calls("show_preview_window")).toHaveLength(1);
+    return { input, button };
+  }
+
+  it.each([
+    ["ArrowDown", '.hit-action-btn[aria-label="プレビュー"]', mailHit.path],
+    ["ArrowUp", '.hit-paragraph-btn[title="このメールをプレビュー"]', FILE],
+  ])("%s then Enter opens the newly highlighted hit", async (arrow, selector, path) => {
+    const { input } = await clickResultButton(selector);
+
+    press(arrow);
+    expect(document.activeElement).toBe(input);
+    press("Enter");
+
+    expect(calls("open_hit")).toHaveLength(1);
+    expect(calls("open_hit")[0][1]).toMatchObject({ path });
+    expect(calls("show_preview_window")).toHaveLength(1);
+  });
+
+  it("leaves Enter to the button when no arrow was pressed", async () => {
+    const { button } = await clickResultButton('.hit-action-btn[aria-label="プレビュー"]');
+
+    expect(press("Enter")).toBe(true);
+    fireEvent.click(button);
+
+    expect(calls("show_preview_window")).toHaveLength(2);
+    expect(calls("open_hit")).toHaveLength(0);
+  });
+});
