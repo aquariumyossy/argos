@@ -719,7 +719,7 @@ mod tests {
         assert_eq!(cut.observe(CutReply::Answer), CutStep::Answer { tools: true });
         hold.observe_answer(true, false);
         let (thinking, tools) = hold.allow(true, true);
-        assert!(!thinking, "a source-block retry must not think again");
+        assert!(!thinking, "a later retry must not think again");
         assert!(tools, "tools stay available when the cut did not force them off");
         let later = ThinkingCut::held(tools);
         assert_eq!(
@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn cut_on_a_tool_less_rerequest_leaves_phantom_tools_on() {
-        // The source-block re-request, and the final call after the tool-round
+        // A tool-less re-request, and the final call after the tool-round
         // budget, are sent without tools for that one call.
         let mut cut = ThinkingCut::start(true, false);
         assert_eq!(

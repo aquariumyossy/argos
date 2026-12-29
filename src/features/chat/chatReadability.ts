@@ -77,6 +77,33 @@ export function parseCitedNumbers(text: string): Set<number> {
   return found;
 }
 
+export const UNCITED_ANSWER_NOTICE = "引用なし（以下の出典候補を参照してください）";
+
+/** A tool hit kept under an answer that cited nothing. Same rule as the backend's `is_candidate`. */
+export function isCandidateSource(source: {
+  origin?: string;
+  citedAssistantMessageId?: string;
+  injectedUserMessageId?: string;
+}): boolean {
+  return (
+    (source.origin ?? "").trim().toLowerCase() === "tool" &&
+    !(source.injectedUserMessageId ?? "").trim() &&
+    !!(source.citedAssistantMessageId ?? "").trim()
+  );
+}
+
+/** `sources` are the rows stored under this answer. */
+export function showsUncitedNotice(
+  answerText: string,
+  sources: readonly Parameters<typeof isCandidateSource>[0][],
+): boolean {
+  return (
+    answerText.trim().length > 0 &&
+    parseCitedNumbers(answerText).size === 0 &&
+    sources.some(isCandidateSource)
+  );
+}
+
 export function searchDisclosureLabel(count: number): string {
   return `検索結果（${count}件）`;
 }

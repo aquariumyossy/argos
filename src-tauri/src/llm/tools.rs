@@ -3280,8 +3280,8 @@ fn read_saved_selection(
         Ok(articles) => articles,
         Err(message) => return ToolExec::text(message),
     };
-    let rows = match db.list_llm_sources_by_cite(thread_id, cite_no) {
-        Ok(rows) => rows,
+    let rows: Vec<_> = match db.list_llm_sources_by_cite(thread_id, cite_no) {
+        Ok(rows) => rows.into_iter().filter(|row| !row.is_candidate()).collect(),
         Err(e) => return ToolExec::text(format!("出典を読めません: {e}")),
     };
     if rows.is_empty() {

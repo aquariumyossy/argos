@@ -102,14 +102,17 @@ import { createLiveStreamBatcher, type LiveStreamBatcher } from "./chatLiveBatch
 import {
   countLiveSteps,
   danglingSearchSources,
+  isCandidateSource,
   isDiscoveredSearchSource,
   isNoteSource,
   layoutTranscript,
   liveActivityLabel,
   liveProcessEntries,
   planSearchBadges,
+  showsUncitedNotice,
   sourcesForFinishedAnswer,
   toolCallNames,
+  UNCITED_ANSWER_NOTICE,
 } from "./chatReadability";
 import { ProcessDisclosure, SearchResultDisclosure } from "./chatTranscript";
 import { answerMetricsLabel } from "./answerMetrics";
@@ -510,7 +513,7 @@ function isPendingSource(s: LlmSourceRow): boolean {
 
 function isUncitedToolSource(s: LlmSourceRow): boolean {
   const injected = (s.injectedUserMessageId ?? "").trim();
-  return !injected && (s.origin ?? "").toLowerCase() === "tool";
+  return !injected && (s.origin ?? "").toLowerCase() === "tool" && !isCandidateSource(s);
 }
 
 function citedForMessage(
@@ -3538,6 +3541,9 @@ export default function Chat() {
                         コピー
                       </button>
                     </div>
+                  ) : null}
+                  {showsUncitedNotice(m.content, cited) ? (
+                    <p className="chat-answer-flag">{UNCITED_ANSWER_NOTICE}</p>
                   ) : null}
                   {visibleGroups.length > 0 ? (
                     <div className="chat-msg-cites" aria-label="出典">
