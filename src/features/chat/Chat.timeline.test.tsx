@@ -208,8 +208,10 @@ describe("chat timeline pane", () => {
 
     const bar = document.querySelector(".chat-main-bar");
     expect(
-      [...(bar?.querySelectorAll("button") ?? [])].map((button) => button.textContent),
-    ).toEqual(["会話一覧", "検索範囲", "対象ノート", "タイムライン", "出力フォルダ"]);
+      [...(bar?.querySelectorAll("button") ?? [])].map(
+        (button) => button.getAttribute("aria-label") || button.textContent,
+      ),
+    ).toEqual(["会話一覧を隠す", "検索範囲", "対象ノート", "タイムライン", "出力フォルダ"]);
     expect(timelineButton().getAttribute("aria-expanded")).toBe("false");
     expect(pane()).toBeNull();
 

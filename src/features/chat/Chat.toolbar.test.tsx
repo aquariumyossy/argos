@@ -118,6 +118,22 @@ describe("chat toolbar", () => {
     expect(bar?.textContent).toContain("契約の相談");
     expect(bar?.textContent).toContain("検索範囲");
     expect(bar?.textContent).toContain("対象ノート");
+    expect(bar?.textContent).not.toContain("会話一覧");
+    const sidebarToggle = screen.getByRole("button", { name: "会話一覧を隠す" });
+    expect(sidebarToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(sidebarToggle.getAttribute("title")).toBe("会話一覧を隠す");
+    expect(sidebarToggle.querySelector("svg")).toBeTruthy();
+    fireEvent.click(sidebarToggle);
+    expect(screen.getByRole("button", { name: "会話一覧を表示" }).getAttribute("aria-expanded")).toBe(
+      "false",
+    );
+    expect(screen.getByRole("button", { name: "会話一覧を表示" }).getAttribute("title")).toBe(
+      "会話一覧を表示",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "会話一覧を表示" }));
+    expect(screen.getByRole("button", { name: "会話一覧を隠す" }).getAttribute("aria-expanded")).toBe(
+      "true",
+    );
     expect(screen.queryByRole("button", { name: "ウェブ検索オフ" })).toBeNull();
     expect(screen.getByRole("button", { name: "インデックス検索オン" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /コンテキストの目安/ })).toBeTruthy();

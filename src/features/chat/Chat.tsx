@@ -621,6 +621,15 @@ function IconRoutines() {
   );
 }
 
+function IconSidebar() {
+  return (
+    <NavIcon>
+      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.5" />
+      <path d="M6.25 2.75v10.5" />
+    </NavIcon>
+  );
+}
+
 function IconSettings() {
   return (
     <svg
@@ -3173,12 +3182,12 @@ export default function Chat() {
           <button
             type="button"
             className="chat-btn chat-sidebar-toggle"
-            aria-pressed={!sidebarCollapsed}
+            aria-expanded={!sidebarCollapsed}
             aria-label={sidebarCollapsed ? "会話一覧を表示" : "会話一覧を隠す"}
             title={sidebarCollapsed ? "会話一覧を表示" : "会話一覧を隠す"}
             onClick={() => setSidebarCollapsed((value) => !value)}
           >
-            会話一覧
+            <IconSidebar />
           </button>
           <div className="chat-main-title" title={active ? threadListTitle(active) : "新しい会話"}>
             {active ? threadListTitle(active) : "新しい会話"}

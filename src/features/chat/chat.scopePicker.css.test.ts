@@ -32,4 +32,21 @@ describe("top bar scope picker", () => {
     expect(block).toContain("height: calc(24 * 1rem / 14)");
     expect(block).toContain("font-size: calc(15 * 1rem / 14)");
   });
+
+  it("unifies all top bar buttons with rem-based height, font size, and border-radius", () => {
+    const shared =
+      chatCss.match(/\.chat-main-bar \.chat-btn,\s*\.chat-main-bar \.chat-tpl\s*\{[^}]+\}/)?.[0] ??
+      "";
+    const toggle =
+      chatCss.match(/\.chat-main-bar \.chat-sidebar-toggle\s*\{[^}]+\}/)?.[0] ?? "";
+    const toggleSvg =
+      chatCss.match(/\.chat-main-bar \.chat-sidebar-toggle svg\s*\{[^}]+\}/)?.[0] ?? "";
+    expect(shared).toContain("height: calc(32 * 1rem / 14)");
+    expect(shared).toContain("font-size: calc(13 * 1rem / 14)");
+    expect(shared).toContain("border-radius: 8px");
+    expect(toggle).toContain("width: calc(32 * 1rem / 14)");
+    expect(toggle).toContain("padding: 0");
+    expect(toggleSvg).toContain("width: calc(16 * 1rem / 14)");
+    expect(toggleSvg).toContain("height: calc(16 * 1rem / 14)");
+  });
 });
