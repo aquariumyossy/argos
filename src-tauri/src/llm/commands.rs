@@ -13892,7 +13892,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parent_write_note_must_reread_after_a_work_subagent_edit() {
+    async fn work_subagent_cannot_overwrite_an_existing_note() {
         let dir = std::env::temp_dir().join(format!(
             "argos-subagent-note-{}",
             uuid::Uuid::new_v4()
@@ -13904,10 +13904,10 @@ mod tests {
         let read_args = serde_json::json!({ "note_id": note.id });
         let child_write = serde_json::json!({ "note_id": note.id, "memo": "子が書いた本文" });
         let parent_write = serde_json::json!({ "note_id": note.id, "memo": "親が上書きした本文" });
-        let (child_port, _) = serve_script(vec![
+        let (child_port, child_seen) = serve_script(vec![
             tool_call_named("cr", "read_note", read_args.clone()),
             tool_call_named("cw", "write_note", child_write),
-            content_stop("子がノートを更新しました。"),
+            content_stop("既存ノートは上書きせず下書きを返します。"),
         ]);
         let delegate = serde_json::json!({
             "mode": "work",
@@ -13954,13 +13954,13 @@ mod tests {
         .expect("send");
         assert!(result.error.is_none(), "{:?}", result.error);
         let saved = state.db.get_note(&note.id).unwrap().unwrap();
-        assert_eq!(saved.memo, "子が書いた本文", "{}", saved.memo);
-        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        assert_eq!(saved.memo, "親が上書きした本文", "{}", saved.memo);
+        let child_requests = child_seen.lock().unwrap().clone();
         assert!(
-            messages.iter().any(|message| {
-                message.role == "tool" && message.content.contains("もう一度 read_note")
-            }),
-            "{messages:?}"
+            child_requests
+                .iter()
+                .any(|body| body.contains("write_note") && body.contains("使えません")),
+            "{child_requests:?}"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);

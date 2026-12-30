@@ -45,7 +45,6 @@ pub const RESEARCH_TOOLS: &[&str] = &[
 
 pub const WORK_EXTRA_TOOLS: &[&str] = &[
     tools::TOOL_CREATE_NOTE,
-    tools::TOOL_WRITE_NOTE,
     tools::TOOL_CREATE_DOCX,
     tools::TOOL_CREATE_XLSX,
     tools::TOOL_EDIT_OFFICE,
@@ -71,7 +70,7 @@ const DISALLOWED_TOOLS: &[&str] = &[
     tools::TOOL_READ_USAGE,
 ];
 
-pub const PARENT_SYSTEM_LINE: &str = "\n調査や文書作業は delegate_subagent に任せられます。mode は research（読むだけ）か work（ノートとファイルの作成・編集も可）。task に依頼を書き、必要なら depth に quick / standard / thorough を付けます。結果の [n] とファイル名を確認してから利用者に答えてください。独立した調査対象が2つ以上あるときは、メインで順に調べず research を並行して任せてください。複数のファイルを広く読む調査はサブエージェントに任せ、短い要約を受け取ってメインの文脈を空けてください。";
+pub const PARENT_SYSTEM_LINE: &str = "\n調査や文書作業は delegate_subagent に任せられます。mode は research（読むだけ）か work（ノートの新規作成とファイルの作成・編集も可。既存ノートは上書きしない）。task に依頼を書き、必要なら depth に quick / standard / thorough を付けます。結果の [n] とファイル名を確認してから利用者に答えてください。独立した調査対象が2つ以上あるときは、メインで順に調べず research を並行して任せてください。複数のファイルを広く読む調査はサブエージェントに任せ、短い要約を受け取ってメインの文脈を空けてください。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -159,14 +158,14 @@ pub fn tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_DELEGATE,
-            "description": "調査や文書作業をサブエージェントへ任せる。research は読むだけ。work はノートと出力ファイルの作成・編集もできる。同じ応答の research は最大3件まで並行し、work は1件ずつ。結果の [n] とファイル名を確認してから答える。独立した調査が2件以上あるときは research を並行して呼ぶ。複数ファイルを広く読むときは任せ、短い要約を受け取る。",
+            "description": "調査や文書作業をサブエージェントへ任せる。research は読むだけ。work はノートの新規作成と出力ファイルの作成・編集ができる。既存ノートは上書きせず、下書きや結果を親へ返す。同じ応答の research は最大3件まで並行し、work は1件ずつ。結果の [n] とファイル名を確認してから答える。独立した調査が2件以上あるときは research を並行して呼ぶ。複数ファイルを広く読むときは任せ、短い要約を受け取る。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
                         "enum": ["research", "work"],
-                        "description": "research は閲覧のみ。work は作成と編集も含む。"
+                        "description": "research は閲覧のみ。work はノートの新規作成とファイルの作成・編集を含む。既存ノートは上書きしない。"
                     },
                     "task": {
                         "type": "string",
@@ -440,7 +439,7 @@ pub fn is_concurrency_related_failure(error: &str) -> bool {
 
 pub fn child_system_prompt(mode: Mode) -> String {
     let work = if mode == Mode::Work {
-        "作成または編集したファイル名とパス、ノート、主な変更点を報告に書いてください。親が確認してから利用者へ答えます。"
+        "作成したノートやファイルの名前とパス、主な変更点を報告に書いてください。既存ノートは上書きせず、下書きや結果を親へ返してください。親が確認してから利用者へ答えます。"
     } else {
         "ファイルやノートは変更しません。調べた結果だけを返します。"
     };
@@ -1871,6 +1870,9 @@ mod tests {
         assert!(research.contains(&"look_image".into()), "{research:?}");
         assert!(!research.contains(&"create_note".into()), "{research:?}");
         assert!(work.contains(&"create_docx".into()), "{work:?}");
+        assert!(work.contains(&"create_note".into()), "{work:?}");
+        assert!(!work.contains(&"write_note".into()), "{work:?}");
+        assert!(!research.contains(&"write_note".into()), "{research:?}");
         for name in [
             "update_setting",
             "delete_output_file",
@@ -1897,7 +1899,10 @@ mod tests {
             }
         }
         assert!(!mode_allows_tool(Mode::Research, "write_note"));
-        assert!(mode_allows_tool(Mode::Work, "write_note"));
+        assert!(!mode_allows_tool(Mode::Work, "write_note"));
+        assert!(mode_allows_tool(Mode::Work, "create_note"));
+        let blocked = blocked_tool_message(Mode::Work, "write_note");
+        assert!(blocked.contains("write_note"), "{blocked}");
     }
 
     #[test]
@@ -1936,7 +1941,9 @@ mod tests {
         );
         assert!(prompt.contains("[n]"), "{prompt}");
         let work = child_system_prompt(Mode::Work);
-        assert!(work.contains("ファイル名"), "{work}");
+        assert!(work.contains("ファイル"), "{work}");
+        assert!(work.contains("既存ノートは上書きせず"), "{work}");
+        assert!(work.contains("下書きや結果を親へ返"), "{work}");
     }
 
     #[test]
@@ -2679,22 +2686,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn work_subagent_can_write_the_same_note_twice() {
+    async fn work_subagent_rejects_write_note_at_runtime() {
         let (dir, state) = test_state();
         let thread = state.db.create_llm_thread("作業", true).unwrap();
         let note = state.db.create_note("下書き").unwrap();
         state.db.update_note_memo(&note.id, "最初の本文").unwrap();
         state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
         let read = format!(r#"{{"note_id":"{}"}}"#, note.id);
-        let first = format!(r#"{{"note_id":"{}","memo":"一度目の本文"}}"#, note.id);
-        let second = format!(r#"{{"note_id":"{}","memo":"二度目の本文"}}"#, note.id);
-        let port = serve_script(vec![
+        let write = format!(r#"{{"note_id":"{}","memo":"子が上書きした本文"}}"#, note.id);
+        let port = serve_script_recording(vec![
             tool_call_id("r1", "read_note", &read),
-            tool_call_id("w1", "write_note", &first),
-            tool_call_id("w2", "write_note", &second),
-            content_stop("ノートを二度更新しました。"),
+            tool_call_id("w1", "write_note", &write),
+            content_stop("既存ノートは上書きせず下書きを返します。"),
         ]);
-        point_subagent(&state, port);
+        point_subagent(&state, port.0);
         let settings = state.settings.read().clone();
         let outcomes = run_parent_delegates::<tauri::Wry>(
             None,
@@ -2705,16 +2710,23 @@ mod tests {
             false,
             "req",
             Arc::new(AtomicBool::new(false)),
-            &[(0, r#"{"mode":"work","task":"ノートを二度直して"}"#.into())],
+            &[(0, r#"{"mode":"work","task":"ノートを直して"}"#.into())],
         )
         .await;
         assert!(
-            outcomes[0].1.exec.content.contains("二度更新"),
+            outcomes[0].1.exec.content.contains("下書きを返します"),
             "{}",
             outcomes[0].1.exec.content
         );
         let saved = state.db.get_note(&note.id).unwrap().unwrap();
-        assert_eq!(saved.memo, "二度目の本文");
+        assert_eq!(saved.memo, "最初の本文");
+        let requests = port.1.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|body| body.contains("write_note") && body.contains("使えません")),
+            "{requests:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
