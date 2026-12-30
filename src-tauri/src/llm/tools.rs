@@ -281,7 +281,7 @@ pub fn tools_schema_with(
                         "queries": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "言い換えや別の呼び方。最初の検索でまとめて渡す。最大8件。ヒット件数の上限は全語で共有する。query だけでも使える。足りなければ再検索してよい。"
+                            "description": "言い換えや別の呼び方。最初の検索でまとめて渡す。最大8件。索引のヒット件数上限は全語で共有する。ウェブは語ごとに集め、同じURLは除く。query だけでも使える。足りなければ再検索してよい。"
                         },
                         "path_prefix": {
                             "type": "string",
@@ -2202,19 +2202,50 @@ pub(crate) fn metrics_search_query_count(arguments: &str) -> u32 {
     search_queries_from_args(&args).len() as u32
 }
 
-/// Units the read tool would take from this call. Argument text is not returned.
-/// A call that execution rejects without reading a unit counts as 0.
+/// Units execution accepts from this call's arguments. Argument text is not returned.
+/// Argument checks that reject the call count as 0. A batch counts only the first
+/// [`MAX_READ_UNITS`] targets, which is what execution reads. Whether the citation
+/// or paragraph exists is known only when the tool runs, so a well-formed call
+/// still counts even if that later lookup finds nothing.
 pub(crate) fn metrics_read_unit_count(arguments: &str) -> u32 {
     let Ok(args) = crate::llm::tool_args::parse_tool_arguments(TOOL_READ, arguments) else {
         return 0;
     };
     if let Some(batch) = read_unit_batch_targets(&args) {
-        return batch.len() as u32;
+        return batch.len().min(MAX_READ_UNITS) as u32;
     }
     match route_read_unit(&args) {
+        ReadRoute::Saved(_) if saved_selection_args_rejected(&args) => 0,
         ReadRoute::Saved(_) | ReadRoute::Paragraph(_) => 1,
         ReadRoute::NeedCite | ReadRoute::Empty => 0,
     }
+}
+
+/// True when `read_saved_selection` rejects the sub-arguments before reading.
+/// Citation lookup is left to execution.
+fn saved_selection_args_rejected(args: &Value) -> bool {
+    match parse_article_args(args.get("articles")) {
+        Err(_) => return true,
+        Ok(articles) if !articles.is_empty() => return false,
+        Ok(_) => {}
+    }
+    if !range_arg_active(args.get("start")) && !range_arg_active(args.get("end")) {
+        return false;
+    }
+    let start = match optional_char_pos(args.get("start"), "start") {
+        Ok(start) => start.unwrap_or(1),
+        Err(_) => return true,
+    };
+    let end = match optional_char_pos(args.get("end"), "end") {
+        Ok(end) => end,
+        Err(_) => return true,
+    };
+    // Long enough that PastEnd cannot fire. Order does not depend on the document.
+    let probe_len = end.unwrap_or(start).max(start);
+    matches!(
+        crate::llm::articles::char_range(&"あ".repeat(probe_len), start, end),
+        Err(crate::llm::articles::CharRangeError::Order)
+    )
 }
 
 fn search_queries_from_args(args: &Value) -> Vec<String> {
@@ -6362,7 +6393,18 @@ mod tests {
         assert!(schema.contains("最大8件、合計24000字"), "{schema}");
         assert!(schema.contains("足りなければ続けて読んでよい"), "{schema}");
         assert!(schema.contains("言い換えは queries にまとめる"), "{schema}");
-        assert!(schema.contains("ヒット件数の上限は全語で共有する"), "{schema}");
+        assert!(
+            schema.contains("索引のヒット件数上限は全語で共有する"),
+            "{schema}"
+        );
+        assert!(
+            schema.contains("ウェブは語ごとに集め、同じURLは除く"),
+            "{schema}"
+        );
+        assert!(
+            !schema.contains("最大8件。ヒット件数の上限は全語で共有する"),
+            "{schema}"
+        );
         assert!(schema.contains("足りなければ再検索してよい"), "{schema}");
         let line = format_batch_tools_system_line();
         assert!(line.contains("queries にまとめて検索"), "{line}");
@@ -6391,6 +6433,10 @@ mod tests {
             r#"{"cite_nos":"1"}"#,
             r#"{"paragraph_ids":"p1"}"#,
             r#"{"articles":[6,7]}"#,
+            r#"{"cite_no":1,"articles":"3,5"}"#,
+            r#"{"cite_no":1,"articles":["解除"]}"#,
+            r#"{"cite_no":1,"start":"abc"}"#,
+            r#"{"cite_no":1,"start":20,"end":5}"#,
         ] {
             assert_eq!(
                 metrics_read_unit_count(arguments),
@@ -6403,10 +6449,19 @@ mod tests {
             metrics_read_unit_count(r#"{"cite_no":1,"articles":[6,7]}"#),
             1
         );
+        assert_eq!(
+            metrics_read_unit_count(r#"{"cite_no":1,"start":1,"end":4}"#),
+            1
+        );
         assert_eq!(metrics_read_unit_count(r#"{"paragraph_id":"p1"}"#), 1);
         assert_eq!(
             metrics_read_unit_count(r#"{"cite_nos":[1,2],"paragraph_ids":["p3"]}"#),
             3
+        );
+        let nine: Vec<i64> = (1..=9).collect();
+        assert_eq!(
+            metrics_read_unit_count(&serde_json::json!({ "cite_nos": nine }).to_string()),
+            MAX_READ_UNITS as u32
         );
         assert_eq!(metrics_search_query_count("{}"), 0);
         assert_eq!(metrics_search_query_count(""), 0);
