@@ -1121,12 +1121,37 @@ fn stored_matches_hit(stored: &str, full: &str) -> bool {
         return false;
     }
     if stored_truncated && !full_truncated {
-        return full_core.starts_with(stored_core) && full_core.chars().count() >= stored_core.chars().count();
+        // A truncated body is a strict prefix of the original text.
+        return full_core.starts_with(stored_core)
+            && full_core.chars().count() > stored_core.chars().count();
     }
     if full_truncated && !stored_truncated {
         return stored_core.starts_with(full_core);
     }
     stored_core == full_core
+}
+
+fn body_without_truncation_mark(body: &str) -> &str {
+    let body = body.trim();
+    body.strip_suffix(TRUNCATED_MARK)
+        .unwrap_or(body)
+        .trim_end()
+}
+
+/// Whether the stored body already contains everything the current body would show.
+/// Length is compared after removing the omission mark. A truncated stored body does
+/// not cover a current body that is no longer truncated.
+fn stored_covers_current(stored: &str, current: &str) -> bool {
+    let stored = stored.trim();
+    let current = current.trim();
+    if !stored.ends_with(TRUNCATED_MARK) {
+        return true;
+    }
+    if !current.ends_with(TRUNCATED_MARK) {
+        return false;
+    }
+    body_without_truncation_mark(stored).chars().count()
+        >= body_without_truncation_mark(current).chars().count()
 }
 
 #[derive(Clone)]
@@ -1265,23 +1290,19 @@ fn persist_hit_with_stub(
                 })
                 .unwrap_or(false)
         });
-        if allow_stub
-            && same_body
-            && visible
-            && pending.body.chars().count() >= body.chars().count()
-        {
+        if allow_stub && same_body && visible && stored_covers_current(&pending.body, &body) {
             already.push(already_line(&pending));
             if pending.cite_no > 0 {
                 consumed.push((pending.id.clone(), pending.cite_no));
             }
             return Ok(());
         }
-        if same_body && pending.body.chars().count() >= body.chars().count() {
+        if same_body && stored_covers_current(&pending.body, &body) {
             consumed.push((pending.id.clone(), pending.cite_no));
             new_rows.push(pending);
             return Ok(());
         }
-        if !same_body || pending.body.chars().count() < body.chars().count() {
+        if !same_body || !stored_covers_current(&pending.body, &body) {
             let title = source_title(&hit);
             let kind = if hit.source.eq_ignore_ascii_case("remote") {
                 "remote"
@@ -2175,19 +2196,11 @@ fn interleave_query_hits(per_query: &[Vec<SearchHit>]) -> Vec<SearchHit> {
     out
 }
 
-fn folder_quota_in_merge_order(
+fn fill_outside_without_taking_preferred_slots(
     hits: Vec<SearchHit>,
     preferred: &[String],
     limit: usize,
 ) -> Vec<SearchHit> {
-    let best_preferred = hits
-        .iter()
-        .filter(|hit| path_in_any_folder(&hit.path, preferred))
-        .map(|hit| hit.score)
-        .max_by(|a, b| a.total_cmp(b));
-    let floor = best_preferred
-        .map(|score| score * OTHER_FOLDER_SCORE_RATIO)
-        .unwrap_or(f32::MIN);
     let other_cap = limit.saturating_sub(preferred_quota(limit));
     let mut out = Vec::new();
     let mut held_outside = Vec::new();
@@ -2195,22 +2208,18 @@ fn folder_quota_in_merge_order(
     for hit in hits {
         if path_in_any_folder(&hit.path, preferred) {
             out.push(hit);
-        } else if taken_others < other_cap && hit.score >= floor {
+        } else if taken_others < other_cap {
             taken_others += 1;
             out.push(hit);
         } else {
             held_outside.push(hit);
         }
     }
-    if out.iter().filter(|hit| path_in_any_folder(&hit.path, preferred)).count()
-        < preferred_quota(limit)
-    {
-        for hit in held_outside {
-            if out.len() >= limit {
-                break;
-            }
-            out.push(hit);
+    for hit in held_outside {
+        if out.len() >= limit {
+            break;
         }
+        out.push(hit);
     }
     out.truncate(limit);
     out
@@ -2235,6 +2244,10 @@ fn merge_multi_query_hits(
         hits.truncate(k);
         return hits;
     }
+    // Each query already applied the preferred-folder quota and its own score floor.
+    if per_query.len() <= 1 {
+        return per_query.into_iter().next().unwrap_or_default();
+    }
     let limit = unit_limit_for(k);
     let merged = interleave_query_hits(&per_query);
     if preferred.is_empty() {
@@ -2242,7 +2255,7 @@ fn merge_multi_query_hits(
         merged.truncate(limit);
         return merged;
     }
-    folder_quota_in_merge_order(merged, preferred, limit)
+    fill_outside_without_taking_preferred_slots(merged, preferred, limit)
 }
 
 fn dedupe_web_hits(hits: Vec<crate::llm::searxng::WebHit>) -> Vec<crate::llm::searxng::WebHit> {
@@ -10466,6 +10479,186 @@ mod tests {
             "{}",
             partial.content
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn exact_body(prefix: &str, chars: usize) -> String {
+        let mut body = prefix.to_string();
+        while body.chars().count() < chars {
+            body.push('境');
+        }
+        body.chars().take(chars).collect()
+    }
+
+    #[test]
+    fn truncation_mark_is_not_counted_as_body_length() {
+        let dir = test_dir("mark-len");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..7 {
+            let path = root.join(format!("edge{n}.txt"));
+            let body = exact_body(&format!("EdgeShared EdgeUnique{n} "), 302);
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let long = root.join("long-edge.txt");
+        let long_body = exact_body("EdgeLongUnique ", 1202);
+        std::fs::write(&long, &long_body).unwrap();
+        index_search_doc(&state, folder.id, &long, &long_body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(SendHitMemory::default()));
+
+        let first = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"EdgeShared","k":16}"#,
+            &memory,
+        );
+        remember_delivered_hits(&state, &thread.id, &first.consumed, &first.content, &memory);
+        let short = state
+            .db
+            .list_llm_sources(&thread.id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.body.ends_with(TRUNCATED_MARK) && row.path.contains("edge"))
+            .expect("tail hit");
+        let unique = (0..7)
+            .find(|n| short.path.contains(&format!("edge{n}.txt")))
+            .unwrap();
+
+        // (a) moving from the tail to the head must deliver the complete 302-char body.
+        let promoted = search_with_memory(
+            &state,
+            &thread.id,
+            &format!(r#"{{"query":"EdgeUnique{unique}","k":16}}"#),
+            &memory,
+        );
+        assert!(!promoted.content.contains("既読"), "{}", promoted.content);
+        assert!(!promoted.content.contains(TRUNCATED_MARK), "{}", promoted.content);
+        assert!(promoted.content.contains("EdgeUnique"), "{}", promoted.content);
+
+        // (b) read_unit must return the complete paragraph, not the earlier truncated stub.
+        let read = run_named_tool(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            &serde_json::json!({ "paragraph_id": short.paragraph_id }).to_string(),
+        );
+        assert!(!read.contains(TRUNCATED_MARK), "{read}");
+        assert!(read.contains("EdgeUnique"), "{read}");
+
+        // (c) a complete stored body must not be replaced by a later truncated search body.
+        let before = state.db.get_llm_source(&short.id).unwrap().unwrap();
+        assert!(!before.body.ends_with(TRUNCATED_MARK), "{}", before.body);
+        for n in 0..7 {
+            let path = root.join(format!("crowd{n}.txt"));
+            let body = exact_body(&format!("EdgeCrowd EdgeUnique{unique} Crowd{n} "), 400);
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let _ = search_with_memory(
+            &state,
+            &thread.id,
+            &format!(r#"{{"query":"EdgeCrowd EdgeUnique{unique}","k":16}}"#),
+            &memory,
+        );
+        let after = state.db.get_llm_source(&short.id).unwrap().unwrap();
+        assert_eq!(after.body, before.body, "{}", after.body);
+        assert!(!after.body.ends_with(TRUNCATED_MARK), "{}", after.body);
+
+        let complete_1202 = exact_body("LongBoundary ", 1202);
+        let truncated_1200 = format!("{}{}", exact_body("LongBoundary ", 1200), TRUNCATED_MARK);
+        let complete_1204 = exact_body("LongBoundary ", 1204);
+        assert!(stored_covers_current(&complete_1202, &truncated_1200));
+        assert!(!stored_covers_current(&truncated_1200, &complete_1202));
+        assert!(!stored_covers_current(&truncated_1200, &complete_1204));
+        assert!(stored_matches_hit(&truncated_1200, &complete_1202));
+        assert!(!stored_matches_hit(
+            &truncated_1200,
+            &exact_body("LongBoundary ", 1200)
+        ));
+        let complete_302 = exact_body("ShortBoundary ", 302);
+        let truncated_300 = format!("{}{}", exact_body("ShortBoundary ", 300), TRUNCATED_MARK);
+        assert!(!stored_covers_current(&truncated_300, &complete_302));
+        assert!(stored_covers_current(&complete_302, &truncated_300));
+        assert!(!stored_matches_hit(
+            &truncated_300,
+            &exact_body("ShortBoundary ", 300)
+        ));
+
+        // (d) a truncated stored body is not kept when the current text is exactly the core length.
+        let path = root.join(format!("edge{unique}.txt"));
+        let shortened = exact_body(&format!("EdgeShared EdgeUnique{unique} "), 300);
+        std::fs::write(&path, &shortened).unwrap();
+        index_search_doc(&state, folder.id, &path, &shortened);
+        let _ = search_with_memory(
+            &state,
+            &thread.id,
+            &format!(r#"{{"query":"EdgeShared EdgeUnique{unique}","k":16}}"#),
+            &memory,
+        );
+        let stored = state.db.get_llm_source(&short.id).unwrap().unwrap();
+        assert!(!stored.body.ends_with(TRUNCATED_MARK), "{}", stored.body);
+        assert_eq!(stored.body.chars().count(), 300, "{}", stored.body.chars().count());
+        assert_eq!(stored.body, shortened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferred_folder_search_keeps_the_full_limit_and_a_second_query() {
+        let dir = test_dir("quota-fill");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let alpha = root.join("案件アルファ");
+        let shared = root.join("共有");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..8 {
+            let path = alpha.join(format!("a{n}.txt"));
+            let body = format!("QuotaFillTerm 案件アルファ{n} {}", "強".repeat(40));
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        for n in 0..8 {
+            let path = shared.join(format!("s{n}.txt"));
+            let body = format!("QuotaFillTerm 共有{n}");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let weak = shared.join("weak.txt");
+        std::fs::write(&weak, "WeakOnlyTerm 共有だけ").unwrap();
+        index_search_doc(&state, folder.id, &weak, "WeakOnlyTerm 共有だけ");
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let single = run_search_tool(
+            &state,
+            &thread.id,
+            &serde_json::json!({
+                "query": "QuotaFillTerm",
+                "k": 4,
+                "path_prefix": alpha.to_string_lossy()
+            })
+            .to_string(),
+            None,
+        );
+        let single_hits = single.matches("paragraph_id:").count();
+        assert_eq!(single_hits, 12, "{single}");
+
+        let mixed = run_search_tool(
+            &state,
+            &thread.id,
+            &serde_json::json!({
+                "queries": ["QuotaFillTerm", "WeakOnlyTerm"],
+                "k": 4,
+                "path_prefix": alpha.to_string_lossy()
+            })
+            .to_string(),
+            None,
+        );
+        assert!(mixed.contains("WeakOnlyTerm"), "{mixed}");
+        assert!(mixed.contains("案件アルファ"), "{mixed}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
