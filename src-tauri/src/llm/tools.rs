@@ -5113,6 +5113,7 @@ fn dispatch_tool(
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| s.eq_ignore_ascii_case("date"));
             let mut hits_by_query: Vec<Vec<SearchHit>> = Vec::new();
+            let mut remote_hits_by_query: Vec<Vec<SearchHit>> = Vec::new();
             let mut remote_hits = Vec::new();
             let mut remote_note: Option<String> = None;
             let mut remote_errors: Vec<String> = Vec::new();
@@ -5209,7 +5210,7 @@ fn dispatch_tool(
                                 remote_date_rejected = true;
                                 remote_note = Some(note.to_string());
                             } else if !remote_date_rejected {
-                                remote_hits.extend(found_remote.hits);
+                                remote_hits_by_query.push(found_remote.hits);
                             }
                         }
                         Ok(Err(e)) => {
@@ -5244,6 +5245,7 @@ fn dispatch_tool(
             if remote_date_rejected {
                 remote_hits.clear();
             } else {
+                remote_hits = interleave_query_hits(&remote_hits_by_query);
                 remote_hits = select_remote_chat_hits(&hits, &remote_hits, k);
                 if !remote_errors.is_empty() {
                     remote_note = Some(remote_errors.join(" "));
@@ -10659,6 +10661,116 @@ mod tests {
         );
         assert!(mixed.contains("WeakOnlyTerm"), "{mixed}");
         assert!(mixed.contains("案件アルファ"), "{mixed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn serve_remote_chat() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    let n = std::io::Read::read(&mut sock, &mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let text = String::from_utf8_lossy(&buf);
+                        if let Some(len) = text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("Content-Length: "))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                        {
+                            let header_end = buf
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map(|i| i + 4)
+                                .unwrap_or(buf.len());
+                            if buf.len() >= header_end + len {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf);
+                let term = if req.contains("RemoteBetaTerm") {
+                    "RemoteBetaTerm"
+                } else {
+                    "RemoteAlphaTerm"
+                };
+                let hits: Vec<serde_json::Value> = (0..4)
+                    .map(|n| {
+                        serde_json::json!({
+                            "id": format!("remote/{term}/{n}#0"),
+                            "title": format!("{term}-{n}.txt"),
+                            "snippet": format!("{term} remote {n}"),
+                            "path": format!("remote/{term}/{n}.txt"),
+                            "score": 1.0,
+                            "source": "remote",
+                            "previewText": format!("{term} リモート本文 {n}"),
+                            "highlightTerms": [term],
+                        })
+                    })
+                    .collect();
+                let body = serde_json::json!({
+                    "hits": hits,
+                    "unitRetrieval": true,
+                    "dateApplied": true
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, response.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn multi_query_remote_hits_keep_later_terms_in_remote_and_hybrid() {
+        let dir = test_dir("remote-interleave");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let port = serve_remote_chat();
+        for mode in ["remote", "hybrid"] {
+            {
+                let mut settings = state.settings.write();
+                settings.search_mode = mode.into();
+                settings.remote_url = format!("http://127.0.0.1:{port}");
+                settings.remote_token = "test-token".into();
+                settings.remote_timeout_ms = 3_000;
+            }
+            let found = execute_tool(
+                &state,
+                &thread.id,
+                TOOL_SEARCH,
+                r#"{"queries":["RemoteAlphaTerm","RemoteBetaTerm"],"k":4}"#,
+                None,
+                false,
+                "req",
+                &HashMap::new(),
+            );
+            assert!(
+                found.content.contains("RemoteAlphaTerm"),
+                "{mode}: {}",
+                found.content
+            );
+            assert!(
+                found.content.contains("RemoteBetaTerm"),
+                "{mode}: {}",
+                found.content
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
