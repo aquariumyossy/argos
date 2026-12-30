@@ -2240,12 +2240,9 @@ fn saved_selection_args_rejected(args: &Value) -> bool {
         Ok(end) => end,
         Err(_) => return true,
     };
-    // Long enough that PastEnd cannot fire. Order does not depend on the document.
-    let probe_len = end.unwrap_or(start).max(start);
-    matches!(
-        crate::llm::articles::char_range(&"あ".repeat(probe_len), start, end),
-        Err(crate::llm::articles::CharRangeError::Order)
-    )
+    // Order does not depend on the document. PastEnd does, so it stays with execution.
+    // Compare the numbers directly: do not build a string as long as start or end.
+    end.is_some_and(|end| end < start)
 }
 
 fn search_queries_from_args(args: &Value) -> Vec<String> {
@@ -6453,6 +6450,23 @@ mod tests {
             metrics_read_unit_count(r#"{"cite_no":1,"start":1,"end":4}"#),
             1
         );
+        let huge = i64::MAX;
+        assert_eq!(
+            metrics_read_unit_count(&format!(
+                r#"{{"cite_no":1,"start":1,"end":{huge}}}"#
+            )),
+            1
+        );
+        assert_eq!(
+            metrics_read_unit_count(&format!(
+                r#"{{"cite_no":1,"start":{huge},"end":1}}"#
+            )),
+            0
+        );
+        assert_eq!(
+            metrics_read_unit_count(&format!(r#"{{"cite_no":1,"start":{huge}}}"#)),
+            1
+        );
         assert_eq!(metrics_read_unit_count(r#"{"paragraph_id":"p1"}"#), 1);
         assert_eq!(
             metrics_read_unit_count(r#"{"cite_nos":[1,2],"paragraph_ids":["p3"]}"#),
@@ -6697,6 +6711,25 @@ mod tests {
             batch_ignores_articles.contains("30日前"),
             "{batch_ignores_articles}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn huge_read_unit_end_still_reads_and_counts_as_one() {
+        let dir = test_dir("huge-end");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("t", true).unwrap();
+        let memo = "これは条立てではないメモです。日付は令和2年。";
+        let row = attach_text(&state.db, &thread.id, memo);
+        let args = format!(
+            r#"{{"cite_no":{},"start":1,"end":{}}}"#,
+            row.cite_no,
+            i64::MAX
+        );
+        assert_eq!(metrics_read_unit_count(&args), 1);
+        let read = run_named_tool(&state, &thread.id, TOOL_READ, &args);
+        assert!(read.contains(memo), "{read}");
+        assert!(!read.contains("end は start 以上"), "{read}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

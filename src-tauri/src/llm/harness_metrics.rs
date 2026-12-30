@@ -462,6 +462,10 @@ mod tests {
                     "read_unit",
                     r#"{"cite_nos":[1,2,3,4,5,6,7,8,9]}"#,
                 ),
+                (
+                    "read_unit",
+                    r#"{"cite_no":1,"start":1,"end":9223372036854775807}"#,
+                ),
             ]);
         })
         .await;
@@ -469,7 +473,7 @@ mod tests {
         let line = &read_log(&dir)[0];
         assert_eq!(
             line["read_unit_unit_counts"],
-            json!([0, 0, 0, 0, 0, 1, 1, 0, 0, 8])
+            json!([0, 0, 0, 0, 0, 1, 1, 0, 0, 8, 1])
         );
         let _ = std::fs::remove_dir_all(dir);
     }
