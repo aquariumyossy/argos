@@ -3037,7 +3037,7 @@ async fn llm_send_turn<R: Runtime>(
     let system = plan.system;
     let user_suffix = plan.user_suffix;
     let web_search = plan.web_search;
-    let mut tools_schema = plan.tools_schema;
+    let tools_schema = plan.tools_schema;
     let Some(split) = plan.split else {
         discard_unfitted_question(&state.db, &user_message.id, reused_id.is_some() || reuse);
         return Ok(send_error(
@@ -3382,6 +3382,7 @@ async fn llm_send_turn<R: Runtime>(
         let with_tools = use_tools;
         if model_rounds > 0 {
             crate::llm::context::fit_followup_request(&mut current_turns, inject_budget);
+            tools::sync_hit_memory_with_turns(&hit_memory, &current_turns);
         }
         let turns_now = current_turns.clone();
         let mut bridge_retried = false;
@@ -3926,51 +3927,6 @@ async fn llm_send_turn<R: Runtime>(
                     let tool_call_list = out.tool_calls.clone();
                     let mut parallel_prefetch: Vec<Option<ToolExec>> =
                         vec![None; tool_call_list.len()];
-                    if !cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                        let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
-                        let mut index = 0usize;
-                        while index < tool_call_list.len() {
-                            if !tools::tool_may_run_in_parallel(&tool_call_list[index].name) {
-                                index += 1;
-                                continue;
-                            }
-                            let start = index;
-                            index += 1;
-                            while index < tool_call_list.len()
-                                && tools::tool_may_run_in_parallel(&tool_call_list[index].name)
-                            {
-                                index += 1;
-                            }
-                            if index - start < 2 {
-                                continue;
-                            }
-                            let gate = Arc::new(tools::SourceCommitGate::new());
-                            let futs: Vec<_> = (start..index)
-                                .map(|slot| {
-                                    let tc = &tool_call_list[slot];
-                                    execute_tool_off_runtime(
-                                        Arc::clone(&state_arc),
-                                        thread.id.clone(),
-                                        tc.name.clone(),
-                                        tc.arguments.clone(),
-                                        thread_scope.clone(),
-                                        web_search,
-                                        request_id.clone(),
-                                        read_stamps.clone(),
-                                        Some(Arc::clone(&hit_memory)),
-                                        Some((Arc::clone(&gate), slot - start)),
-                                    )
-                                })
-                                .collect();
-                            let execs = futures_util::future::join_all(futs).await;
-                            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                                break;
-                            }
-                            for (offset, exec) in execs.into_iter().enumerate() {
-                                parallel_prefetch[start + offset] = Some(exec);
-                            }
-                        }
-                    }
                     let delegate_gate = crate::llm::subagent::new_turn_gate();
                     let mut delegate_done: std::collections::HashMap<
                         usize,
@@ -3979,6 +3935,47 @@ async fn llm_send_turn<R: Runtime>(
                     for (parallel_index, tc) in tool_call_list.clone().into_iter().enumerate() {
                         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                             cancel_tools = true;
+                        }
+                        if !cancel_tools
+                            && parallel_prefetch[parallel_index].is_none()
+                            && tools::tool_may_run_in_parallel(&tc.name)
+                        {
+                            let names: Vec<&str> = tool_call_list
+                                .iter()
+                                .map(|call| call.name.as_str())
+                                .collect();
+                            let end =
+                                tools::consecutive_parallel_read_end(&names, parallel_index);
+                            if end - parallel_index >= 2 {
+                                let read_stamps =
+                                    stamps_granted_for_write(&turns_now, &this_send_reads);
+                                let gate = Arc::new(tools::SourceCommitGate::new());
+                                let futs: Vec<_> = (parallel_index..end)
+                                    .map(|slot| {
+                                        let call = &tool_call_list[slot];
+                                        execute_tool_off_runtime(
+                                            Arc::clone(&state_arc),
+                                            thread.id.clone(),
+                                            call.name.clone(),
+                                            call.arguments.clone(),
+                                            thread_scope.clone(),
+                                            web_search,
+                                            request_id.clone(),
+                                            read_stamps.clone(),
+                                            Some(Arc::clone(&hit_memory)),
+                                            Some((Arc::clone(&gate), slot - parallel_index)),
+                                        )
+                                    })
+                                    .collect();
+                                let execs = futures_util::future::join_all(futs).await;
+                                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                    cancel_tools = true;
+                                } else {
+                                    for (offset, exec) in execs.into_iter().enumerate() {
+                                        parallel_prefetch[parallel_index + offset] = Some(exec);
+                                    }
+                                }
+                            }
                         }
                         if !cancel_tools
                             && tc.name == crate::llm::subagent::TOOL_DELEGATE
@@ -4473,10 +4470,6 @@ async fn llm_send_turn<R: Runtime>(
                             &content,
                             &hit_memory,
                         );
-                        if exec.wrote_note_id.is_some() || tc.name == tools::TOOL_CREATE_NOTE {
-                            let has_notes = tools::library_has_notes(state.as_ref());
-                            tools::apply_list_notes_availability(&mut tools_schema, has_notes);
-                        }
                         tool_used += estimate_tokens(&content);
                         let tool_call_id = tc.id.clone();
                         let tool_turn = ChatTurn {
@@ -14438,6 +14431,126 @@ mod tests {
         assert!(
             notices.iter().all(|notice| !notice.contains("メモ.docx")),
             "{notices:?}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn create_note_then_reads_keep_write_before_read_order() {
+        let dir = std::env::temp_dir().join(format!("argos-write-then-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, _) = serve_script(vec![
+            sse_message(serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "cn",
+                                "function": {
+                                    "name": "create_note",
+                                    "arguments": serde_json::json!({"title":"順","memo":"先に作る本文"}).to_string()
+                                }
+                            },
+                            {
+                                "index": 1,
+                                "id": "r1",
+                                "function": {
+                                    "name": "read_note",
+                                    "arguments": "{}"
+                                }
+                            },
+                            {
+                                "index": 2,
+                                "id": "r2",
+                                "function": {
+                                    "name": "read_note",
+                                    "arguments": "{}"
+                                }
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })),
+            content_stop("読みました。"),
+        ]);
+        let state = test_state(&dir, port, 8);
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "ノートを作って読んで".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
+        let reads: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "tool" && message.tool_name == "read_note")
+            .collect();
+        assert_eq!(reads.len(), 2, "{messages:?}");
+        assert!(
+            reads.iter().all(|message| message.content.contains("先に作る本文")),
+            "{:?}",
+            reads.iter().map(|message| &message.content).collect::<Vec<_>>()
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_send_does_not_run_later_parallel_reads() {
+        let dir = std::env::temp_dir().join(format!("argos-cancel-parallel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot_for_server = std::sync::Arc::clone(&slot);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let response = two_tool_calls(
+            "s1",
+            "search_index",
+            serde_json::json!({"query":"CancelTerm"}),
+            "s2",
+            "search_index",
+            serde_json::json!({"query":"CancelTerm"}),
+        );
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            if let Some(state) = slot_for_server.lock().unwrap().clone() {
+                state.cancel_llm();
+            }
+            let _ = std::io::Write::write_all(&mut sock, &response);
+            let _ = std::io::Write::flush(&mut sock);
+        });
+        let state = test_state(&dir, port, 8);
+        *slot.lock().unwrap() = Some(std::sync::Arc::clone(&state));
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            None,
+            "検索して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("send");
+        assert!(result.cancelled, "send should stop when cancelled");
+        let sources = state.db.list_llm_sources(&result.thread.id).unwrap();
+        assert!(
+            sources.is_empty(),
+            "cancelled parallel reads must not persist later hits: {sources:?}"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);

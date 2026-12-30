@@ -966,6 +966,7 @@ async fn run_child<R: Runtime>(
         }
         if rounds > 0 {
             fit_followup_request(&mut turns, inject_budget);
+            tools::sync_hit_memory_with_turns(&hit_memory, &turns);
         }
         let turns_sent = turns.clone();
         let out = match stream_child_with_recovery(
@@ -1336,9 +1337,6 @@ async fn run_child<R: Runtime>(
                 &exec.content,
                 &hit_memory,
             );
-            if call.name == tools::TOOL_CREATE_NOTE {
-                tools::apply_list_notes_availability(&mut schema, tools::library_has_notes(&state));
-            }
             gathered.push(format!("{}: {}", call.name, clip_gather(&exec.content)));
             turns.push(ChatTurn {
                 role: "tool".into(),

@@ -363,6 +363,7 @@ async fn execute_prompt<R: tauri::Runtime>(
         }
         if rounds > 0 {
             fit_followup_request(&mut turns, inject_budget);
+            tools::sync_hit_memory_with_turns(&hit_memory, &turns);
         }
         report_progress(
             app,
@@ -526,12 +527,6 @@ async fn execute_prompt<R: tauri::Runtime>(
                     &exec.content,
                     &hit_memory,
                 );
-                if exec.wrote_note_id.is_some() {
-                    tools::apply_list_notes_availability(
-                        &mut schema,
-                        tools::library_has_notes(&state),
-                    );
-                }
                 exec.content
             };
             turns.push(ChatTurn {

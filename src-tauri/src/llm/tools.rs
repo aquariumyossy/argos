@@ -849,16 +849,39 @@ impl SendHitMemory {
         let key = Self::key(path, paragraph_id);
         if delivered.contains(body) {
             self.visible.insert(key, body.to_string());
-        } else {
-            self.visible.remove(&key);
+            return;
+        }
+        // A later 既読 stub does not repeat the full body. Keep the earlier record
+        // so a third search in the same send can stub again.
+        if delivered.contains("既読") && self.visible.contains_key(&key) {
+            return;
+        }
+        self.visible.remove(&key);
+    }
+
+    /// Drop records whose bodies are no longer present in the live tool turns.
+    pub fn retain_visible_in(&mut self, live_tool_text: &str) {
+        self.visible
+            .retain(|_, body| !body.is_empty() && live_tool_text.contains(body.as_str()));
+    }
+}
+
+/// After context fitting, forget search bodies that the request no longer carries.
+pub fn sync_hit_memory_with_turns(memory: &Mutex<SendHitMemory>, turns: &[crate::llm::context::ChatTurn]) {
+    let mut live = String::new();
+    for turn in turns {
+        if turn.role == "tool" {
+            live.push_str(&turn.content);
+            live.push('\n');
         }
     }
+    memory.lock().retain_visible_in(&live);
 }
 
 /// Citation numbers follow call order even when read tools finish out of order.
 pub struct SourceCommitGate {
     next: AtomicUsize,
-    lock: Mutex<()>,
+    lock: Mutex<HashSet<usize>>,
     ready: Condvar,
 }
 
@@ -866,7 +889,7 @@ impl SourceCommitGate {
     pub fn new() -> Self {
         Self {
             next: AtomicUsize::new(0),
-            lock: Mutex::new(()),
+            lock: Mutex::new(HashSet::new()),
             ready: Condvar::new(),
         }
     }
@@ -879,13 +902,24 @@ impl SourceCommitGate {
     }
 
     fn finish_turn(&self, index: usize) {
-        let guard = self.lock.lock();
-        if self.next.load(Ordering::SeqCst) == index {
-            self.next.store(index + 1, Ordering::SeqCst);
-            self.ready.notify_all();
+        let mut done = self.lock.lock();
+        done.insert(index);
+        let mut next = self.next.load(Ordering::SeqCst);
+        while done.remove(&next) {
+            next += 1;
         }
-        drop(guard);
+        self.next.store(next, Ordering::SeqCst);
+        self.ready.notify_all();
     }
+}
+
+/// End index (exclusive) of the consecutive parallel-read span that starts at `start`.
+pub fn consecutive_parallel_read_end(names: &[impl AsRef<str>], start: usize) -> usize {
+    let mut end = start;
+    while end < names.len() && tool_may_run_in_parallel(names[end].as_ref()) {
+        end += 1;
+    }
+    end
 }
 
 struct CommitTurn {
@@ -1050,6 +1084,37 @@ fn hit_body(hit: &SearchHit) -> String {
     hit_body_capped(hit, TOOL_BODY_CAP)
 }
 
+fn hit_body_uncapped(hit: &SearchHit) -> String {
+    let preview = hit.preview_text.trim();
+    let snippet = hit.snippet.trim();
+    if preview.len() >= snippet.len() {
+        preview.to_string()
+    } else if !snippet.is_empty() {
+        snippet.to_string()
+    } else {
+        preview.to_string()
+    }
+}
+
+fn stored_matches_hit(stored: &str, full: &str) -> bool {
+    let stored = stored.trim();
+    let full = full.trim();
+    if stored == full {
+        return true;
+    }
+    if stored.is_empty() || full.is_empty() {
+        return false;
+    }
+    let stored_core = stored
+        .strip_suffix(TRUNCATED_MARK)
+        .unwrap_or(stored)
+        .trim_end();
+    let full_core = full.strip_suffix(TRUNCATED_MARK).unwrap_or(full).trim_end();
+    !stored_core.is_empty()
+        && !full_core.is_empty()
+        && (full_core.starts_with(stored_core) || stored_core.starts_with(full_core))
+}
+
 #[derive(Clone)]
 pub struct ToolExec {
     pub content: String,
@@ -1137,16 +1202,36 @@ fn persist_hit(
     already: &mut Vec<String>,
     consumed: &mut Vec<(String, i64)>,
 ) -> Result<(), String> {
+    persist_hit_with_stub(
+        state, thread_id, hit, query, body_cap, new_rows, already, consumed, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_hit_with_stub(
+    state: &AppState,
+    thread_id: &str,
+    hit: &SearchHit,
+    query: &str,
+    body_cap: usize,
+    new_rows: &mut Vec<LlmSourceRow>,
+    already: &mut Vec<String>,
+    consumed: &mut Vec<(String, i64)>,
+    allow_stub: bool,
+) -> Result<(), String> {
     wait_source_commit();
     if let Some(cited) = state
         .db
         .find_cited_llm_source(thread_id, &hit.path, &hit.id)
         .map_err(|e| e.to_string())?
     {
-        already.push(already_line(&cited));
-        return Ok(());
+        if allow_stub {
+            already.push(already_line(&cited));
+            return Ok(());
+        }
     }
     let hit = enrich_hit(state, hit);
+    let full = hit_body_uncapped(&hit);
     let body = hit_body_capped(&hit, body_cap);
     if body.trim().is_empty() {
         return Ok(());
@@ -1156,7 +1241,7 @@ fn persist_hit(
         .find_pending_llm_source(thread_id, &hit.path, &hit.id)
         .map_err(|e| e.to_string())?
     {
-        let same_body = pending.body.trim() == body.trim();
+        let same_body = stored_matches_hit(&pending.body, &full);
         let visible = with_hit_memory(|memory| {
             memory
                 .map(|memory| {
@@ -1166,14 +1251,19 @@ fn persist_hit(
                 })
                 .unwrap_or(false)
         });
-        if same_body && visible {
+        if allow_stub && same_body && visible {
             already.push(already_line(&pending));
             if pending.cite_no > 0 {
                 consumed.push((pending.id.clone(), pending.cite_no));
             }
             return Ok(());
         }
-        if !same_body {
+        if same_body && pending.body.chars().count() >= body.chars().count() {
+            consumed.push((pending.id.clone(), pending.cite_no));
+            new_rows.push(pending);
+            return Ok(());
+        }
+        if !same_body || pending.body.chars().count() < body.chars().count() {
             let title = source_title(&hit);
             let kind = if hit.source.eq_ignore_ascii_case("remote") {
                 "remote"
@@ -1235,7 +1325,7 @@ fn persist_read(
         new_rows.push(cited);
         return Ok(());
     }
-    persist_hit(
+    persist_hit_with_stub(
         state,
         thread_id,
         hit,
@@ -1244,6 +1334,7 @@ fn persist_read(
         new_rows,
         &mut Vec::new(),
         consumed,
+        false,
     )
 }
 
@@ -2024,6 +2115,11 @@ fn search_queries_from_args(args: &Value) -> Vec<String> {
     out
 }
 
+fn query_is_list_mail(query: &str, mail_from: Option<&str>) -> bool {
+    mail_from.is_some_and(|from| !from.trim().is_empty())
+        && topical_query(query, mail_from).is_empty()
+}
+
 fn push_search_query(out: &mut Vec<String>, raw: Option<&str>) {
     let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
         return;
@@ -2038,6 +2134,7 @@ fn merge_multi_query_hits(
     k: usize,
     sort_date: bool,
     list_mail: bool,
+    preferred: &[String],
 ) -> Vec<SearchHit> {
     if sort_date || list_mail {
         hits.sort_by(|a, b| {
@@ -2050,7 +2147,20 @@ fn merge_multi_query_hits(
         hits.truncate(k);
         return hits;
     }
-    merge_hits_diversified(hits, unit_limit_for(k))
+    let limit = unit_limit_for(k);
+    if preferred.is_empty() {
+        return merge_hits_diversified(hits, limit);
+    }
+    let mut scoped = Vec::new();
+    let mut outer = Vec::new();
+    for hit in hits {
+        if path_in_any_folder(&hit.path, preferred) {
+            scoped.push(hit);
+        } else {
+            outer.push(hit);
+        }
+    }
+    merge_with_folder_quota(scoped, outer, preferred, limit)
 }
 
 fn dedupe_web_hits(hits: Vec<crate::llm::searxng::WebHit>) -> Vec<crate::llm::searxng::WebHit> {
@@ -2081,7 +2191,15 @@ fn compose_note_write(
         .map(str::trim)
         .filter(|text| !text.is_empty());
     match mode {
-        "replace" => Ok(memo.to_string()),
+        "replace" => {
+            if heading.is_some() {
+                return Err(
+                    "全文置換では heading を指定できません。ノートは変更していません。追記は mode=append、節の更新は mode=section を使ってください。"
+                        .into(),
+                );
+            }
+            Ok(memo.to_string())
+        }
         "append" => {
             if let Some(heading) = heading {
                 append_note_section(current, heading, memo)
@@ -2204,14 +2322,25 @@ fn tool_read_unit_batch(
                     unread.push(format!("paragraph_id {paragraph_id}（索引にありません）"));
                     continue;
                 };
-                let mut rows = Vec::new();
-                persist_read(state, thread_id, &hit, &mut rows, &mut consumed)?;
-                let body = format_sources(&rows);
-                let add = body.chars().count();
+                let preview = hit_body_capped(&enrich_hit(state, &hit), READ_BODY_CAP);
+                let mut add = preview.chars().count();
+                if let Ok(Some(pending)) =
+                    state.db.find_pending_llm_source(thread_id, &hit.path, &hit.id)
+                {
+                    add = add.max(pending.body.chars().count());
+                }
+                if let Ok(Some(cited)) =
+                    state.db.find_cited_llm_source(thread_id, &hit.path, &hit.id)
+                {
+                    add = add.max(cited.body.chars().count());
+                }
                 if used_chars > 0 && used_chars + add > MAX_READ_BATCH_CHARS {
                     unread.push(format!("paragraph_id {paragraph_id}"));
                     continue;
                 }
+                let mut rows = Vec::new();
+                persist_read(state, thread_id, &hit, &mut rows, &mut consumed)?;
+                let body = format_sources(&rows);
                 used_chars += add;
                 new_rows.push(body);
             }
@@ -4888,24 +5017,32 @@ fn dispatch_tool(
             let mut hits = Vec::new();
             let mut remote_hits = Vec::new();
             let mut remote_note: Option<String> = None;
+            let mut remote_errors: Vec<String> = Vec::new();
+            let mut remote_date_rejected = false;
             let mut web_hits_all = Vec::new();
             let mut web_errors = Vec::new();
             let mut ran_web = false;
-            let mut list_mail = false;
+            let mut list_mail = true;
+            let mut saw_query = false;
             for one in &queries {
                 let topical = topical_query(one, mail_from);
-                list_mail = mail_from.is_some() && topical.is_empty();
-                if scopes_are_remote_only(&scopes.outer) && (list_mail || mail_from.is_some()) {
+                let query_list_mail = query_is_list_mail(one, mail_from);
+                saw_query = true;
+                if !query_list_mail {
+                    list_mail = false;
+                }
+                if scopes_are_remote_only(&scopes.outer) && (query_list_mail || mail_from.is_some())
+                {
                     return Ok(ToolExec::text(
                         "メールはこの検索範囲の対象外です。別PCの共有ファイルだけが対象です。",
                     ));
                 }
-                let search_q = if list_mail || topical.is_empty() {
+                let search_q = if query_list_mail || topical.is_empty() {
                     one.as_str()
                 } else {
                     topical.as_str()
                 };
-                let run_web = should_run_web_sidecar(web_search, list_mail, search_q);
+                let run_web = should_run_web_sidecar(web_search, query_list_mail, search_q);
                 let web_job = if run_web {
                     let settings = state.settings.read().clone();
                     let q = search_q.to_string();
@@ -4917,7 +5054,7 @@ fn dispatch_tool(
                 };
                 let run_remote = should_run_remote_sidecar(
                     &state.settings.read().search_mode,
-                    list_mail,
+                    query_list_mail,
                     mail_from,
                     &scopes.outer,
                 );
@@ -4960,7 +5097,7 @@ fn dispatch_tool(
                     date,
                     mail_from,
                     sort_date,
-                    list_mail,
+                    query_list_mail,
                     exts.as_deref(),
                 )?;
                 hits.extend(found);
@@ -4970,16 +5107,17 @@ fn dispatch_tool(
                             if let Some(note) =
                                 remote_date_rejection(date.is_active(), found_remote.date_applied)
                             {
+                                remote_date_rejected = true;
                                 remote_note = Some(note.to_string());
-                            } else if remote_note.is_none() {
+                            } else if !remote_date_rejected {
                                 remote_hits.extend(found_remote.hits);
                             }
                         }
                         Ok(Err(e)) => {
-                            remote_note = Some(format!("リモート検索に失敗: {e}"));
+                            remote_errors.push(format!("リモート検索に失敗: {e}"));
                         }
                         Err(_) => {
-                            remote_note = Some("リモート検索スレッドが失敗しました。".into());
+                            remote_errors.push("リモート検索スレッドが失敗しました。".into());
                         }
                     },
                     None => {}
@@ -4996,16 +5134,21 @@ fn dispatch_tool(
                     None => {}
                 }
             }
-            hits = merge_multi_query_hits(hits, k, sort_date, list_mail);
-            if remote_note.is_none() {
-                remote_hits = select_remote_chat_hits(&hits, &remote_hits, k);
-            } else {
-                remote_hits.clear();
+            if !saw_query {
+                list_mail = false;
             }
-            let outside_prefixes = scopes.mixing_prefixes(mail_from, sort_date, list_mail);
-            let web_outcome = if !web_errors.is_empty() {
-                Some(Err(web_errors.join(" ")))
-            } else if ran_web {
+            let preferred = scopes.mixing_prefixes(mail_from, sort_date, list_mail);
+            hits = merge_multi_query_hits(hits, k, sort_date, list_mail, &preferred);
+            if remote_date_rejected {
+                remote_hits.clear();
+            } else {
+                remote_hits = select_remote_chat_hits(&hits, &remote_hits, k);
+                if !remote_errors.is_empty() {
+                    remote_note = Some(remote_errors.join(" "));
+                }
+            }
+            let outside_prefixes = preferred;
+            let web_outcome: Option<Result<Vec<crate::llm::searxng::WebHit>, String>> = if ran_web {
                 Some(Ok(dedupe_web_hits(web_hits_all)))
             } else {
                 None
@@ -5054,6 +5197,15 @@ fn dispatch_tool(
                     web_note = format!("ウェブ検索に失敗: {e}");
                 }
                 None => {}
+            }
+            if !web_errors.is_empty() {
+                let note = format!("ウェブ検索に失敗: {}", web_errors.join(" "));
+                if web_note.is_empty() {
+                    web_note = note;
+                } else {
+                    web_note.push('\n');
+                    web_note.push_str(&note);
+                }
             }
             let mut content = String::new();
             if hits.is_empty() && remote_hits.is_empty() {
@@ -9464,9 +9616,415 @@ mod tests {
         assert!(created.contains("作成"), "{created}");
         let read = run_named_tool(&state, &thread.id, TOOL_READ_NOTE, "{}");
         assert!(read.contains("作成した本文"), "{read}");
-        apply_list_notes_availability(&mut schema, library_has_notes(&state));
-        assert!(tool_names(&schema).contains(&TOOL_LIST_NOTES.to_string()));
-        assert!(tool_names(&schema).contains(&TOOL_LOOK_IMAGE.to_string()));
+        assert!(
+            !tool_names(&schema).contains(&TOOL_LIST_NOTES.to_string()),
+            "the same send must keep the tool list unchanged"
+        );
+        let mut next = tools_schema(false, false, false, true);
+        apply_list_notes_availability(&mut next, library_has_notes(&state));
+        assert!(tool_names(&next).contains(&TOOL_LIST_NOTES.to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_commit_gate_advances_when_the_middle_slot_finishes_first() {
+        let gate = std::sync::Arc::new(SourceCommitGate::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut joins = Vec::new();
+        for index in 0..3 {
+            let gate = std::sync::Arc::clone(&gate);
+            let tx = tx.clone();
+            joins.push(std::thread::spawn(move || {
+                if index != 1 {
+                    gate.wait_turn(index);
+                }
+                gate.finish_turn(index);
+                tx.send(index).unwrap();
+            }));
+        }
+        drop(tx);
+        let mut finished = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while finished.len() < 3 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(index) => finished.push(index),
+                Err(_) => panic!("commit gate deadlocked: {finished:?}"),
+            }
+        }
+        for join in joins {
+            join.join().unwrap();
+        }
+        assert_eq!(finished.len(), 3);
+    }
+
+    #[test]
+    fn third_search_in_the_same_send_still_stubs_a_long_body() {
+        let dir = test_dir("triple-stub");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("long.txt");
+        let body = format!("TripleStubTerm {}", "あ".repeat(180));
+        std::fs::write(&path, &body).unwrap();
+        index_search_doc(&state, folder.id, &path, &body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(SendHitMemory::default()));
+        let first = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"TripleStubTerm"}"#,
+            &memory,
+        );
+        remember_delivered_hits(&state, &thread.id, &first.consumed, &first.content, &memory);
+        let second = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"TripleStubTerm"}"#,
+            &memory,
+        );
+        assert!(second.content.contains("既読"), "{}", second.content);
+        remember_delivered_hits(
+            &state,
+            &thread.id,
+            &second.consumed,
+            &second.content,
+            &memory,
+        );
+        let third = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"TripleStubTerm"}"#,
+            &memory,
+        );
+        assert!(third.content.contains("既読"), "{}", third.content);
+        assert!(!third.content.contains("【出典】"), "{}", third.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compressed_tool_text_makes_the_next_search_return_the_body_again() {
+        let dir = test_dir("compress-resync");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "CompressTerm 圧縮前の本文です。十分な長さの本文を置きます。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(SendHitMemory::default()));
+        let first = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"CompressTerm"}"#,
+            &memory,
+        );
+        remember_delivered_hits(&state, &thread.id, &first.consumed, &first.content, &memory);
+        let mut turn = crate::llm::context::ChatTurn::text("tool", first.content.clone());
+        turn.name = Some(TOOL_SEARCH.into());
+        let mut turns = vec![turn];
+        crate::llm::context::fit_followup_request(&mut turns, 8);
+        sync_hit_memory_with_turns(&memory, &turns);
+        let again = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"CompressTerm"}"#,
+            &memory,
+        );
+        assert!(again.content.contains("【出典】"), "{}", again.content);
+        assert!(again.content.contains("圧縮前の本文"), "{}", again.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn later_rank_does_not_shorten_a_stored_search_body() {
+        let dir = test_dir("rank-cap");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let unique = root.join("unique.txt");
+        let unique_body = format!("RankCapUnique {}", "い".repeat(400));
+        std::fs::write(&unique, &unique_body).unwrap();
+        index_search_doc(&state, folder.id, &unique, &unique_body);
+        for n in 0..6 {
+            let path = root.join(format!("other{n}.txt"));
+            let body = format!("RankCapShared other{n} {}", "う".repeat(400));
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let shared = root.join("shared-unique.txt");
+        let shared_body = format!("RankCapUnique RankCapShared {}", "い".repeat(400));
+        std::fs::write(&shared, &shared_body).unwrap();
+        index_search_doc(&state, folder.id, &shared, &shared_body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(SendHitMemory::default()));
+        let first = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"RankCapUnique","k":16}"#,
+            &memory,
+        );
+        remember_delivered_hits(&state, &thread.id, &first.consumed, &first.content, &memory);
+        let before = state
+            .db
+            .list_llm_sources(&thread.id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.path.contains("unique.txt") && !row.path.contains("shared"))
+            .expect("unique source");
+        assert!(before.body.chars().count() > 300, "{}", before.body.len());
+        let second = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"RankCapShared","k":16}"#,
+            &memory,
+        );
+        let after = state.db.get_llm_source(&before.id).unwrap().unwrap();
+        assert_eq!(after.body, before.body, "{}", after.body);
+        assert!(
+            second.content.contains("既読") || second.content.contains("RankCapUnique"),
+            "{}",
+            second.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_unit_after_search_returns_the_paragraph_body() {
+        let dir = test_dir("read-after-search");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        std::fs::write(&path, "ReadAfterSearchTerm 段落本文").unwrap();
+        index_search_doc(&state, folder.id, &path, "ReadAfterSearchTerm 段落本文");
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(SendHitMemory::default()));
+        let searched = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"ReadAfterSearchTerm"}"#,
+            &memory,
+        );
+        remember_delivered_hits(
+            &state,
+            &thread.id,
+            &searched.consumed,
+            &searched.content,
+            &memory,
+        );
+        let paragraph_id = state.db.list_llm_sources(&thread.id).unwrap()[0]
+            .paragraph_id
+            .clone();
+        let read = execute_tool_in_send(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            &serde_json::json!({ "paragraph_id": paragraph_id }).to_string(),
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+            Some(std::sync::Arc::clone(&memory)),
+            None,
+        );
+        assert!(read.content.contains("段落本文"), "{}", read.content);
+        assert!(!read.content.contains("本文が空です"), "{}", read.content);
+        let batch = execute_tool_in_send(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            &serde_json::json!({ "paragraph_ids": [paragraph_id] }).to_string(),
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+            Some(std::sync::Arc::clone(&memory)),
+            None,
+        );
+        assert!(batch.content.contains("段落本文"), "{}", batch.content);
+        let neighbors = execute_tool_in_send(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            &serde_json::json!({ "paragraph_id": paragraph_id, "with_neighbors": true }).to_string(),
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+            Some(memory),
+            None,
+        );
+        assert!(neighbors.content.contains("段落本文"), "{}", neighbors.content);
+        assert!(
+            !neighbors.content.contains("本文が空です"),
+            "{}",
+            neighbors.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_read_does_not_store_units_past_the_character_cap() {
+        let dir = test_dir("batch-cap");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let mut cites = Vec::new();
+        for n in 0..6 {
+            let body = format!("BatchCap{n} {}", "え".repeat(5_500));
+            let (row, _) = state
+                .db
+                .insert_llm_source_full(
+                    &thread.id,
+                    "tool",
+                    &format!("/tmp/batch-cap-{n}.txt"),
+                    &format!("long{n}.txt"),
+                    &format!("/tmp/batch-cap-{n}.txt#0"),
+                    &body,
+                    "BatchCap",
+                    "unit",
+                    "text",
+                    "",
+                    "",
+                    None,
+                )
+                .unwrap();
+            cites.push(row.cite_no);
+        }
+        let before = state.db.list_llm_sources(&thread.id).unwrap().len();
+        let batch = run_named_tool(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            &serde_json::json!({ "cite_nos": cites }).to_string(),
+        );
+        assert!(batch.contains("読めなかった単位"), "{batch}");
+        assert!(batch.contains("BatchCap0"), "{batch}");
+        assert!(!batch.contains("BatchCap5"), "{batch}");
+        let after = state.db.list_llm_sources(&thread.id).unwrap();
+        assert_eq!(after.len(), before, "unread units must not be stored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_query_keeps_preferred_folder_quota_and_partial_web_errors() {
+        let dir = test_dir("multi-quota");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let alpha = root.join("案件アルファ");
+        let shared = root.join("共有");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..4 {
+            let path = alpha.join(format!("a{n}.txt"));
+            let body = format!("QuotaAlpha QuotaShared 案件アルファ{n}");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        for n in 0..4 {
+            let path = shared.join(format!("s{n}.txt"));
+            let body = format!("QuotaBeta QuotaShared 共有{n}");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let merged = run_search_tool(
+            &state,
+            &thread.id,
+            &serde_json::json!({
+                "queries": ["QuotaAlpha", "QuotaBeta"],
+                "k": 4,
+                "path_prefix": alpha.to_string_lossy()
+            })
+            .to_string(),
+            None,
+        );
+        let alpha_hits = merged.matches("案件アルファ").count();
+        assert!(alpha_hits >= 2, "{merged}");
+
+        assert!(!query_is_list_mail("QuotaAlpha", Some("送信者だけ")));
+        assert!(query_is_list_mail("送信者だけ", Some("送信者だけ")));
+        assert!(
+            !(query_is_list_mail("QuotaAlpha", Some("送信者だけ"))
+                && query_is_list_mail("送信者だけ", Some("送信者だけ"))),
+            "list_mail is true only when every query is a mail listing"
+        );
+        let mixed = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"queries":["QuotaAlpha","QuotaBeta"],"k":16}"#,
+            None,
+        );
+        assert!(mixed.contains("案件アルファ"), "{mixed}");
+        assert!(mixed.contains("共有"), "{mixed}");
+
+        let web = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"queries":["QuotaAlpha","QuotaBeta"],"k":16}"#,
+            None,
+            true,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(web.content.contains("案件アルファ") || web.content.contains("共有"), "{}", web.content);
+        assert!(
+            web.content.contains("ウェブ検索に失敗") || web.content.contains("SearXNG") || web.content.contains("失敗"),
+            "{}",
+            web.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_note_replace_rejects_a_heading_instead_of_erasing_the_note() {
+        let dir = test_dir("replace-heading");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("準備書面").unwrap();
+        let original = "# 争点\n残す本文\n";
+        state.db.update_note_memo(&note.id, original).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let stamps = note_write_grant(&state, &note.id);
+        let refused = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_WRITE_NOTE,
+            r##"{"heading":"争点","memo":"全部消す"}"##,
+            None,
+            false,
+            "req",
+            &stamps,
+        );
+        assert!(refused.wrote_note_id.is_none(), "{}", refused.content);
+        assert!(refused.content.contains("heading"), "{}", refused.content);
+        assert_eq!(state.db.get_note(&note.id).unwrap().unwrap().memo, original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_read_span_stops_before_writes_and_delegates() {
+        let names = [
+            TOOL_SEARCH,
+            TOOL_READ,
+            TOOL_WRITE_NOTE,
+            TOOL_SEARCH,
+            crate::llm::subagent::TOOL_DELEGATE,
+            TOOL_READ,
+            TOOL_READ,
+        ];
+        assert_eq!(consecutive_parallel_read_end(&names, 0), 2);
+        assert_eq!(consecutive_parallel_read_end(&names, 2), 2);
+        assert_eq!(consecutive_parallel_read_end(&names, 5), 7);
+        assert!(!tool_may_run_in_parallel(TOOL_WRITE_NOTE));
+        assert!(!tool_may_run_in_parallel(crate::llm::output_files::TOOL_OUTPUT_FILE));
+        assert!(!tool_may_run_in_parallel(crate::llm::subagent::TOOL_DELEGATE));
     }
 }
