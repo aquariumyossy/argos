@@ -1105,14 +1105,28 @@ fn stored_matches_hit(stored: &str, full: &str) -> bool {
     if stored.is_empty() || full.is_empty() {
         return false;
     }
+    let stored_truncated = stored.ends_with(TRUNCATED_MARK);
+    let full_truncated = full.ends_with(TRUNCATED_MARK);
+    // Prefix comparison is only for a body that was cut with the omission mark.
+    // An appended or shortened file is a different text, not the same hit.
+    if !stored_truncated && !full_truncated {
+        return false;
+    }
     let stored_core = stored
         .strip_suffix(TRUNCATED_MARK)
         .unwrap_or(stored)
         .trim_end();
     let full_core = full.strip_suffix(TRUNCATED_MARK).unwrap_or(full).trim_end();
-    !stored_core.is_empty()
-        && !full_core.is_empty()
-        && (full_core.starts_with(stored_core) || stored_core.starts_with(full_core))
+    if stored_core.is_empty() || full_core.is_empty() {
+        return false;
+    }
+    if stored_truncated && !full_truncated {
+        return full_core.starts_with(stored_core) && full_core.chars().count() >= stored_core.chars().count();
+    }
+    if full_truncated && !stored_truncated {
+        return stored_core.starts_with(full_core);
+    }
+    stored_core == full_core
 }
 
 #[derive(Clone)]
@@ -2129,13 +2143,83 @@ fn push_search_query(out: &mut Vec<String>, raw: Option<&str>) {
     }
 }
 
+fn hit_unit_key(hit: &SearchHit) -> String {
+    format!("{}\n{}", hit.path.to_ascii_lowercase(), hit.id.trim())
+}
+
+fn interleave_query_hits(per_query: &[Vec<SearchHit>]) -> Vec<SearchHit> {
+    let mut indexes = vec![0usize; per_query.len()];
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    loop {
+        let mut progressed = false;
+        for (query_index, hits) in per_query.iter().enumerate() {
+            while indexes[query_index] < hits.len() {
+                let hit = hits[indexes[query_index]].clone();
+                indexes[query_index] += 1;
+                if seen.insert(hit_unit_key(&hit)) {
+                    out.push(hit);
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
+}
+
+fn folder_quota_in_merge_order(
+    hits: Vec<SearchHit>,
+    preferred: &[String],
+    limit: usize,
+) -> Vec<SearchHit> {
+    let best_preferred = hits
+        .iter()
+        .filter(|hit| path_in_any_folder(&hit.path, preferred))
+        .map(|hit| hit.score)
+        .max_by(|a, b| a.total_cmp(b));
+    let floor = best_preferred
+        .map(|score| score * OTHER_FOLDER_SCORE_RATIO)
+        .unwrap_or(f32::MIN);
+    let other_cap = limit.saturating_sub(preferred_quota(limit));
+    let mut out = Vec::new();
+    let mut held_outside = Vec::new();
+    let mut taken_others = 0usize;
+    for hit in hits {
+        if path_in_any_folder(&hit.path, preferred) {
+            out.push(hit);
+        } else if taken_others < other_cap && hit.score >= floor {
+            taken_others += 1;
+            out.push(hit);
+        } else {
+            held_outside.push(hit);
+        }
+    }
+    if out.iter().filter(|hit| path_in_any_folder(&hit.path, preferred)).count()
+        < preferred_quota(limit)
+    {
+        for hit in held_outside {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(hit);
+        }
+    }
+    out.truncate(limit);
+    out
+}
+
 fn merge_multi_query_hits(
-    mut hits: Vec<SearchHit>,
+    per_query: Vec<Vec<SearchHit>>,
     k: usize,
     sort_date: bool,
     list_mail: bool,
     preferred: &[String],
 ) -> Vec<SearchHit> {
+    let mut hits: Vec<SearchHit> = per_query.iter().flatten().cloned().collect();
     if sort_date || list_mail {
         hits.sort_by(|a, b| {
             let da: i64 = a.mail_date.parse().unwrap_or(0);
@@ -2148,19 +2232,13 @@ fn merge_multi_query_hits(
         return hits;
     }
     let limit = unit_limit_for(k);
+    let merged = interleave_query_hits(&per_query);
     if preferred.is_empty() {
-        return merge_hits_diversified(hits, limit);
+        let mut merged = merged;
+        merged.truncate(limit);
+        return merged;
     }
-    let mut scoped = Vec::new();
-    let mut outer = Vec::new();
-    for hit in hits {
-        if path_in_any_folder(&hit.path, preferred) {
-            scoped.push(hit);
-        } else {
-            outer.push(hit);
-        }
-    }
-    merge_with_folder_quota(scoped, outer, preferred, limit)
+    folder_quota_in_merge_order(merged, preferred, limit)
 }
 
 fn dedupe_web_hits(hits: Vec<crate::llm::searxng::WebHit>) -> Vec<crate::llm::searxng::WebHit> {
@@ -2346,14 +2424,17 @@ fn tool_read_unit_batch(
             }
         }
     }
-    let mut content = new_rows.join("\n");
+    let mut content = String::new();
     if !unread.is_empty() {
-        if !content.is_empty() {
-            content.push('\n');
-        }
         content.push_str("読めなかった単位: ");
         content.push_str(&unread.join("、"));
         content.push_str("。件数または返却量の上限です。");
+    }
+    if !new_rows.is_empty() {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&new_rows.join("\n"));
     }
     if content.trim().is_empty() {
         content = "本文が空です。".into();
@@ -5014,7 +5095,7 @@ fn dispatch_tool(
                 .get("sort")
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| s.eq_ignore_ascii_case("date"));
-            let mut hits = Vec::new();
+            let mut hits_by_query: Vec<Vec<SearchHit>> = Vec::new();
             let mut remote_hits = Vec::new();
             let mut remote_note: Option<String> = None;
             let mut remote_errors: Vec<String> = Vec::new();
@@ -5100,7 +5181,7 @@ fn dispatch_tool(
                     query_list_mail,
                     exts.as_deref(),
                 )?;
-                hits.extend(found);
+                hits_by_query.push(found);
                 match remote_job {
                     Some(job) => match job.join() {
                         Ok(Ok(found_remote)) => {
@@ -5138,7 +5219,7 @@ fn dispatch_tool(
                 list_mail = false;
             }
             let preferred = scopes.mixing_prefixes(mail_from, sort_date, list_mail);
-            hits = merge_multi_query_hits(hits, k, sort_date, list_mail, &preferred);
+            let hits = merge_multi_query_hits(hits_by_query, k, sort_date, list_mail, &preferred);
             if remote_date_rejected {
                 remote_hits.clear();
             } else {
@@ -10026,5 +10107,187 @@ mod tests {
         assert!(!tool_may_run_in_parallel(TOOL_WRITE_NOTE));
         assert!(!tool_may_run_in_parallel(crate::llm::output_files::TOOL_OUTPUT_FILE));
         assert!(!tool_may_run_in_parallel(crate::llm::subagent::TOOL_DELEGATE));
+    }
+
+    #[test]
+    fn appended_or_shortened_file_is_not_treated_as_the_same_hit() {
+        let dir = test_dir("body-change");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let original = "ChangeTerm 元の本文です。追記前の段落です。";
+        std::fs::write(&path, original).unwrap();
+        index_search_doc(&state, folder.id, &path, original);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(SendHitMemory::default()));
+        let first = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"ChangeTerm"}"#,
+            &memory,
+        );
+        remember_delivered_hits(&state, &thread.id, &first.consumed, &first.content, &memory);
+
+        let appended = "ChangeTerm 元の本文です。追記前の段落です。追記された一文です。";
+        std::fs::write(&path, appended).unwrap();
+        index_search_doc(&state, folder.id, &path, appended);
+        let after_append = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"ChangeTerm"}"#,
+            &memory,
+        );
+        assert!(
+            after_append.content.contains("追記された一文"),
+            "{}",
+            after_append.content
+        );
+        assert!(!after_append.content.contains("既読"), "{}", after_append.content);
+        remember_delivered_hits(
+            &state,
+            &thread.id,
+            &after_append.consumed,
+            &after_append.content,
+            &memory,
+        );
+
+        let shortened = "ChangeTerm 元の本文です。";
+        std::fs::write(&path, shortened).unwrap();
+        index_search_doc(&state, folder.id, &path, shortened);
+        let after_delete = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"ChangeTerm"}"#,
+            &memory,
+        );
+        assert!(
+            after_delete.content.contains("元の本文です。"),
+            "{}",
+            after_delete.content
+        );
+        assert!(
+            !after_delete.content.contains("追記された一文"),
+            "{}",
+            after_delete.content
+        );
+        assert!(
+            !after_delete.content.contains("追記前の段落"),
+            "{}",
+            after_delete.content
+        );
+        let stored = state.db.list_llm_sources(&thread.id).unwrap();
+        assert!(
+            stored.iter().any(|row| row.body.contains("元の本文です。")
+                && !row.body.contains("追記された一文")),
+            "{stored:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_query_keeps_a_rare_term_and_both_paragraphs_of_one_file() {
+        let dir = test_dir("multi-fair");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..12 {
+            let path = root.join(format!("many{n}.txt"));
+            let body = format!("ManySkewTerm 多い語の資料{n}");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let rare = root.join("rare.txt");
+        std::fs::write(&rare, "RareSkewTerm 少ない語の資料").unwrap();
+        index_search_doc(&state, folder.id, &rare, "RareSkewTerm 少ない語の資料");
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let skewed = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"queries":["ManySkewTerm","RareSkewTerm"],"k":1}"#,
+            None,
+        );
+        assert!(skewed.contains("RareSkewTerm"), "{skewed}");
+        assert!(skewed.contains("ManySkewTerm"), "{skewed}");
+
+        let both = root.join("both.txt");
+        let path_str = both.to_string_lossy().to_string();
+        std::fs::write(&both, "ParaTermAlpha 前半\n\nParaTermBeta 後半").unwrap();
+        state
+            .db
+            .upsert_file(folder.id, &path_str, "txt", 40, 1, "hash")
+            .unwrap();
+        state
+            .backend
+            .index_file(
+                &both,
+                &path_str,
+                "",
+                1,
+                40,
+                &crate::extractor::ExtractedDoc {
+                    title: "both.txt".into(),
+                    pages: vec!["ParaTermAlpha 前半".into(), "ParaTermBeta 後半".into()],
+                },
+            )
+            .unwrap();
+        let paragraphs = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"queries":["ParaTermAlpha","ParaTermBeta"],"k":4}"#,
+            None,
+        );
+        assert!(paragraphs.contains("ParaTermAlpha"), "{paragraphs}");
+        assert!(paragraphs.contains("ParaTermBeta"), "{paragraphs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_unread_notice_survives_a_32k_style_truncation() {
+        let dir = test_dir("unread-head");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let mut cites = Vec::new();
+        for n in 0..6 {
+            let body = format!("UnreadHead{n} {}", "か".repeat(5_500));
+            let (row, _) = state
+                .db
+                .insert_llm_source_full(
+                    &thread.id,
+                    "tool",
+                    &format!("/tmp/unread-head-{n}.txt"),
+                    &format!("long{n}.txt"),
+                    &format!("/tmp/unread-head-{n}.txt#0"),
+                    &body,
+                    "UnreadHead",
+                    "unit",
+                    "text",
+                    "",
+                    "",
+                    None,
+                )
+                .unwrap();
+            cites.push(row.cite_no);
+        }
+        let batch = run_named_tool(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            &serde_json::json!({ "cite_nos": cites }).to_string(),
+        );
+        assert!(batch.starts_with("読めなかった単位:"), "{batch}");
+        // 32k context leaves a smaller tool budget than the full batch body.
+        let trimmed = crate::llm::context::fit_tool_text(batch.clone(), 400, 0);
+        assert!(
+            trimmed.contains("読めなかった単位"),
+            "truncated={trimmed}"
+        );
+        assert!(
+            crate::llm::context::estimate_tokens(&trimmed) < crate::llm::context::estimate_tokens(&batch),
+            "trimmed should be shorter than the full batch"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
