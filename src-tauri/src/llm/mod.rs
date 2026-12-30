@@ -1573,6 +1573,12 @@ fn finish_reply(parse: StreamParse, tools: Option<&Value>) -> StreamOutcome {
         0
     };
     harness_metrics::llm_reply(structured, embedded, usage);
+    harness_metrics::note_tool_calls(
+        outcome
+            .tool_calls
+            .iter()
+            .map(|call| (call.name.as_str(), call.arguments.as_str())),
+    );
     outcome
 }
 

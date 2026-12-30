@@ -2333,6 +2333,7 @@ fn plan_chat_request(
         ));
     }
     if index_search {
+        system.push_str(&tools::format_batch_tools_system_line());
         system.push_str(&tools::format_search_folder_system_line());
         if !system.contains(crate::llm::indexed_office::LLM_INDEXED_COPY_SENTINEL) {
             system.push_str(&crate::llm::indexed_office::format_system_line());
@@ -8473,6 +8474,7 @@ mod tests {
         let note_line = tools::format_note_target_system_line(&note.id, &note.title, &note.memo);
         let mut expected = llm::system_for_request(&settings);
         expected.push_str(&tools::format_thread_scope_system_line(&thread.path_prefix).unwrap());
+        expected.push_str(&tools::format_batch_tools_system_line());
         expected.push_str(&tools::format_search_folder_system_line());
         expected.push_str(&crate::llm::indexed_office::format_system_line());
         expected.push_str(&tools::format_web_search_system_line());
@@ -11397,6 +11399,9 @@ mod tests {
         assert_eq!(line["source"], "chat");
         assert_eq!(line["outcome"], "ok");
         assert_eq!(line["zero_tool_turn"], false);
+        assert_eq!(line["tool_call_counts"]["search_index"], 1);
+        assert_eq!(line["search_index_query_counts"], serde_json::json!([1]));
+        assert_eq!(line["read_unit_unit_counts"], serde_json::json!([]));
         let logged = std::fs::read_to_string(harness_metrics::log_path(&dir)).unwrap();
         for text in ["調べて", "OrionContract", "期間", &thread.id] {
             assert!(!logged.contains(text), "{text} is in the log: {logged}");

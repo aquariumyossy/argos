@@ -253,13 +253,13 @@ pub fn tools_schema_with(
 ) -> Value {
     let _ = look_image;
     let mut search_desc = if remote_only && web_search {
-        "別PC共有の索引とウェブを同時に検索。添付で足りるときは呼ばない。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
+        "別PC共有の索引とウェブを同時に検索。添付で足りるときは呼ばない。言い換えは queries にまとめる。足りなければ再検索してよい。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
     } else if remote_only {
-        "別PC共有の索引だけを検索。添付で足りるときは呼ばない。クエリ・期間・path_prefix と restrict の詳細は read_usage。"
+        "別PC共有の索引だけを検索。添付で足りるときは呼ばない。言い換えは queries にまとめる。足りなければ再検索してよい。クエリ・期間・path_prefix と restrict の詳細は read_usage。"
     } else if web_search {
-        "索引（ファイルとメール）とウェブを同時に検索。添付で足りるときは呼ばない。クエリ・期間・送信者・ウェブ抜粋の扱いは read_usage。"
+        "索引（ファイルとメール）とウェブを同時に検索。添付で足りるときは呼ばない。言い換えは queries にまとめる。足りなければ再検索してよい。クエリ・期間・送信者・ウェブ抜粋の扱いは read_usage。"
     } else {
-        "索引（ファイルとメール）を検索。添付で足りるときは呼ばない。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
+        "索引（ファイルとメール）を検索。添付で足りるときは呼ばない。言い換えは queries にまとめる。足りなければ再検索してよい。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
     }
     .to_string();
     if remote_index && !remote_only {
@@ -281,7 +281,7 @@ pub fn tools_schema_with(
                         "queries": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "複数の検索語。1回でまとめて検索し、結果を統合する。最大8件。query だけでも従来どおり使える。"
+                            "description": "言い換えや別の呼び方。最初の検索でまとめて渡す。最大8件。ヒット件数の上限は全語で共有する。query だけでも使える。足りなければ再検索してよい。"
                         },
                         "path_prefix": {
                             "type": "string",
@@ -372,7 +372,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_READ,
-                "description": "段落の本文を読む。既読 [n] は cite_no。根拠の条は articles。条の見出しが無い文書は start と end。末尾が […] で切れた出典の続きは paragraph_id。cite_nos と paragraph_ids で複数単位をまとめて読める（最大8件、返却量にも上限）。超えた分は読めなかった単位として返す。articles も範囲も省略すると保存された全文を返す。答える前に読み直す。",
+                "description": "段落の本文を読む。既読 [n] は cite_no。根拠の条は articles。条の見出しが無い文書は start と end。末尾が […] で切れた出典の続きは paragraph_id。必要な単位が複数なら cite_nos か paragraph_ids で1回にまとめて読む（最大8件、合計24000字）。超えた分は読めなかった単位として返す。足りなければ続けて読んでよい。articles も範囲も省略すると保存された全文を返す。答える前に読み直す。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -383,7 +383,7 @@ pub fn tools_schema_with(
                         "cite_nos": {
                             "type": "array",
                             "items": { "type": "integer" },
-                            "description": "まとめて読む出典番号。最大8件。"
+                            "description": "まとめて読む出典番号。最大8件。足りなければ続けて読んでよい。"
                         },
                         "articles": {
                             "type": "array",
@@ -405,7 +405,7 @@ pub fn tools_schema_with(
                         "paragraph_ids": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "まとめて読む段落ID。最大8件。"
+                            "description": "まとめて読む段落ID。最大8件。足りなければ続けて読んでよい。"
                         },
                         "with_neighbors": {
                             "type": "boolean",
@@ -1558,6 +1558,12 @@ pub fn calendar_data_ready(enabled: bool, last_sync_at: &str) -> bool {
     enabled && !last_sync_at.trim().is_empty()
 }
 
+/// Short batching hint for index search and unit reads. Follow-up calls stay allowed.
+pub fn format_batch_tools_system_line() -> String {
+    "\nsearch_index では言い換えを queries にまとめて検索する。必要な段落が複数なら read_unit を1回でまとめて読む。足りないときは続けて検索や読み取りをしてよい。"
+        .into()
+}
+
 /// Optional folder listing, file-type filter, and folder restriction. The model decides.
 pub fn format_search_folder_system_line() -> String {
     "\nフォルダの一覧（list_folders）と、search_index のファイル種類（exts）やフォルダ限定（restrict）は任意です。必要なときだけ使ってください。利用者が過去の類似文書や書式を探すときは、フォルダを横断して検索してください。検索語に案件名やフォルダ名が含まれるだけでは、フォルダを限定しないでください。フォルダを限定するか横断するかは、質問の目的に合わせて判断してください。"
@@ -2140,6 +2146,72 @@ fn run_index_search(
 
 fn unit_limit_for(k: usize) -> usize {
     (k * UNITS_PER_FILE).clamp(k, 48)
+}
+
+/// Label written to the harness log. Invented names become `unknown`.
+pub(crate) fn metrics_tool_label(name: &str) -> &'static str {
+    known_tool_name(name).unwrap_or("unknown")
+}
+
+fn known_tool_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        TOOL_SEARCH => TOOL_SEARCH,
+        TOOL_SEARCH_WEB => TOOL_SEARCH_WEB,
+        TOOL_LAW => TOOL_LAW,
+        TOOL_LIST_CALENDAR => TOOL_LIST_CALENDAR,
+        TOOL_READ => TOOL_READ,
+        TOOL_LOOK_IMAGE => TOOL_LOOK_IMAGE,
+        TOOL_READ_URL => TOOL_READ_URL,
+        TOOL_LIST_NOTES => TOOL_LIST_NOTES,
+        TOOL_READ_NOTE => TOOL_READ_NOTE,
+        TOOL_CREATE_NOTE => TOOL_CREATE_NOTE,
+        TOOL_WRITE_NOTE => TOOL_WRITE_NOTE,
+        TOOL_EDIT_OFFICE => TOOL_EDIT_OFFICE,
+        TOOL_LIST_FOLDERS => TOOL_LIST_FOLDERS,
+        TOOL_COPY_INDEXED_OFFICE => TOOL_COPY_INDEXED_OFFICE,
+        TOOL_OUTPUT_FILE => TOOL_OUTPUT_FILE,
+        TOOL_CREATE_DOCX => TOOL_CREATE_DOCX,
+        TOOL_CREATE_XLSX => TOOL_CREATE_XLSX,
+        TOOL_CREATE_HTML => TOOL_CREATE_HTML,
+        TOOL_EDIT_HTML => TOOL_EDIT_HTML,
+        TOOL_EDIT_SCAN => TOOL_EDIT_SCAN,
+        TOOL_READ_USAGE => TOOL_READ_USAGE,
+        TOOL_UPDATE_SETTING => TOOL_UPDATE_SETTING,
+        crate::llm::created_files::TOOL_SHOW_OUTPUT => crate::llm::created_files::TOOL_SHOW_OUTPUT,
+        crate::llm::created_files::TOOL_DELETE_OUTPUT => {
+            crate::llm::created_files::TOOL_DELETE_OUTPUT
+        }
+        crate::llm::subagent::TOOL_DELEGATE => crate::llm::subagent::TOOL_DELEGATE,
+        "list_output_files" => "list_output_files",
+        "read_output_file" => "read_output_file",
+        "list_routines" => "list_routines",
+        "create_routine" => "create_routine",
+        "update_routine" => "update_routine",
+        "delete_routine" => "delete_routine",
+        "set_routine_enabled" => "set_routine_enabled",
+        "search_routine_runs" => "search_routine_runs",
+        _ => return None,
+    })
+}
+
+/// Keywords the search tool would accept. Argument text is not returned.
+pub(crate) fn metrics_search_query_count(arguments: &str) -> u32 {
+    let Ok(args) = crate::llm::tool_args::parse_tool_arguments(TOOL_SEARCH, arguments) else {
+        return 0;
+    };
+    search_queries_from_args(&args).len() as u32
+}
+
+/// Units the read tool would take from this call. Argument text is not returned.
+pub(crate) fn metrics_read_unit_count(arguments: &str) -> u32 {
+    let Ok(args) = crate::llm::tool_args::parse_tool_arguments(TOOL_READ, arguments) else {
+        return 0;
+    };
+    if let Some(batch) = read_unit_batch_targets(&args) {
+        batch.len() as u32
+    } else {
+        1
+    }
 }
 
 fn search_queries_from_args(args: &Value) -> Vec<String> {
@@ -6283,6 +6355,19 @@ mod tests {
         assert!(schema.contains("文字範囲の開始"), "{schema}");
         assert!(schema.contains("文字範囲の終了"), "{schema}");
         assert!(schema.contains("[\"integer\",\"string\"]"), "{schema}");
+        assert!(schema.contains("1回にまとめて読む"), "{schema}");
+        assert!(schema.contains("最大8件、合計24000字"), "{schema}");
+        assert!(schema.contains("足りなければ続けて読んでよい"), "{schema}");
+        assert!(schema.contains("言い換えは queries にまとめる"), "{schema}");
+        assert!(schema.contains("ヒット件数の上限は全語で共有する"), "{schema}");
+        assert!(schema.contains("足りなければ再検索してよい"), "{schema}");
+        let line = format_batch_tools_system_line();
+        assert!(line.contains("queries にまとめて検索"), "{line}");
+        assert!(line.contains("read_unit を1回でまとめて読む"), "{line}");
+        assert!(line.contains("続けて検索や読み取りをしてよい"), "{line}");
+        assert_eq!(MAX_SEARCH_QUERIES, 8);
+        assert_eq!(MAX_READ_UNITS, 8);
+        assert_eq!(MAX_READ_BATCH_CHARS, 24_000);
     }
 
     #[test]
