@@ -2203,14 +2203,17 @@ pub(crate) fn metrics_search_query_count(arguments: &str) -> u32 {
 }
 
 /// Units the read tool would take from this call. Argument text is not returned.
+/// A call that execution rejects without reading a unit counts as 0.
 pub(crate) fn metrics_read_unit_count(arguments: &str) -> u32 {
     let Ok(args) = crate::llm::tool_args::parse_tool_arguments(TOOL_READ, arguments) else {
         return 0;
     };
     if let Some(batch) = read_unit_batch_targets(&args) {
-        batch.len() as u32
-    } else {
-        1
+        return batch.len() as u32;
+    }
+    match route_read_unit(&args) {
+        ReadRoute::Saved(_) | ReadRoute::Paragraph(_) => 1,
+        ReadRoute::NeedCite | ReadRoute::Empty => 0,
     }
 }
 
@@ -6368,6 +6371,45 @@ mod tests {
         assert_eq!(MAX_SEARCH_QUERIES, 8);
         assert_eq!(MAX_READ_UNITS, 8);
         assert_eq!(MAX_READ_BATCH_CHARS, 24_000);
+        let hint = crate::db::LLM_REREAD_HINT;
+        assert!(hint.contains("cite_no と articles"), "{hint}");
+        assert!(!hint.contains("cite_nos"), "{hint}");
+        assert!(schema.contains("根拠の条は articles"), "{schema}");
+        assert!(schema.contains("まとめて読む出典番号"), "{schema}");
+    }
+
+    #[test]
+    fn rejected_read_unit_calls_count_as_zero_units() {
+        for arguments in [
+            "{}",
+            "",
+            "null",
+            r#"{"cite_no":0}"#,
+            r#"{"cite_no":-1}"#,
+            r#"{"paragraph_id":""}"#,
+            r#"{"cite_nos":[]}"#,
+            r#"{"cite_nos":"1"}"#,
+            r#"{"paragraph_ids":"p1"}"#,
+            r#"{"articles":[6,7]}"#,
+        ] {
+            assert_eq!(
+                metrics_read_unit_count(arguments),
+                0,
+                "{arguments}"
+            );
+        }
+        assert_eq!(metrics_read_unit_count(r#"{"cite_no":1}"#), 1);
+        assert_eq!(
+            metrics_read_unit_count(r#"{"cite_no":1,"articles":[6,7]}"#),
+            1
+        );
+        assert_eq!(metrics_read_unit_count(r#"{"paragraph_id":"p1"}"#), 1);
+        assert_eq!(
+            metrics_read_unit_count(r#"{"cite_nos":[1,2],"paragraph_ids":["p3"]}"#),
+            3
+        );
+        assert_eq!(metrics_search_query_count("{}"), 0);
+        assert_eq!(metrics_search_query_count(""), 0);
     }
 
     #[test]
@@ -6498,6 +6540,7 @@ mod tests {
         assert!(both.content.contains(&article6.text), "{}", both.content);
         assert!(both.content.contains("日本法による。"), "{}", both.content);
         assert!(!both.content.contains("30日前"), "{}", both.content);
+        assert!(!both.content.contains("前文。"), "{}", both.content);
         assert!(
             both.content.contains(&format!("[{}]", row.cite_no)),
             "{}",
@@ -6560,6 +6603,46 @@ mod tests {
         );
         assert!(bad.consumed.is_empty(), "{:?}", bad.consumed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_articles_are_read_with_cite_no_and_articles() {
+        let dir = test_dir("article-args");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("t", true).unwrap();
+        let row = attach_text(&state.db, &thread.id, CONTRACT);
+        assert_eq!(row.cite_no, 1);
+
+        let guided = run_named_tool(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            r#"{"cite_no":1,"articles":[6,7]}"#,
+        );
+        assert!(guided.contains("解除できる"), "{guided}");
+        assert!(guided.contains("日本法による。"), "{guided}");
+        assert!(!guided.contains("30日前"), "{guided}");
+        assert!(!guided.contains("前文。"), "{guided}");
+
+        let as_citations = run_named_tool(&state, &thread.id, TOOL_READ, r#"{"cite_nos":[6,7]}"#);
+        assert!(!as_citations.contains("解除できる"), "{as_citations}");
+        assert!(!as_citations.contains("日本法による。"), "{as_citations}");
+
+        let batch_ignores_articles = run_named_tool(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            r#"{"cite_nos":[1],"articles":[6,7]}"#,
+        );
+        assert!(
+            batch_ignores_articles.contains("前文。"),
+            "{batch_ignores_articles}"
+        );
+        assert!(
+            batch_ignores_articles.contains("30日前"),
+            "{batch_ignores_articles}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

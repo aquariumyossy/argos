@@ -459,7 +459,7 @@ pub const LLM_NOTE_HINT: &str =
 pub const LLM_NOTE_SENTINEL: &str = "書いた内容はすぐメモに反映されます";
 /// Appended on each request, including a prompt the user edited.
 pub const LLM_REREAD_HINT: &str =
-    "添付された契約書などの文書について答えるときは、根拠にする条を read_unit で読み直してから答えてください。条が複数なら cite_nos でまとめて読む。";
+    "添付された契約書などの文書について答えるときは、根拠にする条を read_unit で読み直してから答えてください。条が複数なら cite_no と articles でまとめて読む。";
 pub const LLM_REREAD_SENTINEL: &str = "根拠にする条を read_unit で読み直して";
 /// Appended on each request, including a prompt the user edited.
 pub const LLM_SETUP_HINT: &str =

@@ -443,6 +443,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_read_unit_calls_are_logged_as_zero_units() {
+        let dir = temp_dir();
+        let turn = TurnMetrics::new(SOURCE_CHAT);
+        turn.scope(async {
+            turn_started();
+            note_tool_calls([
+                ("read_unit", "{}"),
+                ("read_unit", ""),
+                ("read_unit", "null"),
+                ("read_unit", r#"{"cite_no":0}"#),
+                ("read_unit", r#"{"articles":[6,7]}"#),
+                ("read_unit", r#"{"cite_no":1}"#),
+                ("read_unit", r#"{"cite_no":1,"articles":[6,7]}"#),
+            ]);
+        })
+        .await;
+        turn.write(&dir, Outcome::Ok);
+        let line = &read_log(&dir)[0];
+        assert_eq!(
+            line["read_unit_unit_counts"],
+            json!([0, 0, 0, 0, 0, 1, 1])
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn unreported_tokens_are_null_and_a_refused_send_writes_nothing() {
         let dir = temp_dir();
         let refused = TurnMetrics::new(SOURCE_CHAT);
