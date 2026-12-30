@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "argos"
-version = "1.48.4"
+version = "1.48.5"
 dependencies = [
  "ab_glyph",
  "arboard",
