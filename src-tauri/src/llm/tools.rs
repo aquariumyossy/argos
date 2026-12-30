@@ -1265,7 +1265,11 @@ fn persist_hit_with_stub(
                 })
                 .unwrap_or(false)
         });
-        if allow_stub && same_body && visible {
+        if allow_stub
+            && same_body
+            && visible
+            && pending.body.chars().count() >= body.chars().count()
+        {
             already.push(already_line(&pending));
             if pending.cite_no > 0 {
                 consumed.push((pending.id.clone(), pending.cite_no));
@@ -5103,6 +5107,7 @@ fn dispatch_tool(
             let mut web_hits_all = Vec::new();
             let mut web_errors = Vec::new();
             let mut ran_web = false;
+            let mut web_successes = 0usize;
             let mut list_mail = true;
             let mut saw_query = false;
             for one in &queries {
@@ -5207,7 +5212,10 @@ fn dispatch_tool(
                     Some(job) => {
                         ran_web = true;
                         match job.join() {
-                            Ok(Ok(found_web)) => web_hits_all.extend(found_web),
+                            Ok(Ok(found_web)) => {
+                                web_successes += 1;
+                                web_hits_all.extend(found_web);
+                            }
                             Ok(Err(e)) => web_errors.push(e),
                             Err(_) => web_errors.push("ウェブ検索スレッドが失敗しました。".into()),
                         }
@@ -5229,10 +5237,12 @@ fn dispatch_tool(
                 }
             }
             let outside_prefixes = preferred;
-            let web_outcome: Option<Result<Vec<crate::llm::searxng::WebHit>, String>> = if ran_web {
-                Some(Ok(dedupe_web_hits(web_hits_all)))
-            } else {
+            let web_outcome: Option<Result<Vec<crate::llm::searxng::WebHit>, String>> = if !ran_web {
                 None
+            } else if web_successes == 0 {
+                Some(Err(web_errors.join(" ")))
+            } else {
+                Some(Ok(dedupe_web_hits(web_hits_all)))
             };
             let mut new_rows = Vec::new();
             let mut already = Vec::new();
@@ -5279,7 +5289,7 @@ fn dispatch_tool(
                 }
                 None => {}
             }
-            if !web_errors.is_empty() {
+            if web_successes > 0 && !web_errors.is_empty() {
                 let note = format!("ウェブ検索に失敗: {}", web_errors.join(" "));
                 if web_note.is_empty() {
                     web_note = note;
@@ -10287,6 +10297,174 @@ mod tests {
         assert!(
             crate::llm::context::estimate_tokens(&trimmed) < crate::llm::context::estimate_tokens(&batch),
             "trimmed should be shorter than the full batch"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lower_rank_stub_expands_when_the_same_hit_moves_up() {
+        let dir = test_dir("rank-expand");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..7 {
+            let path = root.join(format!("rank{n}.txt"));
+            let body = format!("SharedRankTerm UniqueRank{n} {}", "さ".repeat(400));
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(SendHitMemory::default()));
+        let first = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"SharedRankTerm","k":16}"#,
+            &memory,
+        );
+        remember_delivered_hits(&state, &thread.id, &first.consumed, &first.content, &memory);
+        let short = state
+            .db
+            .list_llm_sources(&thread.id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.body.ends_with(TRUNCATED_MARK) && row.body.chars().count() <= 320)
+            .expect("a tail hit should be stored at the short cap");
+        let unique = (0..7)
+            .find(|n| short.path.contains(&format!("rank{n}.txt")))
+            .expect("short source path");
+        let second = search_with_memory(
+            &state,
+            &thread.id,
+            &format!(r#"{{"query":"UniqueRank{unique}","k":16}}"#),
+            &memory,
+        );
+        assert!(
+            !second.content.contains("既読"),
+            "{}",
+            second.content
+        );
+        assert!(
+            second.content.contains(&"さ".repeat(350)),
+            "{}",
+            second.content
+        );
+        let expanded = state.db.get_llm_source(&short.id).unwrap().unwrap();
+        assert!(
+            expanded.body.chars().count() > short.body.chars().count(),
+            "stored {} expanded {}",
+            short.body.chars().count(),
+            expanded.body.chars().count()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn serve_searxng(partial: bool) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = std::io::Read::read(&mut sock, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let fail = partial && req.contains("WebFailTerm");
+                let (status, body) = if fail {
+                    ("500 Internal Server Error", "nope")
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"results":[{"title":"WebHitTitle","url":"https://example.test/hit","content":"WebHitSnippet"}]}"#,
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, response.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn web_search_failures_are_not_reported_as_empty_hits() {
+        let dir = test_dir("web-fail");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        std::fs::write(&path, "WebFailTerm 索引の本文").unwrap();
+        index_search_doc(&state, folder.id, &path, "WebFailTerm 索引の本文");
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+
+        let single = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"query":"WebFailTerm"}"#,
+            None,
+            true,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(single.content.contains("ウェブ検索に失敗"), "{}", single.content);
+        assert!(
+            !single.content.contains("ウェブ検索のヒットはありませんでした"),
+            "{}",
+            single.content
+        );
+
+        let all_failed = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"queries":["WebFailTerm","WebFailOther"]}"#,
+            None,
+            true,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(
+            all_failed.content.contains("ウェブ検索に失敗"),
+            "{}",
+            all_failed.content
+        );
+        assert!(
+            !all_failed
+                .content
+                .contains("ウェブ検索のヒットはありませんでした"),
+            "{}",
+            all_failed.content
+        );
+
+        let port = serve_searxng(true);
+        {
+            let mut settings = state.settings.write();
+            settings.searxng_url = format!("http://127.0.0.1:{port}");
+            settings.searxng_timeout_ms = 5_000;
+        }
+        let path_ok = root.join("ok.txt");
+        std::fs::write(&path_ok, "WebOkTerm 成功側の索引").unwrap();
+        index_search_doc(&state, folder.id, &path_ok, "WebOkTerm 成功側の索引");
+        let partial = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"queries":["WebOkTerm","WebFailTerm"]}"#,
+            None,
+            true,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(partial.content.contains("WebHitTitle"), "{}", partial.content);
+        assert!(
+            partial.content.contains("ウェブ検索に失敗"),
+            "{}",
+            partial.content
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
