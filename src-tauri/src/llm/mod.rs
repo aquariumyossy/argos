@@ -1506,6 +1506,7 @@ async fn stream_chat_once(
 
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
+    let mut pending_utf8 = Vec::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(StreamStop::terminal("cancelled"));
@@ -1533,7 +1534,7 @@ async fn stream_chat_once(
                         ));
                     }
                 };
-                buf.push_str(&String::from_utf8_lossy(&bytes));
+                append_utf8_chunk(&mut pending_utf8, &bytes, &mut buf);
                 if let Err(stop) = drain_sse_lines(&mut buf, &mut parse, runaway_chars, on_delta) {
                     return Err(stop.with_saw_text(partial_on_screen(&parse)));
                 }
@@ -1543,6 +1544,7 @@ async fn stream_chat_once(
     if cancel.load(Ordering::SeqCst) {
         return Err(StreamStop::terminal("cancelled"));
     }
+    flush_utf8_pending(&mut pending_utf8, &mut buf);
     if !buf.trim().is_empty() {
         let rest = buf.trim();
         if rest.starts_with('{') {
@@ -1572,6 +1574,58 @@ fn finish_reply(parse: StreamParse, tools: Option<&Value>) -> StreamOutcome {
     };
     harness_metrics::llm_reply(structured, embedded, usage);
     outcome
+}
+
+/// Append complete UTF-8 from `chunk` into `out`.
+/// An incomplete trailing sequence (1–3 bytes) stays in `pending` for the next chunk.
+fn append_utf8_chunk(pending: &mut Vec<u8>, chunk: &[u8], out: &mut String) {
+    pending.extend_from_slice(chunk);
+    decode_pending_utf8(pending, out, false);
+}
+
+/// Decode leftover bytes at EOF. Incomplete or invalid tails become replacement
+/// characters instead of panicking or leaving the buffer stuck.
+fn flush_utf8_pending(pending: &mut Vec<u8>, out: &mut String) {
+    decode_pending_utf8(pending, out, true);
+}
+
+fn decode_pending_utf8(pending: &mut Vec<u8>, out: &mut String, eof: bool) {
+    let mut consumed = 0usize;
+    while consumed < pending.len() {
+        match std::str::from_utf8(&pending[consumed..]) {
+            Ok(text) => {
+                out.push_str(text);
+                consumed = pending.len();
+                break;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    out.push_str(
+                        std::str::from_utf8(&pending[consumed..consumed + valid])
+                            .expect("from_utf8 already validated this prefix"),
+                    );
+                    consumed += valid;
+                }
+                match err.error_len() {
+                    Some(len) => {
+                        // Truly invalid bytes: replace and keep going so a bad
+                        // sequence cannot stall the stream.
+                        out.push('\u{FFFD}');
+                        consumed += len.max(1);
+                    }
+                    None => {
+                        if eof {
+                            out.push_str(&String::from_utf8_lossy(&pending[consumed..]));
+                            consumed = pending.len();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    pending.drain(..consumed);
 }
 
 fn drain_sse_lines(
@@ -2730,6 +2784,261 @@ mod tests {
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].name, "search_index");
         assert!(out.tool_calls[0].arguments.contains("民法"));
+    }
+
+    fn decode_utf8_chunks(chunks: &[&[u8]]) -> String {
+        let mut pending = Vec::new();
+        let mut out = String::new();
+        for chunk in chunks {
+            append_utf8_chunk(&mut pending, chunk, &mut out);
+        }
+        flush_utf8_pending(&mut pending, &mut out);
+        out
+    }
+
+    fn split_bytes_at<'a>(bytes: &'a [u8], cuts: &[usize]) -> Vec<&'a [u8]> {
+        let mut chunks = Vec::new();
+        let mut start = 0usize;
+        for cut in cuts {
+            chunks.push(&bytes[start..*cut]);
+            start = *cut;
+        }
+        chunks.push(&bytes[start..]);
+        chunks
+    }
+
+    fn char_byte_range(haystack: &[u8], needle: &str) -> (usize, usize) {
+        let start = haystack
+            .windows(needle.len())
+            .position(|window| window == needle.as_bytes())
+            .unwrap_or_else(|| panic!("missing {needle}"));
+        (start, needle.len())
+    }
+
+    fn parse_sse_text(text: &str) -> StreamParse {
+        let mut buf = text.to_string();
+        let mut parse = StreamParse::default();
+        drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
+        if !buf.trim().is_empty() {
+            for line in buf.split('\n') {
+                take_sse_data_line(line, &mut parse, 0, &mut |_, _| {}).unwrap();
+            }
+        }
+        parse
+    }
+
+    fn sse_content_bytes(text: &str) -> Vec<u8> {
+        let payload = serde_json::json!({
+            "choices": [{ "delta": { "content": text } }]
+        });
+        format!("data: {payload}\n").into_bytes()
+    }
+
+    fn sse_tool_argument_bytes(arguments: &str) -> Vec<u8> {
+        let payload = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "c1",
+                        "function": {
+                            "name": "create_note",
+                            "arguments": arguments
+                        }
+                    }]
+                }
+            }]
+        });
+        format!("data: {payload}\n").into_bytes()
+    }
+
+    #[test]
+    fn utf8_chunks_keep_japanese_split_across_boundaries() {
+        let text = "準備書面";
+        let bytes = text.as_bytes();
+        let (start, len) = char_byte_range(bytes, "備");
+        assert_eq!(len, 3, "Japanese BMP characters are 3 bytes");
+        for cuts in [
+            vec![start + 1],
+            vec![start + 2],
+            vec![start + 1, start + 2],
+            (1..bytes.len()).collect(),
+        ] {
+            let decoded = decode_utf8_chunks(&split_bytes_at(bytes, &cuts));
+            assert_eq!(decoded, text, "cuts={cuts:?}");
+            assert!(!decoded.contains('\u{FFFD}'), "cuts={cuts:?} {decoded}");
+        }
+    }
+
+    #[test]
+    fn split_utf8_sse_content_and_tool_arguments_have_no_replacement_chars() {
+        let content = "準備書面の本文";
+        let content_bytes = sse_content_bytes(content);
+        let (content_at, content_len) = char_byte_range(&content_bytes, "備");
+        assert_eq!(content_len, 3);
+        let arguments = r#"{"title":"準備書面","memo":"本文です"}"#;
+        let argument_bytes = sse_tool_argument_bytes(arguments);
+        let (argument_at, argument_len) = char_byte_range(&argument_bytes, "面");
+        assert_eq!(argument_len, 3);
+
+        let content_cuts = [
+            vec![content_at + 1],
+            vec![content_at + 2],
+            (1..content_bytes.len()).collect(),
+        ];
+        for cuts in content_cuts {
+            let decoded = decode_utf8_chunks(&split_bytes_at(&content_bytes, &cuts));
+            assert!(
+                !decoded.contains('\u{FFFD}'),
+                "content cuts={cuts:?} {decoded}"
+            );
+            let parse = parse_sse_text(&decoded);
+            assert_eq!(parse.content, content, "content cuts={cuts:?}");
+        }
+
+        let argument_cuts = [
+            vec![argument_at + 1],
+            vec![argument_at + 2],
+            (1..argument_bytes.len()).collect(),
+        ];
+        for cuts in argument_cuts {
+            let decoded = decode_utf8_chunks(&split_bytes_at(&argument_bytes, &cuts));
+            assert!(
+                !decoded.contains('\u{FFFD}'),
+                "argument cuts={cuts:?} {decoded}"
+            );
+            let parse = parse_sse_text(&decoded);
+            let outcome = parse.into_outcome(None);
+            assert_eq!(outcome.tool_calls.len(), 1, "argument cuts={cuts:?}");
+            assert_eq!(outcome.tool_calls[0].arguments, arguments);
+            assert!(!outcome.tool_calls[0].arguments.contains('\u{FFFD}'));
+        }
+    }
+
+    #[test]
+    fn utf8_decoder_replaces_invalid_bytes_and_flushes_incomplete_eof() {
+        let mut pending = Vec::new();
+        let mut out = String::new();
+        append_utf8_chunk(&mut pending, b"ok\xFFtail", &mut out);
+        flush_utf8_pending(&mut pending, &mut out);
+        assert!(out.starts_with("ok"), "{out}");
+        assert!(out.contains('\u{FFFD}'), "{out}");
+        assert!(out.ends_with("tail"), "{out}");
+        assert!(pending.is_empty());
+
+        pending.clear();
+        out.clear();
+        append_utf8_chunk(&mut pending, &"あ".as_bytes()[..1], &mut out);
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(pending.len(), 1);
+        flush_utf8_pending(&mut pending, &mut out);
+        assert!(out.contains('\u{FFFD}'), "{out}");
+        assert!(pending.is_empty());
+    }
+
+    fn serve_sse_split_bytes(body: Vec<u8>, piece: usize) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = sock.set_nodelay(true);
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match std::io::Read::read(&mut sock, &mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(header_end) =
+                            buf.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            let headers = String::from_utf8_lossy(&buf[..header_end]);
+                            let len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    if name.eq_ignore_ascii_case("content-length") {
+                                        value.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= header_end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut sock, headers.as_bytes());
+            let _ = std::io::Write::flush(&mut sock);
+            for chunk in body.chunks(piece.max(1)) {
+                let _ = std::io::Write::write_all(&mut sock, chunk);
+                let _ = std::io::Write::flush(&mut sock);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn stream_chat_keeps_japanese_split_across_http_chunks() {
+        let content = "準備書面の本文";
+        let mut body = sse_content_bytes(content);
+        body.extend_from_slice(b"data: [DONE]\n");
+        let port = serve_sse_split_bytes(body, 1);
+        let settings = local_llm_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let out = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("split utf-8 content");
+        assert_eq!(out.content, content);
+        assert!(!out.content.contains('\u{FFFD}'), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_keeps_japanese_tool_arguments_split_across_http_chunks() {
+        let arguments = r#"{"title":"準備書面","memo":"本文です"}"#;
+        let mut body = sse_tool_argument_bytes(arguments);
+        body.extend_from_slice(b"data: [DONE]\n");
+        let port = serve_sse_split_bytes(body, 1);
+        let settings = local_llm_settings(port);
+        let turns = [ChatTurn::text("user", "こんにちは")];
+        let schema = json!([{ "type": "function", "function": { "name": "create_note" } }]);
+        let out = stream_chat(
+            &settings,
+            &turns,
+            Arc::new(AtomicBool::new(false)),
+            Some(&schema),
+            0,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("split utf-8 tool arguments");
+        assert_eq!(out.tool_calls.len(), 1, "{:?}", out.tool_calls);
+        assert_eq!(out.tool_calls[0].arguments, arguments);
+        assert!(!out.tool_calls[0].arguments.contains('\u{FFFD}'));
     }
 
     fn local_llm_settings(port: u16) -> Settings {

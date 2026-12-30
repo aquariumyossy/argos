@@ -2965,6 +2965,51 @@ fn note_item_ids(state: &AppState, note_id: &str) -> Vec<String> {
     ids
 }
 
+const NOTE_REPLACEMENT_CHAR: char = '\u{FFFD}';
+
+fn replacement_char_count(text: &str) -> usize {
+    text.chars()
+        .filter(|ch| *ch == NOTE_REPLACEMENT_CHAR)
+        .count()
+}
+
+fn field_introduces_replacement_char(previous: &str, next: &str) -> bool {
+    let next_count = replacement_char_count(next);
+    if next_count == 0 {
+        return false;
+    }
+    let previous_count = replacement_char_count(previous);
+    previous_count == 0 || next_count > previous_count
+}
+
+fn create_note_replacement_block(title: &str, memo: &str) -> Option<&'static str> {
+    if title.contains(NOTE_REPLACEMENT_CHAR) || memo.contains(NOTE_REPLACEMENT_CHAR) {
+        Some(
+            "題名または本文に文字化け（U+FFFD）が含まれています。ノートは作成しません。文字化けのない文章でやり直してください。",
+        )
+    } else {
+        None
+    }
+}
+
+fn write_note_replacement_block(
+    previous_title: &str,
+    previous_memo: &str,
+    next_title: Option<&str>,
+    next_memo: &str,
+) -> Option<&'static str> {
+    let title_bad = next_title
+        .map(|title| field_introduces_replacement_char(previous_title, title))
+        .unwrap_or(false);
+    if title_bad || field_introduces_replacement_char(previous_memo, next_memo) {
+        Some(
+            "題名または本文に新しい文字化け（U+FFFD）が含まれています。ノートは変更していません。文字化けのない文章でやり直してください。",
+        )
+    } else {
+        None
+    }
+}
+
 fn tool_create_note(state: &AppState, thread_id: &str, args: &Value) -> ToolExec {
     let memo = args
         .get("memo")
@@ -2982,6 +3027,9 @@ fn tool_create_note(state: &AppState, thread_id: &str, args: &Value) -> ToolExec
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
+    if let Some(message) = create_note_replacement_block(title, memo) {
+        return ToolExec::text(message);
+    }
     let note = match state.db.create_note(title) {
         Ok(n) => n,
         Err(e) => return ToolExec::text(format!("ノートの作成に失敗しました: {e}")),
@@ -3060,6 +3108,9 @@ fn tool_write_note(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if let Some(message) = write_note_replacement_block(&note.title, &note.memo, title, memo) {
+        return ToolExec::text(message);
+    }
     let tokens = remove_keep_tokens(args);
     if !tokens.is_empty() && ordered_note_badge_ids(state, &note.id) != grant.badge_now {
         return ToolExec::text(format!(
@@ -8211,5 +8262,184 @@ mod tests {
             blocked_runs.content
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn note_write_grant(
+        state: &crate::state::AppState,
+        note_id: &str,
+    ) -> HashMap<String, NoteReadGrant> {
+        let note = state.db.get_note(note_id).unwrap().unwrap();
+        let badges = ordered_note_badge_ids(state, note_id);
+        let mut stamps = HashMap::new();
+        stamps.insert(
+            note_id.to_string(),
+            NoteReadGrant::from_note(&note.memo, &note.title, badges),
+        );
+        stamps
+    }
+
+    #[test]
+    fn create_note_rejects_replacement_characters() {
+        let dir = test_dir("create-note-fffd");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("作成", true).unwrap();
+        let title_bad = run_named_tool(
+            &state,
+            &thread.id,
+            "create_note",
+            &serde_json::json!({
+                "title": "題\u{FFFD}名",
+                "memo": "本文です"
+            })
+            .to_string(),
+        );
+        assert!(title_bad.contains("U+FFFD"), "{title_bad}");
+        assert!(title_bad.contains("やり直"), "{title_bad}");
+        assert!(state.db.list_notes().unwrap().is_empty());
+
+        let memo_bad = run_named_tool(
+            &state,
+            &thread.id,
+            "create_note",
+            &serde_json::json!({
+                "title": "題名",
+                "memo": "本\u{FFFD}文"
+            })
+            .to_string(),
+        );
+        assert!(memo_bad.contains("U+FFFD"), "{memo_bad}");
+        assert!(state.db.list_notes().unwrap().is_empty());
+
+        let created = run_named_tool(
+            &state,
+            &thread.id,
+            "create_note",
+            r#"{"title":"題名","memo":"本文です"}"#,
+        );
+        assert!(created.contains("作成"), "{created}");
+        assert_eq!(state.db.list_notes().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_note_rejects_newly_introduced_replacement_characters() {
+        let dir = test_dir("write-note-fffd");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("準備書面").unwrap();
+        state.db.update_note_memo(&note.id, "元の本文").unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let stamps = note_write_grant(&state, &note.id);
+
+        let memo_bad = execute_tool(
+            &state,
+            &thread.id,
+            "write_note",
+            &serde_json::json!({ "memo": "新しい\u{FFFD}本文" }).to_string(),
+            None,
+            false,
+            "req",
+            &stamps,
+        );
+        assert!(memo_bad.content.contains("U+FFFD"), "{}", memo_bad.content);
+        assert!(memo_bad.wrote_note_id.is_none());
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            "元の本文"
+        );
+
+        let title_bad = execute_tool(
+            &state,
+            &thread.id,
+            "write_note",
+            &serde_json::json!({
+                "title": "準備\u{FFFD}書面",
+                "memo": "元の本文"
+            })
+            .to_string(),
+            None,
+            false,
+            "req",
+            &stamps,
+        );
+        assert!(
+            title_bad.content.contains("U+FFFD"),
+            "{}",
+            title_bad.content
+        );
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().title,
+            "準備書面"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_note_keeps_existing_replacement_characters_editable() {
+        let dir = test_dir("write-note-existing-fffd");
+        let state = search_test_state(&dir);
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("題\u{FFFD}名").unwrap();
+        state
+            .db
+            .update_note_memo(&note.id, "元の\u{FFFD}本文")
+            .unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let stamps = note_write_grant(&state, &note.id);
+
+        let same = execute_tool(
+            &state,
+            &thread.id,
+            "write_note",
+            &serde_json::json!({
+                "title": "題\u{FFFD}名",
+                "memo": "直した\u{FFFD}本文"
+            })
+            .to_string(),
+            None,
+            false,
+            "req",
+            &stamps,
+        );
+        assert!(same.wrote_note_id.is_some(), "{}", same.content);
+        let saved = state.db.get_note(&note.id).unwrap().unwrap();
+        assert_eq!(saved.title, "題\u{FFFD}名");
+        assert_eq!(saved.memo, "直した\u{FFFD}本文");
+
+        let stamps = note_write_grant(&state, &note.id);
+        let fewer = execute_tool(
+            &state,
+            &thread.id,
+            "write_note",
+            &serde_json::json!({ "memo": "文字化けを除いた本文" }).to_string(),
+            None,
+            false,
+            "req",
+            &stamps,
+        );
+        assert!(fewer.wrote_note_id.is_some(), "{}", fewer.content);
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            "文字化けを除いた本文"
+        );
+
+        let stamps = note_write_grant(&state, &note.id);
+        let more = execute_tool(
+            &state,
+            &thread.id,
+            "write_note",
+            &serde_json::json!({ "memo": "また\u{FFFD}\u{FFFD}増えた" }).to_string(),
+            None,
+            false,
+            "req",
+            &stamps,
+        );
+        assert!(more.content.contains("U+FFFD"), "{}", more.content);
+        assert!(more.wrote_note_id.is_none());
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            "文字化けを除いた本文"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
