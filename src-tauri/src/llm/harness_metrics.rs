@@ -1,9 +1,12 @@
 //! Counters and timings of one chat turn or routine run, appended as one JSON line
 //! to `<data_dir>/logs/harness-metrics.jsonl`.
 //!
-//! Only numbers, the outcome, the source, the time, and the model name are written.
-//! No prompt, answer, document text, or file name goes into this log.
+//! Only numbers, the outcome, the source, the time, the model name, known tool
+//! names, and batch sizes are written. No prompt, answer, document text, file
+//! name, search term, path, id, or other argument text goes into this log.
+//! A tool name the app does not recognise is counted as `unknown`.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -90,6 +93,9 @@ struct Inner {
     model: String,
     counters: Counters,
     usage: TokenUsage,
+    tool_call_counts: BTreeMap<String, u32>,
+    search_index_query_counts: Vec<u32>,
+    read_unit_unit_counts: Vec<u32>,
 }
 
 #[derive(Serialize)]
@@ -105,6 +111,12 @@ struct Record<'a> {
     prompt_tokens: Option<u64>,
     cached_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    /// Calls per known tool name. Unrecognised names share the `unknown` bucket.
+    tool_call_counts: &'a BTreeMap<String, u32>,
+    /// Keywords accepted in each `search_index` call, in call order.
+    search_index_query_counts: &'a [u32],
+    /// Units requested in each `read_unit` call, in call order.
+    read_unit_unit_counts: &'a [u32],
 }
 
 pub struct TurnMetrics {
@@ -149,6 +161,9 @@ impl TurnMetrics {
             prompt_tokens: inner.usage.prompt,
             cached_tokens: inner.usage.cached,
             completion_tokens: inner.usage.completion,
+            tool_call_counts: &inner.tool_call_counts,
+            search_index_query_counts: &inner.search_index_query_counts,
+            read_unit_unit_counts: &inner.read_unit_unit_counts,
         };
         let Ok(line) = serde_json::to_string(&record) else {
             return;
@@ -234,6 +249,28 @@ pub fn llm_reply(structured_calls: usize, embedded_calls: usize, usage: TokenUsa
         inner.counters.structured_tool_calls += structured_calls as u32;
         inner.counters.embedded_tool_calls += embedded_calls as u32;
         inner.usage.add(usage);
+    });
+}
+
+/// Count the tool calls of one completion. Names and batch sizes only.
+pub fn note_tool_calls<'a, I>(calls: I)
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    with_current(|inner| {
+        for (name, arguments) in calls {
+            let label = crate::llm::tools::metrics_tool_label(name);
+            *inner.tool_call_counts.entry(label.to_string()).or_insert(0) += 1;
+            if label == crate::llm::tools::TOOL_SEARCH {
+                inner
+                    .search_index_query_counts
+                    .push(crate::llm::tools::metrics_search_query_count(arguments));
+            } else if label == crate::llm::tools::TOOL_READ {
+                inner
+                    .read_unit_unit_counts
+                    .push(crate::llm::tools::metrics_read_unit_count(arguments));
+            }
+        }
     });
 }
 
@@ -345,6 +382,99 @@ mod tests {
             .as_str()
             .is_some_and(|ts| chrono::DateTime::parse_from_rfc3339(ts).is_ok()));
         assert!(line["elapsed_ms"].is_u64() && line["tool_ms"].is_u64());
+        assert_eq!(line["tool_call_counts"], json!({}));
+        assert_eq!(line["search_index_query_counts"], json!([]));
+        assert_eq!(line["read_unit_unit_counts"], json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tool_counts_keep_batch_sizes_and_drop_argument_text() {
+        let dir = temp_dir();
+        let turn = TurnMetrics::new(SOURCE_CHAT);
+        let secret_query = "SecretCaseTermXYZ";
+        let secret_path = "Clients/SecretMatter/memo.docx";
+        let invented = "invented_search_tool";
+        let search_one =
+            format!(r#"{{"query":"{secret_query}","path_prefix":"{secret_path}"}}"#);
+        let search_many = format!(
+            r#"{{"query":"{secret_query}","queries":["AltWordingAAA","AltWordingBBB"]}}"#
+        );
+        let invented_args = format!(r#"{{"query":"{secret_query}"}}"#);
+        turn.scope(async {
+            turn_started();
+            note_tool_calls([
+                ("search_index", search_one.as_str()),
+                ("search_index", search_many.as_str()),
+                ("read_unit", r#"{"cite_no":3}"#),
+                (
+                    "read_unit",
+                    r#"{"cite_nos":[1,2,4],"paragraph_ids":["para-secret-id"]}"#,
+                ),
+                ("list_notes", "{}"),
+                (invented, invented_args.as_str()),
+            ]);
+        })
+        .await;
+        turn.write(&dir, Outcome::Ok);
+
+        let logged = std::fs::read_to_string(log_path(&dir)).unwrap();
+        for text in [
+            secret_query,
+            "AltWordingAAA",
+            "AltWordingBBB",
+            secret_path,
+            "SecretMatter",
+            "para-secret-id",
+            invented,
+            "memo.docx",
+        ] {
+            assert!(!logged.contains(text), "{text} is in the log: {logged}");
+        }
+        let line = &read_log(&dir)[0];
+        assert_eq!(line["tool_call_counts"]["search_index"], 2);
+        assert_eq!(line["tool_call_counts"]["read_unit"], 2);
+        assert_eq!(line["tool_call_counts"]["list_notes"], 1);
+        assert_eq!(line["tool_call_counts"]["unknown"], 1);
+        assert!(line["tool_call_counts"].get(invented).is_none());
+        assert_eq!(line["search_index_query_counts"], json!([1, 3]));
+        assert_eq!(line["read_unit_unit_counts"], json!([1, 4]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rejected_read_unit_calls_are_logged_as_zero_units() {
+        let dir = temp_dir();
+        let turn = TurnMetrics::new(SOURCE_CHAT);
+        turn.scope(async {
+            turn_started();
+            note_tool_calls([
+                ("read_unit", "{}"),
+                ("read_unit", ""),
+                ("read_unit", "null"),
+                ("read_unit", r#"{"cite_no":0}"#),
+                ("read_unit", r#"{"articles":[6,7]}"#),
+                ("read_unit", r#"{"cite_no":1}"#),
+                ("read_unit", r#"{"cite_no":1,"articles":[6,7]}"#),
+                ("read_unit", r#"{"cite_no":1,"articles":"3,5"}"#),
+                ("read_unit", r#"{"cite_no":1,"start":20,"end":5}"#),
+                (
+                    "read_unit",
+                    r#"{"cite_nos":[1,2,3,4,5,6,7,8,9]}"#,
+                ),
+                (
+                    "read_unit",
+                    r#"{"cite_no":1,"start":1,"end":9223372036854775807}"#,
+                ),
+            ]);
+        })
+        .await;
+        turn.write(&dir, Outcome::Ok);
+        let line = &read_log(&dir)[0];
+        assert_eq!(
+            line["read_unit_unit_counts"],
+            json!([0, 0, 0, 0, 0, 1, 1, 0, 0, 8, 1])
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

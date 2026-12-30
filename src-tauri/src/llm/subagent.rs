@@ -905,6 +905,9 @@ async fn run_child<R: Runtime>(
     if let Some(line) = tools::format_thread_scope_system_line(&thread.path_prefix) {
         system.push_str(&line);
     }
+    if index_search {
+        system.push_str(&tools::format_batch_tools_system_line());
+    }
     if !index_search {
         tools::apply_index_search_off(&mut system);
     }
@@ -2394,6 +2397,78 @@ mod tests {
             messages.is_empty(),
             "child messages must stay out of the parent thread: {messages:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn child_tool_calls_are_counted_on_the_parent_turn() {
+        let (dir, state) = test_state();
+        let path = dir.join("contract.txt");
+        std::fs::write(&path, "OrionContract の期間は三か月です。").unwrap();
+        state
+            .backend
+            .index_file(
+                &path,
+                &path.to_string_lossy(),
+                "",
+                1,
+                20,
+                &crate::extractor::ExtractedDoc {
+                    title: "contract.txt".into(),
+                    pages: vec!["OrionContract の期間は三か月です。".into()],
+                },
+            )
+            .unwrap();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let port = serve_script(vec![
+            tool_call(
+                "search_index",
+                r#"{"queries":["OrionContract","OrionPeriod"]}"#,
+            ),
+            tool_call("read_unit", r#"{"cite_nos":[1]}"#),
+            content_stop("期間は三か月です [1]。"),
+        ]);
+        point_subagent(&state, port);
+        let settings = state.settings.read().clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let metrics = crate::llm::harness_metrics::TurnMetrics::new(
+            crate::llm::harness_metrics::SOURCE_CHAT,
+        );
+        metrics
+            .scope(async {
+                crate::llm::harness_metrics::turn_started();
+                run_parent_delegates::<tauri::Wry>(
+                    None,
+                    state.clone(),
+                    &settings,
+                    &thread.id,
+                    None,
+                    false,
+                    "req",
+                    cancel,
+                    &[(
+                        0,
+                        r#"{"mode":"research","task":"OrionContract の期間","depth":"quick"}"#
+                            .into(),
+                    )],
+                )
+                .await;
+            })
+            .await;
+        metrics.write(&dir, crate::llm::harness_metrics::Outcome::Ok);
+        let logged = std::fs::read_to_string(crate::llm::harness_metrics::log_path(&dir)).unwrap();
+        for text in ["OrionContract", "OrionPeriod", "contract.txt", &thread.id] {
+            assert!(!logged.contains(text), "{text} is in the log: {logged}");
+        }
+        let line = &crate::llm::harness_metrics::read_log(&dir)[0];
+        assert_eq!(line["tool_call_counts"]["search_index"], 1, "{line}");
+        assert_eq!(line["tool_call_counts"]["read_unit"], 1, "{line}");
+        assert_eq!(
+            line["search_index_query_counts"],
+            serde_json::json!([2]),
+            "{line}"
+        );
+        assert_eq!(line["read_unit_unit_counts"], serde_json::json!([1]), "{line}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
