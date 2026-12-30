@@ -9,12 +9,12 @@ use tauri_plugin_opener::OpenerExt;
 use crate::db::{LlmMessageRow, LlmSourceRow, LlmThreadRow, NoteReview};
 use crate::llm::context::{
     answer_has_phantom_cites, assemble_turns, assemble_turns_with_suffix, cap_chars,
-    consumed_cited_in_answer, context_budget, estimate_tokens,
-    fit_injected_turn, fit_tool_text, is_synthetic_user_turn, meter_question, meter_request_tokens,
-    meter_usage_tokens_with_suffix, parse_cited_nos, sent_usage_tokens_with_suffix,
-    silent_end_notice, sources_for_consumed, summary_trigger_reached,
-    thread_sources_cited_in_answer, tool_schema_tokens, with_turn_hints, ChatTurn, ContextBudget,
-    PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS, REASONING_CARRY_CAP, STOP_TOOLS_HINT,
+    consumed_cited_in_answer, context_budget, estimate_tokens, fit_injected_turn, fit_tool_text,
+    is_synthetic_user_turn, meter_question, meter_request_tokens, meter_usage_tokens_with_suffix,
+    parse_cited_nos, sent_usage_tokens_with_suffix, silent_end_notice, sources_for_consumed,
+    summary_trigger_reached, thread_sources_cited_in_answer, tool_schema_tokens, with_turn_hints,
+    ChatTurn, ContextBudget, PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS, REASONING_CARRY_CAP,
+    STOP_TOOLS_HINT,
 };
 use crate::llm::harness_metrics::{self, TurnMetrics};
 use crate::llm::summary::{self, SummaryAttempt};
@@ -364,12 +364,8 @@ pub(crate) async fn run_child_look_image(
                 .flatten();
             let sources = state.db.list_llm_sources(&thread_id).unwrap_or_default();
             let run = match tools::resolve_indexed_scan_look(&sources, &args) {
-                Ok(None) => {
-                    run_look_image(state, thread_id, arguments, cancel, settings).await
-                }
-                _ => {
-                    run_indexed_scan_look(state, thread_id, arguments, cancel, settings).await
-                }
+                Ok(None) => run_look_image(state, thread_id, arguments, cancel, settings).await,
+                _ => run_indexed_scan_look(state, thread_id, arguments, cancel, settings).await,
             };
             match with_ignored_note(run, ignored) {
                 ToolRun::Cancelled => Err(()),
@@ -575,9 +571,11 @@ async fn execute_tool_off_runtime(
     web_search: bool,
     request_id: String,
     read_stamps: std::collections::HashMap<String, tools::NoteReadGrant>,
+    hits: Option<Arc<parking_lot::Mutex<tools::SendHitMemory>>>,
+    commit: Option<(Arc<tools::SourceCommitGate>, usize)>,
 ) -> ToolExec {
     match tokio::task::spawn_blocking(move || {
-        tools::execute_tool(
+        tools::execute_tool_in_send(
             &state,
             &thread_id,
             &name,
@@ -586,6 +584,8 @@ async fn execute_tool_off_runtime(
             web_search,
             &request_id,
             &read_stamps,
+            hits,
+            commit,
         )
     })
     .await
@@ -2375,6 +2375,9 @@ fn plan_chat_request(
         index_search,
         calendar,
     );
+    let has_notes = tools::library_has_notes(state);
+    tools::apply_list_notes_availability(&mut tools_schema, has_notes);
+    tools::apply_note_hint_for_library(&mut system, has_notes);
     if crate::llm::subagent::delegation_enabled(settings) {
         if let Some(list) = tools_schema.as_array_mut() {
             list.push(crate::llm::subagent::tool_schema());
@@ -3034,13 +3037,9 @@ async fn llm_send_turn<R: Runtime>(
     let system = plan.system;
     let user_suffix = plan.user_suffix;
     let web_search = plan.web_search;
-    let tools_schema = plan.tools_schema;
+    let mut tools_schema = plan.tools_schema;
     let Some(split) = plan.split else {
-        discard_unfitted_question(
-            &state.db,
-            &user_message.id,
-            reused_id.is_some() || reuse,
-        );
+        discard_unfitted_question(&state.db, &user_message.id, reused_id.is_some() || reuse);
         return Ok(send_error(
             thread,
             user_message,
@@ -3215,11 +3214,7 @@ async fn llm_send_turn<R: Runtime>(
     );
     // A long question may clip the summary inside this request. That clip is not stored.
     if stats.question_exceeds {
-        discard_unfitted_question(
-            &state.db,
-            &user_message.id,
-            reused_id.is_some() || reuse,
-        );
+        discard_unfitted_question(&state.db, &user_message.id, reused_id.is_some() || reuse);
         return Ok(send_error(
             thread,
             user_message,
@@ -3285,6 +3280,7 @@ async fn llm_send_turn<R: Runtime>(
     let mut page_attachments: u32 = 0;
     let mut pending_page_checks: Vec<PendingPageCheck> = Vec::new();
     let mut created_this_send: Vec<String> = Vec::new();
+    let hit_memory = Arc::new(parking_lot::Mutex::new(tools::SendHitMemory::default()));
     let mut deleted_for_reply: Vec<String> = Vec::new();
     let mut deleted_now: Vec<String> = Vec::new();
     let mut show_pick: Option<ShowPick> = None;
@@ -3928,16 +3924,30 @@ async fn llm_send_turn<R: Runtime>(
                     let mut page_turns: Vec<crate::llm::office_check::QueuedPages> = Vec::new();
                     let mut office_saved = false;
                     let tool_call_list = out.tool_calls.clone();
-                    let parallel_prefetch: Option<Vec<ToolExec>> =
-                        if tool_call_list.len() >= 2
-                            && tool_call_list
-                                .iter()
-                                .all(|tc| tools::tool_may_run_in_parallel(&tc.name))
-                        {
-                            let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
-                            let futs: Vec<_> = tool_call_list
-                                .iter()
-                                .map(|tc| {
+                    let mut parallel_prefetch: Vec<Option<ToolExec>> =
+                        vec![None; tool_call_list.len()];
+                    if !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
+                        let mut index = 0usize;
+                        while index < tool_call_list.len() {
+                            if !tools::tool_may_run_in_parallel(&tool_call_list[index].name) {
+                                index += 1;
+                                continue;
+                            }
+                            let start = index;
+                            index += 1;
+                            while index < tool_call_list.len()
+                                && tools::tool_may_run_in_parallel(&tool_call_list[index].name)
+                            {
+                                index += 1;
+                            }
+                            if index - start < 2 {
+                                continue;
+                            }
+                            let gate = Arc::new(tools::SourceCommitGate::new());
+                            let futs: Vec<_> = (start..index)
+                                .map(|slot| {
+                                    let tc = &tool_call_list[slot];
                                     execute_tool_off_runtime(
                                         Arc::clone(&state_arc),
                                         thread.id.clone(),
@@ -3947,13 +3957,20 @@ async fn llm_send_turn<R: Runtime>(
                                         web_search,
                                         request_id.clone(),
                                         read_stamps.clone(),
+                                        Some(Arc::clone(&hit_memory)),
+                                        Some((Arc::clone(&gate), slot - start)),
                                     )
                                 })
                                 .collect();
-                            Some(futures_util::future::join_all(futs).await)
-                        } else {
-                            None
-                        };
+                            let execs = futures_util::future::join_all(futs).await;
+                            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
+                            for (offset, exec) in execs.into_iter().enumerate() {
+                                parallel_prefetch[start + offset] = Some(exec);
+                            }
+                        }
+                    }
                     let delegate_gate = crate::llm::subagent::new_turn_gate();
                     let mut delegate_done: std::collections::HashMap<
                         usize,
@@ -4001,8 +4018,7 @@ async fn llm_send_turn<R: Runtime>(
                         }
                         if cancel_tools {
                             if tc.name == crate::llm::subagent::TOOL_DELEGATE {
-                                if let Some(outcome) = delegate_done.get(&parallel_index).cloned()
-                                {
+                                if let Some(outcome) = delegate_done.get(&parallel_index).cloned() {
                                     apply_delegate_outcome(
                                         &app,
                                         state.as_ref(),
@@ -4014,11 +4030,8 @@ async fn llm_send_turn<R: Runtime>(
                                         &mut verified_cites,
                                         &outcome,
                                     );
-                                    let content = fit_tool_text(
-                                        outcome.exec.content,
-                                        tool_budget,
-                                        tool_used,
-                                    );
+                                    let content =
+                                        fit_tool_text(outcome.exec.content, tool_budget, tool_used);
                                     tool_used += estimate_tokens(&content);
                                     push_tool_turn(
                                         &state.db,
@@ -4091,14 +4104,7 @@ async fn llm_send_turn<R: Runtime>(
                         } else {
                             format!("{}…", tc.name)
                         };
-                        emit_send_delta(
-                            app,
-                            &request_id,
-                            &thread.id,
-                            &partial,
-                            "tool",
-                            &hint,
-                        );
+                        emit_send_delta(app, &request_id, &thread.id, &partial, "tool", &hint);
                         if tc.name == tools::TOOL_READ_URL
                             && read_url_in_round >= tools::MAX_READ_URL_PER_ROUND
                         {
@@ -4128,14 +4134,16 @@ async fn llm_send_turn<R: Runtime>(
                         let read_stamps = stamps_granted_for_write(&turns_now, &this_send_reads);
                         let mut delegate_outcome: Option<crate::llm::subagent::DelegateOutcome> =
                             None;
-                        let run = if let Some(ref execs) = parallel_prefetch {
-                            ToolRun::Done(execs[parallel_index].clone())
+                        let run = if let Some(exec) = parallel_prefetch[parallel_index].clone() {
+                            ToolRun::Done(exec)
                         } else if tc.name == crate::llm::subagent::TOOL_DELEGATE {
                             let outcome = delegate_done
                                 .get(&parallel_index)
                                 .cloned()
                                 .unwrap_or_else(|| crate::llm::subagent::DelegateOutcome {
-                                    exec: ToolExec::text("サブエージェントを実行できませんでした。"),
+                                    exec: ToolExec::text(
+                                        "サブエージェントを実行できませんでした。",
+                                    ),
                                     created_files: Vec::new(),
                                     wrote_note_ids: Vec::new(),
                                     notices: Vec::new(),
@@ -4195,6 +4203,8 @@ async fn llm_send_turn<R: Runtime>(
                                     web_search,
                                     request_id.clone(),
                                     read_stamps,
+                                    Some(Arc::clone(&hit_memory)),
+                                    None,
                                 )
                                 .await,
                             )
@@ -4281,6 +4291,7 @@ async fn llm_send_turn<R: Runtime>(
                                 }
                             }
                         }
+                        let delivered_consumed = exec.consumed.clone();
                         consumed.extend(exec.consumed);
                         if let Some(outcome) = delegate_outcome.as_ref() {
                             apply_delegate_outcome(
@@ -4302,7 +4313,8 @@ async fn llm_send_turn<R: Runtime>(
                             if tc.name != crate::llm::subagent::TOOL_DELEGATE {
                                 if let Ok(Some(note)) = state.db.get_note(&nid) {
                                     let stamp = tools::note_content_stamp(&note.memo, &note.title);
-                                    let badges = tools::ordered_note_badge_ids(state.as_ref(), &nid);
+                                    let badges =
+                                        tools::ordered_note_badge_ids(state.as_ref(), &nid);
                                     for read in &mut this_send_reads {
                                         if read.note_id == nid {
                                             read.stamp = stamp;
@@ -4436,7 +4448,8 @@ async fn llm_send_turn<R: Runtime>(
                             crate::routines::manage::sync_chat_routine_tool(
                                 state.as_ref(),
                                 &tc.name,
-                                &serde_json::from_str(&tc.arguments).unwrap_or(serde_json::json!({})),
+                                &serde_json::from_str(&tc.arguments)
+                                    .unwrap_or(serde_json::json!({})),
                                 &content,
                             );
                             crate::routines::badge::refresh_from_db(app);
@@ -4452,6 +4465,17 @@ async fn llm_send_turn<R: Runtime>(
                         if tc.name == tools::TOOL_LAW {
                             verified_cites
                                 .extend(crate::statute::verified_from_delivered(&content));
+                        }
+                        tools::remember_delivered_hits(
+                            state.as_ref(),
+                            &thread.id,
+                            &delivered_consumed,
+                            &content,
+                            &hit_memory,
+                        );
+                        if exec.wrote_note_id.is_some() || tc.name == tools::TOOL_CREATE_NOTE {
+                            let has_notes = tools::library_has_notes(state.as_ref());
+                            tools::apply_list_notes_availability(&mut tools_schema, has_notes);
                         }
                         tool_used += estimate_tokens(&content);
                         let tool_call_id = tc.id.clone();
@@ -4989,7 +5013,10 @@ async fn llm_send_turn<R: Runtime>(
     // stays in history and a resend still sees it.
     busy.finish();
     kick_pending_ocr(&app, state_arc.clone());
-    if assistant_message.is_some() && !send_cancelled && result_kind != crate::db::LLM_MESSAGE_NOTICE {
+    if assistant_message.is_some()
+        && !send_cancelled
+        && result_kind != crate::db::LLM_MESSAGE_NOTICE
+    {
         crate::chat::unread::mark_assistant_reply_finished(&app, state.as_ref(), &thread.id);
     }
     Ok(LlmSendResult {
@@ -6437,9 +6464,7 @@ pub fn llm_attached_file_path(
     Err("ファイルが見つかりません。".into())
 }
 
-pub(crate) fn cut_reply(
-    result: &Result<llm::StreamOutcome, String>,
-) -> llm::thinking::CutReply {
+pub(crate) fn cut_reply(result: &Result<llm::StreamOutcome, String>) -> llm::thinking::CutReply {
     match result {
         Err(e) if e.starts_with(llm::thinking::THINKING_RUNAWAY_PREFIX) => {
             llm::thinking::CutReply::OverCap
@@ -8965,10 +8990,7 @@ mod tests {
 
     /// Scripted replies, then one more connection that is accepted and not answered.
     /// `held` flips once that last request has been read, so the test can cancel it.
-    fn serve_partial_then_hold(
-        text: &str,
-        on_hold: impl FnOnce() + Send + 'static,
-    ) -> u16 {
+    fn serve_partial_then_hold(text: &str, on_hold: impl FnOnce() + Send + 'static) -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let payload = serde_json::json!({
@@ -8979,20 +9001,18 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
         )
         .into_bytes();
-        std::thread::spawn(move || {
-            loop {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                let _ = read_http_request(&mut sock);
-                let _ = std::io::Write::write_all(&mut sock, &response);
-                let _ = std::io::Write::flush(&mut sock);
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                on_hold();
-                std::thread::sleep(std::time::Duration::from_millis(800));
-                drop(sock);
-                break;
-            }
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_http_request(&mut sock);
+            let _ = std::io::Write::write_all(&mut sock, &response);
+            let _ = std::io::Write::flush(&mut sock);
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            on_hold();
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            drop(sock);
+            break;
         });
         port
     }
@@ -9550,7 +9570,10 @@ mod tests {
         assert_eq!(requests.len(), 2, "{requests:?}");
         let stamp = tools::local_send_stamp(submitted_at).expect("stamp");
         assert!(
-            requests[1].contains(&format!("{} {stamp}（ローカル）", tools::USER_SEND_STAMP_MARK)),
+            requests[1].contains(&format!(
+                "{} {stamp}（ローカル）",
+                tools::USER_SEND_STAMP_MARK
+            )),
             "{}",
             requests[1]
         );
@@ -9616,10 +9639,7 @@ mod tests {
     }
 
     async fn stop_after_steer(partial_after_steer: Option<&str>) -> Vec<crate::db::LlmMessageRow> {
-        let dir = std::env::temp_dir().join(format!(
-            "argos-steer-stop-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("argos-steer-stop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -9882,7 +9902,10 @@ mod tests {
 
     #[tokio::test]
     async fn llm_send_cancel_keeps_the_partial_answer() {
-        let dir = std::env::temp_dir().join(format!("argos-send-cancel-partial-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "argos-send-cancel-partial-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::state::AppState>>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -10395,7 +10418,9 @@ mod tests {
         let listed = model_choices(state.settings.read().clone(), "", false).await;
         assert_eq!(listed.subagent_endpoint, Some(0));
         assert_eq!(listed.subagent_model, "served-model");
-        assert!(listed.groups[0].models.contains(&"served-model".to_string()));
+        assert!(listed.groups[0]
+            .models
+            .contains(&"served-model".to_string()));
         assert!(crate::llm::subagent::subagent_needs_context_probe(
             &state.settings.read()
         ));
@@ -11110,7 +11135,12 @@ mod tests {
             content_stop("根拠は [2] です。"),
         ]);
         let state = test_state(&dir, port, 8);
-        index_text(&state, &dir, "contract.txt", "OrionContract の期間は三か月です。");
+        index_text(
+            &state,
+            &dir,
+            "contract.txt",
+            "OrionContract の期間は三か月です。",
+        );
         let app = tauri::test::mock_app();
         let mut thread_id = None;
         let mut answers = Vec::new();
@@ -11163,8 +11193,18 @@ mod tests {
             content_stop("期間は三か月です。[1]"),
         ]);
         let state = test_state(&dir, port, 8);
-        index_text(&state, &dir, "contract.txt", "OrionContract の期間は三か月です。");
-        index_text(&state, &dir, "memo.txt", "OrionContract の更新の覚え書きです。");
+        index_text(
+            &state,
+            &dir,
+            "contract.txt",
+            "OrionContract の期間は三か月です。",
+        );
+        index_text(
+            &state,
+            &dir,
+            "memo.txt",
+            "OrionContract の更新の覚え書きです。",
+        );
         let app = tauri::test::mock_app();
         let result = llm_send_inner(
             app.handle(),
@@ -13590,10 +13630,7 @@ mod tests {
 
     fn request_messages(body: &str) -> Vec<serde_json::Value> {
         let value: serde_json::Value = serde_json::from_str(body).expect("chat request json");
-        value["messages"]
-            .as_array()
-            .expect("messages")
-            .clone()
+        value["messages"].as_array().expect("messages").clone()
     }
 
     #[tokio::test]
@@ -13769,10 +13806,7 @@ mod tests {
             .contains(tools::USER_SEND_STAMP_MARK));
 
         let after = state.db.list_llm_messages(&thread.id).unwrap();
-        let kept_first = after
-            .iter()
-            .find(|row| row.id == first_user.id)
-            .unwrap();
+        let kept_first = after.iter().find(|row| row.id == first_user.id).unwrap();
         assert_eq!(kept_first.created_at, first_user.created_at);
         let kept_latest = after.iter().find(|row| row.id == latest.id).unwrap();
         assert!(
@@ -13799,12 +13833,10 @@ mod tests {
             .unwrap_or("");
         let expected = tools::local_send_stamp(kept_latest.created_at).expect("stamp");
         assert!(resent_user.contains(&expected), "{resent_user}");
-        assert!(
-            !resent_messages[0]["content"]
-                .as_str()
-                .unwrap_or("")
-                .contains(tools::USER_SEND_STAMP_MARK)
-        );
+        assert!(!resent_messages[0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains(tools::USER_SEND_STAMP_MARK));
         let first_replay = resent_messages
             .iter()
             .find(|message| {
@@ -13893,10 +13925,8 @@ mod tests {
 
     #[tokio::test]
     async fn work_subagent_cannot_overwrite_an_existing_note() {
-        let dir = std::env::temp_dir().join(format!(
-            "argos-subagent-note-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("argos-subagent-note-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(crate::db::Db::open(&dir.join("argos.db")).unwrap());
         let note = db.create_note("下書き").unwrap();
@@ -14054,7 +14084,10 @@ mod tests {
             .db
             .created_file_record(&result.thread.id, "メモ.docx")
             .unwrap();
-        assert!(record.is_some(), "created file must stay tracked after cancel");
+        assert!(
+            record.is_some(),
+            "created file must stay tracked after cancel"
+        );
         let deleted = tools::execute_tool(
             &state,
             &result.thread.id,
@@ -14066,7 +14099,9 @@ mod tests {
             &std::collections::HashMap::new(),
         );
         assert!(
-            !deleted.content.contains("この会話で作ったファイルではありません"),
+            !deleted
+                .content
+                .contains("この会話で作ったファイルではありません"),
             "{}",
             deleted.content
         );
@@ -14110,11 +14145,7 @@ mod tests {
         }))
     }
 
-    fn point_parent_and_child(
-        state: &crate::state::AppState,
-        parent_port: u16,
-        child_port: u16,
-    ) {
+    fn point_parent_and_child(state: &crate::state::AppState, parent_port: u16, child_port: u16) {
         let mut settings = state.settings.write();
         settings.llm_endpoints = vec![
             crate::db::LlmEndpoint {
@@ -14136,10 +14167,7 @@ mod tests {
 
     #[tokio::test]
     async fn parent_answer_keeps_law_articles_verified_by_a_subagent() {
-        let dir = std::env::temp_dir().join(format!(
-            "argos-subagent-law-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("argos-subagent-law-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (child_port, _) = serve_script(vec![
             tool_call_named(
@@ -14174,26 +14202,16 @@ mod tests {
         assert!(result.error.is_none(), "{:?}", result.error);
         let messages = state.db.list_llm_messages(&result.thread.id).unwrap();
         let answer = final_answer(&messages);
-        assert!(
-            answer.content.contains("民法第1条"),
-            "{}",
-            answer.content
-        );
-        assert!(
-            !answer.content.contains("（要確認）"),
-            "{}",
-            answer.content
-        );
+        assert!(answer.content.contains("民法第1条"), "{}", answer.content);
+        assert!(!answer.content.contains("（要確認）"), "{}", answer.content);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn create_note_runs_before_a_later_delegate_in_the_same_turn() {
-        let dir = std::env::temp_dir().join(format!(
-            "argos-subagent-order-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("argos-subagent-order-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (child_port, child_seen) = serve_script(vec![
             tool_call_named("ln", "list_notes", serde_json::json!({})),
@@ -14225,10 +14243,7 @@ mod tests {
         .expect("send");
         assert!(result.error.is_none(), "{:?}", result.error);
         let child_requests = child_seen.lock().unwrap().clone();
-        assert!(
-            child_requests.len() >= 2,
-            "{child_requests:?}"
-        );
+        assert!(child_requests.len() >= 2, "{child_requests:?}");
         assert!(
             child_requests[1].contains("同ターンのノート"),
             "{}",
@@ -14240,10 +14255,8 @@ mod tests {
 
     #[tokio::test]
     async fn renamed_work_subagent_file_stays_deletable() {
-        let dir = std::env::temp_dir().join(format!(
-            "argos-subagent-rename-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("argos-subagent-rename-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (child_port, _) = serve_script(vec![
             tool_call_named(

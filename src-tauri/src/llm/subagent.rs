@@ -550,8 +550,7 @@ pub(crate) async fn run_delegates_with_gate<R: Runtime>(
                 end += 1;
             }
             // A later lone research call must not inherit an earlier batch's overlap.
-            gate.saw_concurrent_research
-                .store(false, Ordering::SeqCst);
+            gate.saw_concurrent_research.store(false, Ordering::SeqCst);
         }
         if research_group && end - cursor > 1 {
             let mut jobs = Vec::new();
@@ -794,7 +793,10 @@ fn rerun_lost_partial(first: &DelegateOutcome, rerun: &DelegateOutcome) -> bool 
         && (!first.created_files.is_empty()
             || !first.wrote_note_ids.is_empty()
             || first.exec.content.contains("ここまでの結果")
-            || first.exec.content.contains("最終まとめの取得に失敗しました"))
+            || first
+                .exec
+                .content
+                .contains("最終まとめの取得に失敗しました"))
 }
 
 /// Test seam: schedule research jobs with the same gate the parent turn uses.
@@ -890,7 +892,7 @@ async fn run_child<R: Runtime>(
     let remote_index =
         tools::include_hybrid_remote_system_line(&parent_settings.search_mode, &thread.path_prefix);
     let remote_only = tools::is_remote_only_thread(&thread.path_prefix);
-    let schema = child_schema(
+    let mut schema = child_schema(
         request.mode,
         web_search,
         remote_index,
@@ -898,6 +900,7 @@ async fn run_child<R: Runtime>(
         index_search,
         calendar,
     );
+    tools::apply_list_notes_availability(&mut schema, tools::library_has_notes(&state));
     let mut system = child_system_prompt(request.mode);
     if let Some(line) = tools::format_thread_scope_system_line(&thread.path_prefix) {
         system.push_str(&line);
@@ -924,6 +927,7 @@ async fn run_child<R: Runtime>(
     let mut use_tools = true;
     let mut stop_hint_sent = false;
     let mut this_send_reads: Vec<ThisSendRead> = Vec::new();
+    let hit_memory = Arc::new(parking_lot::Mutex::new(tools::SendHitMemory::default()));
     let mut consumed: Vec<(String, i64)> = Vec::new();
     let mut created_files: Vec<String> = Vec::new();
     let mut wrote_note_ids: Vec<String> = Vec::new();
@@ -993,7 +997,8 @@ async fn run_child<R: Runtime>(
                     || !created_files.is_empty()
                     || !wrote_note_ids.is_empty()
                     || length_prefix.as_ref().is_some_and(|text| !text.is_empty());
-                let content = if let Some(prefix) = length_prefix.as_ref().filter(|text| !text.is_empty())
+                let content = if let Some(prefix) =
+                    length_prefix.as_ref().filter(|text| !text.is_empty())
                 {
                     let mut text = prefix.clone();
                     text.push_str("\n\n");
@@ -1009,17 +1014,10 @@ async fn run_child<R: Runtime>(
                     }
                     text
                 } else if worked {
-                    let mut text = partial_report(
-                        request.mode,
-                        &gathered,
-                        &created_files,
-                        rounds >= budget,
-                    );
+                    let mut text =
+                        partial_report(request.mode, &gathered, &created_files, rounds >= budget);
                     if !wrote_note_ids.is_empty() {
-                        text.push_str(&format!(
-                            "\n更新したノート: {}",
-                            wrote_note_ids.join("、")
-                        ));
+                        text.push_str(&format!("\n更新したノート: {}", wrote_note_ids.join("、")));
                     }
                     text.push_str(&format!(
                         "\n最終まとめの取得に失敗しました（{err}）。上の途中結果を使ってください。"
@@ -1103,14 +1101,9 @@ async fn run_child<R: Runtime>(
                     text = format!("{text}\n\n{}", crate::llm::UNCLOSED_TOOL_CALL_NOTICE);
                 }
             } else if length_cut {
-                if !gathered.is_empty() || !created_files.is_empty() || !wrote_note_ids.is_empty()
-                {
-                    let partial = partial_report(
-                        request.mode,
-                        &gathered,
-                        &created_files,
-                        rounds >= budget,
-                    );
+                if !gathered.is_empty() || !created_files.is_empty() || !wrote_note_ids.is_empty() {
+                    let partial =
+                        partial_report(request.mode, &gathered, &created_files, rounds >= budget);
                     if !text.contains("ここまでの結果") {
                         text = if text.is_empty() {
                             partial
@@ -1227,8 +1220,9 @@ async fn run_child<R: Runtime>(
                 let arguments = call.arguments.clone();
                 let scope = thread_scope.map(str::to_string);
                 let request = request_id.to_string();
+                let hits = Arc::clone(&hit_memory);
                 match tauri::async_runtime::spawn_blocking(move || {
-                    tools::execute_tool(
+                    tools::execute_tool_in_send(
                         &state_for_tool,
                         &thread,
                         &name,
@@ -1237,6 +1231,8 @@ async fn run_child<R: Runtime>(
                         web_search,
                         &request,
                         &stamps,
+                        Some(hits),
+                        None,
                     )
                 })
                 .await
@@ -1281,7 +1277,8 @@ async fn run_child<R: Runtime>(
                     wrote_note_ids.push(note_id);
                 }
             }
-            if let Some(notice) = child_save_notice(&call.name, exec.saved_file.as_ref(), &exec.content)
+            if let Some(notice) =
+                child_save_notice(&call.name, exec.saved_file.as_ref(), &exec.content)
             {
                 notices.push(notice);
             }
@@ -1332,6 +1329,16 @@ async fn run_child<R: Runtime>(
                 }
             }
             consumed.extend(exec.consumed.iter().cloned());
+            tools::remember_delivered_hits(
+                state.as_ref(),
+                thread_id,
+                &exec.consumed,
+                &exec.content,
+                &hit_memory,
+            );
+            if call.name == tools::TOOL_CREATE_NOTE {
+                tools::apply_list_notes_availability(&mut schema, tools::library_has_notes(&state));
+            }
             gathered.push(format!("{}: {}", call.name, clip_gather(&exec.content)));
             turns.push(ChatTurn {
                 role: "tool".into(),
@@ -1630,7 +1637,10 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .to_string();
-        assert!(description.contains("独立した調査が2件以上"), "{description}");
+        assert!(
+            description.contains("独立した調査が2件以上"),
+            "{description}"
+        );
         assert!(description.contains("research を並行"), "{description}");
         assert!(description.contains("短い要約"), "{description}");
     }
@@ -2166,9 +2176,7 @@ mod tests {
         serve_script_recording(script).0
     }
 
-    fn serve_script_recording(
-        script: Vec<Vec<u8>>,
-    ) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    fn serve_script_recording(script: Vec<Vec<u8>>) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2677,7 +2685,9 @@ mod tests {
             .filter_map(|message| message["role"].as_str())
             .collect();
         assert!(
-            roles.windows(2).all(|pair| pair[0] != "user" || pair[1] != "user"),
+            roles
+                .windows(2)
+                .all(|pair| pair[0] != "user" || pair[1] != "user"),
             "{roles:?}"
         );
         assert!(last.contains("ツール往復の上限"), "{last}");
@@ -2738,7 +2748,11 @@ mod tests {
         for _ in 0..4 {
             script.push(tool_call("list_notes", "{}"));
         }
-        script.push(http_status(500, "Internal Server Error", r#"{"error":"failed"}"#));
+        script.push(http_status(
+            500,
+            "Internal Server Error",
+            r#"{"error":"failed"}"#,
+        ));
         let port = serve_script(script);
         point_subagent(&state, port);
         {
@@ -2769,7 +2783,10 @@ mod tests {
             outcome.exec.content
         );
         assert!(
-            outcome.exec.content.contains("最終まとめの取得に失敗しました"),
+            outcome
+                .exec
+                .content
+                .contains("最終まとめの取得に失敗しました"),
             "{}",
             outcome.exec.content
         );
@@ -2855,8 +2872,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    const CUT_TOOL_CALL: &str =
-        "<tool_call>\n<function=list_notes>\n<parameter=unused>\n";
+    const CUT_TOOL_CALL: &str = "<tool_call>\n<function=list_notes>\n<parameter=unused>\n";
 
     #[tokio::test]
     async fn unclosed_child_tool_call_is_retried_once() {
@@ -2997,11 +3013,7 @@ mod tests {
             outcomes[0].1.exec.content
         );
         assert!(
-            !outcomes[0]
-                .1
-                .exec
-                .content
-                .contains("ツール往復の上限"),
+            !outcomes[0].1.exec.content.contains("ツール往復の上限"),
             "{}",
             outcomes[0].1.exec.content
         );
@@ -3101,10 +3113,8 @@ mod tests {
     async fn thinking_runaway_retries_with_thinking_off_and_hides_the_sentinel() {
         let (dir, state) = test_state();
         let thread = state.db.create_llm_thread("調査", true).unwrap();
-        let (port, seen) = serve_script_recording(vec![
-            reasoning_over_cap(),
-            content_stop("調査結果です。"),
-        ]);
+        let (port, seen) =
+            serve_script_recording(vec![reasoning_over_cap(), content_stop("調査結果です。")]);
         point_subagent(&state, port);
         {
             let mut settings = state.settings.write();
@@ -3361,7 +3371,8 @@ mod tests {
             std::thread::spawn(move || {
                 let buf = read_http_request(&mut sock);
                 let body = String::from_utf8_lossy(&buf);
-                let followup = body.contains("\"role\":\"tool\"") || body.contains("\"role\": \"tool\"");
+                let followup =
+                    body.contains("\"role\":\"tool\"") || body.contains("\"role\": \"tool\"");
                 if !followup {
                     let response = tool_call("list_notes", "{}");
                     let _ = std::io::Write::write_all(&mut sock, &response);
@@ -3506,10 +3517,7 @@ mod tests {
             "{files:?} {}",
             outcomes[0].1.exec.content
         );
-        assert!(
-            !files.iter().any(|name| name == "メモ.docx"),
-            "{files:?}"
-        );
+        assert!(!files.iter().any(|name| name == "メモ.docx"), "{files:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3575,7 +3583,10 @@ mod tests {
             false,
             "req",
             Arc::new(AtomicBool::new(false)),
-            &[(0, r#"{"mode":"work","task":"他人のファイルを改名して"}"#.into())],
+            &[(
+                0,
+                r#"{"mode":"work","task":"他人のファイルを改名して"}"#.into(),
+            )],
         )
         .await;
         assert!(

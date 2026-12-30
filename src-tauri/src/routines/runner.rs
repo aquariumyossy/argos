@@ -307,7 +307,8 @@ async fn execute_prompt<R: tauri::Runtime>(
 
     let calendar =
         tools::calendar_data_ready(settings.calendar_enabled, &settings.calendar_last_sync_at);
-    let schema = tools::routine_tools_schema(calendar);
+    let mut schema = tools::routine_tools_schema(calendar);
+    tools::apply_list_notes_availability(&mut schema, tools::library_has_notes(&state));
     let mut system = ROUTINE_SYSTEM.to_string();
     if let Some(line) = tools::format_thread_scope_system_line(&routine.path_prefix) {
         system.push_str(&line);
@@ -345,6 +346,7 @@ async fn execute_prompt<R: tauri::Runtime>(
     let mut stop_hint_sent = false;
     let mut unclosed_call_retried = false;
     let mut this_send_reads: Vec<ThisSendRead> = Vec::new();
+    let hit_memory = Arc::new(parking_lot::Mutex::new(tools::SendHitMemory::default()));
     let runaway = crate::llm::runaway_chars_for(&settings.llm_base_url);
     let inject_budget = routine_inject_budget(&settings, &schema, &turns);
 
@@ -472,8 +474,9 @@ async fn execute_prompt<R: tauri::Runtime>(
                 let scope = routine.path_prefix.clone();
                 let request_id = request_id.to_string();
                 let stamps = stamps_granted_for_write(&turns_sent, &this_send_reads);
+                let hits = Arc::clone(&hit_memory);
                 let exec = tauri::async_runtime::spawn_blocking(move || {
-                    tools::execute_tool(
+                    tools::execute_tool_in_send(
                         &state_for_tool,
                         &thread_id,
                         &name,
@@ -482,6 +485,8 @@ async fn execute_prompt<R: tauri::Runtime>(
                         false,
                         &request_id,
                         &stamps,
+                        Some(hits),
+                        None,
                     )
                 })
                 .await
@@ -514,6 +519,19 @@ async fn execute_prompt<R: tauri::Runtime>(
                     }
                 }
                 notify_routine_note_write(app, &state, &thread.id, exec.wrote_note_id.as_deref());
+                tools::remember_delivered_hits(
+                    &state,
+                    &thread.id,
+                    &exec.consumed,
+                    &exec.content,
+                    &hit_memory,
+                );
+                if exec.wrote_note_id.is_some() {
+                    tools::apply_list_notes_availability(
+                        &mut schema,
+                        tools::library_has_notes(&state),
+                    );
+                }
                 exec.content
             };
             turns.push(ChatTurn {
@@ -1362,9 +1380,18 @@ mod tests {
 
     #[test]
     fn routine_tool_step_names_the_work_in_japanese() {
-        assert_eq!(routine_tool_step(tools::TOOL_SEARCH), "索引を検索しています");
-        assert_eq!(routine_tool_step(tools::TOOL_READ), "ファイルを読んでいます");
-        assert_eq!(routine_tool_step(tools::TOOL_WRITE_NOTE), "ノートに書いています");
+        assert_eq!(
+            routine_tool_step(tools::TOOL_SEARCH),
+            "索引を検索しています"
+        );
+        assert_eq!(
+            routine_tool_step(tools::TOOL_READ),
+            "ファイルを読んでいます"
+        );
+        assert_eq!(
+            routine_tool_step(tools::TOOL_WRITE_NOTE),
+            "ノートに書いています"
+        );
         assert_eq!(routine_tool_step("unknown_tool"), "処理しています");
     }
 }

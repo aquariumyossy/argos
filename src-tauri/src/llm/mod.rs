@@ -7,7 +7,6 @@ pub mod commands;
 pub mod completeness;
 pub mod context;
 pub mod create_html;
-pub mod html_data_check;
 pub mod create_office;
 pub mod created_files;
 pub mod endpoints;
@@ -18,6 +17,7 @@ pub mod grain;
 pub mod han_fix;
 pub mod harness_metrics;
 pub mod hints;
+pub mod html_data_check;
 pub mod http_error;
 pub mod indexed_office;
 pub mod japanese_han;
@@ -3228,12 +3228,7 @@ mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    fn write_json_response(
-        sock: &mut std::net::TcpStream,
-        status: u16,
-        reason: &str,
-        body: &str,
-    ) {
+    fn write_json_response(sock: &mut std::net::TcpStream, status: u16, reason: &str, body: &str) {
         let resp = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -4011,8 +4006,7 @@ mod tests {
 
     #[tokio::test]
     async fn unrelated_chat_template_400_does_not_poison_thinking_off_cache() {
-        let unrelated =
-            r#"{"error":{"message":"Failed to apply chat_template: Conversation roles must alternate"}}"#;
+        let unrelated = r#"{"error":{"message":"Failed to apply chat_template: Conversation roles must alternate"}}"#;
         let (fail_port, fail_seen) = serve_counting_status(400, "Bad Request", unrelated);
         let mut settings = local_llm_settings(fail_port);
         settings.llm_model = "unrelated-template-model".into();
@@ -4192,6 +4186,7 @@ mod tests {
     fn chat_body_can_omit_thinking_fields() {
         let with = build_chat_body("m", &[], None, Some(true), None);
         assert_eq!(with["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(with.get("parallel_tool_calls").is_none());
         let without = build_chat_body("m", &[], None, None, None);
         assert!(without.get("chat_template_kwargs").is_none());
         assert!(without.get("thinking_budget").is_none());
@@ -4212,7 +4207,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_chat_reads_usage_from_a_json_response() {
-        let body = r#"{"choices":[{"message":{"content":"答え"}}],"usage":{"completion_tokens":12}}"#;
+        let body =
+            r#"{"choices":[{"message":{"content":"答え"}}],"usage":{"completion_tokens":12}}"#;
         let (port, captured) = serve_capture(200, "OK", body);
         let settings = local_llm_settings(port);
         let turns = [ChatTurn::text("user", "こんにちは")];
@@ -4238,7 +4234,8 @@ mod tests {
 
     #[tokio::test]
     async fn json_response_without_predicted_ms_does_not_invent_decode_time() {
-        let body = r#"{"choices":[{"message":{"content":"答え"}}],"usage":{"completion_tokens":12}}"#;
+        let body =
+            r#"{"choices":[{"message":{"content":"答え"}}],"usage":{"completion_tokens":12}}"#;
         let (port, _) = serve_capture(200, "OK", body);
         let settings = local_llm_settings(port);
         let turns = [ChatTurn::text("user", "こんにちは")];
