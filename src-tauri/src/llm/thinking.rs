@@ -190,6 +190,11 @@ pub fn runaway_thinking_error(chars: usize) -> String {
     )
 }
 
+/// True when `error` is the safety-cap failure from [`finish_runaway`].
+pub fn is_runaway_thinking_error(error: &str) -> bool {
+    error.starts_with("思考が ") && error.contains("字に達しても答えが出ないため止めました")
+}
+
 /// The safety-cap error from a stream, as the existing user-facing failure.
 pub fn finish_runaway(error: &str) -> String {
     let n = error

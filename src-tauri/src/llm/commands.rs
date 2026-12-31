@@ -597,6 +597,9 @@ async fn execute_tool_off_runtime(
             saved_file: None,
             wrote_note_id: None,
             removed_keep_keys: Vec::new(),
+            result_code: "err_runtime",
+            hits_new: 0,
+            hits_seen: 0,
         },
     }
 }
@@ -3050,6 +3053,7 @@ async fn llm_send_turn<R: Runtime>(
     };
     let prompt_budget = plan.prompt_budget;
     let tool_budget = plan.tool_budget;
+    harness_metrics::set_tool_budget(tool_budget);
     let schema_tokens = plan.schema_tokens;
     // Messages plus the tool allowance leave the reply reserve untouched.
     let inject_budget = split.messages.saturating_add(split.tool_allowance).max(1);
@@ -3248,9 +3252,11 @@ async fn llm_send_turn<R: Runtime>(
     let send_started = std::time::Instant::now();
     let mut answer_tokens = crate::llm::answer_metrics::AnswerTokenTally::default();
     let mut use_tools = true;
-    // A full read_note may spend the tool budget. The next model call can still
-    // call write_note once. After that call, the budget rule applies again.
-    let mut note_write_after_read = false;
+    // After the tool-result budget is spent, keep the same schema and allow only
+    // finishing tools for a few more rounds.
+    let mut closing_phase = false;
+    let mut post_budget_rounds = 0usize;
+    let mut stop_reason = "normal";
     let mut retried_without_tools = false;
     let mut phantom_retried = false;
     let mut unclosed_call_retried = false;
@@ -3329,6 +3335,9 @@ async fn llm_send_turn<R: Runtime>(
                 crate::db::LLM_MESSAGE_STOPPED,
             );
             let _ = persist_steers(state, &thread.id);
+            harness_metrics::set_tool_used(tool_used);
+            harness_metrics::set_post_budget_rounds(post_budget_rounds as u32);
+            harness_metrics::set_stop_reason("cancelled");
             return Ok(LlmSendResult {
                 thread,
                 user_message,
@@ -3349,18 +3358,33 @@ async fn llm_send_turn<R: Runtime>(
         if cut_hold.tools_off {
             use_tools = false;
         }
-        let offer_note_write = note_write_after_read && !cut_hold.tools_off;
-        if note_write_after_read {
-            note_write_after_read = false;
+        if closing_phase && post_budget_rounds >= tools::MAX_POST_BUDGET_ROUNDS {
+            use_tools = false;
         }
-        if offer_note_write {
-            use_tools = true;
+        // Budget exhaustion on the last allowed round matches main: one tool-less
+        // answer, no round-limit notice. The log stays tool_budget.
+        if closing_phase && !unlimited_rounds && rounds >= max_rounds {
+            use_tools = false;
+            if !source_turn_injected {
+                let all = state.db.list_llm_sources(&thread.id).unwrap_or_default();
+                source_turn_injected = inject_final_source_turn(
+                    &mut current_turns,
+                    &all,
+                    &consumed,
+                    true,
+                    inject_budget,
+                );
+            }
+            if !source_turn_injected {
+                current_turns.push(ChatTurn::text("user", STOP_TOOLS_HINT));
+                source_turn_injected = true;
+            }
         }
         if use_tools && !unlimited_rounds && rounds >= max_rounds {
             // One answer from what this turn already collected. No further tool calls.
-            note_write_after_read = false;
             use_tools = false;
             round_limit_final = true;
+            stop_reason = "round_limit";
             if !source_turn_injected {
                 let all = state.db.list_llm_sources(&thread.id).unwrap_or_default();
                 source_turn_injected = inject_final_source_turn(
@@ -3464,10 +3488,14 @@ async fn llm_send_turn<R: Runtime>(
                     }
                     if !tools {
                         use_tools = false;
+                        if capped {
+                            stop_reason = "thinking_cut";
+                        }
                     }
                     break streamed;
                 }
                 llm::thinking::CutStep::Stop { over_cap: true } => {
+                    stop_reason = "thinking_cut";
                     let err = streamed.as_ref().err().map(String::as_str).unwrap_or("");
                     break Err(llm::thinking::finish_runaway(err));
                 }
@@ -3500,6 +3528,9 @@ async fn llm_send_turn<R: Runtime>(
                     crate::db::LLM_MESSAGE_STOPPED,
                 );
                 let _ = persist_steers(state, &thread.id);
+                harness_metrics::set_tool_used(tool_used);
+                harness_metrics::set_post_budget_rounds(post_budget_rounds as u32);
+                harness_metrics::set_stop_reason("cancelled");
                 return Ok(LlmSendResult {
                     thread,
                     user_message,
@@ -3556,11 +3587,6 @@ async fn llm_send_turn<R: Runtime>(
                     &line,
                 )?;
                 later_image_skip = next_later;
-                // The flag was consumed at the start of this iteration. Put it
-                // back so the retry still offers only write_note.
-                if offer_note_write {
-                    note_write_after_read = true;
-                }
                 emit_chat_reset(&app, &request_id, &thread.id);
                 clear_partial(&partial);
                 continue;
@@ -3701,6 +3727,13 @@ async fn llm_send_turn<R: Runtime>(
                     &partial,
                     crate::db::LLM_MESSAGE_INTERRUPTED,
                 );
+                harness_metrics::set_tool_used(tool_used);
+                harness_metrics::set_post_budget_rounds(post_budget_rounds as u32);
+                harness_metrics::set_stop_reason(if llm::thinking::is_runaway_thinking_error(&e) {
+                    "thinking_cut"
+                } else {
+                    "error"
+                });
                 return Ok(LlmSendResult {
                     thread,
                     user_message,
@@ -3828,9 +3861,6 @@ async fn llm_send_turn<R: Runtime>(
                 if cut_call && !unclosed_call_retried {
                     unclosed_call_retried = true;
                     current_turns.extend(llm::unclosed_tool_call_retry_turns(&out.content));
-                    if offer_note_write {
-                        note_write_after_read = true;
-                    }
                     emit_chat_reset(&app, &request_id, &thread.id);
                     clear_partial(&partial);
                     continue;
@@ -3920,7 +3950,13 @@ async fn llm_send_turn<R: Runtime>(
                     current_turns.push(assistant_turn);
                     let mut read_url_in_round = 0usize;
                     let mut cancel_tools = false;
-                    let mut read_full_note = false;
+                    let round_started = std::time::Instant::now();
+                    let tool_used_at_round_start = tool_used;
+                    let mut round_tools: Vec<String> = Vec::new();
+                    let mut round_query_counts: Vec<u32> = Vec::new();
+                    let mut round_result_codes: Vec<String> = Vec::new();
+                    let mut round_hits_new = 0u32;
+                    let mut round_hits_seen = 0u32;
                     // Page images follow every tool result of this round, so the
                     // tool replies stay contiguous for local servers.
                     let mut page_turns: Vec<crate::llm::office_check::QueuedPages> = Vec::new();
@@ -3945,8 +3981,17 @@ async fn llm_send_turn<R: Runtime>(
                                 .iter()
                                 .map(|call| call.name.as_str())
                                 .collect();
-                            let end =
+                            let mut end =
                                 tools::consecutive_parallel_read_end(&names, parallel_index);
+                            if closing_phase {
+                                let mut allowed_end = parallel_index;
+                                while allowed_end < end
+                                    && tools::tool_allowed_after_budget(names[allowed_end])
+                                {
+                                    allowed_end += 1;
+                                }
+                                end = allowed_end;
+                            }
                             if end - parallel_index >= 2 {
                                 let read_stamps =
                                     stamps_granted_for_write(&turns_now, &this_send_reads);
@@ -3979,8 +4024,10 @@ async fn llm_send_turn<R: Runtime>(
                             }
                         }
                         if !cancel_tools
+                            && parallel_prefetch[parallel_index].is_none()
                             && tc.name == crate::llm::subagent::TOOL_DELEGATE
                             && !delegate_done.contains_key(&parallel_index)
+                            && (!closing_phase || tools::tool_allowed_after_budget(&tc.name))
                         {
                             let mut batch = vec![(parallel_index, tc.arguments.clone())];
                             if crate::llm::subagent::delegate_is_research(&tc.arguments) {
@@ -4039,12 +4086,61 @@ async fn llm_send_turn<R: Runtime>(
                                         &tc.id,
                                         content,
                                     )?;
+                                    record_round_metrics(
+                                        &mut round_tools,
+                                        &mut round_query_counts,
+                                        &mut round_result_codes,
+                                        &mut round_hits_new,
+                                        &mut round_hits_seen,
+                                        &tc.name,
+                                        &tc.arguments,
+                                        "err_runtime",
+                                        0,
+                                        0,
+                                    );
                                     continue;
                                 }
                             }
                             let content =
                                 fit_tool_text("中断しました。".into(), tool_budget, tool_used);
                             tool_used += estimate_tokens(&content);
+                            push_tool_turn(
+                                &state.db,
+                                &thread.id,
+                                &mut current_turns,
+                                &tc.name,
+                                &tc.id,
+                                content,
+                            )?;
+                            record_round_metrics(
+                                &mut round_tools,
+                                &mut round_query_counts,
+                                &mut round_result_codes,
+                                &mut round_hits_new,
+                                &mut round_hits_seen,
+                                &tc.name,
+                                &tc.arguments,
+                                "err_runtime",
+                                0,
+                                0,
+                            );
+                            continue;
+                        }
+                        if closing_phase && !tools::tool_allowed_after_budget(&tc.name) {
+                            let content = tools::BUDGET_RESEARCH_REFUSAL.to_string();
+                            tool_used += estimate_tokens(&content);
+                            record_round_metrics(
+                                &mut round_tools,
+                                &mut round_query_counts,
+                                &mut round_result_codes,
+                                &mut round_hits_new,
+                                &mut round_hits_seen,
+                                &tc.name,
+                                &tc.arguments,
+                                "blocked_budget",
+                                0,
+                                0,
+                            );
                             push_tool_turn(
                                 &state.db,
                                 &thread.id,
@@ -4072,6 +4168,18 @@ async fn llm_send_turn<R: Runtime>(
                                 &tc.id,
                                 content,
                             )?;
+                            record_round_metrics(
+                                &mut round_tools,
+                                &mut round_query_counts,
+                                &mut round_result_codes,
+                                &mut round_hits_new,
+                                &mut round_hits_seen,
+                                &tc.name,
+                                &tc.arguments,
+                                "err_runtime",
+                                0,
+                                0,
+                            );
                             continue;
                         }
                         if tc.name == tools::TOOL_LAW && law_calls >= tools::MAX_LAW_CALLS {
@@ -4081,6 +4189,18 @@ async fn llm_send_turn<R: Runtime>(
                                 tool_used,
                             );
                             tool_used += estimate_tokens(&content);
+                            record_round_metrics(
+                                &mut round_tools,
+                                &mut round_query_counts,
+                                &mut round_result_codes,
+                                &mut round_hits_new,
+                                &mut round_hits_seen,
+                                &tc.name,
+                                &tc.arguments,
+                                "err_bad_args",
+                                0,
+                                0,
+                            );
                             let tool_turn = ChatTurn {
                                 role: "tool".into(),
                                 content,
@@ -4113,6 +4233,18 @@ async fn llm_send_turn<R: Runtime>(
                                 tool_used,
                             );
                             tool_used += estimate_tokens(&content);
+                            record_round_metrics(
+                                &mut round_tools,
+                                &mut round_query_counts,
+                                &mut round_result_codes,
+                                &mut round_hits_new,
+                                &mut round_hits_seen,
+                                &tc.name,
+                                &tc.arguments,
+                                "err_bad_args",
+                                0,
+                                0,
+                            );
                             let tool_turn = ChatTurn {
                                 role: "tool".into(),
                                 content,
@@ -4221,6 +4353,18 @@ async fn llm_send_turn<R: Runtime>(
                                     content,
                                 )?;
                                 cancel_tools = true;
+                                record_round_metrics(
+                                    &mut round_tools,
+                                    &mut round_query_counts,
+                                    &mut round_result_codes,
+                                    &mut round_hits_new,
+                                    &mut round_hits_seen,
+                                    &tc.name,
+                                    &tc.arguments,
+                                    "err_runtime",
+                                    0,
+                                    0,
+                                );
                                 continue;
                             }
                             ToolRun::VisionUnsupported(exec) => {
@@ -4334,6 +4478,9 @@ async fn llm_send_turn<R: Runtime>(
                             }
                         }
                         let saved_file = exec.saved_file.clone();
+                        let result_code = exec.result_code;
+                        let hits_new = exec.hits_new;
+                        let hits_seen = exec.hits_seen;
                         let content = exec.content;
                         if let Some(name) = crate::llm::created_files::created_output_name(
                             &tc.name,
@@ -4396,13 +4543,19 @@ async fn llm_send_turn<R: Runtime>(
                                         badge_ids: badges,
                                         content_chars: content.chars().count(),
                                     });
-                                    read_full_note = true;
                                 }
                             }
                         }
+                        let remaining_followup = inject_budget.saturating_sub(
+                            crate::llm::context::tokens_ignoring_images(&current_turns),
+                        );
+                        let (fit_budget, fit_used) = if closing_phase {
+                            (remaining_followup.min(tools::CLOSING_READ_TOKEN_CAP), 0)
+                        } else {
+                            (tool_budget, tool_used)
+                        };
                         let content = if tc.name == tools::TOOL_READ_NOTE
-                            || tc.name == tools::TOOL_WRITE_NOTE
-                            || tc.name == tools::TOOL_CREATE_NOTE
+                            || tools::tool_keeps_save_confirmation(&tc.name, &tc.arguments)
                         {
                             content
                         } else if (tc.name == crate::llm::output_files::TOOL_OUTPUT_FILE
@@ -4410,12 +4563,10 @@ async fn llm_send_turn<R: Runtime>(
                             && crate::llm::output_files::is_html_read_payload(&content)
                         {
                             crate::llm::output_files::deliver_html_read(
-                                content,
-                                tool_budget,
-                                tool_used,
+                                content, fit_budget, fit_used,
                             )
                         } else {
-                            fit_tool_text(content, tool_budget, tool_used)
+                            fit_tool_text(content, fit_budget, fit_used)
                         };
                         let content = crate::llm::office_check::with_page_note(
                             &content,
@@ -4472,6 +4623,18 @@ async fn llm_send_turn<R: Runtime>(
                             &hit_memory,
                         );
                         tool_used += estimate_tokens(&content);
+                        record_round_metrics(
+                            &mut round_tools,
+                            &mut round_query_counts,
+                            &mut round_result_codes,
+                            &mut round_hits_new,
+                            &mut round_hits_seen,
+                            &tc.name,
+                            &tc.arguments,
+                            result_code,
+                            hits_new,
+                            hits_seen,
+                        );
                         let tool_call_id = tc.id.clone();
                         let tool_turn = ChatTurn {
                             role: "tool".into(),
@@ -4512,6 +4675,16 @@ async fn llm_send_turn<R: Runtime>(
                         }
                     }
                     drop(tool_timer);
+                    harness_metrics::note_round(harness_metrics::RoundRecord {
+                        tools: round_tools,
+                        query_counts: round_query_counts,
+                        result_codes: round_result_codes,
+                        hits_new: round_hits_new,
+                        hits_seen: round_hits_seen,
+                        result_tokens: tool_used.saturating_sub(tool_used_at_round_start) as u64,
+                        tool_ms: u64::try_from(round_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    });
                     if let Some(pick) = show_pick.as_mut() {
                         refresh_shown_files(
                             &state.db,
@@ -4523,10 +4696,17 @@ async fn llm_send_turn<R: Runtime>(
                         );
                     }
                     if !cancel_tools {
-                        let ask_edit = use_tools
-                            && !cut_hold.tools_off
-                            && tool_used < tool_budget
-                            && (unlimited_rounds || rounds < max_rounds);
+                        let ask_edit = next_round_offers_tools(
+                            use_tools,
+                            cut_hold.tools_off,
+                            unlimited_rounds,
+                            rounds,
+                            max_rounds,
+                            closing_phase,
+                            post_budget_rounds,
+                            tool_used,
+                            tool_budget,
+                        );
                         let drop_stale = office_saved && page_turns.is_empty();
                         let pending_at = pending_page_checks.len().saturating_sub(page_turns.len());
                         let used = crate::llm::context::tokens_ignoring_images(&current_turns);
@@ -4595,6 +4775,9 @@ async fn llm_send_turn<R: Runtime>(
                             crate::db::LLM_MESSAGE_STOPPED,
                         );
                         let _ = persist_steers(state, &thread.id);
+                        harness_metrics::set_tool_used(tool_used);
+                        harness_metrics::set_post_budget_rounds(post_budget_rounds as u32);
+                        harness_metrics::set_stop_reason("cancelled");
                         return Ok(LlmSendResult {
                             thread,
                             user_message,
@@ -4614,13 +4797,17 @@ async fn llm_send_turn<R: Runtime>(
                     if law_only && law_calls >= tools::MAX_LAW_CALLS {
                         use_tools = false;
                     }
-                    // The reserve is spent; answer from what the rounds already produced.
-                    // A full read_note that just landed still gets one write_note call.
+                    // The reserve is spent. Keep the same schema and allow finishing
+                    // tools for a few more rounds, then answer as before.
                     if tool_used >= tool_budget {
-                        use_tools = false;
-                        if read_full_note && !offer_note_write {
-                            note_write_after_read = true;
+                        if !closing_phase {
+                            closing_phase = true;
+                            stop_reason = "tool_budget";
                         } else {
+                            post_budget_rounds += 1;
+                        }
+                        if closing_phase && post_budget_rounds >= tools::MAX_POST_BUDGET_ROUNDS {
+                            use_tools = false;
                             if !source_turn_injected {
                                 let all = state.db.list_llm_sources(&thread.id).unwrap_or_default();
                                 source_turn_injected = inject_final_source_turn(
@@ -4646,13 +4833,20 @@ async fn llm_send_turn<R: Runtime>(
                         // At the cap, turning tools back on makes the next pass the
                         // round-limit final answer (notice and stream reset).
                         // A server that already rejected tools stays tool-less too.
+                        let closing_locked = closing_phase;
                         let tools_on = phantom_retry_tools_on(
                             unlimited_rounds,
                             rounds,
                             max_rounds,
-                            cut_hold.tools_off,
+                            cut_hold.tools_off || closing_locked,
                             retried_without_tools,
                         );
+                        if !tools_on {
+                            crate::llm::office_check::set_page_image_action(
+                                &mut current_turns,
+                                false,
+                            );
+                        }
                         current_turns.push(ChatTurn::text("user", phantom_cite_hint(tools_on)));
                         use_tools = tools_on;
                         remember_phantom_answer(
@@ -5013,6 +5207,12 @@ async fn llm_send_turn<R: Runtime>(
     {
         crate::chat::unread::mark_assistant_reply_finished(&app, state.as_ref(), &thread.id);
     }
+    harness_metrics::set_tool_used(tool_used);
+    harness_metrics::set_post_budget_rounds(post_budget_rounds as u32);
+    if send_cancelled {
+        stop_reason = "cancelled";
+    }
+    harness_metrics::set_stop_reason(stop_reason);
     Ok(LlmSendResult {
         thread,
         user_message,
@@ -6493,6 +6693,60 @@ fn phantom_retry_tools_on(
     phantom_retry_enables_tools(unlimited_rounds, rounds, max_rounds)
         && !tools_locked_off
         && !retried_without_tools
+}
+
+/// True when the following model call still offers tools.
+fn next_round_offers_tools(
+    use_tools: bool,
+    tools_off: bool,
+    unlimited_rounds: bool,
+    rounds: usize,
+    max_rounds: usize,
+    closing_phase: bool,
+    post_budget_rounds: usize,
+    tool_used: usize,
+    tool_budget: usize,
+) -> bool {
+    if !use_tools || tools_off {
+        return false;
+    }
+    if !unlimited_rounds && rounds >= max_rounds {
+        return false;
+    }
+    let closing_after = closing_phase || tool_used >= tool_budget;
+    let post_after = if closing_phase {
+        post_budget_rounds.saturating_add(1)
+    } else {
+        0
+    };
+    !(closing_after && post_after >= tools::MAX_POST_BUDGET_ROUNDS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_round_metrics(
+    round_tools: &mut Vec<String>,
+    round_query_counts: &mut Vec<u32>,
+    round_result_codes: &mut Vec<String>,
+    round_hits_new: &mut u32,
+    round_hits_seen: &mut u32,
+    name: &str,
+    arguments: &str,
+    code: &str,
+    hits_new: u32,
+    hits_seen: u32,
+) {
+    tools::note_round_call(
+        round_tools,
+        round_query_counts,
+        round_result_codes,
+        round_hits_new,
+        round_hits_seen,
+        name,
+        arguments,
+        code,
+        hits_new,
+        hits_seen,
+    );
 }
 
 fn phantom_cite_hint(tools_on: bool) -> &'static str {
@@ -10340,6 +10594,8 @@ mod tests {
         assert!(messages
             .iter()
             .all(|message| !message.content.contains("<tool_call>")));
+        let lines = harness_metrics::read_log(&dir);
+        assert_eq!(lines[0]["stop_reason"], "normal", "{}", lines[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11402,6 +11658,11 @@ mod tests {
         assert_eq!(line["tool_call_counts"]["search_index"], 1);
         assert_eq!(line["search_index_query_counts"], serde_json::json!([1]));
         assert_eq!(line["read_unit_unit_counts"], serde_json::json!([]));
+        assert_eq!(line["stop_reason"], "normal");
+        assert!(line["tool_budget_tokens"].as_u64().unwrap_or(0) > 0, "{line}");
+        assert!(line["rounds"].as_array().is_some_and(|rounds| !rounds.is_empty()), "{line}");
+        assert_eq!(line["rounds"][0]["tools"], serde_json::json!(["search_index"]));
+        assert_eq!(line["rounds"][0]["query_counts"], serde_json::json!([1]));
         let logged = std::fs::read_to_string(harness_metrics::log_path(&dir)).unwrap();
         for text in ["調べて", "OrionContract", "期間", &thread.id] {
             assert!(!logged.contains(text), "{text} is in the log: {logged}");
@@ -11434,6 +11695,9 @@ mod tests {
             assert!(!requests[2].contains("\"tools\""), "{}", requests[2]);
             let messages = db.list_llm_messages(&thread.id).unwrap();
             assert_eq!(final_answer(&messages).content, "分かる範囲の答えです。");
+            let lines = harness_metrics::read_log(&dir);
+            assert_eq!(lines.len(), 1, "{label}: {lines:?}");
+            assert_eq!(lines[0]["stop_reason"], "thinking_cut", "{label}: {}", lines[0]);
             drop(db);
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -11457,6 +11721,7 @@ mod tests {
         let lines = harness_metrics::read_log(&dir);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["outcome"], "error");
+        assert_eq!(lines[0]["stop_reason"], "error");
         assert_eq!(lines[0]["llm_calls"], 1);
         assert_eq!(lines[0]["zero_tool_turn"], true);
         drop(db);
@@ -14559,5 +14824,937 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn closing_phase_refuses_search_and_keeps_the_same_schema() {
+        let memo = "あ".repeat(14_000);
+        let secret = "SecretBudgetTermXYZ";
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            note_tool_call(
+                "search-1",
+                "search_index",
+                &serde_json::json!({ "query": secret }).to_string(),
+            ),
+            note_tool_call(
+                "write-1",
+                "write_note",
+                &serde_json::json!({ "memo": "書き直した本文" }).to_string(),
+            ),
+            content_stop("検索は止め、ノートだけ直しました。"),
+        ];
+        let dir = std::env::temp_dir().join(format!("argos-close-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "このノートを短く書き直して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            "書き直した本文"
+        );
+        let requests = seen.lock().unwrap();
+        assert!(requests.len() >= 4, "{}", requests.len());
+        let first: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
+        assert_eq!(first.get("tools"), second.get("tools"));
+        assert!(requests[1].contains("search_index"), "{}", requests[1]);
+        assert!(requests[1].contains("write_note"), "{}", requests[1]);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        assert!(messages.iter().any(|message| {
+            message.role == "tool" && message.content.contains(tools::BUDGET_RESEARCH_REFUSAL)
+        }));
+        assert!(messages.iter().all(|message| {
+            !(message.role == "tool" && message.content.contains(secret))
+        }));
+        let lines = harness_metrics::read_log(&dir);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["stop_reason"], "tool_budget");
+        assert!(line["tool_budget_tokens"].as_u64().unwrap_or(0) > 0, "{line}");
+        assert!(line["tool_used_tokens"].as_u64().unwrap_or(0) > 0, "{line}");
+        assert!(line["rounds"].as_array().is_some_and(|rounds| rounds.len() >= 2), "{line}");
+        let logged = std::fs::read_to_string(harness_metrics::log_path(&dir)).unwrap();
+        assert!(!logged.contains(secret), "{logged}");
+        assert!(!logged.contains("書き直した本文"), "{logged}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closing_phase_stops_after_three_extra_rounds() {
+        let memo = "あ".repeat(14_000);
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            note_tool_call("list-1", "list_notes", "{}"),
+            note_tool_call("list-2", "list_notes", "{}"),
+            note_tool_call("list-3", "list_notes", "{}"),
+            content_stop("ここまでの内容で答えます。"),
+        ];
+        let dir = std::env::temp_dir().join(format!("argos-close-rounds-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "ノートを確認して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 5, "{}", requests.len());
+        for index in 1..4 {
+            let value: serde_json::Value = serde_json::from_str(&requests[index]).unwrap();
+            assert!(
+                value.get("tools").is_some(),
+                "extra round {index} still sends tools"
+            );
+        }
+        let last: serde_json::Value = serde_json::from_str(&requests[4]).unwrap();
+        assert!(last.get("tools").is_none(), "the final call has no tools");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn multi_tool_call(calls: &[(&str, &str, &str)]) -> Vec<u8> {
+        let tool_calls: Vec<serde_json::Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, name, arguments))| {
+                serde_json::json!({
+                    "index": index,
+                    "id": id,
+                    "function": { "name": name, "arguments": arguments }
+                })
+            })
+            .collect();
+        sse_message(serde_json::json!({
+            "choices": [{
+                "delta": { "content": "", "tool_calls": tool_calls },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+    }
+
+    #[tokio::test]
+    async fn closing_phase_refuses_capped_research_before_other_guards() {
+        let memo = "あ".repeat(14_000);
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            multi_tool_call(&[
+                (
+                    "url-1",
+                    "read_url",
+                    r#"{"url":"https://example.invalid/a"}"#,
+                ),
+                (
+                    "url-2",
+                    "read_url",
+                    r#"{"url":"https://example.invalid/b"}"#,
+                ),
+                (
+                    "url-3",
+                    "read_url",
+                    r#"{"url":"https://example.invalid/c"}"#,
+                ),
+                ("law-1", "law_article", r#"{"articles":["民法 1"]}"#),
+            ]),
+            content_stop("調べ物は止めて答えます。"),
+        ];
+        let dir = std::env::temp_dir().join(format!("argos-close-guards-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "ノートを読んでから調べて".into(),
+            Some(true),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let refused: Vec<_> = messages
+            .iter()
+            .filter(|message| {
+                message.role == "tool"
+                    && (message.tool_name == "read_url" || message.tool_name == "law_article")
+            })
+            .collect();
+        assert_eq!(refused.len(), 4, "{refused:?}");
+        for message in &refused {
+            assert!(
+                message.content.contains(tools::BUDGET_RESEARCH_REFUSAL),
+                "{}",
+                message.content
+            );
+            assert!(
+                !message.content.contains("この結果は省略しました"),
+                "{}",
+                message.content
+            );
+            assert!(
+                !message.content.contains("一度に読める URL"),
+                "{}",
+                message.content
+            );
+        }
+        let lines = harness_metrics::read_log(&dir);
+        let rounds = lines[0]["rounds"].as_array().expect("rounds");
+        let closing = rounds
+            .iter()
+            .find(|round| {
+                round["result_codes"]
+                    .as_array()
+                    .is_some_and(|codes| codes.iter().any(|code| code == "blocked_budget"))
+            })
+            .expect("blocked round");
+        assert_eq!(
+            closing["result_codes"],
+            serde_json::json!(["blocked_budget", "blocked_budget", "blocked_budget", "blocked_budget"])
+        );
+        let _ = seen;
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_rounds_still_offer_tools_for_office_edits_and_phantom_retry() {
+        assert!(next_round_offers_tools(
+            true, false, false, 1, 8, false, 0, 10, 100
+        ));
+        assert!(
+            next_round_offers_tools(true, false, false, 1, 8, true, 0, 100, 100),
+            "the first closing round still has tools"
+        );
+        assert!(next_round_offers_tools(
+            true, false, false, 2, 8, true, 1, 100, 100
+        ));
+        assert!(
+            !next_round_offers_tools(true, false, false, 3, 8, true, 2, 100, 100),
+            "after the third extra round the next call has no tools"
+        );
+        assert!(
+            next_round_offers_tools(true, false, false, 1, 8, false, 0, 100, 100),
+            "budget exhaustion alone does not remove tools while closing rounds remain"
+        );
+        let locked = phantom_retry_tools_on(false, 2, 8, true, false);
+        assert!(!locked);
+        assert_eq!(phantom_cite_hint(locked), PHANTOM_CITE_HINT_NO_TOOLS);
+    }
+
+    #[tokio::test]
+    async fn phantom_retry_after_closing_phase_stays_without_tools() {
+        let memo = "あ".repeat(14_000);
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            note_tool_call("list-1", "list_notes", "{}"),
+            note_tool_call("list-2", "list_notes", "{}"),
+            note_tool_call("list-3", "list_notes", "{}"),
+            content_stop("根拠は [9] です。"),
+            content_stop("出典がない前提で書き直しました。"),
+        ];
+        let dir = std::env::temp_dir().join(format!("argos-close-phantom-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "ノートを確認して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let requests = seen.lock().unwrap();
+        assert!(requests.len() >= 6, "{}", requests.len());
+        let retry: serde_json::Value = serde_json::from_str(requests.last().unwrap()).unwrap();
+        assert!(retry.get("tools").is_none(), "{}", requests.last().unwrap());
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .contains(PHANTOM_CITE_HINT_NO_TOOLS),
+            "{}",
+            requests.last().unwrap()
+        );
+        assert!(
+            !requests.last().unwrap().contains(PHANTOM_CITE_HINT),
+            "{}",
+            requests.last().unwrap()
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closing_phase_runs_every_finishing_tool() {
+        let memo = "あ".repeat(14_000);
+        let dir = std::env::temp_dir().join(format!("argos-close-finish-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = {
+            let db = crate::db::Db::open(&dir.join("argos.db")).unwrap();
+            let note = db.create_note("長いノート").unwrap();
+            db.update_note_memo(&note.id, &memo).unwrap();
+            note
+        };
+        let write_args = serde_json::json!({
+            "note_id": note.id,
+            "memo": "閉じる段階の更新"
+        })
+        .to_string();
+        let finishing = [
+            ("list-notes", "list_notes", "{}"),
+            ("read-note", "read_note", "{}"),
+            (
+                "create-note",
+                "create_note",
+                r#"{"title":"仕上げ","memo":"閉じる段階の作成"}"#,
+            ),
+            ("write-note", "write_note", write_args.as_str()),
+            ("edit-office", "edit_office", r#"{"filename":"無い.docx"}"#),
+            ("copy-office", "copy_indexed_office", "{}"),
+            ("output-list", "output_file", r#"{"action":"list"}"#),
+            (
+                "create-docx",
+                "create_docx",
+                r#"{"filename":"仕上げ","blocks":[{"type":"paragraph","text":"本文"}]}"#,
+            ),
+            (
+                "create-xlsx",
+                "create_xlsx",
+                r#"{"filename":"仕上げ表","sheets":[{"name":"表","rows":[["a"]]}]}"#,
+            ),
+            ("create-html", "create_html", "{}"),
+            ("edit-html", "edit_html", "{}"),
+            ("edit-scan", "edit_scan", "{}"),
+            ("list-output", "list_output_files", "{}"),
+            (
+                "read-output",
+                "read_output_file",
+                r#"{"filename":"無い.html"}"#,
+            ),
+            ("show-output", "show_output_files", "{}"),
+            (
+                "delete-output",
+                "delete_output_file",
+                r#"{"filename":"無い.html"}"#,
+            ),
+            (
+                "search-blocked",
+                "search_index",
+                r#"{"query":"閉じる検索"}"#,
+            ),
+        ];
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            multi_tool_call(&finishing),
+            content_stop("仕上げの道具だけ使いました。"),
+        ];
+        let (port, _seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "ノートを仕上げて".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let tools: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .collect();
+        for (_, name, _) in finishing {
+            let found = tools.iter().any(|message| message.tool_name == name);
+            assert!(found, "missing tool result for {name}: {tools:?}");
+        }
+        for message in &tools {
+            if message.tool_name == "search_index" {
+                assert!(
+                    message.content.contains(tools::BUDGET_RESEARCH_REFUSAL),
+                    "{}",
+                    message.content
+                );
+            } else if message.tool_name != "read_note" || message.content.contains("閉じる") {
+                assert!(
+                    !message.content.contains(tools::BUDGET_RESEARCH_REFUSAL),
+                    "{}: {}",
+                    message.tool_name,
+                    message.content
+                );
+            }
+        }
+        let write = tools
+            .iter()
+            .find(|message| message.tool_name == "write_note")
+            .expect("write_note");
+        assert_eq!(
+            state.db.get_note(&note.id).unwrap().unwrap().memo,
+            "閉じる段階の更新",
+            "{}",
+            write.content
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closing_phase_still_compacts_large_html_and_fits_office_reads() {
+        let memo = "あ".repeat(14_000);
+        let filler = "漢".repeat(40_000);
+        let html = format!(
+            "<html><body><p>{filler}</p><script>{}{{\"ok\":true}}{}</script></body></html>",
+            crate::llm::create_html::ARGOS_DATA_START,
+            crate::llm::create_html::ARGOS_DATA_END
+        );
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            multi_tool_call(&[
+                (
+                    "html-1",
+                    "output_file",
+                    r#"{"action":"read","filename":"大きい.html"}"#,
+                ),
+                (
+                    "office-1",
+                    "output_file",
+                    r#"{"action":"read","filename":"長い.docx"}"#,
+                ),
+            ]),
+            content_stop("大きいファイルは収まる形で読みました。"),
+        ];
+        let dir = std::env::temp_dir().join(format!("argos-close-fit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("output");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("大きい.html"), &html).unwrap();
+        crate::llm::create_office::write_docx(
+            &dir,
+            &serde_json::json!({
+                "filename": "長い",
+                "blocks": [{"type": "paragraph", "text": "い".repeat(11_000)}]
+            }),
+        )
+        .unwrap();
+        let (port, _seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "出力を読んで".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let html_read = messages
+            .iter()
+            .find(|message| message.role == "tool" && message.content.contains("大きい.html"))
+            .expect("html read");
+        assert!(
+            !html_read.content.contains(&filler),
+            "raw html must not be stored: {}",
+            html_read.content.chars().count()
+        );
+        assert!(
+            html_read.content.contains(crate::llm::output_files::HTML_DATA_NOTE)
+                || html_read
+                    .content
+                    .contains(crate::llm::output_files::HTML_READ_REFUSAL)
+                || html_read
+                    .content
+                    .contains(crate::llm::output_files::HTML_DATA_REFUSAL),
+            "{}",
+            html_read.content
+        );
+        let office_read = messages
+            .iter()
+            .find(|message| message.role == "tool" && message.content.contains("長い.docx"))
+            .expect("office read");
+        assert!(
+            !office_read.content.contains(&"い".repeat(11_000)),
+            "office read stayed raw: {}",
+            office_read.content.chars().count()
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_confirmation_survives_the_round_that_spends_the_budget() {
+        let memo = "あ".repeat(14_000);
+        let script = vec![
+            multi_tool_call(&[
+                ("read-1", "read_note", "{}"),
+                (
+                    "docx-1",
+                    "create_docx",
+                    r#"{"filename":"報告","blocks":[{"type":"paragraph","text":"本文"}]}"#,
+                ),
+            ]),
+            content_stop("報告を保存しました。"),
+        ];
+        let dir = std::env::temp_dir().join(format!("argos-save-confirm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("output")).unwrap();
+        let (port, _seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "ノートを読んで報告を作って".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let saved = messages
+            .iter()
+            .find(|message| message.role == "tool" && message.tool_name == "create_docx")
+            .expect("create_docx");
+        assert!(
+            !saved.content.contains("この結果は省略しました"),
+            "{}",
+            saved.content
+        );
+        assert!(saved.content.contains("報告"), "{}", saved.content);
+        let names: Vec<_> = std::fs::read_dir(dir.join("output"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.iter().filter(|name| name.starts_with("報告")).count(), 1, "{names:?}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn budget_spent_on_the_last_round_keeps_the_main_notice_behaviour() {
+        let memo = "あ".repeat(14_000);
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            content_stop("ここまでの内容で答えます。"),
+        ];
+        let dir = std::env::temp_dir().join(format!("argos-budget-last-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(script);
+        let state = test_state(&dir, port, 1);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "ノートを読んで".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let notice = tools::tool_round_limit_short_notice(1);
+        assert!(
+            messages.iter().all(|message| !message.content.contains(&notice)),
+            "{messages:?}"
+        );
+        let requests = seen.lock().unwrap();
+        assert!(
+            requests.iter().all(|request| !request.contains(&notice)),
+            "{requests:?}"
+        );
+        let lines = harness_metrics::read_log(&dir);
+        assert_eq!(lines[0]["stop_reason"], "tool_budget", "{}", lines[0]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closing_phase_allows_setting_changes_and_refuses_usage_reads() {
+        let memo = "あ".repeat(14_000);
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            multi_tool_call(&[
+                (
+                    "set-1",
+                    "update_setting",
+                    r#"{"key":"llm_thinking","value":"off"}"#,
+                ),
+                ("usage-1", "read_usage", r#"{"topic":"office"}"#),
+                ("look-1", "look_image", r#"{"path":"無い.png"}"#),
+            ]),
+            content_stop("設定だけ変えました。"),
+        ];
+        let dir = std::env::temp_dir().join(format!("argos-close-setting-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, _seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "設定を確認して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let setting = messages
+            .iter()
+            .find(|message| message.role == "tool" && message.tool_name == "update_setting")
+            .expect("update_setting");
+        assert!(
+            !setting.content.contains(tools::BUDGET_RESEARCH_REFUSAL),
+            "{}",
+            setting.content
+        );
+        for name in ["read_usage", "look_image"] {
+            let refused = messages
+                .iter()
+                .find(|message| message.role == "tool" && message.tool_name == name)
+                .expect(name);
+            assert_eq!(
+                refused.content,
+                tools::BUDGET_RESEARCH_REFUSAL,
+                "{}",
+                refused.content
+            );
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn default_budget_round_does_not_spend_the_remaining_context() {
+        let dir =
+            std::env::temp_dir().join(format!("argos-budget-default-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("output")).unwrap();
+        for index in 0..16 {
+            crate::llm::create_office::write_docx(
+                &dir,
+                &serde_json::json!({
+                    "filename": format!("読取{index}"),
+                    "blocks": [{"type": "paragraph", "text": "い".repeat(4_000)}]
+                }),
+            )
+            .unwrap();
+        }
+        let calls: Vec<(String, String, String)> = (0..16)
+            .map(|index| {
+                (
+                    format!("read-{index}"),
+                    "output_file".into(),
+                    serde_json::json!({
+                        "action": "read",
+                        "filename": format!("読取{index}.docx")
+                    })
+                    .to_string(),
+                )
+            })
+            .collect();
+        let call_refs: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, name, args)| (id.as_str(), name.as_str(), args.as_str()))
+            .collect();
+        let script = vec![
+            multi_tool_call(&call_refs),
+            content_stop("読めた範囲で答えます。"),
+        ];
+        let (port, _seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "出力を読んで".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let lines = harness_metrics::read_log(&dir);
+        let budget = lines[0]["tool_budget_tokens"].as_u64().unwrap();
+        let used = lines[0]["tool_used_tokens"].as_u64().unwrap();
+        assert!(budget > 0, "{}", lines[0]);
+        assert!(
+            used <= budget.saturating_add(2_000),
+            "tool results left the tool budget: used {used}, budget {budget}"
+        );
+        assert!(
+            used < 60_000,
+            "tool results used the remaining context: {used}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finishing_confirmations_are_not_truncated() {
+        let memo = "あ".repeat(14_000);
+        let script = vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            multi_tool_call(&[
+                (
+                    "set-1",
+                    "update_setting",
+                    r#"{"key":"llm_thinking","value":"off"}"#,
+                ),
+                (
+                    "docx-1",
+                    "create_docx",
+                    r#"{"filename":"確認","blocks":[{"type":"paragraph","text":"本文"}]}"#,
+                ),
+            ]),
+            content_stop("保存しました。"),
+        ];
+        let dir =
+            std::env::temp_dir().join(format!("argos-confirm-whole-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("output")).unwrap();
+        let (port, _seen) = serve_script(script);
+        let state = test_state(&dir, port, 8);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "設定して保存して".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        for name in ["update_setting", "create_docx"] {
+            let message = messages
+                .iter()
+                .find(|message| message.role == "tool" && message.tool_name == name)
+                .expect(name);
+            assert!(
+                !message.content.contains("省略")
+                    && !message.content.contains("この結果は省略しました"),
+                "{}",
+                message.content
+            );
+        }
+        let lines = harness_metrics::read_log(&dir);
+        let rounds = lines[0]["rounds"].as_array().unwrap();
+        let closing = rounds.last().unwrap();
+        let codes = closing["result_codes"].as_array().unwrap();
+        assert!(codes.iter().all(|code| code == "unclassified"), "{closing}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closing_phase_does_not_run_a_refused_subagent() {
+        for (mode, task) in [("work", "ノートを作って"), ("research", "資料を調べて")] {
+            closing_delegate_is_refused_before_the_child_runs(mode, task).await;
+        }
+    }
+
+    async fn closing_delegate_is_refused_before_the_child_runs(mode: &str, task: &str) {
+        let memo = "あ".repeat(14_000);
+        let (child_port, child_seen) = serve_script(vec![
+            tool_call_named(
+                "cn",
+                "create_note",
+                serde_json::json!({"title":"子のノート","memo":"作ってはいけない"}),
+            ),
+            content_stop("子がノートを作りました。"),
+        ]);
+        let (parent_port, _) = serve_script(vec![
+            note_tool_call("read-1", "read_note", "{}"),
+            tool_call_named(
+                "pd",
+                "delegate_subagent",
+                serde_json::json!({"mode": mode, "task": task}),
+            ),
+            content_stop("調べ物は止めました。"),
+        ]);
+        let dir =
+            std::env::temp_dir().join(format!("argos-close-delegate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir, parent_port, 8);
+        point_parent_and_child(&state, parent_port, child_port);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("編集", true).unwrap();
+        let note = state.db.create_note("長いノート").unwrap();
+        state.db.update_note_memo(&note.id, &memo).unwrap();
+        state.db.set_llm_thread_note(&thread.id, &note.id).unwrap();
+        let before = state.db.note_count().unwrap();
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread.id.clone()),
+            "ノートを読んで任せて".into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let messages = state.db.list_llm_messages(&thread.id).unwrap();
+        let refused = messages
+            .iter()
+            .find(|message| message.role == "tool" && message.tool_name == "delegate_subagent")
+            .expect("delegate");
+        assert_eq!(
+            refused.content,
+            tools::BUDGET_RESEARCH_REFUSAL,
+            "{}",
+            refused.content
+        );
+        assert_eq!(
+            child_seen.lock().unwrap().len(),
+            0,
+            "{mode}: {:?}",
+            child_seen.lock().unwrap()
+        );
+        assert_eq!(state.db.note_count().unwrap(), before);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

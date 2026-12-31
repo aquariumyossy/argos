@@ -87,6 +87,21 @@ pub struct Counters {
     pub tool_ms: u64,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RoundRecord {
+    /// Known tool names in call order. Anything else is `unknown`.
+    pub tools: Vec<String>,
+    /// Keywords accepted in each `search_index` call of this round.
+    pub query_counts: Vec<u32>,
+    /// Fixed result codes, one per tool call.
+    pub result_codes: Vec<String>,
+    pub hits_new: u32,
+    pub hits_seen: u32,
+    /// Tokens added to the tool-result total this round.
+    pub result_tokens: u64,
+    pub tool_ms: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     started_turn: bool,
@@ -96,6 +111,11 @@ struct Inner {
     tool_call_counts: BTreeMap<String, u32>,
     search_index_query_counts: Vec<u32>,
     read_unit_unit_counts: Vec<u32>,
+    stop_reason: String,
+    tool_budget_tokens: u64,
+    tool_used_tokens: u64,
+    post_budget_rounds: u32,
+    rounds: Vec<RoundRecord>,
 }
 
 #[derive(Serialize)]
@@ -117,6 +137,12 @@ struct Record<'a> {
     search_index_query_counts: &'a [u32],
     /// Units requested in each `read_unit` call, in call order.
     read_unit_unit_counts: &'a [u32],
+    stop_reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_budget_tokens: Option<u64>,
+    tool_used_tokens: u64,
+    post_budget_rounds: u32,
+    rounds: &'a [RoundRecord],
 }
 
 pub struct TurnMetrics {
@@ -164,6 +190,11 @@ impl TurnMetrics {
             tool_call_counts: &inner.tool_call_counts,
             search_index_query_counts: &inner.search_index_query_counts,
             read_unit_unit_counts: &inner.read_unit_unit_counts,
+            stop_reason: stop_reason_or_outcome(&inner.stop_reason, outcome),
+            tool_budget_tokens: (self.source != SOURCE_ROUTINE).then_some(inner.tool_budget_tokens),
+            tool_used_tokens: inner.tool_used_tokens,
+            post_budget_rounds: inner.post_budget_rounds,
+            rounds: &inner.rounds,
         };
         let Ok(line) = serde_json::to_string(&record) else {
             return;
@@ -292,6 +323,81 @@ pub fn thinking_cut() {
 
 pub fn thinking_cut_tool_recovered() {
     with_current(|inner| inner.counters.thinking_cut_tool_recovered_count += 1);
+}
+
+pub fn set_tool_budget(tokens: usize) {
+    with_current(|inner| inner.tool_budget_tokens = tokens as u64);
+}
+
+pub fn set_tool_used(tokens: usize) {
+    with_current(|inner| inner.tool_used_tokens = tokens as u64);
+}
+
+pub fn set_post_budget_rounds(rounds: u32) {
+    with_current(|inner| inner.post_budget_rounds = rounds);
+}
+
+pub fn set_stop_reason(reason: &str) {
+    with_current(|inner| {
+        if stop_reason_known(reason) {
+            inner.stop_reason = reason.to_string();
+        }
+    });
+}
+
+pub fn note_round(record: RoundRecord) {
+    with_current(|inner| inner.rounds.push(sanitize_round(record)));
+}
+
+fn stop_reason_known(reason: &str) -> bool {
+    matches!(
+        reason,
+        "normal" | "tool_budget" | "round_limit" | "thinking_cut" | "cancelled" | "error"
+    )
+}
+
+fn stop_reason_or_outcome(reason: &str, outcome: Outcome) -> &str {
+    if stop_reason_known(reason) {
+        return reason;
+    }
+    match outcome {
+        Outcome::Stopped => "cancelled",
+        Outcome::Error => "error",
+        Outcome::Ok => "normal",
+    }
+}
+
+fn sanitize_round(mut record: RoundRecord) -> RoundRecord {
+    record.tools = record
+        .tools
+        .into_iter()
+        .map(|name| crate::llm::tools::metrics_tool_label(&name).to_string())
+        .collect();
+    record.result_codes = record
+        .result_codes
+        .into_iter()
+        .map(|code| {
+            if result_code_known(&code) {
+                code
+            } else {
+                "err_runtime".into()
+            }
+        })
+        .collect();
+    record
+}
+
+fn result_code_known(code: &str) -> bool {
+    matches!(
+        code,
+        "ok" | "ok_empty"
+            | "err_empty_query"
+            | "err_bad_args"
+            | "err_invalid_json"
+            | "blocked_budget"
+            | "err_runtime"
+            | "unclassified"
+    )
 }
 
 /// Adds the time until it is dropped to the tool execution total.
@@ -458,10 +564,7 @@ mod tests {
                 ("read_unit", r#"{"cite_no":1,"articles":[6,7]}"#),
                 ("read_unit", r#"{"cite_no":1,"articles":"3,5"}"#),
                 ("read_unit", r#"{"cite_no":1,"start":20,"end":5}"#),
-                (
-                    "read_unit",
-                    r#"{"cite_nos":[1,2,3,4,5,6,7,8,9]}"#,
-                ),
+                ("read_unit", r#"{"cite_nos":[1,2,3,4,5,6,7,8,9]}"#),
                 (
                     "read_unit",
                     r#"{"cite_no":1,"start":1,"end":9223372036854775807}"#,
@@ -542,5 +645,55 @@ mod tests {
             TokenUsage::from_payload(&json!({ "usage": null })),
             TokenUsage::default()
         );
+    }
+
+    #[tokio::test]
+    async fn round_metrics_keep_fixed_codes_and_drop_argument_text() {
+        let dir = temp_dir();
+        let turn = TurnMetrics::new(SOURCE_CHAT);
+        let secret = "SecretRoundTermXYZ";
+        let arguments = format!(r#"{{"query":"{secret}","path":"/private/{secret}.txt"}}"#);
+        turn.scope(async {
+            turn_started();
+            set_tool_budget(100);
+            set_tool_used(40);
+            set_post_budget_rounds(1);
+            set_stop_reason(secret);
+            note_tool_calls([
+                ("search_index", arguments.as_str()),
+                (secret, arguments.as_str()),
+            ]);
+            note_round(RoundRecord {
+                tools: vec!["search_index".into(), secret.into()],
+                query_counts: vec![2],
+                result_codes: vec!["ok".into(), secret.into(), "not_a_code".into()],
+                hits_new: 3,
+                hits_seen: 1,
+                result_tokens: 12,
+                tool_ms: 5,
+            });
+        })
+        .await;
+        turn.write(&dir, Outcome::Ok);
+        let logged = std::fs::read_to_string(log_path(&dir)).unwrap();
+        assert!(!logged.contains(secret), "{logged}");
+        assert!(!logged.contains("/private/"), "{logged}");
+        assert!(!logged.contains("invented_tool"), "{logged}");
+        let line = &read_log(&dir)[0];
+        assert_eq!(line["stop_reason"], "normal");
+        assert_eq!(line["tool_budget_tokens"], 100);
+        assert_eq!(line["tool_used_tokens"], 40);
+        assert_eq!(line["post_budget_rounds"], 1);
+        assert_eq!(line["rounds"][0]["tools"], json!(["search_index", "unknown"]));
+        assert_eq!(line["rounds"][0]["query_counts"], json!([2]));
+        assert_eq!(
+            line["rounds"][0]["result_codes"],
+            json!(["ok", "err_runtime", "err_runtime"])
+        );
+        assert_eq!(line["rounds"][0]["hits_new"], 3);
+        assert_eq!(line["rounds"][0]["hits_seen"], 1);
+        assert_eq!(line["rounds"][0]["result_tokens"], 12);
+        assert_eq!(line["rounds"][0]["tool_ms"], 5);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
