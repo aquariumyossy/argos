@@ -3008,23 +3008,6 @@ impl Db {
         Ok(rows.flatten().collect())
     }
 
-    /// Exact file count for the same date window as [`Self::list_ok_file_paths_in_range`].
-    pub fn count_ok_file_paths_in_range(
-        &self,
-        after_unix: Option<i64>,
-        before_unix: Option<i64>,
-    ) -> Result<i64, rusqlite::Error> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT COUNT(*) FROM files
-             WHERE status IN ('ok', 'skipped') AND mtime > 0
-               AND (?1 IS NULL OR mtime >= ?1)
-               AND (?2 IS NULL OR mtime <= ?2)",
-            rusqlite::params![after_unix, before_unix],
-            |row| row.get(0),
-        )
-    }
-
     /// Indexed files under `prefix`, for a folder-scoped path allowlist.
     ///
     /// `LIKE` narrows in SQL, then [`pathutil::path_starts_with`] enforces the separator
@@ -4540,35 +4523,6 @@ impl Db {
         Ok(rows.flatten().collect())
     }
 
-    /// Exact Outlook count for the same window as [`Self::list_indexed_email_paths_in_range`].
-    pub fn count_indexed_email_paths_in_range(
-        &self,
-        after_unix: Option<i64>,
-        before_unix: Option<i64>,
-        from_substr: Option<&str>,
-        folder_name: Option<&str>,
-    ) -> Result<i64, rusqlite::Error> {
-        let from = from_substr
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{s}%"));
-        let folder = folder_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT COUNT(*) FROM email_messages
-             WHERE status='indexed' AND date_unix > 0
-               AND (?1 IS NULL OR date_unix >= ?1)
-               AND (?2 IS NULL OR date_unix <= ?2)
-               AND (?3 IS NULL OR from_addr LIKE ?3 COLLATE NOCASE)
-               AND (?4 IS NULL OR folder_name = ?4 COLLATE NOCASE)",
-            rusqlite::params![after_unix, before_unix, from, folder],
-            |row| row.get(0),
-        )
-    }
-
     /// Indexed Chatwork messages in range. `from_substr` matches `sender_name`; `room_name`
     /// filters the Chatwork room label (parallel to Outlook folder).
     pub fn list_indexed_chatwork_paths_in_range(
@@ -4603,35 +4557,6 @@ impl Db {
             |row| row.get(0),
         )?;
         Ok(rows.flatten().collect())
-    }
-
-    /// Exact Chatwork count for the same window as [`Self::list_indexed_chatwork_paths_in_range`].
-    pub fn count_indexed_chatwork_paths_in_range(
-        &self,
-        after_unix: Option<i64>,
-        before_unix: Option<i64>,
-        from_substr: Option<&str>,
-        room_name: Option<&str>,
-    ) -> Result<i64, rusqlite::Error> {
-        let from = from_substr
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{s}%"));
-        let room = room_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT COUNT(*) FROM chatwork_messages
-             WHERE status='indexed' AND send_time_unix > 0
-               AND (?1 IS NULL OR send_time_unix >= ?1)
-               AND (?2 IS NULL OR send_time_unix <= ?2)
-               AND (?3 IS NULL OR sender_name LIKE ?3 COLLATE NOCASE)
-               AND (?4 IS NULL OR room_name = ?4 COLLATE NOCASE)",
-            rusqlite::params![after_unix, before_unix, from, room],
-            |row| row.get(0),
-        )
     }
 
     pub fn list_indexed_chatwork_paths(&self) -> Result<Vec<String>, rusqlite::Error> {
@@ -8758,11 +8683,6 @@ mod date_range_tests {
                 r"C:\docs\ok.txt".to_string(),
                 r"C:\docs\skipped.txt".to_string(),
             ]
-        );
-        assert_eq!(
-            db.count_ok_file_paths_in_range(Some(1_700_000_000), Some(1_700_000_200))
-                .unwrap(),
-            2
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

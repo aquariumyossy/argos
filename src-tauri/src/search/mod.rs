@@ -21,9 +21,8 @@ pub use scopes::{
     SearchScopesResult,
 };
 pub use tantivy_backend::{
-    begin_match_count, match_counting, note_count_omitted, note_match_hits_owned, note_match_paths,
-    note_match_search, parse_query_syntax, set_count_skip_chatwork_files, set_match_count_enabled,
-    set_match_path_gate, take_match_count, MatchCountAcc, MatchPathGate, TantivyBackend,
+    begin_match_count, match_counting, note_fetch_limit, note_fetched_hits, note_match_search,
+    parse_query_syntax, set_match_count_enabled, take_match_count, MatchCountAcc, TantivyBackend,
 };
 
 use crate::db::{Db, Settings};
@@ -31,9 +30,6 @@ use crate::pathutil;
 
 /// Max paths fetched from SQLite for a date/from allowlist.
 const SQL_PATH_CAP: usize = 10_000;
-
-/// Candidate paths fetched for one date or sender filter.
-pub const SEARCH_SQL_PATH_CAP: usize = SQL_PATH_CAP;
 
 /// Normalized search hit shared by all backends (Tantivy / remote Argos).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,9 +131,6 @@ pub struct SearchFilter {
     /// Chatwork paths for mail-index date/sender filters (`None` = unconstrained for Chatwork).
     pub chatwork_mail_paths: Option<Vec<String>>,
     pub file_paths: Option<Vec<String>>,
-    /// A date or sender allowlist was cut at the SQL path cap, so a match count
-    /// for this filter would not be exact.
-    pub allowlist_truncated: bool,
 }
 
 impl SearchFilter {
@@ -207,14 +200,12 @@ pub fn build_search_filter(
             outlook_mail_paths: None,
             chatwork_mail_paths: None,
             file_paths: None,
-            allowlist_truncated: false,
         });
     }
 
     let mail_folder = prefix.and_then(|p| p.strip_prefix("mailfolder:"));
     let fs_prefix = prefix.filter(|p| !p.starts_with("mailfolder:"));
 
-    let mut allowlist_truncated = false;
     let (outlook_mail_paths, chatwork_mail_paths) =
         if skip_files || mail_folder.is_some() || fs_prefix.is_none() {
             let outlook = db
@@ -226,17 +217,6 @@ pub fn build_search_filter(
                     SQL_PATH_CAP,
                 )
                 .map_err(|e| e.to_string())?;
-            if outlook.len() >= SQL_PATH_CAP {
-                let total = db
-                    .count_indexed_email_paths_in_range(
-                        date.after_unix,
-                        date.before_unix,
-                        from,
-                        mail_folder,
-                    )
-                    .map_err(|e| e.to_string())?;
-                allowlist_truncated |= total > SQL_PATH_CAP as i64;
-            }
             let chatwork = db
                 .list_indexed_chatwork_paths_in_range(
                     date.after_unix,
@@ -246,17 +226,6 @@ pub fn build_search_filter(
                     SQL_PATH_CAP,
                 )
                 .map_err(|e| e.to_string())?;
-            if chatwork.len() >= SQL_PATH_CAP {
-                let total = db
-                    .count_indexed_chatwork_paths_in_range(
-                        date.after_unix,
-                        date.before_unix,
-                        from,
-                        mail_folder,
-                    )
-                    .map_err(|e| e.to_string())?;
-                allowlist_truncated |= total > SQL_PATH_CAP as i64;
-            }
             (Some(outlook), Some(chatwork))
         } else {
             // Filesystem folder scope: mail index is not queried.
@@ -269,12 +238,6 @@ pub fn build_search_filter(
         let mut paths = db
             .list_ok_file_paths_in_range(date.after_unix, date.before_unix, SQL_PATH_CAP)
             .map_err(|e| e.to_string())?;
-        if paths.len() >= SQL_PATH_CAP {
-            let total = db
-                .count_ok_file_paths_in_range(date.after_unix, date.before_unix)
-                .map_err(|e| e.to_string())?;
-            allowlist_truncated |= total > SQL_PATH_CAP as i64;
-        }
         if let Some(p) = fs_prefix {
             paths.retain(|path| pathutil::path_starts_with(path, p));
         }
@@ -296,7 +259,6 @@ pub fn build_search_filter(
         outlook_mail_paths,
         chatwork_mail_paths,
         file_paths,
-        allowlist_truncated,
     })
 }
 
@@ -1132,26 +1094,24 @@ pub fn list_mail_hits_for_filter(
         limit
     };
     let mut merged = Vec::new();
-    let mut listed_paths = Vec::new();
     if let Some(ref outlook_paths) = filter.outlook_mail_paths {
         let paths = list_mail_paths_for_source(outlook_paths, settings, true);
-        listed_paths.extend(paths.iter().cloned());
         if !paths.is_empty() {
             merged.extend(mail.hits_for_paths(&paths, fetch)?);
         }
     }
     if let Some(ref chatwork_paths) = filter.chatwork_mail_paths {
         let paths = list_mail_paths_for_source(chatwork_paths, settings, false);
-        listed_paths.extend(paths.iter().cloned());
         if !paths.is_empty() {
             merged.extend(mail.hits_for_paths(&paths, fetch)?);
         }
     }
     merged = filter_shared_mail_index_hits(merged, settings);
-    // Count every listed path before the fetch window and the display limit.
-    // One indexed mail path is one unit, so the path list is the exact total.
     note_match_search(false);
-    note_match_paths(&listed_paths);
+    note_fetched_hits(&merged);
+    if merged.len() >= fetch {
+        note_fetch_limit();
+    }
     if collapse {
         merged = collapse_email_threads(merged);
     }

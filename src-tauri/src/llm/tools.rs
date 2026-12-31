@@ -1161,9 +1161,10 @@ pub struct ToolExec {
 /// Counts only. No query text or path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SearchMatchTotals {
-    pub paragraphs: u32,
-    pub files: u32,
-    pub shown: u32,
+    pub paragraphs: Option<u32>,
+    pub files: Option<u32>,
+    pub shown: Option<u32>,
+    pub at_limit: Option<bool>,
 }
 
 impl ToolExec {
@@ -1195,6 +1196,7 @@ pub fn record_tool_search_totals(exec: &ToolExec) {
             totals.paragraphs,
             totals.files,
             totals.shown,
+            totals.at_limit,
         );
     }
 }
@@ -2184,14 +2186,8 @@ fn run_index_search(
             search::note_match_search(false);
             return Ok(Vec::new());
         }
-        if search_count_gate_needed(state) {
-            search::set_match_path_gate(Some(match_path_gate(state)));
-        } else {
-            search::set_match_path_gate(None);
-        }
         let listed =
             search::list_mail_hits_for_filter(state.mail_backend.as_ref(), &settings, filter, k);
-        search::set_match_path_gate(None);
         let mut hits = listed?;
         hits.retain(|hit| search_hit_allowed(state, hit).unwrap_or(false));
         return Ok(hits);
@@ -2200,12 +2196,6 @@ fn run_index_search(
     // Force local so this half stays on for_llm. The host is a separate call.
     settings.search_mode = "local".into();
     let filter = prepare_chat_local_search(&mode, filter.clone());
-    search::set_count_skip_chatwork_files(!settings.chatwork_index_attachments);
-    if search_count_gate_needed(state) {
-        search::set_match_path_gate(Some(match_path_gate(state)));
-    } else {
-        search::set_match_path_gate(None);
-    }
     let hits = search::run_search_precise(
         &settings,
         state.backend.as_ref(),
@@ -2219,7 +2209,6 @@ fn run_index_search(
         UNITS_PER_FILE,
         &filter,
     );
-    search::set_match_path_gate(None);
     let mut hits = hits?;
     hits.retain(|hit| search_hit_allowed(state, hit).unwrap_or(false));
     Ok(hits)
@@ -2243,49 +2232,6 @@ fn search_hit_allowed(state: &AppState, hit: &SearchHit) -> Result<bool, String>
         return Ok(false);
     }
     Ok(true)
-}
-
-fn search_count_gate_needed(state: &AppState) -> bool {
-    let excluded = state
-        .db
-        .list_exclude_paths()
-        .map(|rows| !rows.is_empty())
-        .unwrap_or(true);
-    let blocked_folder = state
-        .db
-        .list_folders()
-        .map(|folders| {
-            folders
-                .iter()
-                .any(|folder| !folder.enabled || !folder.public_path.trim().is_empty())
-        })
-        .unwrap_or(true);
-    excluded || blocked_folder
-}
-
-fn match_path_gate(state: &AppState) -> search::MatchPathGate {
-    let settings = state.settings.read();
-    let excludes = state
-        .db
-        .list_exclude_paths()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|row| row.path)
-        .collect();
-    let folders = state
-        .db
-        .list_folders()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|folder| (folder.path, folder.public_path, folder.enabled))
-        .collect();
-    search::MatchPathGate {
-        excludes,
-        folders,
-        mail_enabled: settings.mail_enabled,
-        chatwork_enabled: settings.chatwork_enabled,
-        chatwork_attachments: settings.chatwork_index_attachments,
-    }
 }
 
 fn unit_limit_for(k: usize) -> usize {
@@ -2640,42 +2586,40 @@ struct OneQuerySearch {
 fn merge_match_counts(into: &mut search::MatchCountAcc, part: search::MatchCountAcc) {
     into.searched |= part.searched;
     into.relaxed |= part.relaxed;
-    into.files_known &= part.files_known || !part.searched;
-    into.omit |= part.omit;
-    into.paragraph_ids.extend(part.paragraph_ids);
-    into.files.extend(part.files);
+    into.at_limit |= part.at_limit;
+    into.hits.extend(part.hits);
+}
+
+fn count_fetched_hits(hits: &[SearchHit]) -> (usize, usize) {
+    let mut paragraphs = HashSet::new();
+    let mut files = HashSet::new();
+    for hit in hits {
+        if !hit.id.is_empty() {
+            paragraphs.insert(hit.id.clone());
+        }
+        if !hit.path.is_empty() {
+            files.insert(hit.path.to_ascii_lowercase());
+        }
+    }
+    (paragraphs.len(), files.len())
 }
 
 fn format_match_totals_line(
     paragraphs: usize,
-    files: Option<usize>,
+    files: usize,
     shown: usize,
     relaxed: bool,
     local_only: bool,
+    at_limit: bool,
 ) -> String {
     let head = if local_only { "このPC" } else { "一致" };
-    let mut line = match files {
-        Some(files) => format!("{head}: {paragraphs}段落 / {files}ファイル。表示: {shown}段落。"),
-        None => format!("{head}: {paragraphs}段落。表示: {shown}段落。"),
-    };
+    let bound = if at_limit { "以上" } else { "" };
+    let mut line =
+        format!("{head}: {paragraphs}段落{bound} / {files}ファイル{bound}。表示: {shown}段落。");
     if relaxed {
         line.push_str("条件を緩めて検索");
     }
     line
-}
-
-fn drop_hidden_chatwork_attachments(totals: &mut search::MatchCountAcc, index_attachments: bool) {
-    if index_attachments {
-        return;
-    }
-    totals
-        .files
-        .retain(|path| !crate::chatwork::is_chatwork_file_path(path));
-    totals.paragraph_ids.retain(|id| {
-        id.strip_prefix("list:")
-            .map(|path| !crate::chatwork::is_chatwork_file_path(path))
-            .unwrap_or(true)
-    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2765,10 +2709,9 @@ fn run_one_search_query(
         }
     };
     let mut local_totals = search::take_match_count();
-    drop_hidden_chatwork_attachments(
-        &mut local_totals,
-        state.settings.read().chatwork_index_attachments,
-    );
+    local_totals
+        .hits
+        .retain(|hit| search_hit_allowed(state, hit).unwrap_or(false));
     let remote = remote_job.map(|job| match job.join() {
         Ok(Ok(found)) => Ok((found.hits, found.date_applied)),
         Ok(Err(e)) => Err(e),
@@ -3229,7 +3172,6 @@ fn run_index_search_multi(
 ) -> Result<Vec<SearchHit>, String> {
     // The mark is not a folder. Searching it locally would miss, and mail stays off too.
     if scopes_are_remote_only(&scopes.outer) {
-        search::note_match_search(false);
         return Ok(Vec::new());
     }
     let prefixes: Vec<Option<&str>> = if scopes.outer.is_empty() {
@@ -3241,7 +3183,6 @@ fn run_index_search_multi(
     for prefix in prefixes {
         let filter =
             search::build_search_filter(&state.db, date, mail_from, prefix, exts, sort_date)?;
-        note_filter_sql_cap(&filter);
         all.extend(run_index_search(
             state, query, prefix, k, &filter, list_mail, exts,
         )?);
@@ -3288,12 +3229,6 @@ fn run_index_search_multi(
         search::set_match_count_enabled(true);
     }
     Ok(merge_with_folder_quota(scoped, all, &preferred, limit))
-}
-
-fn note_filter_sql_cap(filter: &search::SearchFilter) {
-    if filter.allowlist_truncated {
-        search::note_count_omitted();
-    }
 }
 
 fn sort_and_dedupe_by_path(hits: &mut Vec<SearchHit>) {
@@ -4048,7 +3983,7 @@ fn local_path_blocked(state: &AppState, path: &str) -> Result<bool, String> {
     if path_excluded(state, path)? {
         return Ok(true);
     }
-    let local = crate::pathutil::rewrite_prefix(path, &folder.public_path, &folder.path);
+    let local = local_path_from_public(path, &folder.public_path, &folder.path);
     if local != path && path_excluded(state, &local)? {
         return Ok(true);
     }
@@ -4084,6 +4019,17 @@ fn read_hit_in_scope(
     }
     if scopes.is_empty() {
         return Ok(true);
+    }
+    // A mailfolder scope is the mail boundary. A filesystem scope beside it must
+    // not make mail from another mail folder readable.
+    if crate::chatwork::uses_mail_index(&hit.path)
+        && scopes.iter().any(|scope| scope.starts_with("mailfolder:"))
+    {
+        return Ok(scopes.iter().any(|scope| {
+            scope.strip_prefix("mailfolder:").is_some_and(|folder| {
+                hit.doc_kind == "email" && hit.mail_folder.eq_ignore_ascii_case(folder.trim())
+            })
+        }));
     }
     Ok(scopes
         .iter()
@@ -4144,18 +4090,38 @@ fn local_path_searchable(state: &AppState, path: &str) -> Result<bool, String> {
     if path_excluded(state, path)? {
         return Ok(false);
     }
-    let local = crate::pathutil::rewrite_prefix(path, &folder.public_path, &folder.path);
+    let local = local_path_from_public(path, &folder.public_path, &folder.path);
     if local != path && path_excluded(state, &local)? {
         return Ok(false);
     }
     Ok(true)
 }
 
+/// Map a stored public path back to the local folder path. `\\server\share` and
+/// `/server/share` name the same prefix.
+fn local_path_from_public(path: &str, public_path: &str, local_root: &str) -> String {
+    let direct = crate::pathutil::rewrite_prefix(path, public_path, local_root);
+    if direct != path || public_path.trim().is_empty() {
+        return direct;
+    }
+    let path_slash = path.replace('\\', "/");
+    let public_slash = public_path.replace('\\', "/");
+    let local_slash = local_root.replace('\\', "/");
+    let mapped = crate::pathutil::rewrite_prefix(&path_slash, &public_slash, &local_slash);
+    if mapped != path_slash {
+        mapped
+    } else {
+        path.to_string()
+    }
+}
+
 fn path_excluded(state: &AppState, path: &str) -> Result<bool, String> {
     let excludes = state.db.list_exclude_paths().map_err(|e| e.to_string())?;
-    Ok(excludes
-        .iter()
-        .any(|row| crate::pathutil::path_starts_with(path, &row.path)))
+    let slash = path.replace('\\', "/");
+    Ok(excludes.iter().any(|row| {
+        crate::pathutil::path_starts_with(path, &row.path)
+            || crate::pathutil::path_starts_with(&slash, &row.path.replace('\\', "/"))
+    }))
 }
 
 fn bound_note(state: &AppState, thread_id: &str) -> Result<crate::db::NoteRow, String> {
@@ -6319,24 +6285,30 @@ fn dispatch_tool(
             }
             let mut search_totals = None;
             let search_mode = state.settings.read().search_mode.clone();
-            if local_totals.searched && !local_totals.omit && search_mode != "remote" {
+            let remote_only_thread = scopes_are_remote_only(&scopes.outer);
+            if local_totals.searched && search_mode != "remote" && !remote_only_thread {
                 let local_only = search_mode == "hybrid";
-                let files = local_totals.files_known.then_some(local_totals.files.len());
+                let mut counted = local_totals.hits;
+                let mut seen = HashSet::new();
+                counted.retain(|hit| seen.insert(hit.id.clone()));
+                let (paragraphs, files) = count_fetched_hits(&counted);
                 let line = format_match_totals_line(
-                    local_totals.paragraph_ids.len(),
+                    paragraphs,
                     files,
                     shown_local,
                     local_totals.relaxed,
                     local_only,
+                    local_totals.at_limit,
                 );
                 if !content.is_empty() {
                     content.push('\n');
                 }
                 content.push_str(&line);
                 search_totals = Some(SearchMatchTotals {
-                    paragraphs: local_totals.paragraph_ids.len() as u32,
-                    files: files.unwrap_or(0) as u32,
-                    shown: shown_local as u32,
+                    paragraphs: Some(paragraphs as u32),
+                    files: Some(files as u32),
+                    shown: Some(shown_local as u32),
+                    at_limit: Some(local_totals.at_limit),
                 });
             }
             let hits_new = new_rows.len() as u32;
@@ -12516,10 +12488,16 @@ mod tests {
         let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
         let path = root.join("many.txt");
         let mut body = String::new();
-        for n in 1..=5 {
-            body.push_str(&format!(
-                "第{n}条　CapMatchTerm について定める。この条の本文は十分な長さを持つ段落である。\n\n"
-            ));
+        let paragraphs = [
+            "CapMatchTerm の解除条件について、甲は書面で通知し、乙は受領後十日以内に回答する。",
+            "CapMatchTerm の代金は毎月末日に請求し、翌月末日までに指定口座へ振り込む。",
+            "CapMatchTerm の秘密情報は目的外に使わず、契約終了後も五年間保持する。",
+            "CapMatchTerm の納期が遅れたときは、遅延一日につき代金の千分の一を支払う。",
+            "CapMatchTerm の紛争は東京地方裁判所を第一審の専属的合意管轄とする。",
+        ];
+        for paragraph in paragraphs {
+            body.push_str(paragraph);
+            body.push_str("\n\n");
         }
         std::fs::write(&path, &body).unwrap();
         index_search_doc(&state, folder.id, &path, &body);
@@ -12530,9 +12508,9 @@ mod tests {
             r#"{"query":"CapMatchTerm","k":16}"#,
             None,
         );
-        assert!(found.contains("一致: 5段落 / 1ファイル。"), "{found}");
         let shown = found.matches("paragraph_id:").count();
         assert!(shown <= 3, "{found}");
+        assert!(found.contains("一致: 5段落 / 1ファイル。"), "{found}");
         assert!(shown < 5, "{found}");
         assert!(found.contains(&format!("表示: {shown}段落。")), "{found}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -12829,6 +12807,26 @@ mod tests {
         );
         assert_eq!(read.content, "この段落は検索範囲の外です。");
         assert!(!read.content.contains("公開パスの本文"), "{}", read.content);
+
+        let unc_public = r"\\server\share\pub";
+        state
+            .db
+            .update_folder_public_path(folder.id, unc_public)
+            .unwrap();
+        let unc_stored = "//server/share/pub/secret.txt";
+        index_search_doc(&state, folder.id, std::path::Path::new(unc_stored), body);
+        let unc_read = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": format!("{unc_stored}#0") }).to_string(),
+            None,
+        );
+        assert_eq!(unc_read.content, "この段落は検索範囲の外です。");
+        assert!(
+            !unc_read.content.contains("公開パスの本文"),
+            "{}",
+            unc_read.content
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13000,7 +12998,8 @@ mod tests {
             r#"{"query":"WideMatchTerm","k":16}"#,
             None,
         );
-        assert!(found.contains("一致: 220段落。"), "{found}");
+        assert!(found.contains("以上"), "{found}");
+        assert!(!found.contains("一致: 220段落 /"), "{found}");
         assert!(!found.contains('+'), "{found}");
         let shown = found.matches("paragraph_id:").count();
         assert!(shown < 220, "{found}");
@@ -13011,14 +13010,13 @@ mod tests {
     #[test]
     fn totals_line_keeps_an_exact_count() {
         assert_eq!(
-            format_match_totals_line(12, Some(3), 2, false, false),
+            format_match_totals_line(12, 3, 2, false, false, false),
             "一致: 12段落 / 3ファイル。表示: 2段落。"
         );
         assert_eq!(
-            format_match_totals_line(1000, None, 3, false, true),
-            "このPC: 1000段落。表示: 3段落。"
+            format_match_totals_line(200, 40, 3, false, true, true),
+            "このPC: 200段落以上 / 40ファイル以上。表示: 3段落。"
         );
-        assert!(!format_match_totals_line(1000, Some(40), 3, false, false).contains('+'));
     }
 
     fn paragraph_id_in(found: &str) -> String {
@@ -13156,6 +13154,18 @@ mod tests {
         assert!(found.contains("見える本文"), "{found}");
         assert!(!found.contains("隠した本文"), "{found}");
         assert!(found.contains("一致: 1段落 / 1ファイル。"), "{found}");
+        state
+            .db
+            .set_folder_enabled(folder.id, false)
+            .unwrap();
+        let disabled = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ExcludeCountTerm","k":16}"#,
+            None,
+        );
+        assert!(!disabled.contains("見える本文"), "{disabled}");
+        assert!(!disabled.contains("一致: 1段落"), "{disabled}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13181,7 +13191,149 @@ mod tests {
             found.contains("partial") || found.contains("RelaxOne"),
             "{found}"
         );
-        assert!(found.contains("条件を緩めて検索"), "{found}");
+        assert!(!found.contains("条件を緩めて検索"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_zero_full_match_is_not_marked_relaxed() {
+        let dir = test_dir("stage0-full");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("full.txt");
+        let body = "売買契約 ExactA ExactB ExactC をすべて含む資料です。十分な長さです。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let four = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ExactA ExactB ExactC 売買契約","k":16}"#,
+            None,
+        );
+        assert!(four.contains("full") || four.contains("ExactA"), "{four}");
+        assert!(!four.contains("条件を緩めて検索"), "{four}");
+        let phrase = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"\"売買契約\" ExactA ExactB","k":16}"#,
+            None,
+        );
+        assert!(
+            phrase.contains("full") || phrase.contains("ExactA"),
+            "{phrase}"
+        );
+        assert!(!phrase.contains("条件を緩めて検索"), "{phrase}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_scope_refuses_mail_outside_the_mail_folder() {
+        let dir = test_dir("mixed-mail-scope");
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let file = root.join("memo.txt");
+        std::fs::write(&file, "MixedScopeTerm 本文です。十分な長さです。").unwrap();
+        index_search_doc(
+            &state,
+            folder.id,
+            &file,
+            "MixedScopeTerm 本文です。十分な長さです。",
+        );
+        for (path, mail_folder, body) in [
+            (
+                "outlook:store/in-a",
+                "受信トレイ",
+                "MixedScopeTerm 受信トレイの本文です。十分な長さです。",
+            ),
+            (
+                "outlook:store/in-b",
+                "送信済み",
+                "MixedScopeTerm 送信済みの秘密本文です。十分な長さです。",
+            ),
+        ] {
+            state
+                .db
+                .upsert_email_message(
+                    path,
+                    "store",
+                    path,
+                    "",
+                    mail_folder,
+                    "送信者",
+                    body,
+                    1_700_000_000,
+                    "h",
+                    "indexed",
+                )
+                .unwrap();
+            let units = crate::extractor::segment_pages(&[body.into()]);
+            state
+                .mail_backend
+                .index_email(
+                    path,
+                    body,
+                    1,
+                    20,
+                    &units,
+                    &crate::search::tantivy_backend::EmailDocMeta {
+                        from: "送信者".into(),
+                        date_unix: 1_700_000_000,
+                        conversation_id: String::new(),
+                        folder: mail_folder.into(),
+                    },
+                )
+                .unwrap();
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let scope = format!("{}\nmailfolder:受信トレイ", root.to_string_lossy());
+        let allowed = read_with_scope(
+            &state,
+            &thread.id,
+            r#"{"paragraph_id":"outlook:store/in-a#0"}"#,
+            Some(&scope),
+        );
+        assert!(
+            allowed.content.contains("受信トレイの本文"),
+            "{}",
+            allowed.content
+        );
+        let refused = read_with_scope(
+            &state,
+            &thread.id,
+            r#"{"paragraph_id":"outlook:store/in-b#0"}"#,
+            Some(&scope),
+        );
+        assert_eq!(refused.content, "この段落は検索範囲の外です。");
+        assert!(!refused.content.contains("秘密本文"), "{}", refused.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_only_thread_scope_omits_the_totals_line() {
+        let dir = test_dir("remote-scope-count");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "RemoteScopeCountTerm 本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"RemoteScopeCountTerm","k":16}"#,
+            Some("source:remote"),
+        );
+        assert!(!found.contains("一致:"), "{found}");
+        assert!(!found.contains("このPC:"), "{found}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
