@@ -604,6 +604,7 @@ struct StreamParse {
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCallAcc>,
+    saw_delta_tool_calls: bool,
     finish_reason: String,
     request_id: String,
     completion_tokens: Option<u32>,
@@ -1792,11 +1793,15 @@ fn ingest_payload(
     let message_calls = v
         .pointer("/choices/0/message/tool_calls")
         .and_then(|x| x.as_array());
-    if let Some(arr) =
-        delta_calls.or_else(|| parse.tool_calls.is_empty().then_some(message_calls).flatten())
-    {
-        merge_tool_calls(parse, arr, delta_calls.is_none());
+    if let Some(arr) = delta_calls {
+        parse.saw_delta_tool_calls = true;
+        merge_tool_calls(parse, arr, false);
         mark_first_output(parse);
+    } else if !parse.saw_delta_tool_calls {
+        if let Some(arr) = message_calls {
+            merge_tool_calls(parse, arr, true);
+            mark_first_output(parse);
+        }
     }
     if let Some(fc) = v
         .pointer("/choices/0/delta/function_call")
@@ -2924,6 +2929,19 @@ mod tests {
         assert_eq!(out.tool_calls.len(), 1, "{:?}", out.tool_calls);
         assert_eq!(out.tool_calls[0].name, "create_note");
         assert_eq!(out.tool_calls[0].arguments, r#"{"title":"メモ"}"#);
+    }
+
+    #[test]
+    fn message_tool_calls_split_across_events_are_kept() {
+        let out = replay_tool_sse(&[
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"search_index","arguments":"{\"queries\":[\"民法\"]}"}}]}}]}"#,
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"c2","type":"function","function":{"name":"read_unit","arguments":"{\"cite_no\":1}"}}]}}]}"#,
+        ]);
+        assert_eq!(out.tool_calls.len(), 2, "{:?}", out.tool_calls);
+        assert_eq!(out.tool_calls[0].name, "search_index");
+        assert_eq!(out.tool_calls[0].arguments, r#"{"queries":["民法"]}"#);
+        assert_eq!(out.tool_calls[1].name, "read_unit");
+        assert_eq!(out.tool_calls[1].arguments, r#"{"cite_no":1}"#);
     }
 
     fn decode_utf8_chunks(chunks: &[&[u8]]) -> String {
@@ -5142,6 +5160,7 @@ mod tests {
             content: "答え".into(),
             reasoning: "検討".into(),
             tool_calls: Vec::new(),
+            saw_delta_tool_calls: false,
             finish_reason: String::new(),
             request_id: String::new(),
             completion_tokens: None,
@@ -5164,6 +5183,7 @@ mod tests {
             .into(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
+            saw_delta_tool_calls: false,
             finish_reason: String::new(),
             request_id: String::new(),
             completion_tokens: None,
@@ -5187,6 +5207,7 @@ mod tests {
             content: "結論は三か月です。".into(),
             reasoning: call.into(),
             tool_calls: Vec::new(),
+            saw_delta_tool_calls: false,
             finish_reason: "stop".into(),
             request_id: String::new(),
             completion_tokens: None,
@@ -5209,6 +5230,7 @@ mod tests {
                 name: "search_index".into(),
                 arguments: "{}".into(),
             }],
+            saw_delta_tool_calls: false,
             finish_reason: "tool_calls".into(),
             request_id: String::new(),
             completion_tokens: None,
