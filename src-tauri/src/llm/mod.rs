@@ -604,8 +604,6 @@ struct StreamParse {
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCallAcc>,
-    /// Advertised stream index -> current call index after a repeated index started a new call.
-    tool_call_index_alias: Vec<(i64, i64)>,
     finish_reason: String,
     request_id: String,
     completion_tokens: Option<u32>,
@@ -1678,122 +1676,6 @@ fn next_tool_call_index(parse: &StreamParse) -> i64 {
         .unwrap_or(0)
 }
 
-fn aliased_tool_call_index(parse: &StreamParse, advertised: i64) -> i64 {
-    parse
-        .tool_call_index_alias
-        .iter()
-        .rev()
-        .find(|(from, _)| *from == advertised)
-        .map(|(_, to)| *to)
-        .unwrap_or(advertised)
-}
-
-fn set_tool_call_index_alias(parse: &mut StreamParse, advertised: i64, actual: i64) {
-    if let Some((_, to)) = parse
-        .tool_call_index_alias
-        .iter_mut()
-        .find(|(from, _)| *from == advertised)
-    {
-        *to = actual;
-    } else {
-        parse.tool_call_index_alias.push((advertised, actual));
-    }
-}
-
-fn tool_call_slot_started(slot: &ToolCallAcc) -> bool {
-    !slot.name.is_empty() || !slot.arguments.is_empty()
-}
-
-fn arguments_are_complete_json(arguments: &str) -> bool {
-    let trimmed = arguments.trim();
-    !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok()
-}
-
-fn stream_fragment_starts_new_call(
-    slot: &ToolCallAcc,
-    incoming_id: &str,
-    incoming_name: &str,
-) -> bool {
-    // A fragment without a name is a continuation, even when the server
-    // changes the id on every chunk of the same call.
-    if incoming_name.is_empty() {
-        return false;
-    }
-    if arguments_are_complete_json(&slot.arguments) {
-        return true;
-    }
-    if !incoming_id.is_empty() && tool_call_slot_started(slot) && slot.id != incoming_id {
-        return true;
-    }
-    incoming_id.is_empty() && !slot.name.is_empty() && slot.name != incoming_name
-}
-
-fn existing_tool_call_index_for_id(parse: &StreamParse, incoming_id: &str) -> Option<i64> {
-    if incoming_id.is_empty() {
-        return None;
-    }
-    parse
-        .tool_calls
-        .iter()
-        .find(|call| call.id == incoming_id)
-        .map(|call| call.index)
-}
-
-fn resolve_stream_tool_index(
-    parse: &mut StreamParse,
-    explicit_index: Option<i64>,
-    incoming_id: &str,
-    incoming_name: &str,
-) -> i64 {
-    if let Some(index) = existing_tool_call_index_for_id(parse, incoming_id) {
-        return index;
-    }
-    match explicit_index {
-        Some(advertised) => {
-            let current = aliased_tool_call_index(parse, advertised);
-            if let Some(slot) = parse.tool_calls.iter().find(|call| call.index == current) {
-                if incoming_name.is_empty() {
-                    current
-                } else if stream_fragment_starts_new_call(slot, incoming_id, incoming_name) {
-                    let next = next_tool_call_index(parse);
-                    set_tool_call_index_alias(parse, advertised, next);
-                    next
-                } else {
-                    current
-                }
-            } else {
-                advertised
-            }
-        }
-        None => {
-            if let Some(last) = parse.tool_calls.last() {
-                if incoming_name.is_empty() {
-                    last.index
-                } else if stream_fragment_starts_new_call(last, incoming_id, incoming_name) {
-                    next_tool_call_index(parse)
-                } else {
-                    last.index
-                }
-            } else {
-                0
-            }
-        }
-    }
-}
-
-fn resolve_complete_tool_index(
-    parse: &StreamParse,
-    explicit_index: Option<i64>,
-    position: usize,
-) -> i64 {
-    let candidate = explicit_index.unwrap_or(position as i64);
-    if parse.tool_calls.iter().any(|call| call.index == candidate) {
-        next_tool_call_index(parse)
-    } else {
-        candidate
-    }
-}
-
 fn merge_tool_calls(parse: &mut StreamParse, arr: &[Value], complete_items: bool) {
     for (position, item) in arr.iter().enumerate() {
         let incoming_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1801,11 +1683,30 @@ fn merge_tool_calls(parse: &mut StreamParse, arr: &[Value], complete_items: bool
             .pointer("/function/name")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let explicit_index = item.get("index").and_then(|v| v.as_i64());
         let index = if complete_items {
-            resolve_complete_tool_index(parse, explicit_index, position)
+            let candidate = item
+                .get("index")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(position as i64);
+            if parse.tool_calls.iter().any(|call| call.index == candidate) {
+                next_tool_call_index(parse)
+            } else {
+                candidate
+            }
+        } else if let Some(index) = item.get("index").and_then(|v| v.as_i64()) {
+            index
+        } else if let Some(last) = parse.tool_calls.last() {
+            if !incoming_name.is_empty()
+                && !incoming_id.is_empty()
+                && !last.id.is_empty()
+                && last.id != incoming_id
+            {
+                next_tool_call_index(parse)
+            } else {
+                last.index
+            }
         } else {
-            resolve_stream_tool_index(parse, explicit_index, incoming_id, incoming_name)
+            0
         };
         if let Some(slot) = parse.tool_calls.iter_mut().find(|c| c.index == index) {
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
@@ -1828,7 +1729,11 @@ fn merge_tool_calls(parse: &mut StreamParse, arr: &[Value], complete_items: bool
         } else {
             let mut acc = ToolCallAcc {
                 index,
-                id: incoming_id.to_string(),
+                id: item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 name: item
                     .pointer("/function/name")
                     .and_then(|v| v.as_str())
@@ -1887,33 +1792,25 @@ fn ingest_payload(
     let message_calls = v
         .pointer("/choices/0/message/tool_calls")
         .and_then(|x| x.as_array());
-    if let Some(arr) = delta_calls {
-        merge_tool_calls(parse, arr, false);
+    if let Some(arr) = delta_calls.or(message_calls) {
+        merge_tool_calls(parse, arr, delta_calls.is_none());
         mark_first_output(parse);
-    } else if let Some(arr) = message_calls {
-        // A later full re-send must not run the same write tool twice.
-        if parse.tool_calls.is_empty() {
-            merge_tool_calls(parse, arr, true);
-            mark_first_output(parse);
-        }
     }
-    if parse.tool_calls.is_empty() {
-        if let Some(fc) = v
-            .pointer("/choices/0/delta/function_call")
-            .or_else(|| v.pointer("/choices/0/message/function_call"))
-        {
-            if fc.is_object() {
-                merge_tool_calls(
-                    parse,
-                    &[json!({
-                        "index": 0,
-                        "id": "call-0",
-                        "function": fc
-                    })],
-                    false,
-                );
-                mark_first_output(parse);
-            }
+    if let Some(fc) = v
+        .pointer("/choices/0/delta/function_call")
+        .or_else(|| v.pointer("/choices/0/message/function_call"))
+    {
+        if fc.is_object() {
+            merge_tool_calls(
+                parse,
+                &[json!({
+                    "index": 0,
+                    "id": "call-0",
+                    "function": fc
+                })],
+                false,
+            );
+            mark_first_output(parse);
         }
     }
     for (kind, text) in pieces_from_payload(&v) {
@@ -3002,20 +2899,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_tool_call_index_splits_on_a_new_id() {
-        let repeated = replay_tool_sse(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"search_index","arguments":"{\"queries\":[\"民法\"]}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"read_unit","arguments":"{\"cite_no\":1}"}}]}}]}"#,
-        ]);
-        assert_eq!(repeated.tool_calls.len(), 2, "{:?}", repeated.tool_calls);
-        assert_eq!(repeated.tool_calls[0].id, "c1");
-        assert_eq!(repeated.tool_calls[0].name, "search_index");
-        assert_eq!(repeated.tool_calls[1].id, "c2");
-        assert_eq!(repeated.tool_calls[1].name, "read_unit");
-        assert_eq!(repeated.tool_calls[1].arguments, r#"{"cite_no":1}"#);
-    }
-
-    #[test]
     fn non_streaming_message_keeps_tool_calls_without_index() {
         let payload = r#"{"choices":[{"message":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"search_index","arguments":"{\"queries\":[\"民法\"]}"}},{"id":"c2","type":"function","function":{"name":"read_unit","arguments":"{\"cite_no\":1}"}}]}}]}"#;
         let mut parse = StreamParse::default();
@@ -3028,136 +2911,6 @@ mod tests {
         assert_eq!(out.tool_calls[1].id, "c2");
         assert_eq!(out.tool_calls[1].name, "read_unit");
         assert_eq!(out.tool_calls[1].arguments, r#"{"cite_no":1}"#);
-    }
-
-    #[test]
-    fn non_streaming_message_keeps_each_tool_call_apart() {
-        for payload in [
-            r#"{"choices":[{"message":{"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"search_index","arguments":"{\"queries\":[\"民法\"]}"}},{"index":0,"id":"","type":"function","function":{"name":"read_unit","arguments":"{\"cite_no\":1}"}}]}}]}"#,
-            r#"{"choices":[{"message":{"tool_calls":[{"index":0,"type":"function","function":{"name":"search_index","arguments":"{\"queries\":[\"民法\"]}"}},{"index":0,"type":"function","function":{"name":"read_unit","arguments":"{\"cite_no\":1}"}}]}}]}"#,
-            r#"{"choices":[{"message":{"tool_calls":[{"index":0,"id":"same","type":"function","function":{"name":"search_index","arguments":"{\"queries\":[\"民法\"]}"}},{"index":0,"id":"same","type":"function","function":{"name":"read_unit","arguments":"{\"cite_no\":1}"}}]}}]}"#,
-        ] {
-            let mut parse = StreamParse::default();
-            ingest_payload(payload, &mut parse, 0, &mut |_, _| {}).unwrap();
-            let out = parse.into_outcome(None);
-            assert_eq!(out.tool_calls.len(), 2, "{payload}: {:?}", out.tool_calls);
-            assert_eq!(out.tool_calls[0].name, "search_index");
-            assert_eq!(out.tool_calls[0].arguments, r#"{"queries":["民法"]}"#);
-            assert_eq!(out.tool_calls[1].name, "read_unit");
-            assert_eq!(out.tool_calls[1].arguments, r#"{"cite_no":1}"#);
-        }
-    }
-
-    #[test]
-    fn stream_starts_a_new_call_when_an_empty_id_slot_gets_a_new_id_or_name() {
-        let empty_then_id = replay_tool_sse(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"search_index","arguments":"{\"queries\":[\"民法\"]}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"read_unit","arguments":"{\"cite_no\":1}"}}]}}]}"#,
-        ]);
-        assert_eq!(
-            empty_then_id.tool_calls.len(),
-            2,
-            "{:?}",
-            empty_then_id.tool_calls
-        );
-        assert_eq!(empty_then_id.tool_calls[0].name, "search_index");
-        assert_eq!(
-            empty_then_id.tool_calls[0].arguments,
-            r#"{"queries":["民法"]}"#
-        );
-        assert_eq!(empty_then_id.tool_calls[1].id, "c2");
-        assert_eq!(empty_then_id.tool_calls[1].name, "read_unit");
-
-        let missing_id_then_name = replay_tool_sse(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"search_index","arguments":"{\"queries\":[\"民法\"]}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"read_unit","arguments":"{\"cite_no\":1}"}}]}}]}"#,
-        ]);
-        assert_eq!(
-            missing_id_then_name.tool_calls.len(),
-            2,
-            "{:?}",
-            missing_id_then_name.tool_calls
-        );
-        assert_eq!(missing_id_then_name.tool_calls[0].name, "search_index");
-        assert_eq!(missing_id_then_name.tool_calls[1].name, "read_unit");
-
-        let id_then_args = replay_tool_sse(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"search_index","arguments":"{\"queries\":"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"","function":{"arguments":"[\"民法\"]}"}}]}}]}"#,
-        ]);
-        assert_eq!(id_then_args.tool_calls.len(), 1, "{:?}", id_then_args.tool_calls);
-        assert_eq!(id_then_args.tool_calls[0].id, "c1");
-        assert_eq!(id_then_args.tool_calls[0].arguments, r#"{"queries":["民法"]}"#);
-    }
-
-    #[test]
-    fn interleaved_tool_calls_reuse_the_slot_with_the_same_id() {
-        let no_index = replay_tool_sse(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"search_index","arguments":"{\"queries\":"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c2","function":{"name":"read_unit","arguments":"{\"cite_no\":"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"arguments":"[\"民法\"]}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c2","function":{"arguments":"1}"}}]}}]}"#,
-        ]);
-        assert_eq!(no_index.tool_calls.len(), 2, "{:?}", no_index.tool_calls);
-        assert_eq!(no_index.tool_calls[0].id, "c1");
-        assert_eq!(no_index.tool_calls[0].arguments, r#"{"queries":["民法"]}"#);
-        assert_eq!(no_index.tool_calls[1].id, "c2");
-        assert_eq!(no_index.tool_calls[1].arguments, r#"{"cite_no":1}"#);
-
-        let fixed_index = replay_tool_sse(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"search_index","arguments":"{\"queries\":"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"read_unit","arguments":"{\"cite_no\":"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"[\"民法\"]}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"arguments":"1}"}}]}}]}"#,
-        ]);
-        assert_eq!(
-            fixed_index.tool_calls.len(),
-            2,
-            "{:?}",
-            fixed_index.tool_calls
-        );
-        assert_eq!(fixed_index.tool_calls[0].arguments, r#"{"queries":["民法"]}"#);
-        assert_eq!(fixed_index.tool_calls[1].arguments, r#"{"cite_no":1}"#);
-    }
-
-    #[test]
-    fn changing_id_on_nameless_fragments_keeps_one_call() {
-        let changed = replay_tool_sse(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"a1","function":{"name":"search_index","arguments":"{\"queries\":"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"a2","function":{"arguments":"[\"民法\"]}"}}]}}]}"#,
-        ]);
-        assert_eq!(changed.tool_calls.len(), 1, "{:?}", changed.tool_calls);
-        assert_eq!(changed.tool_calls[0].name, "search_index");
-        assert_eq!(changed.tool_calls[0].arguments, r#"{"queries":["民法"]}"#);
-    }
-
-    #[test]
-    fn structured_tool_calls_are_not_run_twice() {
-        let both = replay_tool_sse(&[r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"create_note","arguments":"{\"title\":\"メモ\"}"}}],"function_call":{"name":"create_note","arguments":"{\"title\":\"メモ\"}"}}}]}"#]);
-        assert_eq!(both.tool_calls.len(), 1, "{:?}", both.tool_calls);
-        assert_eq!(both.tool_calls[0].name, "create_note");
-        assert_eq!(both.tool_calls[0].arguments, r#"{"title":"メモ"}"#);
-
-        let streamed = replay_tool_sse(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"create_note","arguments":"{\"title\":\"メモ\"}"}}]}}]}"#,
-            r#"{"choices":[{"message":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"create_note","arguments":"{\"title\":\"メモ\"}"}}]}}]}"#,
-        ]);
-        assert_eq!(streamed.tool_calls.len(), 1, "{:?}", streamed.tool_calls);
-        assert_eq!(streamed.tool_calls[0].name, "create_note");
-        assert_eq!(streamed.tool_calls[0].arguments, r#"{"title":"メモ"}"#);
-    }
-
-    #[test]
-    fn nameless_id_calls_split_when_previous_arguments_are_complete_json() {
-        let two = replay_tool_sse(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"search_index","arguments":"{\"queries\":[\"民法\"]}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"search_index","arguments":"{\"queries\":[\"会社\"]}"}}]}}]}"#,
-        ]);
-        assert_eq!(two.tool_calls.len(), 2, "{:?}", two.tool_calls);
-        assert_eq!(two.tool_calls[0].name, "search_index");
-        assert_eq!(two.tool_calls[0].arguments, r#"{"queries":["民法"]}"#);
-        assert_eq!(two.tool_calls[1].name, "search_index");
-        assert_eq!(two.tool_calls[1].arguments, r#"{"queries":["会社"]}"#);
     }
 
     fn decode_utf8_chunks(chunks: &[&[u8]]) -> String {
@@ -5376,7 +5129,6 @@ mod tests {
             content: "答え".into(),
             reasoning: "検討".into(),
             tool_calls: Vec::new(),
-            tool_call_index_alias: Vec::new(),
             finish_reason: String::new(),
             request_id: String::new(),
             completion_tokens: None,
@@ -5399,7 +5151,6 @@ mod tests {
             .into(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
-            tool_call_index_alias: Vec::new(),
             finish_reason: String::new(),
             request_id: String::new(),
             completion_tokens: None,
@@ -5423,7 +5174,6 @@ mod tests {
             content: "結論は三か月です。".into(),
             reasoning: call.into(),
             tool_calls: Vec::new(),
-            tool_call_index_alias: Vec::new(),
             finish_reason: "stop".into(),
             request_id: String::new(),
             completion_tokens: None,
@@ -5446,7 +5196,6 @@ mod tests {
                 name: "search_index".into(),
                 arguments: "{}".into(),
             }],
-            tool_call_index_alias: Vec::new(),
             finish_reason: "tool_calls".into(),
             request_id: String::new(),
             completion_tokens: None,
