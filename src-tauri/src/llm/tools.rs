@@ -2941,6 +2941,8 @@ fn tool_read_unit_batch(
     let mut consumed = Vec::new();
     let mut unread = extra;
     let mut used_chars = 0usize;
+    let mut ok_count = 0usize;
+    let mut failure_codes: Vec<&'static str> = Vec::new();
     for target in take {
         match target {
             ReadBatchTarget::Cite(cite_no) => {
@@ -2952,6 +2954,11 @@ fn tool_read_unit_batch(
                 }
                 used_chars += add;
                 consumed.extend(exec.consumed);
+                if exec.result_code == "ok" {
+                    ok_count += 1;
+                } else {
+                    failure_codes.push(exec.result_code);
+                }
                 if !exec.content.trim().is_empty() {
                     new_rows.push(exec.content);
                 }
@@ -2959,6 +2966,7 @@ fn tool_read_unit_batch(
             ReadBatchTarget::Paragraph(paragraph_id) => {
                 let Some(hit) = preview_hit(state, &paragraph_id, also_remote)? else {
                     unread.push(format!("paragraph_id {paragraph_id}（索引にありません）"));
+                    failure_codes.push("err_runtime");
                     continue;
                 };
                 let preview = hit_body_capped(&enrich_hit(state, &hit), READ_BODY_CAP);
@@ -2981,6 +2989,11 @@ fn tool_read_unit_batch(
                 persist_read(state, thread_id, &hit, &mut rows, &mut consumed)?;
                 let body = format_sources(&rows);
                 used_chars += add;
+                if body.trim().is_empty() {
+                    failure_codes.push("err_runtime");
+                } else {
+                    ok_count += 1;
+                }
                 new_rows.push(body);
             }
         }
@@ -3000,10 +3013,12 @@ fn tool_read_unit_batch(
     if content.trim().is_empty() {
         content = "本文が空です。".into();
     }
-    let result_code = if new_rows.is_empty() {
-        "err_runtime"
-    } else {
+    let result_code = if ok_count > 0 {
         "ok"
+    } else if !failure_codes.is_empty() && failure_codes.iter().all(|code| *code == "err_bad_args") {
+        "err_bad_args"
+    } else {
+        "err_runtime"
     };
     Ok(ToolExec {
         content,
@@ -4795,7 +4810,8 @@ fn read_saved_articles(
 ) -> ToolExec {
     let text = saved_visible_text(rows);
     if text.is_empty() {
-        return finish_read(format!("出典 [{cite_no}] の本文は空です。"), consumed);
+        return finish_read(format!("出典 [{cite_no}] の本文は空です。"), consumed)
+            .with_code("err_runtime");
     }
     let spans = crate::llm::articles::article_spans(&text);
     if spans.is_empty() {
@@ -4805,7 +4821,8 @@ fn read_saved_articles(
                 text.chars().count()
             ),
             consumed,
-        );
+        )
+        .with_code("err_bad_args");
     }
     let present: HashSet<_> = spans.iter().map(|span| span.no).collect();
     let missing: Vec<_> = articles
@@ -4827,7 +4844,8 @@ fn read_saved_articles(
         return finish_read(
             format!("出典 [{cite_no}] に{missing_labels}はありません。ある条番号: {available}。"),
             consumed,
-        );
+        )
+        .with_code("err_bad_args");
     }
     let mut content = String::new();
     if !missing.is_empty() {
@@ -5963,9 +5981,9 @@ fn dispatch_tool(
                 wrote_note_id: None,
                 removed_keep_keys: Vec::new(),
                 result_code: "ok",
-            hits_new: 0,
-            hits_seen: 0,
-        })
+                hits_new: 0,
+                hits_seen: 0,
+            })
         }
         TOOL_READ_URL => {
             if !web_search {
@@ -5976,9 +5994,9 @@ fn dispatch_tool(
                     wrote_note_id: None,
                     removed_keep_keys: Vec::new(),
                     result_code: "ok",
-            hits_new: 0,
-            hits_seen: 0,
-        });
+                    hits_new: 0,
+                    hits_seen: 0,
+                });
             }
             let url = args
                 .get("url")
@@ -5994,9 +6012,9 @@ fn dispatch_tool(
                     wrote_note_id: None,
                     removed_keep_keys: Vec::new(),
                     result_code: "ok",
-            hits_new: 0,
-            hits_seen: 0,
-        });
+                    hits_new: 0,
+                    hits_seen: 0,
+                });
             }
             if let Some(existing) = state
                 .db
@@ -6015,9 +6033,9 @@ fn dispatch_tool(
                         wrote_note_id: None,
                         removed_keep_keys: Vec::new(),
                         result_code: "ok",
-            hits_new: 0,
-            hits_seen: 0,
-        });
+                        hits_new: 0,
+                        hits_seen: 0,
+                    });
                 }
             }
             let settings = state.settings.read().clone();
@@ -6035,9 +6053,9 @@ fn dispatch_tool(
                         wrote_note_id: None,
                         removed_keep_keys: Vec::new(),
                         result_code: "ok",
-            hits_new: 0,
-            hits_seen: 0,
-        });
+                        hits_new: 0,
+                        hits_seen: 0,
+                    });
                 }
             };
             let mut body = page.body;
@@ -6080,9 +6098,9 @@ fn dispatch_tool(
                 wrote_note_id: None,
                 removed_keep_keys: Vec::new(),
                 result_code: "ok",
-            hits_new: 0,
-            hits_seen: 0,
-        })
+                hits_new: 0,
+                hits_seen: 0,
+            })
         }
         TOOL_LIST_NOTES => Ok(tool_list_notes(state, thread_id, &args)),
         TOOL_READ_NOTE => Ok(tool_read_note(state, thread_id, &args)),
@@ -11843,6 +11861,37 @@ mod tests {
         assert_eq!(bad_read.result_code, "err_bad_args", "{}", bad_read.content);
         assert_eq!(metrics_result_code(TOOL_SEARCH, "ok_empty"), "ok_empty");
         assert_eq!(metrics_result_code(TOOL_WRITE_NOTE, "ok"), "unclassified");
+        let missing_batch = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            r#"{"cite_nos":[98,99]}"#,
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert_eq!(
+            missing_batch.result_code, "err_bad_args",
+            "{}",
+            missing_batch.content
+        );
+        let no_articles = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_READ,
+            r#"{"cite_no":1,"articles":[999]}"#,
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert_eq!(no_articles.result_code, "err_bad_args", "{}", no_articles.content);
+        assert!(
+            no_articles.content.contains("条の見出し"),
+            "{}",
+            no_articles.content
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
