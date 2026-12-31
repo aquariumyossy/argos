@@ -653,16 +653,21 @@ mod tests {
         let dir = temp_dir();
         let turn = TurnMetrics::new(SOURCE_CHAT);
         let secret = "SecretRoundTermXYZ";
+        let arguments = format!(r#"{{"query":"{secret}","path":"/private/{secret}.txt"}}"#);
         turn.scope(async {
             turn_started();
             set_tool_budget(100);
             set_tool_used(40);
             set_post_budget_rounds(1);
-            set_stop_reason("tool_budget");
+            set_stop_reason(secret);
+            note_tool_calls([
+                ("search_index", arguments.as_str()),
+                (secret, arguments.as_str()),
+            ]);
             note_round(RoundRecord {
-                tools: vec!["search_index".into(), "invented_tool".into()],
+                tools: vec!["search_index".into(), secret.into()],
                 query_counts: vec![2],
-                result_codes: vec!["ok".into(), "blocked_budget".into()],
+                result_codes: vec!["ok".into(), secret.into(), "not_a_code".into()],
                 hits_new: 3,
                 hits_seen: 1,
                 result_tokens: 12,
@@ -673,9 +678,10 @@ mod tests {
         turn.write(&dir, Outcome::Ok);
         let logged = std::fs::read_to_string(log_path(&dir)).unwrap();
         assert!(!logged.contains(secret), "{logged}");
+        assert!(!logged.contains("/private/"), "{logged}");
         assert!(!logged.contains("invented_tool"), "{logged}");
         let line = &read_log(&dir)[0];
-        assert_eq!(line["stop_reason"], "tool_budget");
+        assert_eq!(line["stop_reason"], "normal");
         assert_eq!(line["tool_budget_tokens"], 100);
         assert_eq!(line["tool_used_tokens"], 40);
         assert_eq!(line["post_budget_rounds"], 1);
@@ -683,7 +689,7 @@ mod tests {
         assert_eq!(line["rounds"][0]["query_counts"], json!([2]));
         assert_eq!(
             line["rounds"][0]["result_codes"],
-            json!(["ok", "blocked_budget"])
+            json!(["ok", "err_runtime", "err_runtime"])
         );
         assert_eq!(line["rounds"][0]["hits_new"], 3);
         assert_eq!(line["rounds"][0]["hits_seen"], 1);

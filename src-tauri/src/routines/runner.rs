@@ -350,13 +350,23 @@ async fn execute_prompt<R: tauri::Runtime>(
     let hit_memory = Arc::new(parking_lot::Mutex::new(tools::SendHitMemory::default()));
     let runaway = crate::llm::runaway_chars_for(&settings.llm_base_url);
     let inject_budget = routine_inject_budget(&settings, &schema, &turns);
+    let tool_budget = crate::llm::context::tool_result_allowance_tokens(
+        crate::db::effective_context_tokens(&settings) as usize,
+    );
+    harness_metrics::set_tool_budget(tool_budget);
+    let mut tool_used = 0usize;
+    let mut stop_reason = "normal";
 
     loop {
         if cancel.load(Ordering::SeqCst) {
+            harness_metrics::set_tool_used(tool_used);
+            harness_metrics::set_post_budget_rounds(0);
+            harness_metrics::set_stop_reason("cancelled");
             return Err("中断しました。".into());
         }
         if use_tools && rounds >= max_rounds {
             use_tools = false;
+            stop_reason = "round_limit";
             if !stop_hint_sent {
                 turns.push(ChatTurn::text("user", STOP_TOOLS_HINT));
                 stop_hint_sent = true;
@@ -377,7 +387,7 @@ async fn execute_prompt<R: tauri::Runtime>(
             },
         );
         let turns_sent = turns.clone();
-        let out = crate::llm::stream_chat(
+        let out = match crate::llm::stream_chat(
             &settings,
             &turns_sent,
             cancel.clone(),
@@ -387,7 +397,20 @@ async fn execute_prompt<R: tauri::Runtime>(
             None,
             |_kind, _delta| {},
         )
-        .await?;
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                harness_metrics::set_tool_used(tool_used);
+                harness_metrics::set_post_budget_rounds(0);
+                harness_metrics::set_stop_reason(if crate::llm::is_cancelled_error(&err) {
+                    "cancelled"
+                } else {
+                    "error"
+                });
+                return Err(err);
+            }
+        };
 
         if out.unclosed_tool_call
             && use_tools
@@ -403,11 +426,17 @@ async fn execute_prompt<R: tauri::Runtime>(
             let mut text = out.content.trim().to_string();
             if out.unclosed_tool_call && use_tools {
                 if text.is_empty() {
+                    harness_metrics::set_tool_used(tool_used);
+                    harness_metrics::set_post_budget_rounds(0);
+                    harness_metrics::set_stop_reason("error");
                     return Err(crate::llm::UNCLOSED_TOOL_CALL_NOTICE.into());
                 }
                 text = format!("{text}\n\n{}", crate::llm::UNCLOSED_TOOL_CALL_NOTICE);
             }
             if text.is_empty() {
+                harness_metrics::set_tool_used(tool_used);
+                harness_metrics::set_post_budget_rounds(0);
+                harness_metrics::set_stop_reason("error");
                 return Err("回答が空でした。".into());
             }
             let _ = state.db.insert_llm_message_full(
@@ -420,6 +449,9 @@ async fn execute_prompt<R: tauri::Runtime>(
                 "",
                 "",
             );
+            harness_metrics::set_tool_used(tool_used);
+            harness_metrics::set_post_budget_rounds(0);
+            harness_metrics::set_stop_reason(stop_reason);
             return Ok(text);
         }
         rounds += 1;
@@ -463,11 +495,23 @@ async fn execute_prompt<R: tauri::Runtime>(
             "",
         );
 
-        let _tool_timer = harness_metrics::ToolTimer::start();
+        let tool_timer = harness_metrics::ToolTimer::start();
+        let tool_started = std::time::Instant::now();
+        let mut round_tools = Vec::new();
+        let mut round_query_counts = Vec::new();
+        let mut round_result_codes = Vec::new();
+        let mut round_hits_new = 0u32;
+        let mut round_hits_seen = 0u32;
+        let mut round_tokens = 0u64;
         for call in out.tool_calls {
             report_progress(app, &state, &routine.id, routine_tool_step(&call.name));
-            let content = if !routine_allows_tool(&call.name) {
-                routine_blocked_tool_message(&call.name)
+            let (content, result_code, hits_new, hits_seen) = if !routine_allows_tool(&call.name) {
+                (
+                    routine_blocked_tool_message(&call.name),
+                    "err_runtime",
+                    0,
+                    0,
+                )
             } else {
                 let state_for_tool = state.clone();
                 let thread_id = thread.id.clone();
@@ -492,7 +536,12 @@ async fn execute_prompt<R: tauri::Runtime>(
                     )
                 })
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    harness_metrics::set_tool_used(tool_used);
+                    harness_metrics::set_post_budget_rounds(0);
+                    harness_metrics::set_stop_reason("error");
+                    e.to_string()
+                })?;
                 if call.name == tools::TOOL_READ_NOTE {
                     if let Some(note_id) = tools::note_id_in_read_result(&exec.content) {
                         if let Ok(Some(note)) = state.db.get_note(&note_id) {
@@ -528,8 +577,23 @@ async fn execute_prompt<R: tauri::Runtime>(
                     &exec.content,
                     &hit_memory,
                 );
-                exec.content
+                (
+                    exec.content,
+                    exec.result_code,
+                    exec.hits_new,
+                    exec.hits_seen,
+                )
             };
+            let added = crate::llm::context::estimate_tokens(&content) as u64;
+            tool_used = tool_used.saturating_add(added as usize);
+            round_tokens = round_tokens.saturating_add(added);
+            round_tools.push(call.name.clone());
+            if call.name == tools::TOOL_SEARCH {
+                round_query_counts.push(tools::metrics_search_query_count(&call.arguments));
+                round_hits_new = round_hits_new.saturating_add(hits_new);
+                round_hits_seen = round_hits_seen.saturating_add(hits_seen);
+            }
+            round_result_codes.push(result_code.to_string());
             turns.push(ChatTurn {
                 role: "tool".into(),
                 content: content.clone(),
@@ -543,6 +607,16 @@ async fn execute_prompt<R: tauri::Runtime>(
                 &thread.id, "tool", &content, "", "", &call.id, &call.name, "",
             );
         }
+        let _ = &tool_timer;
+        harness_metrics::note_round(harness_metrics::RoundRecord {
+            tools: round_tools,
+            query_counts: round_query_counts,
+            result_codes: round_result_codes,
+            hits_new: round_hits_new,
+            hits_seen: round_hits_seen,
+            result_tokens: round_tokens,
+            tool_ms: u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
     }
 }
 
@@ -696,6 +770,13 @@ mod tests {
                 "{line}"
             );
             assert_eq!(line["read_unit_unit_counts"], serde_json::json!([]), "{line}");
+            assert_eq!(line["stop_reason"], "normal", "{line}");
+            assert!(
+                line["tool_budget_tokens"].as_u64().unwrap_or(0) > 0,
+                "{line}"
+            );
+            assert_eq!(line["tool_used_tokens"], 0, "{line}");
+            assert_eq!(line["post_budget_rounds"], 0, "{line}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

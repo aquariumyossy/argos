@@ -49,11 +49,33 @@ pub fn tool_schemas() -> Vec<Value> {
 }
 
 pub fn exec(db: &crate::db::Db, data_dir: &Path, args: &Value, context_tokens: usize) -> String {
+    exec_with_code(db, data_dir, args, context_tokens).0
+}
+
+/// Same as [`exec`], with a metrics code taken from the operation result.
+pub fn exec_with_code(
+    db: &crate::db::Db,
+    data_dir: &Path,
+    args: &Value,
+    context_tokens: usize,
+) -> (String, &'static str) {
     match action_name(args) {
-        "list" => list_for_tool(data_dir, args),
-        "read" => read_for_tool(data_dir, args, context_tokens),
-        "rename" => rename_for_tool(db, data_dir, args),
-        _ => "action は list、read、rename のいずれかです。".into(),
+        "list" => match list_output_files(data_dir, &name_filter(args)) {
+            Ok(text) => (text, "ok"),
+            Err(message) => (message, "err_runtime"),
+        },
+        "read" => match read_output_file(data_dir, args, context_tokens) {
+            Ok(text) => (text, "ok"),
+            Err(message) => (message, "err_runtime"),
+        },
+        "rename" => match rename_output_file(db, data_dir, args) {
+            Ok(text) => (text, "ok"),
+            Err(message) => (message, "err_runtime"),
+        },
+        _ => (
+            "action は list、read、rename のいずれかです。".into(),
+            "err_bad_args",
+        ),
     }
 }
 
