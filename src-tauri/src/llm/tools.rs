@@ -1119,9 +1119,7 @@ fn stored_matches_hit(stored: &str, full: &str) -> bool {
 
 fn body_without_truncation_mark(body: &str) -> &str {
     let body = body.trim();
-    body.strip_suffix(TRUNCATED_MARK)
-        .unwrap_or(body)
-        .trim_end()
+    body.strip_suffix(TRUNCATED_MARK).unwrap_or(body).trim_end()
 }
 
 /// Whether the stored body already contains everything the current body would show.
@@ -1156,6 +1154,17 @@ pub struct ToolExec {
     pub hits_new: u32,
     /// Search hits stubbed as already seen. Zero for other tools.
     pub hits_seen: u32,
+    /// Local match totals of this `search_index` call. Recorded after the blocking search.
+    pub search_totals: Option<SearchMatchTotals>,
+}
+
+/// Counts only. No query text or path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchMatchTotals {
+    pub paragraphs: Option<u32>,
+    pub files: Option<u32>,
+    pub shown: Option<u32>,
+    pub at_limit: Option<bool>,
 }
 
 impl ToolExec {
@@ -1169,12 +1178,26 @@ impl ToolExec {
             result_code: "ok",
             hits_new: 0,
             hits_seen: 0,
+            search_totals: None,
         }
     }
 
     pub(crate) fn with_code(mut self, code: &'static str) -> Self {
         self.result_code = code;
         self
+    }
+}
+
+/// Record search totals on the async side. The tool itself runs inside `spawn_blocking`,
+/// where the task-local metrics collector is not visible.
+pub fn record_tool_search_totals(exec: &ToolExec) {
+    if let Some(totals) = exec.search_totals {
+        crate::llm::harness_metrics::note_search_totals(
+            totals.paragraphs,
+            totals.files,
+            totals.shown,
+            totals.at_limit,
+        );
     }
 }
 
@@ -2160,14 +2183,14 @@ fn run_index_search(
     let user_dict = state.user_dict.read().clone();
     if list_mail {
         if filter.mail_paths_union().is_none() {
+            search::note_match_search(false);
             return Ok(Vec::new());
         }
-        return search::list_mail_hits_for_filter(
-            state.mail_backend.as_ref(),
-            &settings,
-            filter,
-            k,
-        );
+        let listed =
+            search::list_mail_hits_for_filter(state.mail_backend.as_ref(), &settings, filter, k);
+        let mut hits = listed?;
+        hits.retain(|hit| search_hit_allowed(state, hit).unwrap_or(false));
+        return Ok(hits);
     }
     // Hybrid and remote modes would drop SearchOpts inside run_search_with_opts.
     // Force local so this half stays on for_llm. The host is a separate call.
@@ -2185,8 +2208,30 @@ fn run_index_search(
         &user_dict,
         UNITS_PER_FILE,
         &filter,
-    )?;
+    );
+    let mut hits = hits?;
+    hits.retain(|hit| search_hit_allowed(state, hit).unwrap_or(false));
     Ok(hits)
+}
+
+/// Search may return a Tantivy hit whose files row is missing, as older tests do.
+/// Drop it only when the folder is disabled or the path is excluded.
+fn search_hit_allowed(state: &AppState, hit: &SearchHit) -> Result<bool, String> {
+    if crate::chatwork::is_chatwork_path(&hit.path) || crate::mail::is_outlook_path(&hit.path) {
+        return local_hit_searchable(state, hit);
+    }
+    if state
+        .db
+        .find_indexed_file(&hit.path)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return local_path_searchable(state, &hit.path);
+    }
+    if path_excluded(state, &hit.path)? {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn unit_limit_for(k: usize) -> usize {
@@ -2527,6 +2572,7 @@ struct QuerySearchBatch {
     ran_web: bool,
     web_successes: usize,
     list_mail: bool,
+    local_totals: search::MatchCountAcc,
 }
 
 struct OneQuerySearch {
@@ -2534,6 +2580,47 @@ struct OneQuerySearch {
     remote: Option<Result<(Vec<SearchHit>, bool), String>>,
     web: Option<Result<Vec<crate::llm::searxng::WebHit>, String>>,
     query_list_mail: bool,
+    local_totals: search::MatchCountAcc,
+}
+
+fn merge_match_counts(into: &mut search::MatchCountAcc, part: search::MatchCountAcc) {
+    into.searched |= part.searched;
+    into.at_limit |= part.at_limit;
+    into.hits.extend(part.hits);
+    into.relaxed_ids.extend(part.relaxed_ids);
+    into.exact_ids.extend(part.exact_ids);
+}
+
+fn count_fetched_hits(hits: &[SearchHit]) -> (usize, usize) {
+    let mut paragraphs = HashSet::new();
+    let mut files = HashSet::new();
+    for hit in hits {
+        if !hit.id.is_empty() {
+            paragraphs.insert(hit.id.clone());
+        }
+        if !hit.path.is_empty() {
+            files.insert(hit.path.to_ascii_lowercase());
+        }
+    }
+    (paragraphs.len(), files.len())
+}
+
+fn format_match_totals_line(
+    paragraphs: usize,
+    files: usize,
+    shown: usize,
+    relaxed: bool,
+    local_only: bool,
+    at_limit: bool,
+) -> String {
+    let head = if local_only { "このPC" } else { "一致" };
+    let bound = if at_limit { "以上" } else { "" };
+    let mut line =
+        format!("{head}: {paragraphs}段落{bound} / {files}ファイル{bound}。表示: {shown}段落。");
+    if relaxed {
+        line.push_str("条件を緩めて検索");
+    }
+    line
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2604,7 +2691,8 @@ fn run_one_search_query(
     } else {
         None
     };
-    let hits = run_index_search_multi(
+    search::begin_match_count();
+    let hits = match run_index_search_multi(
         state,
         search_q,
         scopes,
@@ -2614,7 +2702,17 @@ fn run_one_search_query(
         sort_date,
         query_list_mail,
         exts,
-    )?;
+    ) {
+        Ok(hits) => hits,
+        Err(e) => {
+            let _ = search::take_match_count();
+            return Err(e);
+        }
+    };
+    let mut local_totals = search::take_match_count();
+    local_totals
+        .hits
+        .retain(|hit| search_hit_allowed(state, hit).unwrap_or(false));
     let remote = remote_job.map(|job| match job.join() {
         Ok(Ok(found)) => Ok((found.hits, found.date_applied)),
         Ok(Err(e)) => Err(e),
@@ -2629,6 +2727,7 @@ fn run_one_search_query(
         remote,
         web,
         query_list_mail,
+        local_totals,
     })
 }
 
@@ -2709,11 +2808,13 @@ fn run_search_queries(
     let mut web_successes = 0usize;
     let mut list_mail = true;
     let mut saw_query = false;
+    let mut local_totals = search::MatchCountAcc::default();
     for part in parts.into_iter().flatten() {
         saw_query = true;
         if !part.query_list_mail {
             list_mail = false;
         }
+        merge_match_counts(&mut local_totals, part.local_totals);
         hits_by_query.push(part.hits);
         match part.remote {
             Some(Ok((found_hits, date_applied))) => {
@@ -2760,6 +2861,7 @@ fn run_search_queries(
         ran_web,
         web_successes,
         list_mail,
+        local_totals,
     })
 }
 
@@ -2936,6 +3038,7 @@ fn tool_read_unit_batch(
     let mut unread = extra;
     let mut used_chars = 0usize;
     let mut ok_count = 0usize;
+    let mut refused_scope = false;
     let mut failure_codes: Vec<&'static str> = Vec::new();
     for target in take {
         match target {
@@ -2958,20 +3061,36 @@ fn tool_read_unit_batch(
                 }
             }
             ReadBatchTarget::Paragraph(paragraph_id) => {
-                let Some(hit) = preview_hit(state, &paragraph_id, also_remote)? else {
-                    unread.push(format!("paragraph_id {paragraph_id}（索引にありません）"));
+                if !thread_index_search_enabled(state, thread_id)
+                    || paragraph_id_out_of_scope(state, thread_id, thread_scope, &paragraph_id)?
+                {
+                    refused_scope = true;
+                    failure_codes.push("err_runtime");
+                    continue;
+                }
+                let remote_only = thread_scope.is_some_and(is_remote_only_thread);
+                let Some(hit) = preview_hit_scoped(state, &paragraph_id, also_remote, remote_only)?
+                else {
+                    refused_scope = true;
                     failure_codes.push("err_runtime");
                     continue;
                 };
+                if !read_hit_in_scope(state, thread_scope, &hit)? {
+                    refused_scope = true;
+                    failure_codes.push("err_runtime");
+                    continue;
+                }
                 let preview = hit_body_capped(&enrich_hit(state, &hit), READ_BODY_CAP);
                 let mut add = preview.chars().count();
-                if let Ok(Some(pending)) =
-                    state.db.find_pending_llm_source(thread_id, &hit.path, &hit.id)
+                if let Ok(Some(pending)) = state
+                    .db
+                    .find_pending_llm_source(thread_id, &hit.path, &hit.id)
                 {
                     add = add.max(pending.body.chars().count());
                 }
-                if let Ok(Some(cited)) =
-                    state.db.find_cited_llm_source(thread_id, &hit.path, &hit.id)
+                if let Ok(Some(cited)) = state
+                    .db
+                    .find_cited_llm_source(thread_id, &hit.path, &hit.id)
                 {
                     add = add.max(cited.body.chars().count());
                 }
@@ -2998,6 +3117,12 @@ fn tool_read_unit_batch(
         content.push_str(&unread.join("、"));
         content.push_str("。件数または返却量の上限です。");
     }
+    if refused_scope {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(READ_OUT_OF_SCOPE);
+    }
     if !new_rows.is_empty() {
         if !content.is_empty() {
             content.push('\n');
@@ -3009,7 +3134,8 @@ fn tool_read_unit_batch(
     }
     let result_code = if ok_count > 0 {
         "ok"
-    } else if !failure_codes.is_empty() && failure_codes.iter().all(|code| *code == "err_bad_args") {
+    } else if !failure_codes.is_empty() && failure_codes.iter().all(|code| *code == "err_bad_args")
+    {
         "err_bad_args"
     } else {
         "err_runtime"
@@ -3023,6 +3149,7 @@ fn tool_read_unit_batch(
         result_code,
         hits_new: 0,
         hits_seen: 0,
+        search_totals: None,
     })
 }
 
@@ -3079,6 +3206,8 @@ fn run_index_search_multi(
         return Ok(merge_hits_diversified(all, limit));
     }
 
+    // Preferred-folder retrieval can surface hits the outer fetch missed. Count those too.
+    // The later id dedupe drops paragraphs the outer search already counted.
     let mut scoped = Vec::new();
     for folder in &preferred {
         let base =
@@ -3742,7 +3871,20 @@ fn preview_hit(
     paragraph_id: &str,
     also_remote: bool,
 ) -> Result<Option<SearchHit>, String> {
+    preview_hit_scoped(state, paragraph_id, also_remote, false)
+}
+
+fn preview_hit_scoped(
+    state: &AppState,
+    paragraph_id: &str,
+    also_remote: bool,
+    remote_only: bool,
+) -> Result<Option<SearchHit>, String> {
     let settings = state.settings.read().clone();
+    if remote_only {
+        let remote = search::RemoteArgosBackend::from_settings(&settings)?;
+        return search::SearchBackend::preview(&remote, paragraph_id);
+    }
     if also_remote {
         search::run_preview_also_remote(
             &settings,
@@ -3758,6 +3900,223 @@ fn preview_hit(
             paragraph_id,
         )
     }
+}
+
+fn paragraph_path(paragraph_id: &str) -> &str {
+    paragraph_id
+        .rsplit_once('#')
+        .map(|(path, _)| path)
+        .unwrap_or(paragraph_id)
+}
+
+/// Path-level scope check that does not open the paragraph. Used before preview so a
+/// missing id and an out-of-scope id return the same error.
+fn paragraph_id_out_of_scope(
+    state: &AppState,
+    _thread_id: &str,
+    thread_scope: Option<&str>,
+    paragraph_id: &str,
+) -> Result<bool, String> {
+    let path = paragraph_path(paragraph_id);
+    let scopes = thread_scope.map(parse_thread_scopes).unwrap_or_default();
+    if scopes_are_remote_only(&scopes) {
+        return Ok(crate::chatwork::uses_mail_index(path));
+    }
+    if crate::chatwork::is_chatwork_path(path) {
+        let settings = state.settings.read();
+        if !settings.chatwork_enabled {
+            return Ok(true);
+        }
+        if crate::chatwork::is_chatwork_file_path(path) && !settings.chatwork_index_attachments {
+            return Ok(true);
+        }
+    } else if crate::mail::is_outlook_path(path) {
+        if !state.settings.read().mail_enabled {
+            return Ok(true);
+        }
+    } else if local_path_blocked(state, path)? {
+        return Ok(true);
+    }
+    if scopes.is_empty() {
+        return Ok(false);
+    }
+    if scopes.iter().all(|scope| scope.starts_with("mailfolder:")) {
+        return Ok(!crate::chatwork::uses_mail_index(path));
+    }
+    // A sender search ignores the filesystem folder and can still return mail.
+    // Anything search_index can return in this thread has to stay readable.
+    if crate::chatwork::uses_mail_index(path) {
+        return Ok(false);
+    }
+    Ok(!scopes.iter().any(|scope| {
+        !scope.starts_with("mailfolder:")
+            && !search::is_remote_only_scope(scope)
+            && crate::pathutil::path_starts_with(path, scope)
+    }))
+}
+
+/// True when an indexed local path is in a disabled folder or on an exclude path.
+/// A path that is not in the index is not treated as blocked here.
+fn local_path_blocked(state: &AppState, path: &str) -> Result<bool, String> {
+    let Some(row) = state
+        .db
+        .find_indexed_file(path)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    let Some(folder) = state
+        .db
+        .get_folder(row.folder_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(true);
+    };
+    if !folder.enabled {
+        return Ok(true);
+    }
+    if path_excluded(state, path)? {
+        return Ok(true);
+    }
+    let local = local_path_from_public(path, &folder.public_path, &folder.path);
+    if local != path && path_excluded(state, &local)? {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+const READ_OUT_OF_SCOPE: &str = "この段落は検索範囲の外です。";
+
+/// Same hard limits as local `search_index`: thread folder scope, disabled folders,
+/// and exclude paths. A miss here must not return the body or the path.
+fn read_hit_in_scope(
+    state: &AppState,
+    thread_scope: Option<&str>,
+    hit: &SearchHit,
+) -> Result<bool, String> {
+    let scopes = thread_scope.map(parse_thread_scopes).unwrap_or_default();
+    let remote = hit.source.eq_ignore_ascii_case("remote");
+    if scopes_are_remote_only(&scopes) {
+        return Ok(remote);
+    }
+    if remote {
+        if scopes.is_empty() {
+            return Ok(true);
+        }
+        return Ok(scopes.iter().any(|scope| {
+            !scope.starts_with("mailfolder:")
+                && !search::is_remote_only_scope(scope)
+                && crate::pathutil::path_starts_with(&hit.path, scope)
+        }));
+    }
+    if !local_hit_searchable(state, hit)? {
+        return Ok(false);
+    }
+    if scopes.is_empty() {
+        return Ok(true);
+    }
+    // A mailfolder scope is the mail boundary. A filesystem scope beside it must
+    // not make mail from another mail folder readable.
+    if crate::chatwork::uses_mail_index(&hit.path)
+        && scopes.iter().any(|scope| scope.starts_with("mailfolder:"))
+    {
+        return Ok(scopes.iter().any(|scope| {
+            scope.strip_prefix("mailfolder:").is_some_and(|folder| {
+                hit.doc_kind == "email" && hit.mail_folder.eq_ignore_ascii_case(folder.trim())
+            })
+        }));
+    }
+    Ok(scopes
+        .iter()
+        .any(|scope| hit_matches_thread_scope(hit, scope)))
+}
+
+fn hit_matches_thread_scope(hit: &SearchHit, scope: &str) -> bool {
+    if search::is_remote_only_scope(scope) {
+        return hit.source.eq_ignore_ascii_case("remote");
+    }
+    if let Some(folder) = scope.strip_prefix("mailfolder:") {
+        let folder = folder.trim();
+        return hit.doc_kind == "email" && hit.mail_folder.eq_ignore_ascii_case(folder);
+    }
+    // Filesystem scope does not bind mail. `from` searches still return it.
+    if crate::chatwork::uses_mail_index(&hit.path) {
+        return true;
+    }
+    crate::pathutil::path_starts_with(&hit.path, scope)
+}
+
+fn local_hit_searchable(state: &AppState, hit: &SearchHit) -> Result<bool, String> {
+    if crate::chatwork::is_chatwork_path(&hit.path) {
+        let settings = state.settings.read();
+        if !settings.chatwork_enabled {
+            return Ok(false);
+        }
+        if crate::chatwork::is_chatwork_file_path(&hit.path) && !settings.chatwork_index_attachments
+        {
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    if crate::mail::is_outlook_path(&hit.path) {
+        return Ok(state.settings.read().mail_enabled);
+    }
+    local_path_searchable(state, &hit.path)
+}
+
+fn local_path_searchable(state: &AppState, path: &str) -> Result<bool, String> {
+    let Some(row) = state
+        .db
+        .find_indexed_file(path)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    let Some(folder) = state
+        .db
+        .get_folder(row.folder_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    if !folder.enabled {
+        return Ok(false);
+    }
+    if path_excluded(state, path)? {
+        return Ok(false);
+    }
+    let local = local_path_from_public(path, &folder.public_path, &folder.path);
+    if local != path && path_excluded(state, &local)? {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Map a stored public path back to the local folder path. `\\server\share` and
+/// `/server/share` name the same prefix.
+fn local_path_from_public(path: &str, public_path: &str, local_root: &str) -> String {
+    let direct = crate::pathutil::rewrite_prefix(path, public_path, local_root);
+    if direct != path || public_path.trim().is_empty() {
+        return direct;
+    }
+    let path_slash = path.replace('\\', "/");
+    let public_slash = public_path.replace('\\', "/");
+    let local_slash = local_root.replace('\\', "/");
+    let mapped = crate::pathutil::rewrite_prefix(&path_slash, &public_slash, &local_slash);
+    if mapped != path_slash {
+        mapped
+    } else {
+        path.to_string()
+    }
+}
+
+fn path_excluded(state: &AppState, path: &str) -> Result<bool, String> {
+    let excludes = state.db.list_exclude_paths().map_err(|e| e.to_string())?;
+    let slash = path.replace('\\', "/");
+    Ok(excludes.iter().any(|row| {
+        crate::pathutil::path_starts_with(path, &row.path)
+            || crate::pathutil::path_starts_with(&slash, &row.path.replace('\\', "/"))
+    }))
 }
 
 fn bound_note(state: &AppState, thread_id: &str) -> Result<crate::db::NoteRow, String> {
@@ -3949,6 +4308,7 @@ fn tool_list_notes(state: &AppState, thread_id: &str, args: &Value) -> ToolExec 
         result_code: "ok",
         hits_new: 0,
         hits_seen: 0,
+        search_totals: None,
     }
 }
 
@@ -3993,6 +4353,7 @@ fn with_note_cite(
         result_code: "ok",
         hits_new: 0,
         hits_seen: 0,
+        search_totals: None,
     }
 }
 
@@ -4332,6 +4693,7 @@ fn tool_create_note(state: &AppState, thread_id: &str, args: &Value) -> ToolExec
                 result_code: "ok",
                 hits_new: 0,
                 hits_seen: 0,
+                search_totals: None,
             }
         }
         Err(e) => ToolExec::text(format!("ノートの作成に失敗しました: {e}")),
@@ -4459,6 +4821,7 @@ fn tool_write_note(
                 result_code: "ok",
                 hits_new: 0,
                 hits_seen: 0,
+                search_totals: None,
             }
         }
         Err(e) => ToolExec::text(e),
@@ -4653,6 +5016,7 @@ fn read_saved_selection(
         result_code: "ok",
         hits_new: 0,
         hits_seen: 0,
+        search_totals: None,
     }
 }
 
@@ -4793,6 +5157,7 @@ fn finish_read(content: impl Into<String>, consumed: Vec<(String, i64)>) -> Tool
         result_code: "ok",
         hits_new: 0,
         hits_seen: 0,
+        search_totals: None,
     }
 }
 
@@ -5322,6 +5687,7 @@ fn office_tool_exec(wrote: crate::llm::create_office::OfficeToolResult) -> ToolE
         result_code,
         hits_new: 0,
         hits_seen: 0,
+        search_totals: None,
     }
 }
 
@@ -5407,6 +5773,7 @@ fn tool_search_web(
         result_code,
         hits_new,
         hits_seen,
+        search_totals: None,
     })
 }
 
@@ -5469,6 +5836,7 @@ pub fn execute_tool_in_send(
             result_code: "err_runtime",
             hits_new: 0,
             hits_seen: 0,
+            search_totals: None,
         },
     };
     HIT_MEMORY.with(|slot| *slot.borrow_mut() = None);
@@ -5752,6 +6120,7 @@ fn dispatch_tool(
             let ran_web = collected.ran_web;
             let web_successes = collected.web_successes;
             let list_mail = collected.list_mail;
+            let local_totals = collected.local_totals;
             let preferred = scopes.mixing_prefixes(mail_from, sort_date, list_mail);
             let hits = merge_multi_query_hits(hits_by_query, k, sort_date, list_mail, &preferred);
             if remote_date_rejected {
@@ -5764,7 +6133,8 @@ fn dispatch_tool(
                 }
             }
             let outside_prefixes = preferred;
-            let web_outcome: Option<Result<Vec<crate::llm::searxng::WebHit>, String>> = if !ran_web {
+            let web_outcome: Option<Result<Vec<crate::llm::searxng::WebHit>, String>> = if !ran_web
+            {
                 None
             } else if web_successes == 0 {
                 Some(Err(web_errors.join(" ")))
@@ -5775,12 +6145,16 @@ fn dispatch_tool(
             let mut already = Vec::new();
             let mut seen_cites = Vec::new();
             let mut consumed = Vec::new();
+            let mut shown_local = 0usize;
             for (rank, hit) in hits.iter().chain(&remote_hits).enumerate() {
                 let body_cap = if rank < SEARCH_FULL_HITS {
                     TOOL_BODY_CAP
                 } else {
                     SEARCH_TAIL_BODY_CAP
                 };
+                let before_rows = new_rows.len();
+                let before_already = already.len();
+                let before_seen = seen_cites.len();
                 persist_search_hit(
                     state,
                     thread_id,
@@ -5792,6 +6166,13 @@ fn dispatch_tool(
                     &mut seen_cites,
                     &mut consumed,
                 )?;
+                if !hit.source.eq_ignore_ascii_case("remote")
+                    && (new_rows.len() > before_rows
+                        || already.len() > before_already
+                        || seen_cites.len() > before_seen)
+                {
+                    shown_local += 1;
+                }
             }
             let folder_note = outside_folder_note(&outside_prefixes, &new_rows);
             let mut web_note = String::new();
@@ -5900,6 +6281,47 @@ fn dispatch_tool(
             if content.trim().is_empty() {
                 content = "使える本文のあるヒットはありませんでした。".into();
             }
+            let mut search_totals = None;
+            let search_mode = state.settings.read().search_mode.clone();
+            let remote_only_thread = scopes_are_remote_only(&scopes.outer);
+            if search_mode == "remote" || remote_only_thread {
+                // Keep one metrics row per search_index call. The count is unknown here.
+                search_totals = Some(SearchMatchTotals {
+                    paragraphs: None,
+                    files: None,
+                    shown: None,
+                    at_limit: None,
+                });
+            } else if local_totals.searched {
+                let local_only = search_mode == "hybrid";
+                let mut counted = local_totals.hits.clone();
+                let mut seen = HashSet::new();
+                counted.retain(|hit| seen.insert(hit.id.clone()));
+                let (paragraphs, files) = count_fetched_hits(&counted);
+                debug_assert!(
+                    paragraphs >= shown_local,
+                    "match count {paragraphs} is below shown {shown_local}"
+                );
+                let relaxed = search::counted_hits_all_relaxed(&local_totals, &counted);
+                let line = format_match_totals_line(
+                    paragraphs,
+                    files,
+                    shown_local,
+                    relaxed,
+                    local_only,
+                    local_totals.at_limit,
+                );
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&line);
+                search_totals = Some(SearchMatchTotals {
+                    paragraphs: Some(paragraphs as u32),
+                    files: Some(files as u32),
+                    shown: Some(shown_local as u32),
+                    at_limit: Some(local_totals.at_limit),
+                });
+            }
             let hits_new = new_rows.len() as u32;
             let hits_seen = (seen_cites.len() + already.len()) as u32;
             let result_code = if hits_new == 0 && hits_seen == 0 {
@@ -5916,6 +6338,7 @@ fn dispatch_tool(
                 result_code,
                 hits_new,
                 hits_seen,
+                search_totals,
             })
         }
         TOOL_READ => {
@@ -5937,13 +6360,23 @@ fn dispatch_tool(
                 }
                 ReadRoute::Paragraph(id) => id,
             };
+            if !thread_index_search_enabled(state, thread_id) {
+                return Ok(ToolExec::text(
+                    "インデックス検索はオフです。添付・ノート・出典は読めます。",
+                )
+                .with_code("err_runtime"));
+            }
+            if paragraph_id_out_of_scope(state, thread_id, thread_scope, &paragraph_id)? {
+                return Ok(ToolExec::text(READ_OUT_OF_SCOPE).with_code("err_runtime"));
+            }
             let also_remote = thread_scope.is_some_and(is_remote_only_thread);
-            let Some(hit) = preview_hit(state, &paragraph_id, also_remote)? else {
-                return Ok(
-                    ToolExec::text(format!("段落 {paragraph_id} は索引にありません。"))
-                        .with_code("err_runtime"),
-                );
+            let Some(hit) = preview_hit_scoped(state, &paragraph_id, also_remote, also_remote)?
+            else {
+                return Ok(ToolExec::text(READ_OUT_OF_SCOPE).with_code("err_runtime"));
             };
+            if !read_hit_in_scope(state, thread_scope, &hit)? {
+                return Ok(ToolExec::text(READ_OUT_OF_SCOPE).with_code("err_runtime"));
+            }
             let mut new_rows = Vec::new();
             let mut consumed = Vec::new();
             persist_read(state, thread_id, &hit, &mut new_rows, &mut consumed)?;
@@ -5956,8 +6389,13 @@ fn dispatch_tool(
             // One email is one unit, so its neighbours are unrelated messages.
             if with_neighbors && !crate::chatwork::uses_mail_index(&hit.path) {
                 for nid in neighbor_ids(&paragraph_id) {
-                    if let Some(n) = preview_hit(state, &nid, also_remote)? {
-                        persist_read(state, thread_id, &n, &mut new_rows, &mut consumed)?;
+                    if paragraph_id_out_of_scope(state, thread_id, thread_scope, &nid)? {
+                        continue;
+                    }
+                    if let Some(n) = preview_hit_scoped(state, &nid, also_remote, also_remote)? {
+                        if read_hit_in_scope(state, thread_scope, &n)? {
+                            persist_read(state, thread_id, &n, &mut new_rows, &mut consumed)?;
+                        }
                     }
                 }
             }
@@ -5977,6 +6415,7 @@ fn dispatch_tool(
                 result_code: "ok",
                 hits_new: 0,
                 hits_seen: 0,
+                search_totals: None,
             })
         }
         TOOL_READ_URL => {
@@ -5990,6 +6429,7 @@ fn dispatch_tool(
                     result_code: "ok",
                     hits_new: 0,
                     hits_seen: 0,
+                    search_totals: None,
                 });
             }
             let url = args
@@ -6008,6 +6448,7 @@ fn dispatch_tool(
                     result_code: "ok",
                     hits_new: 0,
                     hits_seen: 0,
+                    search_totals: None,
                 });
             }
             if let Some(existing) = state
@@ -6029,6 +6470,7 @@ fn dispatch_tool(
                         result_code: "ok",
                         hits_new: 0,
                         hits_seen: 0,
+                        search_totals: None,
                     });
                 }
             }
@@ -6049,6 +6491,7 @@ fn dispatch_tool(
                         result_code: "ok",
                         hits_new: 0,
                         hits_seen: 0,
+                        search_totals: None,
                     });
                 }
             };
@@ -6094,6 +6537,7 @@ fn dispatch_tool(
                 result_code: "ok",
                 hits_new: 0,
                 hits_seen: 0,
+                search_totals: None,
             })
         }
         TOOL_LIST_NOTES => Ok(tool_list_notes(state, thread_id, &args)),
@@ -6147,6 +6591,7 @@ fn dispatch_tool(
                 result_code,
                 hits_new: 0,
                 hits_seen: 0,
+                search_totals: None,
             })
         }
         crate::llm::subagent::TOOL_DELEGATE => Ok(ToolExec::text(
@@ -6175,6 +6620,7 @@ fn dispatch_tool(
             result_code: "ok",
             hits_new: 0,
             hits_seen: 0,
+            search_totals: None,
         }),
     }
 }
@@ -6838,7 +7284,10 @@ mod tests {
         assert!(schema.contains("最大8件、合計24000字"), "{schema}");
         assert!(!schema.contains("1回にまとめて読む"), "{schema}");
         assert!(!schema.contains("足りなければ続けて読んでよい"), "{schema}");
-        assert!(!schema.contains("言い換えは queries にまとめる"), "{schema}");
+        assert!(
+            !schema.contains("言い換えは queries にまとめる"),
+            "{schema}"
+        );
         assert!(
             schema.contains("索引のヒット件数上限は全語で共有する"),
             "{schema}"
@@ -6852,7 +7301,10 @@ mod tests {
             "{schema}"
         );
         assert!(!schema.contains("足りなければ再検索してよい"), "{schema}");
-        assert!(!schema.contains("query だけでも従来どおり使える"), "{schema}");
+        assert!(
+            !schema.contains("query だけでも従来どおり使える"),
+            "{schema}"
+        );
         assert!(
             schema.contains("各語は空白区切り。\\\"...\\\" で完全一致、-語 で除外。"),
             "{schema}"
@@ -6924,11 +7376,7 @@ mod tests {
             r#"{"cite_no":1,"start":"abc"}"#,
             r#"{"cite_no":1,"start":20,"end":5}"#,
         ] {
-            assert_eq!(
-                metrics_read_unit_count(arguments),
-                0,
-                "{arguments}"
-            );
+            assert_eq!(metrics_read_unit_count(arguments), 0, "{arguments}");
         }
         assert_eq!(metrics_read_unit_count(r#"{"cite_no":1}"#), 1);
         assert_eq!(
@@ -6941,15 +7389,11 @@ mod tests {
         );
         let huge = i64::MAX;
         assert_eq!(
-            metrics_read_unit_count(&format!(
-                r#"{{"cite_no":1,"start":1,"end":{huge}}}"#
-            )),
+            metrics_read_unit_count(&format!(r#"{{"cite_no":1,"start":1,"end":{huge}}}"#)),
             1
         );
         assert_eq!(
-            metrics_read_unit_count(&format!(
-                r#"{{"cite_no":1,"start":{huge},"end":1}}"#
-            )),
+            metrics_read_unit_count(&format!(r#"{{"cite_no":1,"start":{huge},"end":1}}"#)),
             0
         );
         assert_eq!(
@@ -10692,7 +11136,8 @@ mod tests {
             &state,
             &thread.id,
             TOOL_READ,
-            &serde_json::json!({ "paragraph_id": paragraph_id, "with_neighbors": true }).to_string(),
+            &serde_json::json!({ "paragraph_id": paragraph_id, "with_neighbors": true })
+                .to_string(),
             None,
             false,
             "req",
@@ -10700,7 +11145,11 @@ mod tests {
             Some(memory),
             None,
         );
-        assert!(neighbors.content.contains("段落本文"), "{}", neighbors.content);
+        assert!(
+            neighbors.content.contains("段落本文"),
+            "{}",
+            neighbors.content
+        );
         assert!(
             !neighbors.content.contains("本文が空です"),
             "{}",
@@ -10870,8 +11319,12 @@ mod tests {
         assert_eq!(consecutive_parallel_read_end(&names, 2), 2);
         assert_eq!(consecutive_parallel_read_end(&names, 5), 7);
         assert!(!tool_may_run_in_parallel(TOOL_WRITE_NOTE));
-        assert!(!tool_may_run_in_parallel(crate::llm::output_files::TOOL_OUTPUT_FILE));
-        assert!(!tool_may_run_in_parallel(crate::llm::subagent::TOOL_DELEGATE));
+        assert!(!tool_may_run_in_parallel(
+            crate::llm::output_files::TOOL_OUTPUT_FILE
+        ));
+        assert!(!tool_may_run_in_parallel(
+            crate::llm::subagent::TOOL_DELEGATE
+        ));
     }
 
     #[test]
@@ -10935,8 +11388,10 @@ mod tests {
         );
         let stored = state.db.list_llm_sources(&thread.id).unwrap();
         assert!(
-            stored.iter().any(|row| row.body.contains("元の本文です。")
-                && !row.body.contains("追記された一文")),
+            stored
+                .iter()
+                .any(|row| row.body.contains("元の本文です。")
+                    && !row.body.contains("追記された一文")),
             "{stored:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -11083,11 +11538,7 @@ mod tests {
             &format!(r#"{{"query":"UniqueRank{unique}","k":16}}"#),
             &memory,
         );
-        assert!(
-            !second.content.contains("既読"),
-            "{}",
-            second.content
-        );
+        assert!(!second.content.contains("既読"), "{}", second.content);
         assert!(
             second.content.contains(&"さ".repeat(350)),
             "{}",
@@ -11210,7 +11661,11 @@ mod tests {
             "req",
             &HashMap::new(),
         );
-        assert!(partial.content.contains("WebHitTitle"), "{}", partial.content);
+        assert!(
+            partial.content.contains("WebHitTitle"),
+            "{}",
+            partial.content
+        );
         assert!(
             partial.content.contains("ウェブ検索に失敗"),
             "{}",
@@ -11273,8 +11728,16 @@ mod tests {
             &memory,
         );
         assert!(!promoted.content.contains("既読"), "{}", promoted.content);
-        assert!(!promoted.content.contains(TRUNCATED_MARK), "{}", promoted.content);
-        assert!(promoted.content.contains("EdgeUnique"), "{}", promoted.content);
+        assert!(
+            !promoted.content.contains(TRUNCATED_MARK),
+            "{}",
+            promoted.content
+        );
+        assert!(
+            promoted.content.contains("EdgeUnique"),
+            "{}",
+            promoted.content
+        );
 
         // (b) read_unit must return the complete paragraph, not the earlier truncated stub.
         let read = run_named_tool(
@@ -11338,7 +11801,12 @@ mod tests {
         );
         let stored = state.db.get_llm_source(&short.id).unwrap().unwrap();
         assert!(!stored.body.ends_with(TRUNCATED_MARK), "{}", stored.body);
-        assert_eq!(stored.body.chars().count(), 300, "{}", stored.body.chars().count());
+        assert_eq!(
+            stored.body.chars().count(),
+            300,
+            "{}",
+            stored.body.chars().count()
+        );
         assert_eq!(stored.body, shortened);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -11936,7 +12404,11 @@ mod tests {
             "req",
             &HashMap::new(),
         );
-        assert_eq!(no_articles.result_code, "err_bad_args", "{}", no_articles.content);
+        assert_eq!(
+            no_articles.result_code, "err_bad_args",
+            "{}",
+            no_articles.content
+        );
         assert!(
             no_articles.content.contains("条の見出し"),
             "{}",
@@ -11965,6 +12437,1247 @@ mod tests {
         let second = search_with_memory(&state, &thread.id, r#"{"query":"CountTerm"}"#, &memory);
         assert_eq!(second.hits_new, 0, "{}", second.content);
         assert_eq!(second.hits_seen, 1, "{}", second.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn paragraph_id_for(path: &std::path::Path) -> String {
+        format!("{}#0", path.to_string_lossy())
+    }
+
+    fn read_with_scope(
+        state: &crate::state::AppState,
+        thread_id: &str,
+        args: &str,
+        scope: Option<&str>,
+    ) -> crate::llm::tools::ToolExec {
+        execute_tool(
+            state,
+            thread_id,
+            TOOL_READ,
+            args,
+            scope,
+            false,
+            "req",
+            &HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn search_index_appends_match_totals_before_the_display_limit() {
+        let dir = test_dir("match-totals");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..6 {
+            let path = root.join(format!("hit{n}.txt"));
+            let body = format!("TotalMatchTerm 資料{n}の本文です。十分な長さの段落です。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"TotalMatchTerm","k":1}"#,
+            None,
+        );
+        assert!(found.contains("一致: 6段落 / 6ファイル。"), "{found}");
+        let shown = found.matches("paragraph_id:").count();
+        assert!(shown < 6, "{found}");
+        assert!(found.contains(&format!("表示: {shown}段落。")), "{found}");
+        assert!(!found.contains("条件を緩めて検索"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_index_counts_paragraphs_past_the_per_file_cap() {
+        let dir = test_dir("match-totals-file");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("many.txt");
+        let mut body = String::new();
+        let paragraphs = [
+            "CapMatchTerm の解除条件について、甲は書面で通知し、乙は受領後十日以内に回答する。",
+            "CapMatchTerm の代金は毎月末日に請求し、翌月末日までに指定口座へ振り込む。",
+            "CapMatchTerm の秘密情報は目的外に使わず、契約終了後も五年間保持する。",
+            "CapMatchTerm の納期が遅れたときは、遅延一日につき代金の千分の一を支払う。",
+            "CapMatchTerm の紛争は東京地方裁判所を第一審の専属的合意管轄とする。",
+        ];
+        for paragraph in paragraphs {
+            body.push_str(paragraph);
+            body.push_str("\n\n");
+        }
+        std::fs::write(&path, &body).unwrap();
+        index_search_doc(&state, folder.id, &path, &body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"CapMatchTerm","k":16}"#,
+            None,
+        );
+        let shown = found.matches("paragraph_id:").count();
+        assert!(shown <= 3, "{found}");
+        assert!(found.contains("一致: 5段落 / 1ファイル。"), "{found}");
+        assert!(shown < 5, "{found}");
+        assert!(found.contains(&format!("表示: {shown}段落。")), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_index_says_when_the_query_was_relaxed() {
+        let dir = test_dir("match-relaxed");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("partial.txt");
+        let body = "RelaxAlpha だけを含む資料です。ほかの語はありません。十分な長さです。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"RelaxAlpha RelaxBeta RelaxGamma","k":16}"#,
+            None,
+        );
+        assert!(
+            found.contains("RelaxAlpha") || found.contains("partial"),
+            "{found}"
+        );
+        assert!(found.contains("条件を緩めて検索"), "{found}");
+        assert!(found.contains("一致:"), "{found}");
+        let strict = run_search_tool(&state, &thread.id, r#"{"query":"RelaxAlpha","k":16}"#, None);
+        assert!(!strict.contains("条件を緩めて検索"), "{strict}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_unit_refuses_ids_outside_the_thread_folder_scope() {
+        let dir = test_dir("read-scope");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let alpha_path = alpha.join("a.txt");
+        let beta_path = beta.join("b.txt");
+        let alpha_body = "ScopeKeepTerm 範囲内の本文です。十分な長さの段落です。";
+        let beta_body = "ScopeHideTerm 範囲外の秘密本文です。十分な長さの段落です。";
+        std::fs::write(&alpha_path, alpha_body).unwrap();
+        std::fs::write(&beta_path, beta_body).unwrap();
+        index_search_doc(&state, folder.id, &alpha_path, alpha_body);
+        index_search_doc(&state, folder.id, &beta_path, beta_body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let scope = alpha.to_string_lossy().to_string();
+        let alpha_id = paragraph_id_for(&alpha_path);
+        let beta_id = paragraph_id_for(&beta_path);
+
+        let kept = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": alpha_id }).to_string(),
+            Some(&scope),
+        );
+        assert!(kept.content.contains("範囲内の本文"), "{}", kept.content);
+
+        let refused = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": beta_id }).to_string(),
+            Some(&scope),
+        );
+        assert_eq!(refused.content, "この段落は検索範囲の外です。");
+        assert!(!refused.content.contains("秘密本文"), "{}", refused.content);
+        assert!(!refused.content.contains("beta"), "{}", refused.content);
+        assert!(!refused.content.contains(&beta_id), "{}", refused.content);
+        assert!(refused.consumed.is_empty());
+
+        let batch = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_ids": [alpha_id, beta_id] }).to_string(),
+            Some(&scope),
+        );
+        assert!(batch.content.contains("範囲内の本文"), "{}", batch.content);
+        assert!(
+            batch.content.contains("この段落は検索範囲の外です。"),
+            "{}",
+            batch.content
+        );
+        assert!(!batch.content.contains("秘密本文"), "{}", batch.content);
+        assert!(!batch.content.contains(&beta_id), "{}", batch.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_unit_refuses_disabled_folders_and_exclude_paths() {
+        let dir = test_dir("read-disabled");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let hidden = root.join("hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let open_path = root.join("open.txt");
+        let hidden_path = hidden.join("secret.txt");
+        let open_body = "VisibleReadTerm 見える本文です。十分な長さの段落です。";
+        let hidden_body = "HiddenReadTerm 隠した本文です。十分な長さの段落です。";
+        std::fs::write(&open_path, open_body).unwrap();
+        std::fs::write(&hidden_path, hidden_body).unwrap();
+        index_search_doc(&state, folder.id, &open_path, open_body);
+        index_search_doc(&state, folder.id, &hidden_path, hidden_body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+
+        state.db.add_exclude_path(hidden.to_str().unwrap()).unwrap();
+        let excluded = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id_for(&hidden_path) }).to_string(),
+            None,
+        );
+        assert_eq!(excluded.content, "この段落は検索範囲の外です。");
+        assert!(
+            !excluded.content.contains("隠した本文"),
+            "{}",
+            excluded.content
+        );
+        assert!(
+            !excluded.content.contains(hidden_path.to_str().unwrap()),
+            "{}",
+            excluded.content
+        );
+
+        let visible = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id_for(&open_path) }).to_string(),
+            None,
+        );
+        assert!(
+            visible.content.contains("見える本文"),
+            "{}",
+            visible.content
+        );
+
+        state.db.set_folder_enabled(folder.id, false).unwrap();
+        let disabled = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id_for(&open_path) }).to_string(),
+            None,
+        );
+        assert_eq!(disabled.content, "この段落は検索範囲の外です。");
+        assert!(
+            !disabled.content.contains("見える本文"),
+            "{}",
+            disabled.content
+        );
+        assert!(
+            !disabled.content.contains(open_path.to_str().unwrap()),
+            "{}",
+            disabled.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_mail_subsearch_does_not_mark_an_exact_file_hit_relaxed() {
+        let dir = test_dir("relax-empty-mail");
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("exact.txt");
+        let body = "ExactFileTerm だけの資料です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ExactFileTerm","k":16}"#,
+            None,
+        );
+        assert!(
+            found.contains("ExactFileTerm") || found.contains("exact"),
+            "{found}"
+        );
+        assert!(!found.contains("条件を緩めて検索"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_unit_paragraph_respects_index_search_off_and_cite_no_still_reads() {
+        let dir = test_dir("read-search-off");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "SearchOffTerm 読める本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        run_search_tool(&state, &thread.id, r#"{"query":"SearchOffTerm"}"#, None);
+        let cite = state.db.list_llm_sources(&thread.id).unwrap()[0].cite_no;
+        state.db.set_llm_thread_search(&thread.id, false).unwrap();
+        let blocked = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id_for(&path) }).to_string(),
+            None,
+        );
+        assert!(
+            blocked.content.contains("インデックス検索はオフです"),
+            "{}",
+            blocked.content
+        );
+        assert!(
+            !blocked.content.contains("読める本文"),
+            "{}",
+            blocked.content
+        );
+        let cited = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "cite_no": cite }).to_string(),
+            None,
+        );
+        assert!(cited.content.contains("読める本文"), "{}", cited.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_unit_refuses_chatwork_attachments_when_attachment_indexing_is_off() {
+        let dir = test_dir("read-cw-attach");
+        let state = search_test_state(&dir);
+        {
+            let mut settings = state.settings.write();
+            settings.chatwork_enabled = true;
+            settings.chatwork_index_attachments = false;
+        }
+        let path = "chatwork:1/f/2";
+        state
+            .mail_backend
+            .index_file(
+                std::path::Path::new(path),
+                path,
+                "",
+                1,
+                40,
+                &crate::extractor::ExtractedDoc {
+                    title: "memo".into(),
+                    pages: vec!["ChatworkAttachTerm 添付の本文です。十分な長さです。".into()],
+                },
+            )
+            .unwrap();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let read = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": format!("{path}#0") }).to_string(),
+            None,
+        );
+        assert_eq!(read.content, "この段落は検索範囲の外です。");
+        assert!(!read.content.contains("添付の本文"), "{}", read.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_unit_maps_public_path_back_before_checking_excludes() {
+        let dir = test_dir("read-public-exclude");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let public = dir.join("public");
+        std::fs::create_dir_all(&public).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        state
+            .db
+            .update_folder_public_path(folder.id, public.to_str().unwrap())
+            .unwrap();
+        let local = root.join("secret.txt");
+        let stored = public.join("secret.txt");
+        let body = "PublicExcludeTerm 公開パスの本文です。十分な長さです。";
+        std::fs::write(&local, body).unwrap();
+        index_search_doc(&state, folder.id, &stored, body);
+        state.db.add_exclude_path(root.to_str().unwrap()).unwrap();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let read = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id_for(&stored) }).to_string(),
+            None,
+        );
+        assert_eq!(read.content, "この段落は検索範囲の外です。");
+        assert!(!read.content.contains("公開パスの本文"), "{}", read.content);
+
+        let unc_public = r"\\server\share\pub";
+        state
+            .db
+            .update_folder_public_path(folder.id, unc_public)
+            .unwrap();
+        let unc_stored = "//server/share/pub/secret.txt";
+        index_search_doc(&state, folder.id, std::path::Path::new(unc_stored), body);
+        let unc_read = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": format!("{unc_stored}#0") }).to_string(),
+            None,
+        );
+        assert_eq!(unc_read.content, "この段落は検索範囲の外です。");
+        assert!(
+            !unc_read.content.contains("公開パスの本文"),
+            "{}",
+            unc_read.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_only_read_does_not_return_a_local_paragraph() {
+        let dir = test_dir("read-remote-only");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("local.txt");
+        let body = "RemoteOnlyTerm ローカル本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let read = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id_for(&path) }).to_string(),
+            Some("source:remote"),
+        );
+        assert!(!read.content.contains("ローカル本文"), "{}", read.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_scope_missing_and_present_ids_share_one_error() {
+        let dir = test_dir("read-oracle");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let present = beta.join("b.txt");
+        let body = "OracleTerm 範囲外の本文です。十分な長さの段落です。";
+        std::fs::write(&present, body).unwrap();
+        index_search_doc(&state, folder.id, &present, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let scope = alpha.to_string_lossy().to_string();
+        let present_read = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id_for(&present) }).to_string(),
+            Some(&scope),
+        );
+        let missing = beta.join("missing.txt");
+        let missing_read = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id_for(&missing) }).to_string(),
+            Some(&scope),
+        );
+        assert_eq!(present_read.content, missing_read.content);
+        assert_eq!(present_read.content, "この段落は検索範囲の外です。");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferred_folder_count_uses_the_outer_search() {
+        let dir = test_dir("prefer-count");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let alpha = root.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..3 {
+            let path = alpha.join(format!("a{n}.txt"));
+            let body = format!("PreferCountTerm 案件の資料{n}です。十分な長さです。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let plain = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"PreferCountTerm","k":16}"#,
+            None,
+        );
+        let preferred = run_search_tool(
+            &state,
+            &thread.id,
+            &serde_json::json!({
+                "query": "PreferCountTerm",
+                "k": 16,
+                "path_prefix": alpha.to_string_lossy(),
+            })
+            .to_string(),
+            None,
+        );
+        let plain_line = plain
+            .lines()
+            .find(|line| line.starts_with("一致:"))
+            .unwrap();
+        let preferred_line = preferred
+            .lines()
+            .find(|line| line.starts_with("一致:"))
+            .unwrap();
+        assert_eq!(plain_line, preferred_line, "{preferred}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_search_labels_the_count_as_local() {
+        let dir = test_dir("hybrid-count");
+        let state = search_test_state(&dir);
+        state.settings.write().search_mode = "hybrid".into();
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "HybridCountTerm 本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"HybridCountTerm","k":16}"#,
+            None,
+        );
+        assert!(found.contains("このPC:"), "{found}");
+        assert!(!found.contains("ローカル一致:"), "{found}");
+        let shown = found.matches("paragraph_id:").count();
+        assert!(found.contains(&format!("表示: {shown}段落。")), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn date_filter_with_no_paths_still_records_a_search() {
+        let dir = test_dir("date-empty-count");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "DateEmptyTerm 本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"DateEmptyTerm","k":16,"after":"2099-01-01"}"#,
+            None,
+        );
+        assert!(found.contains("一致:"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_index_counts_every_match_past_the_fetch_window() {
+        let dir = test_dir("match-totals-wide");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..220 {
+            let path = root.join(format!("wide{n}.txt"));
+            let body = format!("WideMatchTerm 資料{n}の本文です。十分な長さの段落です。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"WideMatchTerm","k":16}"#,
+            None,
+        );
+        assert!(found.contains("以上"), "{found}");
+        assert!(!found.contains("一致: 220段落 /"), "{found}");
+        assert!(!found.contains('+'), "{found}");
+        let shown = found.matches("paragraph_id:").count();
+        assert!(shown < 220, "{found}");
+        assert!(found.contains(&format!("表示: {shown}段落。")), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn totals_line_keeps_an_exact_count() {
+        assert_eq!(
+            format_match_totals_line(12, 3, 2, false, false, false),
+            "一致: 12段落 / 3ファイル。表示: 2段落。"
+        );
+        assert_eq!(
+            format_match_totals_line(200, 40, 3, false, true, true),
+            "このPC: 200段落以上 / 40ファイル以上。表示: 3段落。"
+        );
+    }
+
+    fn paragraph_id_in(found: &str) -> String {
+        let marker = "paragraph_id: ";
+        let start = found.find(marker).expect(found) + marker.len();
+        let rest = &found[start..];
+        let end = rest.find(')').expect(found);
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn folder_scoped_sender_search_mail_can_be_read() {
+        let dir = test_dir("mail-scope-read");
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        let alpha = root.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let file = alpha.join("memo.txt");
+        std::fs::write(&file, "MailScopeTerm 案件のメモです。十分な長さです。").unwrap();
+        index_search_doc(
+            &state,
+            folder.id,
+            &file,
+            "MailScopeTerm 案件のメモです。十分な長さです。",
+        );
+        let mail_path = "outlook:store/mail-scope";
+        state
+            .db
+            .upsert_email_message(
+                mail_path,
+                "store",
+                "entry",
+                "",
+                "受信トレイ",
+                "送信者",
+                "MailScopeTerm のメール",
+                1_700_000_000,
+                "h",
+                "indexed",
+            )
+            .unwrap();
+        let units = crate::extractor::segment_pages(&[
+            "MailScopeTerm のメール本文です。十分な長さです。".into(),
+        ]);
+        state
+            .mail_backend
+            .index_email(
+                mail_path,
+                "MailScopeTerm のメール",
+                1,
+                20,
+                &units,
+                &crate::search::tantivy_backend::EmailDocMeta {
+                    from: "送信者".into(),
+                    date_unix: 1_700_000_000,
+                    conversation_id: String::new(),
+                    folder: "受信トレイ".into(),
+                },
+            )
+            .unwrap();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let scope = alpha.to_string_lossy().to_string();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"MailScopeTerm","k":16,"from":"送信者"}"#,
+            Some(&scope),
+        );
+        assert!(
+            found.contains(mail_path) || found.contains("メール本文"),
+            "{found}"
+        );
+        let paragraph_id = paragraph_id_in(&found);
+        let read = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id }).to_string(),
+            Some(&scope),
+        );
+        assert!(read.content.contains("メール本文"), "{}", read.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_mode_omits_the_totals_line() {
+        let dir = test_dir("remote-count");
+        let state = search_test_state(&dir);
+        state.settings.write().search_mode = "remote".into();
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "RemoteCountTerm 本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"RemoteCountTerm","k":16}"#,
+            None,
+        );
+        assert!(!found.contains("一致:"), "{found}");
+        assert!(!found.contains("このPC:"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclude_path_is_dropped_from_search_and_counts() {
+        let dir = test_dir("exclude-count");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let hidden = root.join("hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let open_path = root.join("open.txt");
+        let hidden_path = hidden.join("secret.txt");
+        let open_body = "ExcludeCountTerm 見える本文です。十分な長さの段落です。";
+        let hidden_body = "ExcludeCountTerm 隠した本文です。十分な長さの段落です。";
+        std::fs::write(&open_path, open_body).unwrap();
+        std::fs::write(&hidden_path, hidden_body).unwrap();
+        index_search_doc(&state, folder.id, &open_path, open_body);
+        index_search_doc(&state, folder.id, &hidden_path, hidden_body);
+        state.db.add_exclude_path(hidden.to_str().unwrap()).unwrap();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ExcludeCountTerm","k":16}"#,
+            None,
+        );
+        assert!(found.contains("見える本文"), "{found}");
+        assert!(!found.contains("隠した本文"), "{found}");
+        assert!(found.contains("一致: 1段落 / 1ファイル。"), "{found}");
+        state
+            .db
+            .set_folder_enabled(folder.id, false)
+            .unwrap();
+        let disabled = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ExcludeCountTerm","k":16}"#,
+            None,
+        );
+        assert!(!disabled.contains("見える本文"), "{disabled}");
+        assert!(!disabled.contains("一致: 1段落"), "{disabled}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_term_match_is_marked_relaxed() {
+        let dir = test_dir("partial-relaxed");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("partial.txt");
+        let body = "RelaxOne RelaxTwo RelaxThree だけを含む資料です。十分な長さです。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"RelaxOne RelaxTwo RelaxThree RelaxFour","k":16}"#,
+            None,
+        );
+        assert!(
+            found.contains("partial") || found.contains("RelaxOne"),
+            "{found}"
+        );
+        assert!(!found.contains("条件を緩めて検索"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_zero_full_match_is_not_marked_relaxed() {
+        let dir = test_dir("stage0-full");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("full.txt");
+        let body = "売買契約 ExactA ExactB ExactC をすべて含む資料です。十分な長さです。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let four = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"ExactA ExactB ExactC 売買契約","k":16}"#,
+            None,
+        );
+        assert!(four.contains("full") || four.contains("ExactA"), "{four}");
+        assert!(!four.contains("条件を緩めて検索"), "{four}");
+        let phrase = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"\"売買契約\" ExactA ExactB","k":16}"#,
+            None,
+        );
+        assert!(
+            phrase.contains("full") || phrase.contains("ExactA"),
+            "{phrase}"
+        );
+        assert!(!phrase.contains("条件を緩めて検索"), "{phrase}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_scope_refuses_mail_outside_the_mail_folder() {
+        let dir = test_dir("mixed-mail-scope");
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let file = root.join("memo.txt");
+        std::fs::write(&file, "MixedScopeTerm 本文です。十分な長さです。").unwrap();
+        index_search_doc(
+            &state,
+            folder.id,
+            &file,
+            "MixedScopeTerm 本文です。十分な長さです。",
+        );
+        for (path, mail_folder, body) in [
+            (
+                "outlook:store/in-a",
+                "受信トレイ",
+                "MixedScopeTerm 受信トレイの本文です。十分な長さです。",
+            ),
+            (
+                "outlook:store/in-b",
+                "送信済み",
+                "MixedScopeTerm 送信済みの秘密本文です。十分な長さです。",
+            ),
+        ] {
+            state
+                .db
+                .upsert_email_message(
+                    path,
+                    "store",
+                    path,
+                    "",
+                    mail_folder,
+                    "送信者",
+                    body,
+                    1_700_000_000,
+                    "h",
+                    "indexed",
+                )
+                .unwrap();
+            let units = crate::extractor::segment_pages(&[body.into()]);
+            state
+                .mail_backend
+                .index_email(
+                    path,
+                    body,
+                    1,
+                    20,
+                    &units,
+                    &crate::search::tantivy_backend::EmailDocMeta {
+                        from: "送信者".into(),
+                        date_unix: 1_700_000_000,
+                        conversation_id: String::new(),
+                        folder: mail_folder.into(),
+                    },
+                )
+                .unwrap();
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let scope = format!("{}\nmailfolder:受信トレイ", root.to_string_lossy());
+        let allowed = read_with_scope(
+            &state,
+            &thread.id,
+            r#"{"paragraph_id":"outlook:store/in-a#0"}"#,
+            Some(&scope),
+        );
+        assert!(
+            allowed.content.contains("受信トレイの本文"),
+            "{}",
+            allowed.content
+        );
+        let refused = read_with_scope(
+            &state,
+            &thread.id,
+            r#"{"paragraph_id":"outlook:store/in-b#0"}"#,
+            Some(&scope),
+        );
+        assert_eq!(refused.content, "この段落は検索範囲の外です。");
+        assert!(!refused.content.contains("秘密本文"), "{}", refused.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_only_thread_scope_omits_the_totals_line() {
+        let dir = test_dir("remote-scope-count");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "RemoteScopeCountTerm 本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"RemoteScopeCountTerm","k":16}"#,
+            Some("source:remote"),
+        );
+        assert!(!found.contains("一致:"), "{found}");
+        assert!(!found.contains("このPC:"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_in_scope_id_uses_the_out_of_scope_error() {
+        let dir = test_dir("missing-unified");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "MissingUnifiedTerm 本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let missing = root.join("absent.txt");
+        let read = read_with_scope(
+            &state,
+            &thread.id,
+            &serde_json::json!({ "paragraph_id": paragraph_id_for(&missing) }).to_string(),
+            None,
+        );
+        assert_eq!(read.content, "この段落は検索範囲の外です。");
+        assert!(
+            !read.content.contains("索引にありません"),
+            "{}",
+            read.content
+        );
+        assert!(!read.content.contains("absent"), "{}", read.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn totals_line(found: &str) -> &str {
+        found
+            .lines()
+            .find(|line| line.starts_with("一致:") || line.starts_with("このPC:"))
+            .unwrap_or_else(|| panic!("missing totals line: {found}"))
+    }
+
+    fn totals_match_and_shown(found: &str) -> (usize, usize) {
+        let line = totals_line(found);
+        let matched = line
+            .split("段落")
+            .next()
+            .and_then(|head| head.rsplit(':').next())
+            .map(str::trim)
+            .map(|n| n.trim_end_matches("以上"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("bad match count: {line}"));
+        let shown = line
+            .split("表示: ")
+            .nth(1)
+            .and_then(|rest| rest.split("段落").next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("bad shown count: {line}"));
+        (matched, shown)
+    }
+
+    #[test]
+    fn default_k_counts_thirty_files_past_the_display_cap() {
+        let dir = test_dir("match-totals-thirty");
+        let state = search_test_state(&dir);
+        state.settings.write().llm_search_top_k = 16;
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..30 {
+            let path = root.join(format!("thirty{n}.txt"));
+            let body = format!("ThirtyMatchTerm 資料{n}の本文です。十分な長さの段落です。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(&state, &thread.id, r#"{"query":"ThirtyMatchTerm"}"#, None);
+        assert!(found.contains("一致: 30段落 / 30ファイル。"), "{found}");
+        assert!(!found.contains("一致: 24段落"), "{found}");
+        assert!(!found.contains("以上"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_index_counts_files_past_the_collapse_window() {
+        let dir = test_dir("match-totals-collapse");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..100 {
+            let path = root.join(format!("collapse{n}.txt"));
+            let body = format!("CollapseMatchTerm 資料{n}の本文です。十分な長さの段落です。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"CollapseMatchTerm","k":8}"#,
+            None,
+        );
+        assert!(found.contains("一致: 100段落 / 100ファイル。"), "{found}");
+        assert!(!found.contains("以上"), "{found}");
+        let (matched, shown) = totals_match_and_shown(&found);
+        assert_eq!(matched, 100, "{found}");
+        assert!(shown < matched, "{found}");
+        assert!(matched >= shown, "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_send_seen_hits_count_toward_shown() {
+        let dir = test_dir("seen-shown");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "SeenShownTerm 同じ段落の本文です。十分な長さの本文を置きます。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(SendHitMemory::default()));
+        let first = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"SeenShownTerm","k":16}"#,
+            &memory,
+        );
+        remember_delivered_hits(&state, &thread.id, &first.consumed, &first.content, &memory);
+        let second = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"SeenShownTerm","k":16}"#,
+            &memory,
+        );
+        assert!(second.content.contains("既読"), "{}", second.content);
+        let (_, shown) = totals_match_and_shown(&second.content);
+        assert!(shown > 0, "{}", second.content);
+        assert!(
+            !second.content.contains("表示: 0段落。"),
+            "{}",
+            second.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferred_folder_relaxed_search_counts_every_shown_hit() {
+        let dir = test_dir("prefer-relaxed-count");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let alpha = root.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..3 {
+            let path = root.join(format!("outer{n}.txt"));
+            let body = format!("PreferRelaxA だけの外側資料{n}です。十分な長さです。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        for n in 0..2 {
+            let path = alpha.join(format!("inner{n}.txt"));
+            let body = format!("PreferRelaxA だけの優先資料{n}です。十分な長さです。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            &serde_json::json!({
+                "query": "PreferRelaxA PreferRelaxB PreferRelaxC",
+                "k": 16,
+                "path_prefix": alpha.to_string_lossy(),
+            })
+            .to_string(),
+            None,
+        );
+        assert!(
+            found.contains("一致: 5段落 / 5ファイル。表示: 5段落。条件を緩めて検索"),
+            "{found}"
+        );
+        let (matched, shown) = totals_match_and_shown(&found);
+        assert!(matched >= shown, "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_file_hit_is_not_relaxed_when_mail_search_relaxes() {
+        let dir = test_dir("relax-mail-mixed");
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("exact.txt");
+        let body = "MixExactA MixExactB MixExactC をすべて含む資料です。十分な長さです。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let mail_path = "outlook:store/mix-relax";
+        state
+            .db
+            .upsert_email_message(
+                mail_path,
+                "store",
+                "entry",
+                "",
+                "受信トレイ",
+                "送信者",
+                "MixExactA のメール",
+                1_700_000_000,
+                "h",
+                "indexed",
+            )
+            .unwrap();
+        let units = crate::extractor::segment_pages(&[
+            "MixExactA だけのメール本文です。十分な長さです。".into(),
+        ]);
+        state
+            .mail_backend
+            .index_email(
+                mail_path,
+                "MixExactA のメール",
+                1,
+                20,
+                &units,
+                &crate::search::tantivy_backend::EmailDocMeta {
+                    from: "送信者".into(),
+                    date_unix: 1_700_000_000,
+                    conversation_id: String::new(),
+                    folder: "受信トレイ".into(),
+                },
+            )
+            .unwrap();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"MixExactA MixExactB MixExactC","k":16}"#,
+            None,
+        );
+        assert!(
+            found.contains("exact") || found.contains("MixExactA"),
+            "{found}"
+        );
+        assert!(
+            found.contains("メール本文") || found.contains(mail_path),
+            "{found}"
+        );
+        assert!(!found.contains("条件を緩めて検索"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_scoped_sender_search_with_no_hits_emits_zero_line() {
+        let dir = test_dir("from-zero-count");
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        let alpha = root.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = alpha.join("memo.txt");
+        let body = "FromZeroTerm 案件のメモです。十分な長さです。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let scope = alpha.to_string_lossy().to_string();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"FromZeroTerm","k":16,"from":"いない送信者"}"#,
+            Some(&scope),
+        );
+        assert!(found.contains("一致: 0段落 / 0ファイル。"), "{found}");
+        assert!(found.contains("表示: 0段落。"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_search_records_null_match_totals() {
+        let dir = test_dir("remote-null-totals");
+        let state = search_test_state(&dir);
+        state.settings.write().search_mode = "remote".into();
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "RemoteNullTerm 本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let remote = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"query":"RemoteNullTerm","k":16}"#,
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(!remote.content.contains("一致:"), "{}", remote.content);
+        assert_eq!(
+            remote.search_totals,
+            Some(SearchMatchTotals {
+                paragraphs: None,
+                files: None,
+                shown: None,
+                at_limit: None,
+            })
+        );
+        state.settings.write().search_mode = "local".into();
+        let scoped = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"query":"RemoteNullTerm","k":16}"#,
+            Some("source:remote"),
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(!scoped.content.contains("一致:"), "{}", scoped.content);
+        assert_eq!(
+            scoped.search_totals,
+            Some(SearchMatchTotals {
+                paragraphs: None,
+                files: None,
+                shown: None,
+                at_limit: None,
+            })
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

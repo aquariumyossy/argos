@@ -20,7 +20,10 @@ pub use scopes::{
     assemble_search_scopes, collect_search_scopes, ScopeListOpts, SearchScopeRow,
     SearchScopesResult,
 };
-pub use tantivy_backend::{parse_query_syntax, TantivyBackend};
+pub use tantivy_backend::{
+    begin_match_count, counted_hits_all_relaxed, note_fetch_limit, note_fetched_hits,
+    note_match_search, parse_query_syntax, take_match_count, MatchCountAcc, TantivyBackend,
+};
 
 use crate::db::{Db, Settings};
 use crate::pathutil;
@@ -203,33 +206,31 @@ pub fn build_search_filter(
     let mail_folder = prefix.and_then(|p| p.strip_prefix("mailfolder:"));
     let fs_prefix = prefix.filter(|p| !p.starts_with("mailfolder:"));
 
-    let (outlook_mail_paths, chatwork_mail_paths) = if skip_files || mail_folder.is_some() || fs_prefix.is_none()
-    {
-        let outlook_mail_paths = Some(
-            db.list_indexed_email_paths_in_range(
-                date.after_unix,
-                date.before_unix,
-                from,
-                mail_folder,
-                SQL_PATH_CAP,
-            )
-            .map_err(|e| e.to_string())?,
-        );
-        let chatwork_mail_paths = Some(
-            db.list_indexed_chatwork_paths_in_range(
-                date.after_unix,
-                date.before_unix,
-                from,
-                mail_folder,
-                SQL_PATH_CAP,
-            )
-            .map_err(|e| e.to_string())?,
-        );
-        (outlook_mail_paths, chatwork_mail_paths)
-    } else {
-        // Filesystem folder scope: mail index is not queried.
-        (Some(Vec::new()), Some(Vec::new()))
-    };
+    let (outlook_mail_paths, chatwork_mail_paths) =
+        if skip_files || mail_folder.is_some() || fs_prefix.is_none() {
+            let outlook = db
+                .list_indexed_email_paths_in_range(
+                    date.after_unix,
+                    date.before_unix,
+                    from,
+                    mail_folder,
+                    SQL_PATH_CAP,
+                )
+                .map_err(|e| e.to_string())?;
+            let chatwork = db
+                .list_indexed_chatwork_paths_in_range(
+                    date.after_unix,
+                    date.before_unix,
+                    from,
+                    mail_folder,
+                    SQL_PATH_CAP,
+                )
+                .map_err(|e| e.to_string())?;
+            (Some(outlook), Some(chatwork))
+        } else {
+            // Filesystem folder scope: mail index is not queried.
+            (Some(Vec::new()), Some(Vec::new()))
+        };
 
     let file_paths = if skip_files || mail_folder.is_some() {
         Some(Vec::new())
@@ -404,15 +405,13 @@ pub fn collapse_email_threads(hits: Vec<SearchHit>) -> Vec<SearchHit> {
             let new_date: i64 = hit.mail_date.parse().unwrap_or(0);
             let same_path = hit.path == out[idx].path;
             // Same-date units of one email arrive best-first. Keep the higher score.
-            let replace = new_date > old_date
-                || (new_date == old_date && hit.score > out[idx].score);
+            let replace =
+                new_date > old_date || (new_date == old_date && hit.score > out[idx].score);
             // Each unit already carries that email's match_count. Sum only across emails.
             let match_count = if same_path {
                 out[idx].match_count.max(hit.match_count)
             } else if replace {
-                out[idx]
-                    .match_count
-                    .saturating_add(hit.match_count.max(1))
+                out[idx].match_count.saturating_add(hit.match_count.max(1))
             } else {
                 out[idx].match_count.saturating_add(1)
             };
@@ -688,9 +687,11 @@ fn search_mail(
         )?
     } else {
         let mut merged = Vec::new();
+        let mut ran = false;
         if settings.mail_enabled {
             if let Some(paths) = filter.outlook_mail_paths.as_deref() {
                 if !paths.is_empty() {
+                    ran = true;
                     merged.extend(mail.search_filtered_schemes(
                         query,
                         fetch,
@@ -707,6 +708,7 @@ fn search_mail(
         if settings.chatwork_enabled {
             if let Some(paths) = filter.chatwork_mail_paths.as_deref() {
                 if !paths.is_empty() {
+                    ran = true;
                     merged.extend(mail.search_filtered_schemes(
                         query,
                         fetch,
@@ -719,6 +721,9 @@ fn search_mail(
                     )?);
                 }
             }
+        }
+        if !ran {
+            note_match_search(false);
         }
         merged
     };
@@ -737,10 +742,12 @@ fn search_files(
     filter: &SearchFilter,
 ) -> Result<Vec<SearchHit>, String> {
     if filter.skip_files() {
+        note_match_search(false);
         return Ok(Vec::new());
     }
     if let Some(paths) = filter.file_paths.as_ref() {
         if paths.is_empty() && filter.date.is_active() {
+            note_match_search(false);
             return Ok(Vec::new());
         }
     }
@@ -792,9 +799,11 @@ fn search_local_with_mail(
         if filter.skip_files() {
             // Filesystem folder scope does not apply to Outlook paths.
             if !should_query_mail(settings, None, exts, filter) {
+                note_match_search(false);
                 return Ok(Vec::new());
             }
             let Some(mail_be) = mail else {
+                note_match_search(false);
                 return Ok(Vec::new());
             };
             return search_mail(
@@ -1106,6 +1115,11 @@ pub fn list_mail_hits_for_filter(
         }
     }
     merged = filter_shared_mail_index_hits(merged, settings);
+    note_match_search(false);
+    note_fetched_hits(&merged);
+    if merged.len() >= fetch {
+        note_fetch_limit();
+    }
     if collapse {
         merged = collapse_email_threads(merged);
     }
@@ -1455,20 +1469,20 @@ pub fn ensure_server_token_for_db(db: &crate::db::Db, settings: &mut Settings) {
 
 #[cfg(test)]
 mod tests {
+    use super::SQL_PATH_CAP;
     use super::{
-        apply_user_dictionary, assemble_preview_file, build_search_filter,
-        collapse_email_threads, filter_shared_mail_index_hits, include_builtin_statutes,
-        list_mail_hits, list_mail_hits_for_filter, narrow_filter_to_prefix,
-        preview_chunk_window, preview_keep_mask, run_preview, run_preview_file,
-        search_local_with_mail, sort_hits_by_mail_date, DateFilter, SearchFilter, SearchHit,
-        SearchOpts, TantivyBackend, UserDictMatcher,
+        apply_user_dictionary, assemble_preview_file, build_search_filter, collapse_email_threads,
+        filter_shared_mail_index_hits, include_builtin_statutes, list_mail_hits,
+        list_mail_hits_for_filter, narrow_filter_to_prefix, preview_chunk_window,
+        preview_keep_mask, run_preview, run_preview_file, search_local_with_mail,
+        sort_hits_by_mail_date, DateFilter, SearchFilter, SearchHit, SearchOpts, TantivyBackend,
+        UserDictMatcher,
     };
     use crate::chatwork::sync::{index_sync_message, SyncMessage};
     use crate::db::{Db, Settings};
     use crate::extractor::segment::SearchUnit;
     use crate::extractor::ExtractedDoc;
     use crate::search::tantivy_backend::EmailDocMeta;
-    use super::SQL_PATH_CAP;
 
     #[test]
     fn remote_preview_file_query_uses_client_user_dictionary_not_host() {
@@ -1960,7 +1974,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let file_index = TantivyBackend::open(&dir.join("files")).unwrap().backend;
-        let mail = TantivyBackend::open_mail(&dir.join("mail")).unwrap().backend;
+        let mail = TantivyBackend::open_mail(&dir.join("mail"))
+            .unwrap()
+            .backend;
         let msg = SyncMessage {
             room_id: "10".into(),
             message_id: "20".into(),
@@ -2172,10 +2188,7 @@ mod tests {
 
     #[test]
     fn mail_index_search_does_not_starve_enabled_source() {
-        let dir = std::env::temp_dir().join(format!(
-            "argos-mail-starve-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("argos-mail-starve-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mail = TantivyBackend::open_mail(&dir).unwrap().backend;
         let kw = "starveprobe";
@@ -2232,7 +2245,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("argos-cw-prev-off-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file_index = TantivyBackend::open(&dir.join("files")).unwrap().backend;
-        let mail = TantivyBackend::open_mail(&dir.join("mail")).unwrap().backend;
+        let mail = TantivyBackend::open_mail(&dir.join("mail"))
+            .unwrap()
+            .backend;
         let msg = SyncMessage {
             room_id: "10".into(),
             message_id: "20".into(),

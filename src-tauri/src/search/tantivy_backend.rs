@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -28,6 +29,105 @@ use super::{ParagraphHit, RemoteShareSnapshot, SearchBackend, SearchHit, SearchO
 /// When a date/from allowlist is larger than this, skip the Tantivy path OR and
 /// post-filter instead (recall can drop).
 pub const PATH_OR_CAP: usize = 2048;
+
+/// Hits the local search already fetched, before the per-file cap and the display cap.
+/// Chat turns this on around one `search_index` retrieval. Popup search leaves it off.
+#[derive(Debug, Clone, Default)]
+pub struct MatchCountAcc {
+    pub hits: Vec<SearchHit>,
+    /// A retrieval stopped at its fetch limit, so the fetched count is a lower bound.
+    pub at_limit: bool,
+    pub searched: bool,
+    /// Paragraph ids whose hits came from a later retrieval stage.
+    pub relaxed_ids: HashSet<String>,
+    /// Paragraph ids whose hits came from the first stage that ran.
+    pub exact_ids: HashSet<String>,
+}
+
+thread_local! {
+    static MATCH_COUNT_ON: Cell<bool> = const { Cell::new(false) };
+    static MATCH_STAGE_RELAXED: Cell<bool> = const { Cell::new(false) };
+    static MATCH_COUNT: RefCell<MatchCountAcc> = RefCell::new(MatchCountAcc {
+        hits: Vec::new(),
+        at_limit: false,
+        searched: false,
+        relaxed_ids: HashSet::new(),
+        exact_ids: HashSet::new(),
+    });
+}
+
+/// Record that a local search ran. The next fetched hits belong to this stage.
+pub fn note_match_search(relaxed: bool) {
+    if !match_count_enabled() {
+        return;
+    }
+    MATCH_STAGE_RELAXED.with(|flag| flag.set(relaxed));
+    MATCH_COUNT.with(|acc| {
+        acc.borrow_mut().searched = true;
+    });
+}
+
+/// Remember hits already fetched, before the per-file cap and the display cap.
+pub fn note_fetched_hits(hits: &[SearchHit]) {
+    if !match_count_enabled() {
+        return;
+    }
+    let relaxed = MATCH_STAGE_RELAXED.with(|flag| flag.get());
+    MATCH_COUNT.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        acc.searched = true;
+        for hit in hits {
+            if hit.id.is_empty() {
+                continue;
+            }
+            if relaxed {
+                acc.relaxed_ids.insert(hit.id.clone());
+            } else {
+                acc.exact_ids.insert(hit.id.clone());
+            }
+        }
+        acc.hits.extend(hits.iter().cloned());
+    });
+}
+
+/// True when every counted paragraph came from a relaxed stage.
+pub fn counted_hits_all_relaxed(totals: &MatchCountAcc, hits: &[SearchHit]) -> bool {
+    !hits.is_empty()
+        && hits.iter().all(|hit| {
+            !hit.id.is_empty()
+                && totals.relaxed_ids.contains(&hit.id)
+                && !totals.exact_ids.contains(&hit.id)
+        })
+}
+
+/// The retrieval stopped at its fetch limit.
+pub fn note_fetch_limit() {
+    if !match_count_enabled() {
+        return;
+    }
+    MATCH_COUNT.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        acc.searched = true;
+        acc.at_limit = true;
+    });
+}
+
+/// Start collecting local match totals on this thread. Clears any previous totals.
+pub fn begin_match_count() {
+    MATCH_COUNT_ON.with(|on| on.set(true));
+    MATCH_STAGE_RELAXED.with(|flag| flag.set(false));
+    MATCH_COUNT.with(|acc| *acc.borrow_mut() = MatchCountAcc::default());
+}
+
+/// Stop collecting and return the totals gathered since [`begin_match_count`].
+pub fn take_match_count() -> MatchCountAcc {
+    MATCH_COUNT_ON.with(|on| on.set(false));
+    MATCH_COUNT.with(|acc| std::mem::take(&mut *acc.borrow_mut()))
+}
+
+fn match_count_enabled() -> bool {
+    MATCH_COUNT_ON.with(|on| on.get())
+}
 
 /// Bump when Tantivy on-disk schema changes. Triggers wipe + full reindex.
 pub const INDEX_SCHEMA_VERSION: u32 = 5;
@@ -1892,12 +1992,14 @@ impl TantivyBackend {
         // full-width form, including exclusions.
         let q = query.trim();
         if q.is_empty() {
+            note_match_search(false);
             return Ok(vec![]);
         }
         let kana_dual = crate::ocr::normalize_halfwidth_kana(q) != q;
 
         let parsed = parse_query_syntax(q);
         if parsed.includes.is_empty() && parsed.phrases.is_empty() {
+            note_match_search(false);
             return Ok(vec![]);
         }
 
@@ -1961,6 +2063,7 @@ impl TantivyBackend {
         });
         if let Some(ref set) = allow_set {
             if set.is_empty() {
+                note_match_search(false);
                 return Ok(Vec::new());
             }
         }
@@ -2233,6 +2336,7 @@ impl TantivyBackend {
         // Skip rungs that would re-run an identical query (a Must clause collapses every
         // ratio to the same minimum).
         let mut last_sig: Option<(usize, bool, bool)> = None;
+        let mut first_stage: Option<usize> = None;
         for stage in 0..(ratios.len() + 2) {
             let (stage_units, ratio, loose) = match stage {
                 s if s < ratios.len() => (&units, ratios[s], false),
@@ -2259,20 +2363,40 @@ impl TantivyBackend {
                 continue;
             }
             last_sig = Some(sig);
+            if first_stage.is_none() {
+                first_stage = Some(stage);
+            }
+            // Relaxed only when a later rung than the first one that ran found the hits.
+            let relaxed = first_stage.is_some_and(|first| stage > first);
+            let wrapped = wrap_filters(tantivy_q);
             let top = searcher
-                .search(&*wrap_filters(tantivy_q), &TopDocs::with_limit(fetch_n))
+                .search(&*wrapped, &TopDocs::with_limit(fetch_n))
                 .map_err(|e| e.to_string())?;
+            let fetched = top.len();
             let effective_ratio = if min_should == 0 { 0.0 } else { ratio };
-            let mut scored = rescore(top, min_overlap_for(effective_ratio, loose))?;
+            let min_overlap = min_overlap_for(effective_ratio, loose);
+            let mut scored = rescore(top, min_overlap)?;
             eprintln!(
                 "argos: retrieval stage={stage} min_should={min_should} cite_required={cite_required} kept={}",
                 scored.len()
             );
             if !scored.is_empty() {
                 scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                // Count every paragraph the executed query matches, before the display
+                // fetch, the per-file cap, and the result limit. Ranking is unchanged.
+                if match_count_enabled() {
+                    // A later rung that found hits is the relaxed query. A 0-hit
+                    // sub-search does not mark the whole call as relaxed.
+                    note_match_search(relaxed);
+                    if fetched >= fetch_n {
+                        note_fetch_limit();
+                    }
+                }
                 return Ok(scored);
             }
         }
+        // Nothing survived. The empty result is not a relaxed match.
+        note_match_search(false);
         Ok(Vec::new())
     }
 
@@ -2544,6 +2668,7 @@ impl TantivyBackend {
     ) -> Result<Vec<SearchHit>, String> {
         if let Some(paths) = path_allowlist {
             if paths.is_empty() {
+                note_match_search(false);
                 return Ok(Vec::new());
             }
         }
@@ -2582,6 +2707,12 @@ impl TantivyBackend {
             }
             units.sort_by(|a, b| b.score.total_cmp(&a.score));
             let units = dedupe_path_units(units);
+            // Count the fetched units before the per-file cap and the result limit.
+            // Keep walking every fetched path after the display list is full.
+            note_fetched_hits(&units);
+            if hits.len() >= limit {
+                continue;
+            }
             let match_count = units.len() as u32;
             let paragraphs: Vec<ParagraphHit> = units
                 .iter()
@@ -2606,9 +2737,6 @@ impl TantivyBackend {
                 if hits.len() >= limit {
                     break;
                 }
-            }
-            if hits.len() >= limit {
-                break;
             }
         }
         if opts.per_file_units.is_some() {
