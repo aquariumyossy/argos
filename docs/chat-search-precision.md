@@ -152,7 +152,11 @@ BM25 への**乗算**にしてスケール非依存にし、`coverage` を通す
 
 ### ツール予算
 
-`assemble_turns` は**ツール実行前に**文脈量を決めるので、後から積まれるツール結果は純粋な超過分になる。`llm_max_context_tokens` の 1/4 を予約枠とし、超える分は切って「省略」と伝える。枠を使い切ったあとは検索や読み取りを止め、ノートやファイルの仕上げだけ最大3往復まで続け、そのあと手持ちの出典で答えさせる。
+`assemble_turns` は**ツール実行前に**文脈量を決めるので、後から積まれるツール結果は純粋な超過分になる。`llm_max_context_tokens` の 1/4 を予約枠とし、超える分は切って「省略」と伝える。枠を使い切ったあとは検索や読み取り、`read_usage`、`look_image` を固定の拒否文で止め、ノート・文書・ファイルの仕上げと、設定および行動予定の変更だけ最大3往復まで続け、そのあと手持ちの出典で答えさせる。閉じる段階の読み取りは1回あたり小さな上限で一度だけ収める。保存や設定変更の返事は切らない。
+
+### 計測
+
+`harness-metrics.jsonl` の往復記録では、`search_index`、`search_web`、`read_unit`、`output_file` とその別名だけ結果コードを残す（`ok`、`ok_empty`、`err_empty_query`、`err_bad_args`、`err_invalid_json`、`err_runtime`、`blocked_budget`）。それ以外の道具は `unclassified` とする。結果本文は見ない。行動予定の行には、強制していない `tool_budget_tokens` を書かない。
 
 ---
 

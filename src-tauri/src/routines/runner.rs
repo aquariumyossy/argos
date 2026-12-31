@@ -350,10 +350,6 @@ async fn execute_prompt<R: tauri::Runtime>(
     let hit_memory = Arc::new(parking_lot::Mutex::new(tools::SendHitMemory::default()));
     let runaway = crate::llm::runaway_chars_for(&settings.llm_base_url);
     let inject_budget = routine_inject_budget(&settings, &schema, &turns);
-    let tool_budget = crate::llm::context::tool_result_allowance_tokens(
-        crate::db::effective_context_tokens(&settings) as usize,
-    );
-    harness_metrics::set_tool_budget(tool_budget);
     let mut tool_used = 0usize;
     let mut stop_reason = "normal";
 
@@ -769,12 +765,13 @@ mod tests {
                 serde_json::json!([]),
                 "{line}"
             );
-            assert_eq!(line["read_unit_unit_counts"], serde_json::json!([]), "{line}");
-            assert_eq!(line["stop_reason"], "normal", "{line}");
-            assert!(
-                line["tool_budget_tokens"].as_u64().unwrap_or(0) > 0,
+            assert_eq!(
+                line["read_unit_unit_counts"],
+                serde_json::json!([]),
                 "{line}"
             );
+            assert_eq!(line["stop_reason"], "normal", "{line}");
+            assert!(line.get("tool_budget_tokens").is_none(), "{line}");
             assert_eq!(line["tool_used_tokens"], 0, "{line}");
             assert_eq!(line["post_budget_rounds"], 0, "{line}");
         }

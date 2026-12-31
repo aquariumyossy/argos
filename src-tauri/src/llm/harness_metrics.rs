@@ -138,7 +138,8 @@ struct Record<'a> {
     /// Units requested in each `read_unit` call, in call order.
     read_unit_unit_counts: &'a [u32],
     stop_reason: &'a str,
-    tool_budget_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_budget_tokens: Option<u64>,
     tool_used_tokens: u64,
     post_budget_rounds: u32,
     rounds: &'a [RoundRecord],
@@ -190,7 +191,7 @@ impl TurnMetrics {
             search_index_query_counts: &inner.search_index_query_counts,
             read_unit_unit_counts: &inner.read_unit_unit_counts,
             stop_reason: stop_reason_or_outcome(&inner.stop_reason, outcome),
-            tool_budget_tokens: inner.tool_budget_tokens,
+            tool_budget_tokens: (self.source != SOURCE_ROUTINE).then_some(inner.tool_budget_tokens),
             tool_used_tokens: inner.tool_used_tokens,
             post_budget_rounds: inner.post_budget_rounds,
             rounds: &inner.rounds,
@@ -395,6 +396,7 @@ fn result_code_known(code: &str) -> bool {
             | "err_invalid_json"
             | "blocked_budget"
             | "err_runtime"
+            | "unclassified"
     )
 }
 
@@ -499,11 +501,9 @@ mod tests {
         let secret_query = "SecretCaseTermXYZ";
         let secret_path = "Clients/SecretMatter/memo.docx";
         let invented = "invented_search_tool";
-        let search_one =
-            format!(r#"{{"query":"{secret_query}","path_prefix":"{secret_path}"}}"#);
-        let search_many = format!(
-            r#"{{"query":"{secret_query}","queries":["AltWordingAAA","AltWordingBBB"]}}"#
-        );
+        let search_one = format!(r#"{{"query":"{secret_query}","path_prefix":"{secret_path}"}}"#);
+        let search_many =
+            format!(r#"{{"query":"{secret_query}","queries":["AltWordingAAA","AltWordingBBB"]}}"#);
         let invented_args = format!(r#"{{"query":"{secret_query}"}}"#);
         turn.scope(async {
             turn_started();
@@ -562,10 +562,7 @@ mod tests {
                 ("read_unit", r#"{"cite_no":1,"articles":[6,7]}"#),
                 ("read_unit", r#"{"cite_no":1,"articles":"3,5"}"#),
                 ("read_unit", r#"{"cite_no":1,"start":20,"end":5}"#),
-                (
-                    "read_unit",
-                    r#"{"cite_nos":[1,2,3,4,5,6,7,8,9]}"#,
-                ),
+                ("read_unit", r#"{"cite_nos":[1,2,3,4,5,6,7,8,9]}"#),
                 (
                     "read_unit",
                     r#"{"cite_no":1,"start":1,"end":9223372036854775807}"#,
@@ -685,7 +682,10 @@ mod tests {
         assert_eq!(line["tool_budget_tokens"], 100);
         assert_eq!(line["tool_used_tokens"], 40);
         assert_eq!(line["post_budget_rounds"], 1);
-        assert_eq!(line["rounds"][0]["tools"], json!(["search_index", "unknown"]));
+        assert_eq!(
+            line["rounds"][0]["tools"],
+            json!(["search_index", "unknown"])
+        );
         assert_eq!(line["rounds"][0]["query_counts"], json!([2]));
         assert_eq!(
             line["rounds"][0]["result_codes"],

@@ -190,6 +190,11 @@ pub fn runaway_thinking_error(chars: usize) -> String {
     )
 }
 
+/// True when `error` is the safety-cap failure from [`finish_runaway`].
+pub fn is_runaway_thinking_error(error: &str) -> bool {
+    error.starts_with("思考が ") && error.contains("字に達しても答えが出ないため止めました")
+}
+
 /// The safety-cap error from a stream, as the existing user-facing failure.
 pub fn finish_runaway(error: &str) -> String {
     let n = error
@@ -505,7 +510,9 @@ mod tests {
     #[test]
     fn metrics_are_mtplx_only_when_recent_is_an_array() {
         assert!(metrics_are_mtplx(&json!({ "recent": [] })));
-        assert!(metrics_are_mtplx(&json!({ "recent": [guarded("a", 2048)] })));
+        assert!(metrics_are_mtplx(
+            &json!({ "recent": [guarded("a", 2048)] })
+        ));
         assert!(!metrics_are_mtplx(&json!({ "object": "list", "data": [] })));
         assert!(!metrics_are_mtplx(&json!("prometheus text")));
     }
@@ -716,11 +723,17 @@ mod tests {
                 tools: true
             })
         );
-        assert_eq!(cut.observe(CutReply::Answer), CutStep::Answer { tools: true });
+        assert_eq!(
+            cut.observe(CutReply::Answer),
+            CutStep::Answer { tools: true }
+        );
         hold.observe_answer(true, false);
         let (thinking, tools) = hold.allow(true, true);
         assert!(!thinking, "a later retry must not think again");
-        assert!(tools, "tools stay available when the cut did not force them off");
+        assert!(
+            tools,
+            "tools stay available when the cut did not force them off"
+        );
         let later = ThinkingCut::held(tools);
         assert_eq!(
             later.request(),
@@ -778,7 +791,10 @@ mod tests {
                 tools: false
             })
         );
-        assert_eq!(cut.observe(CutReply::Answer), CutStep::Answer { tools: true });
+        assert_eq!(
+            cut.observe(CutReply::Answer),
+            CutStep::Answer { tools: true }
+        );
         let mut hold = CutHold::default();
         hold.observe_answer(true, false);
         // Rounds remain, so the phantom retry asks for tools again.
