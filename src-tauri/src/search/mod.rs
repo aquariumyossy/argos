@@ -20,7 +20,9 @@ pub use scopes::{
     assemble_search_scopes, collect_search_scopes, ScopeListOpts, SearchScopeRow,
     SearchScopesResult,
 };
-pub use tantivy_backend::{parse_query_syntax, TantivyBackend};
+pub use tantivy_backend::{
+    begin_match_count, parse_query_syntax, take_match_count, MatchCountAcc, TantivyBackend,
+};
 
 use crate::db::{Db, Settings};
 use crate::pathutil;

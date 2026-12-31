@@ -110,6 +110,9 @@ struct Inner {
     usage: TokenUsage,
     tool_call_counts: BTreeMap<String, u32>,
     search_index_query_counts: Vec<u32>,
+    search_index_match_paragraphs: Vec<u32>,
+    search_index_match_files: Vec<u32>,
+    search_index_shown_paragraphs: Vec<u32>,
     read_unit_unit_counts: Vec<u32>,
     stop_reason: String,
     tool_budget_tokens: u64,
@@ -135,6 +138,12 @@ struct Record<'a> {
     tool_call_counts: &'a BTreeMap<String, u32>,
     /// Keywords accepted in each `search_index` call, in call order.
     search_index_query_counts: &'a [u32],
+    /// Matching paragraphs of each local `search_index` call, before the display limit.
+    search_index_match_paragraphs: &'a [u32],
+    /// Matching files of each local `search_index` call, before the display limit.
+    search_index_match_files: &'a [u32],
+    /// Local paragraphs shown by each `search_index` call.
+    search_index_shown_paragraphs: &'a [u32],
     /// Units requested in each `read_unit` call, in call order.
     read_unit_unit_counts: &'a [u32],
     stop_reason: &'a str,
@@ -189,6 +198,9 @@ impl TurnMetrics {
             completion_tokens: inner.usage.completion,
             tool_call_counts: &inner.tool_call_counts,
             search_index_query_counts: &inner.search_index_query_counts,
+            search_index_match_paragraphs: &inner.search_index_match_paragraphs,
+            search_index_match_files: &inner.search_index_match_files,
+            search_index_shown_paragraphs: &inner.search_index_shown_paragraphs,
             read_unit_unit_counts: &inner.read_unit_unit_counts,
             stop_reason: stop_reason_or_outcome(&inner.stop_reason, outcome),
             tool_budget_tokens: (self.source != SOURCE_ROUTINE).then_some(inner.tool_budget_tokens),
@@ -349,6 +361,15 @@ pub fn note_round(record: RoundRecord) {
     with_current(|inner| inner.rounds.push(sanitize_round(record)));
 }
 
+/// Local match totals of one `search_index` call. Counts only; no query or path.
+pub fn note_search_totals(paragraphs: u32, files: u32, shown: u32) {
+    with_current(|inner| {
+        inner.search_index_match_paragraphs.push(paragraphs);
+        inner.search_index_match_files.push(files);
+        inner.search_index_shown_paragraphs.push(shown);
+    });
+}
+
 fn stop_reason_known(reason: &str) -> bool {
     matches!(
         reason,
@@ -490,6 +511,9 @@ mod tests {
         assert!(line["elapsed_ms"].is_u64() && line["tool_ms"].is_u64());
         assert_eq!(line["tool_call_counts"], json!({}));
         assert_eq!(line["search_index_query_counts"], json!([]));
+        assert_eq!(line["search_index_match_paragraphs"], json!([]));
+        assert_eq!(line["search_index_match_files"], json!([]));
+        assert_eq!(line["search_index_shown_paragraphs"], json!([]));
         assert_eq!(line["read_unit_unit_counts"], json!([]));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -544,6 +568,7 @@ mod tests {
         assert_eq!(line["tool_call_counts"]["unknown"], 1);
         assert!(line["tool_call_counts"].get(invented).is_none());
         assert_eq!(line["search_index_query_counts"], json!([1, 3]));
+        assert_eq!(line["search_index_match_paragraphs"], json!([]));
         assert_eq!(line["read_unit_unit_counts"], json!([1, 4]));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -684,7 +709,10 @@ mod tests {
         assert_eq!(line["tool_budget_tokens"], 100);
         assert_eq!(line["tool_used_tokens"], 40);
         assert_eq!(line["post_budget_rounds"], 1);
-        assert_eq!(line["rounds"][0]["tools"], json!(["search_index", "unknown"]));
+        assert_eq!(
+            line["rounds"][0]["tools"],
+            json!(["search_index", "unknown"])
+        );
         assert_eq!(line["rounds"][0]["query_counts"], json!([2]));
         assert_eq!(
             line["rounds"][0]["result_codes"],
@@ -694,6 +722,23 @@ mod tests {
         assert_eq!(line["rounds"][0]["hits_seen"], 1);
         assert_eq!(line["rounds"][0]["result_tokens"], 12);
         assert_eq!(line["rounds"][0]["tool_ms"], 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn search_totals_are_logged_without_query_or_path() {
+        let dir = temp_dir();
+        let turn = TurnMetrics::new(SOURCE_CHAT);
+        turn.scope(async {
+            turn_started();
+            note_search_totals(12, 4, 3);
+        })
+        .await;
+        turn.write(&dir, Outcome::Ok);
+        let line = &read_log(&dir)[0];
+        assert_eq!(line["search_index_match_paragraphs"], json!([12]));
+        assert_eq!(line["search_index_match_files"], json!([4]));
+        assert_eq!(line["search_index_shown_paragraphs"], json!([3]));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

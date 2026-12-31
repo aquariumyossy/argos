@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -28,6 +29,70 @@ use super::{ParagraphHit, RemoteShareSnapshot, SearchBackend, SearchHit, SearchO
 /// When a date/from allowlist is larger than this, skip the Tantivy path OR and
 /// post-filter instead (recall can drop).
 pub const PATH_OR_CAP: usize = 2048;
+
+/// Paragraph and file totals for the query a local search actually ran.
+/// Chat turns this on around one `search_index` retrieval. Popup search leaves it off.
+#[derive(Debug, Default, Clone)]
+pub struct MatchCountAcc {
+    pub paragraph_ids: HashSet<String>,
+    pub files: HashSet<String>,
+    pub relaxed: bool,
+    pub searched: bool,
+}
+
+thread_local! {
+    static MATCH_COUNT_ON: Cell<bool> = const { Cell::new(false) };
+    static MATCH_COUNT: RefCell<MatchCountAcc> = RefCell::new(MatchCountAcc {
+        paragraph_ids: HashSet::new(),
+        files: HashSet::new(),
+        relaxed: false,
+        searched: false,
+    });
+}
+
+/// Start collecting local match totals on this thread. Clears any previous totals.
+pub fn begin_match_count() {
+    MATCH_COUNT_ON.with(|on| on.set(true));
+    MATCH_COUNT.with(|acc| *acc.borrow_mut() = MatchCountAcc::default());
+}
+
+/// Stop collecting and return the totals gathered since [`begin_match_count`].
+pub fn take_match_count() -> MatchCountAcc {
+    MATCH_COUNT_ON.with(|on| on.set(false));
+    MATCH_COUNT.with(|acc| std::mem::take(&mut *acc.borrow_mut()))
+}
+
+fn match_count_enabled() -> bool {
+    MATCH_COUNT_ON.with(|on| on.get())
+}
+
+fn note_match_search(relaxed: bool) {
+    if !match_count_enabled() {
+        return;
+    }
+    MATCH_COUNT.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        acc.searched = true;
+        acc.relaxed |= relaxed;
+    });
+}
+
+fn note_match_hits(hits: &[(f32, SearchHit)]) {
+    if !match_count_enabled() {
+        return;
+    }
+    MATCH_COUNT.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        for (_, hit) in hits {
+            if !hit.id.is_empty() {
+                acc.paragraph_ids.insert(hit.id.clone());
+            }
+            if !hit.path.is_empty() {
+                acc.files.insert(hit.path.to_ascii_lowercase());
+            }
+        }
+    });
+}
 
 /// Bump when Tantivy on-disk schema changes. Triggers wipe + full reindex.
 pub const INDEX_SCHEMA_VERSION: u32 = 5;
@@ -1961,6 +2026,7 @@ impl TantivyBackend {
         });
         if let Some(ref set) = allow_set {
             if set.is_empty() {
+                note_match_search(false);
                 return Ok(Vec::new());
             }
         }
@@ -2233,6 +2299,8 @@ impl TantivyBackend {
         // Skip rungs that would re-run an identical query (a Must clause collapses every
         // ratio to the same minimum).
         let mut last_sig: Option<(usize, bool, bool)> = None;
+        let mut first_stage: Option<usize> = None;
+        let mut relaxed = false;
         for stage in 0..(ratios.len() + 2) {
             let (stage_units, ratio, loose) = match stage {
                 s if s < ratios.len() => (&units, ratios[s], false),
@@ -2259,20 +2327,45 @@ impl TantivyBackend {
                 continue;
             }
             last_sig = Some(sig);
+            if first_stage.is_none() {
+                first_stage = Some(stage);
+            }
+            relaxed = first_stage.is_some_and(|first| stage > first);
+            let wrapped = wrap_filters(tantivy_q);
             let top = searcher
-                .search(&*wrap_filters(tantivy_q), &TopDocs::with_limit(fetch_n))
+                .search(&*wrapped, &TopDocs::with_limit(fetch_n))
                 .map_err(|e| e.to_string())?;
+            let fetched = top.len();
             let effective_ratio = if min_should == 0 { 0.0 } else { ratio };
-            let mut scored = rescore(top, min_overlap_for(effective_ratio, loose))?;
+            let min_overlap = min_overlap_for(effective_ratio, loose);
+            let mut scored = rescore(top, min_overlap)?;
             eprintln!(
                 "argos: retrieval stage={stage} min_should={min_should} cite_required={cite_required} kept={}",
                 scored.len()
             );
             if !scored.is_empty() {
                 scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                // Count every paragraph the executed query keeps, before the display
+                // fetch, the per-file cap, and the result limit. Ranking is unchanged.
+                if match_count_enabled() {
+                    let all = searcher
+                        .search(&*wrapped, &DocSetCollector)
+                        .map_err(|e| e.to_string())?;
+                    let kept = if fetched < fetch_n {
+                        scored.clone()
+                    } else {
+                        rescore(
+                            all.into_iter().map(|addr| (0.0, addr)).collect(),
+                            min_overlap,
+                        )?
+                    };
+                    note_match_search(relaxed);
+                    note_match_hits(&kept);
+                }
                 return Ok(scored);
             }
         }
+        note_match_search(relaxed);
         Ok(Vec::new())
     }
 
