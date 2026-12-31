@@ -1037,6 +1037,7 @@ async fn run_child<R: Runtime>(
                         result_code: "ok",
                         hits_new: 0,
                         hits_seen: 0,
+                        search_totals: None,
                     },
                     created_files,
                     wrote_note_ids,
@@ -1135,6 +1136,7 @@ async fn run_child<R: Runtime>(
                     result_code: "ok",
                     hits_new: 0,
                     hits_seen: 0,
+                    search_totals: None,
                 },
                 created_files,
                 wrote_note_ids,
@@ -1248,6 +1250,7 @@ async fn run_child<R: Runtime>(
                     Err(err) => ToolExec::text(format!("ツール実行に失敗しました: {err}")),
                 }
             };
+            tools::record_tool_search_totals(&exec);
             if call.name == tools::TOOL_LAW {
                 verified_cites.extend(crate::statute::verified_from_delivered(&exec.content));
             }
@@ -1486,6 +1489,7 @@ fn finish_cancelled(
             result_code: "ok",
             hits_new: 0,
             hits_seen: 0,
+            search_totals: None,
         },
         created_files,
         wrote_note_ids,

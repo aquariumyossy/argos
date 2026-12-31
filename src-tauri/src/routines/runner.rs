@@ -537,6 +537,7 @@ async fn execute_prompt<R: tauri::Runtime>(
                     harness_metrics::set_stop_reason("error");
                     e.to_string()
                 })?;
+                tools::record_tool_search_totals(&exec);
                 if call.name == tools::TOOL_READ_NOTE {
                     if let Some(note_id) = tools::note_id_in_read_result(&exec.content) {
                         if let Ok(Some(note)) = state.db.get_note(&note_id) {

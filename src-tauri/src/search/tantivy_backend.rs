@@ -32,12 +32,30 @@ pub const PATH_OR_CAP: usize = 2048;
 
 /// Paragraph and file totals for the query a local search actually ran.
 /// Chat turns this on around one `search_index` retrieval. Popup search leaves it off.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MatchCountAcc {
+    /// Matching doc ids, as `kind:segment:doc`. No stored fields are loaded.
     pub paragraph_ids: HashSet<String>,
     pub files: HashSet<String>,
+    /// False when a sub-search could not count files without loading stored docs.
+    pub files_known: bool,
     pub relaxed: bool,
     pub searched: bool,
+    /// Exact count is unavailable, so the totals line is left out.
+    pub omit: bool,
+}
+
+impl Default for MatchCountAcc {
+    fn default() -> Self {
+        Self {
+            paragraph_ids: HashSet::new(),
+            files: HashSet::new(),
+            files_known: true,
+            relaxed: false,
+            searched: false,
+            omit: false,
+        }
+    }
 }
 
 thread_local! {
@@ -45,8 +63,173 @@ thread_local! {
     static MATCH_COUNT: RefCell<MatchCountAcc> = RefCell::new(MatchCountAcc {
         paragraph_ids: HashSet::new(),
         files: HashSet::new(),
+        files_known: true,
         relaxed: false,
         searched: false,
+        omit: false,
+    });
+}
+
+/// Pause or resume counting on this thread without clearing totals already gathered.
+pub fn set_match_count_enabled(on: bool) {
+    MATCH_COUNT_ON.with(|flag| flag.set(on));
+}
+
+pub fn match_counting() -> bool {
+    match_count_enabled()
+}
+
+/// Record that a local search ran and found nothing to add.
+pub fn note_match_search(relaxed: bool) {
+    if !match_count_enabled() {
+        return;
+    }
+    MATCH_COUNT.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        acc.searched = true;
+        acc.relaxed |= relaxed;
+    });
+}
+
+/// The date or sender allowlist was truncated, so an exact match count is unavailable.
+pub fn note_count_omitted() {
+    if !match_count_enabled() {
+        return;
+    }
+    MATCH_COUNT.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        acc.searched = true;
+        acc.omit = true;
+    });
+}
+
+thread_local! {
+    static COUNT_SKIP_CHATWORK_FILES: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_count_skip_chatwork_files(skip: bool) {
+    COUNT_SKIP_CHATWORK_FILES.with(|flag| flag.set(skip));
+}
+
+fn count_skip_chatwork_files() -> bool {
+    COUNT_SKIP_CHATWORK_FILES.with(|flag| flag.get())
+}
+
+/// Snapshot of the path rules a chat search applies after retrieval.
+#[derive(Clone, Debug, Default)]
+pub struct MatchPathGate {
+    pub excludes: Vec<String>,
+    pub folders: Vec<(String, String, bool)>,
+    pub mail_enabled: bool,
+    pub chatwork_enabled: bool,
+    pub chatwork_attachments: bool,
+}
+
+thread_local! {
+    static MATCH_PATH_GATE: RefCell<Option<MatchPathGate>> = const { RefCell::new(None) };
+}
+
+/// When set, match counts drop hits whose path this chat search would not return.
+pub fn set_match_path_gate(gate: Option<MatchPathGate>) {
+    MATCH_PATH_GATE.with(|slot| *slot.borrow_mut() = gate);
+}
+
+fn match_path_allowed(path: &str) -> bool {
+    MATCH_PATH_GATE.with(|slot| match slot.borrow().as_ref() {
+        Some(gate) => gate.allows(path),
+        None => true,
+    })
+}
+
+impl MatchPathGate {
+    fn allows(&self, path: &str) -> bool {
+        if crate::chatwork::is_chatwork_path(path) {
+            if !self.chatwork_enabled {
+                return false;
+            }
+            if crate::chatwork::is_chatwork_file_path(path) && !self.chatwork_attachments {
+                return false;
+            }
+            return true;
+        }
+        if crate::mail::is_outlook_path(path) {
+            return self.mail_enabled;
+        }
+        let folder = self
+            .folders
+            .iter()
+            .filter(|(local, public, _)| {
+                crate::pathutil::path_starts_with(path, local)
+                    || (!public.is_empty() && crate::pathutil::path_starts_with(path, public))
+            })
+            .max_by_key(|(local, public, _)| local.len().max(public.len()));
+        let Some((local, public, enabled)) = folder else {
+            // A hit with no registered folder is still dropped when its path is excluded.
+            return !self
+                .excludes
+                .iter()
+                .any(|prefix| crate::pathutil::path_starts_with(path, prefix));
+        };
+        if !enabled {
+            return false;
+        }
+        let excluded = |candidate: &str| {
+            self.excludes
+                .iter()
+                .any(|prefix| crate::pathutil::path_starts_with(candidate, prefix))
+        };
+        if excluded(path) {
+            return false;
+        }
+        let mapped = crate::pathutil::rewrite_prefix(path, public, local);
+        if mapped != path && excluded(&mapped) {
+            return false;
+        }
+        true
+    }
+}
+
+fn match_path_gate_active() -> bool {
+    MATCH_PATH_GATE.with(|slot| slot.borrow().is_some())
+}
+
+/// Count listed mail paths without loading stored documents. One path is one unit.
+pub fn note_match_paths(paths: &[String]) {
+    if !match_count_enabled() {
+        return;
+    }
+    MATCH_COUNT.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        acc.searched = true;
+        for path in paths {
+            if path.is_empty() {
+                continue;
+            }
+            if !match_path_allowed(path) {
+                continue;
+            }
+            acc.paragraph_ids.insert(format!("list:{path}"));
+            acc.files.insert(path.to_ascii_lowercase());
+        }
+    });
+}
+
+/// Record already-built hits, used by mail listing which does not run the text ladder.
+pub fn note_match_hits_owned(hits: &[SearchHit]) {
+    if !match_count_enabled() {
+        return;
+    }
+    MATCH_COUNT.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        acc.searched = true;
+        for hit in hits {
+            if !hit.id.is_empty() {
+                acc.paragraph_ids.insert(hit.id.clone());
+            }
+            if !hit.path.is_empty() {
+                acc.files.insert(hit.path.to_ascii_lowercase());
+            }
+        }
     });
 }
 
@@ -66,30 +249,41 @@ fn match_count_enabled() -> bool {
     MATCH_COUNT_ON.with(|on| on.get())
 }
 
-fn note_match_search(relaxed: bool) {
-    if !match_count_enabled() {
-        return;
-    }
-    MATCH_COUNT.with(|acc| {
-        let mut acc = acc.borrow_mut();
-        acc.searched = true;
-        acc.relaxed |= relaxed;
-    });
-}
-
-fn note_match_hits(hits: &[(f32, SearchHit)]) {
+fn note_match_files(hits: &[(f32, SearchHit)]) {
     if !match_count_enabled() {
         return;
     }
     MATCH_COUNT.with(|acc| {
         let mut acc = acc.borrow_mut();
         for (_, hit) in hits {
-            if !hit.id.is_empty() {
-                acc.paragraph_ids.insert(hit.id.clone());
+            if hit.path.is_empty() {
+                continue;
             }
-            if !hit.path.is_empty() {
-                acc.files.insert(hit.path.to_ascii_lowercase());
+            if count_skip_chatwork_files() && crate::chatwork::is_chatwork_file_path(&hit.path) {
+                continue;
             }
+            if !match_path_allowed(&hit.path) {
+                continue;
+            }
+            acc.files.insert(hit.path.to_ascii_lowercase());
+        }
+    });
+}
+
+fn note_files_unknown() {
+    MATCH_COUNT.with(|acc| acc.borrow_mut().files_known = false);
+}
+
+fn note_doc_ids(kind: IndexKind, addrs: impl IntoIterator<Item = DocAddress>) {
+    MATCH_COUNT.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        let tag = match kind {
+            IndexKind::Mail => "m",
+            IndexKind::File => "f",
+        };
+        for addr in addrs {
+            acc.paragraph_ids
+                .insert(format!("{tag}:{}:{}", addr.segment_ord, addr.doc_id));
         }
     });
 }
@@ -1957,12 +2151,14 @@ impl TantivyBackend {
         // full-width form, including exclusions.
         let q = query.trim();
         if q.is_empty() {
+            note_match_search(false);
             return Ok(vec![]);
         }
         let kana_dual = crate::ocr::normalize_halfwidth_kana(q) != q;
 
         let parsed = parse_query_syntax(q);
         if parsed.includes.is_empty() && parsed.phrases.is_empty() {
+            note_match_search(false);
             return Ok(vec![]);
         }
 
@@ -2330,7 +2526,11 @@ impl TantivyBackend {
             if first_stage.is_none() {
                 first_stage = Some(stage);
             }
-            relaxed = first_stage.is_some_and(|first| stage > first);
+            // Stage 0 only requires 70% of the terms. That is already a relaxed search,
+            // even when it is the first rung that returned hits.
+            let required_all = !loose && !units.is_empty() && min_should >= units.len();
+            relaxed = first_stage.is_some_and(|first| stage > first)
+                || (units.len() > 1 && !required_all);
             let wrapped = wrap_filters(tantivy_q);
             let top = searcher
                 .search(&*wrapped, &TopDocs::with_limit(fetch_n))
@@ -2345,28 +2545,119 @@ impl TantivyBackend {
             );
             if !scored.is_empty() {
                 scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-                // Count every paragraph the executed query keeps, before the display
+                // Count every paragraph the executed query matches, before the display
                 // fetch, the per-file cap, and the result limit. Ranking is unchanged.
                 if match_count_enabled() {
-                    let all = searcher
-                        .search(&*wrapped, &DocSetCollector)
-                        .map_err(|e| e.to_string())?;
-                    let kept = if fetched < fetch_n {
-                        scored.clone()
-                    } else {
-                        rescore(
-                            all.into_iter().map(|addr| (0.0, addr)).collect(),
-                            min_overlap,
-                        )?
-                    };
+                    // A later rung that found hits is the relaxed query. A 0-hit
+                    // sub-search does not mark the whole call as relaxed.
                     note_match_search(relaxed);
-                    note_match_hits(&kept);
+                    self.count_executed_matches(
+                        &searcher,
+                        &*wrapped,
+                        scope.as_deref(),
+                        allow_set.is_some() && allow_or.is_none(),
+                        share.is_some(),
+                        fetched < fetch_n,
+                        &scored,
+                    )?;
                 }
                 return Ok(scored);
             }
         }
-        note_match_search(relaxed);
+        // Nothing survived. The empty result is not a relaxed match.
+        note_match_search(false);
         Ok(Vec::new())
+    }
+
+    /// Count matching paragraphs from doc ids only. No stored fields, rescore, or snippets.
+    /// File totals are taken from hits already loaded for ranking, and only when that
+    /// ranking pass already saw every match.
+    fn count_executed_matches(
+        &self,
+        searcher: &tantivy::Searcher,
+        query: &dyn Query,
+        scope: Option<&str>,
+        allowlist_post_filtered: bool,
+        share_post_filtered: bool,
+        saw_every_match: bool,
+        scored: &[(f32, SearchHit)],
+    ) -> Result<(), String> {
+        if allowlist_post_filtered || share_post_filtered {
+            // The allowlist or share gate drops hits after retrieval. An exact count
+            // would have to load every stored path, so leave the totals line out.
+            note_count_omitted();
+            return Ok(());
+        }
+        let count_query = self.count_query(query, scope)?;
+        let addrs = searcher
+            .search(&count_query, &DocSetCollector)
+            .map_err(|e| e.to_string())?;
+        if match_path_gate_active() {
+            // Exclude paths and disabled folders are not in the index query. Checking
+            // them needs the stored path, and only while that gate is on.
+            MATCH_COUNT.with(|acc| {
+                let mut acc = acc.borrow_mut();
+                let tag = match self.kind {
+                    IndexKind::Mail => "m",
+                    IndexKind::File => "f",
+                };
+                for addr in addrs {
+                    let doc: TantivyDocument = searcher.doc(addr).map_err(|e| e.to_string())?;
+                    let path = doc
+                        .get_first(self.fields.path)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if path.is_empty() || !match_path_allowed(path) {
+                        continue;
+                    }
+                    if count_skip_chatwork_files() && crate::chatwork::is_chatwork_file_path(path) {
+                        continue;
+                    }
+                    acc.paragraph_ids
+                        .insert(format!("{tag}:{}:{}", addr.segment_ord, addr.doc_id));
+                    acc.files.insert(path.to_ascii_lowercase());
+                }
+                Ok::<(), String>(())
+            })?;
+        } else {
+            note_doc_ids(self.kind, addrs);
+            if saw_every_match {
+                note_match_files(scored);
+            } else {
+                note_files_unknown();
+            }
+        }
+        Ok(())
+    }
+
+    fn count_query(
+        &self,
+        query: &dyn Query,
+        scope: Option<&str>,
+    ) -> Result<Box<dyn Query>, String> {
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, query.box_clone())];
+        if let Some(folder) = scope.and_then(|prefix| prefix.strip_prefix("mailfolder:")) {
+            let folder = folder.trim();
+            if let Some(field) = self.fields.mail_folder {
+                if !folder.is_empty() {
+                    let term = Term::from_field_text(field, folder);
+                    clauses.push((
+                        Occur::Must,
+                        Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                    ));
+                }
+            }
+        }
+        if self.kind == IndexKind::Mail && count_skip_chatwork_files() {
+            let hidden = RegexQuery::from_pattern("(?i)chatwork:[0-9]+/f/[0-9]+", self.fields.path)
+                .map_err(|e| e.to_string())?;
+            clauses.push((Occur::MustNot, Box::new(hidden)));
+        }
+        if clauses.len() == 1 {
+            Ok(clauses.remove(0).1)
+        } else {
+            Ok(Box::new(BooleanQuery::new(clauses)))
+        }
     }
 
     /// All matching chunks for one file, ordered by chunk_id (for preview navigation).
@@ -2637,6 +2928,7 @@ impl TantivyBackend {
     ) -> Result<Vec<SearchHit>, String> {
         if let Some(paths) = path_allowlist {
             if paths.is_empty() {
+                note_match_search(false);
                 return Ok(Vec::new());
             }
         }

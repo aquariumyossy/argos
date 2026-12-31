@@ -590,7 +590,10 @@ async fn execute_tool_off_runtime(
     })
     .await
     {
-        Ok(exec) => exec,
+        Ok(exec) => {
+            tools::record_tool_search_totals(&exec);
+            exec
+        }
         Err(e) => ToolExec {
             content: format!("ツール実行に失敗しました: {e}"),
             consumed: Vec::new(),
@@ -600,6 +603,7 @@ async fn execute_tool_off_runtime(
             result_code: "err_runtime",
             hits_new: 0,
             hits_seen: 0,
+            search_totals: None,
         },
     }
 }
@@ -11655,6 +11659,13 @@ mod tests {
         assert_eq!(line["zero_tool_turn"], false);
         assert_eq!(line["tool_call_counts"]["search_index"], 1);
         assert_eq!(line["search_index_query_counts"], serde_json::json!([1]));
+        assert_eq!(
+            line["search_index_match_paragraphs"]
+                .as_array()
+                .map(|rows| rows.len()),
+            Some(1),
+            "{line}"
+        );
         assert_eq!(line["read_unit_unit_counts"], serde_json::json!([]));
         assert_eq!(line["stop_reason"], "normal");
         assert!(line["tool_budget_tokens"].as_u64().unwrap_or(0) > 0, "{line}");
