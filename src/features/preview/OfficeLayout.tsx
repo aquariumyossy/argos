@@ -534,10 +534,15 @@ function Blocks({
 
 function paragraphIndentStyle(block: ParagraphBlock): CSSProperties | undefined {
   const style: CSSProperties = {};
-  if (block.indentLeftPx) style.marginLeft = `${block.indentLeftPx}px`;
-  if (block.indentRightPx) style.marginRight = `${block.indentRightPx}px`;
-  if (block.textIndentPx) style.textIndent = `${block.textIndentPx}px`;
+  if (block.indentLeftPx) style.marginLeft = clampIndentCss(block.indentLeftPx);
+  if (block.indentRightPx) style.marginRight = clampIndentCss(block.indentRightPx);
+  if (block.textIndentPx) style.textIndent = clampIndentCss(block.textIndentPx);
   return Object.keys(style).length ? style : undefined;
+}
+
+/** Keep a paragraph indent inside the page or table cell that contains it. */
+function clampIndentCss(px: number): string {
+  return px >= 0 ? `min(${px}px, 100%)` : `max(${px}px, -100%)`;
 }
 
 function fontStack(name: string): string {

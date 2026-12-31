@@ -44,13 +44,13 @@ pub enum DocBlock {
         #[serde(default, skip_serializing_if = "is_false")]
         page_break_before: bool,
         /// Left indent in CSS pixels. Zero when the paragraph sits on the margin.
-        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        #[serde(rename = "indentLeftPx", default, skip_serializing_if = "is_zero_i32")]
         indent_left_px: i32,
         /// Right indent in CSS pixels.
-        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        #[serde(rename = "indentRightPx", default, skip_serializing_if = "is_zero_i32")]
         indent_right_px: i32,
         /// First-line indent in CSS pixels. Negative for a hanging indent.
-        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        #[serde(rename = "textIndentPx", default, skip_serializing_if = "is_zero_i32")]
         text_indent_px: i32,
     },
     Table {
