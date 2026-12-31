@@ -11,9 +11,4 @@ describe("preview OCR skip reason", () => {
     expect(skipBlock).not.toContain("text-overflow: ellipsis");
     expect(skipBlock).not.toContain("nowrap");
   });
-
-  it("keeps overflowing paragraph indents inside the page", () => {
-    const page = previewCss.match(/\.office-page\s*\{[^}]+\}/)?.[0] ?? "";
-    expect(page).toContain("overflow-x: hidden");
-  });
 });

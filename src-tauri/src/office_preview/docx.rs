@@ -469,6 +469,7 @@ fn parse_paragraph(
     let mut heading = 0u8;
     let mut align = Align::Left;
     let mut look = defaults.look;
+    let style_indent = defaults.indent.clone();
     let mut indent = defaults.indent;
     if defaults.numbered {
         if let Some(num_id) = defaults.num_id {
@@ -490,7 +491,16 @@ fn parse_paragraph(
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
                 "pPr" => {
-                    let props = parse_ppr(reader, styles, numbering, look.clone(), indent.clone())?;
+                    let props = parse_ppr(
+                        reader,
+                        styles,
+                        numbering,
+                        look.clone(),
+                        style_indent.clone(),
+                        defaults.numbered,
+                        defaults.num_id.unwrap_or(0),
+                        defaults.num_ilvl,
+                    )?;
                     heading = props.heading;
                     if let Some(value) = props.align {
                         align = value;
@@ -600,6 +610,9 @@ fn parse_ppr(
     numbering: &NumState,
     base: RunLook,
     base_indent: IndentSpec,
+    base_numbered: bool,
+    base_num_id: u32,
+    base_num_ilvl: u32,
 ) -> Result<PProps, String> {
     let mut heading = 0u8;
     let mut align = None;
@@ -607,12 +620,13 @@ fn parse_ppr(
     let mut indent = base_indent;
     let mut direct_indent = IndentSpec::default();
     let mut from_style = false;
-    let mut numbered = false;
-    let mut numbered_from_style = false;
+    let mut numbered = base_numbered && base_num_id > 0;
+    let mut numbered_from_style = numbered;
     let mut num_id = 0u32;
     let mut num_ilvl = 0u32;
-    let mut style_num_id = 0u32;
-    let mut style_num_ilvl = 0u32;
+    let mut direct_num = false;
+    let mut style_num_id = if numbered { base_num_id } else { 0 };
+    let mut style_num_ilvl = if numbered { base_num_ilvl } else { 0 };
     let mut page_break_before = false;
     let mut closes_section = None;
     loop {
@@ -642,12 +656,18 @@ fn parse_ppr(
                 } else if name == "sectPr" {
                     closes_section = Some(read_sect_pr(reader)?);
                 } else if name == "numPr" {
-                    let (id, level) = read_num_pr(reader)?;
-                    if id > 0 {
-                        numbered = true;
+                    let (id, level, saw_id) = read_num_pr(reader)?;
+                    if saw_id {
+                        direct_num = true;
                         numbered_from_style = false;
-                        num_id = id;
                         num_ilvl = level;
+                        if id == 0 {
+                            numbered = false;
+                            num_id = 0;
+                        } else {
+                            numbered = true;
+                            num_id = id;
+                        }
                     }
                 } else {
                     reader.skip_rest()?;
@@ -681,13 +701,19 @@ fn parse_ppr(
                 );
             }
             Ev::End(_) | Ev::Eof => {
+                let (effective_id, effective_ilvl) = if direct_num {
+                    (num_id, num_ilvl)
+                } else {
+                    (style_num_id, style_num_ilvl)
+                };
+                let numbered = numbered && effective_id > 0;
                 indent = merge_paragraph_indent(
                     indent,
                     numbering,
                     numbered,
                     numbered_from_style,
-                    if num_id > 0 { num_id } else { style_num_id },
-                    if num_id > 0 { num_ilvl } else { style_num_ilvl },
+                    effective_id,
+                    effective_ilvl,
                     &direct_indent,
                 );
                 return Ok(PProps {
@@ -695,8 +721,8 @@ fn parse_ppr(
                     align,
                     look,
                     numbered,
-                    num_id,
-                    num_ilvl,
+                    num_id: effective_id,
+                    num_ilvl: effective_ilvl,
                     page_break_before,
                     closes_section,
                     indent,
@@ -737,7 +763,12 @@ fn apply_ppr_tag(
                     *indent = resolved.indent;
                     *from_style = true;
                 }
-                if resolved.numbered {
+                if resolved.num_id == Some(0) {
+                    *numbered = false;
+                    *numbered_from_style = false;
+                    *style_num_id = 0;
+                    *style_num_ilvl = 0;
+                } else if resolved.numbered {
                     *numbered = true;
                     *numbered_from_style = true;
                     if let Some(id) = resolved.num_id {
@@ -1541,12 +1572,16 @@ fn resolve_style_from(
     if let Some(align) = style.align {
         resolved.align = Some(align);
     }
-    if style.numbered {
+    if style.num_id == Some(0) {
+        resolved.numbered = false;
+        resolved.num_id = Some(0);
+        resolved.num_ilvl = 0;
+    } else if style.numbered {
         resolved.numbered = true;
-    }
-    if style.num_id.is_some() {
-        resolved.num_id = style.num_id;
-        resolved.num_ilvl = style.num_ilvl;
+        if style.num_id.is_some() {
+            resolved.num_id = style.num_id;
+            resolved.num_ilvl = style.num_ilvl;
+        }
     }
     resolved.indent.merge(&style.indent);
     if let Some(bold) = style.bold {
@@ -1928,17 +1963,22 @@ fn page_number_only(xml: &str) -> bool {
         })
 }
 
-fn read_num_pr(reader: &mut XmlReader<'_>) -> Result<(u32, u32), String> {
+fn read_num_pr(reader: &mut XmlReader<'_>) -> Result<(u32, u32, bool), String> {
     let mut num_id = 0u32;
     let mut ilvl = 0u32;
+    let mut saw_id = false;
     loop {
         match reader.next()? {
             Ev::Start(name, attrs) => {
+                saw_id |= name == "numId";
                 note_num_attr(&name, &attrs, &mut num_id, &mut ilvl);
                 reader.skip_rest()?;
             }
-            Ev::Empty(name, attrs) => note_num_attr(&name, &attrs, &mut num_id, &mut ilvl),
-            Ev::End(_) | Ev::Eof => return Ok((num_id, ilvl)),
+            Ev::Empty(name, attrs) => {
+                saw_id |= name == "numId";
+                note_num_attr(&name, &attrs, &mut num_id, &mut ilvl);
+            }
+            Ev::End(_) | Ev::Eof => return Ok((num_id, ilvl, saw_id)),
             Ev::Text(_) => {}
         }
     }
@@ -2195,7 +2235,8 @@ fn read_abstract(reader: &mut XmlReader<'_>) -> Result<NumDef, String> {
                 levels[index] = level;
             }
             Ev::Start(_, _) => reader.skip_rest()?,
-            Ev::End(_) | Ev::Eof => return Ok(NumDef { levels }),
+            Ev::End(name) if name == "abstractNum" => return Ok(NumDef { levels }),
+            Ev::Eof => return Ok(NumDef { levels }),
             _ => {}
         }
     }
@@ -2219,7 +2260,8 @@ fn read_level(reader: &mut XmlReader<'_>) -> Result<NumLevel, String> {
                 reader.skip_rest()?;
             }
             Ev::Empty(name, attrs) => note_level(&name, &attrs, &mut level),
-            Ev::End(_) | Ev::Eof => return Ok(level),
+            Ev::End(name) if name == "lvl" => return Ok(level),
+            Ev::Eof => return Ok(level),
             _ => {}
         }
     }
@@ -3169,6 +3211,131 @@ mod tests {
         ]);
         let doc = load(&path).unwrap();
         assert_eq!(paragraph_indent(&doc.blocks[0]), (56, 0, -29));
+        assert!(!doc.partial);
+        assert!(
+            paragraph_text(&doc.blocks[0]).starts_with('1'),
+            "{}",
+            paragraph_text(&doc.blocks[0])
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_keeps_labels_and_indent_on_later_numbering_levels() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>第一</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>第二</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="2"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>第三</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="2">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="第%1　"/>
+      <w:pPr><w:ind w:left="630" w:hanging="630"/></w:pPr>
+    </w:lvl>
+    <w:lvl w:ilvl="1">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="%2　"/>
+      <w:pPr><w:ind w:left="1050" w:hanging="420"/></w:pPr>
+    </w:lvl>
+    <w:lvl w:ilvl="2">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="(%3)"/>
+      <w:pPr><w:ind w:left="1680" w:hanging="630"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="2"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", document),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        assert!(!doc.partial, "later numbering levels should still resolve");
+        assert!(
+            paragraph_text(&doc.blocks[0]).starts_with("第1"),
+            "{}",
+            paragraph_text(&doc.blocks[0])
+        );
+        assert!(
+            paragraph_text(&doc.blocks[1]).starts_with('1'),
+            "{}",
+            paragraph_text(&doc.blocks[1])
+        );
+        assert!(
+            paragraph_text(&doc.blocks[2]).starts_with("(1)"),
+            "{}",
+            paragraph_text(&doc.blocks[2])
+        );
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (42, 0, -42));
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (70, 0, -28));
+        assert_eq!(paragraph_indent(&doc.blocks[2]), (112, 0, -42));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_turns_numbering_off_when_num_id_is_zero() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="StyledList"/>
+        <w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr>
+      </w:pPr>
+      <w:r><w:t>直接解除</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="NoNumber"/></w:pPr>
+      <w:r><w:t>スタイル解除</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="StyledList">
+    <w:pPr>
+      <w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>
+      <w:ind w:left="840"/>
+    </w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="NoNumber">
+    <w:basedOn w:val="StyledList"/>
+    <w:pPr><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr>
+  </w:style>
+</w:styles>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/>
+      <w:pPr><w:ind w:left="440" w:hanging="440"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", document),
+            ("word/styles.xml", styles),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        assert!(!doc.partial);
+        assert_eq!(paragraph_text(&doc.blocks[0]), "直接解除");
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (56, 0, 0));
+        assert_eq!(paragraph_text(&doc.blocks[1]), "スタイル解除");
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (56, 0, 0));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

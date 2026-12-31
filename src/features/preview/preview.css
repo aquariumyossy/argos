@@ -422,7 +422,6 @@
   font-size: 11pt;
   line-height: 1.55;
   font-family: "Yu Gothic", "Yu Gothic UI", "Meiryo", sans-serif;
-  overflow-x: hidden;
 }
 
 .office-p {
@@ -474,7 +473,6 @@
   border: 1px solid #444;
   padding: 3px 6px;
   vertical-align: top;
-  overflow-x: hidden;
 }
 
 .office-table-plain td {
