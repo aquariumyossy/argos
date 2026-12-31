@@ -583,13 +583,18 @@ async fn execute_prompt<R: tauri::Runtime>(
             let added = crate::llm::context::estimate_tokens(&content) as u64;
             tool_used = tool_used.saturating_add(added as usize);
             round_tokens = round_tokens.saturating_add(added);
-            round_tools.push(call.name.clone());
-            if call.name == tools::TOOL_SEARCH {
-                round_query_counts.push(tools::metrics_search_query_count(&call.arguments));
-                round_hits_new = round_hits_new.saturating_add(hits_new);
-                round_hits_seen = round_hits_seen.saturating_add(hits_seen);
-            }
-            round_result_codes.push(result_code.to_string());
+            tools::note_round_call(
+                &mut round_tools,
+                &mut round_query_counts,
+                &mut round_result_codes,
+                &mut round_hits_new,
+                &mut round_hits_seen,
+                &call.name,
+                &call.arguments,
+                result_code,
+                hits_new,
+                hits_seen,
+            );
             turns.push(ChatTurn {
                 role: "tool".into(),
                 content: content.clone(),
@@ -1474,5 +1479,24 @@ mod tests {
             "ノートに書いています"
         );
         assert_eq!(routine_tool_step("unknown_tool"), "処理しています");
+    }
+
+    #[tokio::test]
+    async fn routine_metrics_log_unclassified_for_other_tools() {
+        let (dir, state) = test_state();
+        let (port, _seen) = serve_script(vec![
+            tool_list_notes_call(),
+            content_stop("ノートを確認しました。"),
+        ]);
+        point_at(&state, port);
+        let row = sample_routine(&state);
+        run_routine::<tauri::Wry>(None, state.clone(), &row.id, "manual")
+            .await
+            .expect("routine");
+        let lines = crate::llm::harness_metrics::read_log(&dir);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let codes = lines[0]["rounds"][0]["result_codes"].as_array().unwrap();
+        assert_eq!(codes, &vec![serde_json::json!("unclassified")], "{lines:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

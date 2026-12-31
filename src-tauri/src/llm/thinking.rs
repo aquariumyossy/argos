@@ -510,9 +510,7 @@ mod tests {
     #[test]
     fn metrics_are_mtplx_only_when_recent_is_an_array() {
         assert!(metrics_are_mtplx(&json!({ "recent": [] })));
-        assert!(metrics_are_mtplx(
-            &json!({ "recent": [guarded("a", 2048)] })
-        ));
+        assert!(metrics_are_mtplx(&json!({ "recent": [guarded("a", 2048)] })));
         assert!(!metrics_are_mtplx(&json!({ "object": "list", "data": [] })));
         assert!(!metrics_are_mtplx(&json!("prometheus text")));
     }
@@ -723,17 +721,11 @@ mod tests {
                 tools: true
             })
         );
-        assert_eq!(
-            cut.observe(CutReply::Answer),
-            CutStep::Answer { tools: true }
-        );
+        assert_eq!(cut.observe(CutReply::Answer), CutStep::Answer { tools: true });
         hold.observe_answer(true, false);
         let (thinking, tools) = hold.allow(true, true);
         assert!(!thinking, "a later retry must not think again");
-        assert!(
-            tools,
-            "tools stay available when the cut did not force them off"
-        );
+        assert!(tools, "tools stay available when the cut did not force them off");
         let later = ThinkingCut::held(tools);
         assert_eq!(
             later.request(),
@@ -791,10 +783,7 @@ mod tests {
                 tools: false
             })
         );
-        assert_eq!(
-            cut.observe(CutReply::Answer),
-            CutStep::Answer { tools: true }
-        );
+        assert_eq!(cut.observe(CutReply::Answer), CutStep::Answer { tools: true });
         let mut hold = CutHold::default();
         hold.observe_answer(true, false);
         // Rounds remain, so the phantom retry asks for tools again.

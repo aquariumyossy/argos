@@ -501,9 +501,11 @@ mod tests {
         let secret_query = "SecretCaseTermXYZ";
         let secret_path = "Clients/SecretMatter/memo.docx";
         let invented = "invented_search_tool";
-        let search_one = format!(r#"{{"query":"{secret_query}","path_prefix":"{secret_path}"}}"#);
-        let search_many =
-            format!(r#"{{"query":"{secret_query}","queries":["AltWordingAAA","AltWordingBBB"]}}"#);
+        let search_one =
+            format!(r#"{{"query":"{secret_query}","path_prefix":"{secret_path}"}}"#);
+        let search_many = format!(
+            r#"{{"query":"{secret_query}","queries":["AltWordingAAA","AltWordingBBB"]}}"#
+        );
         let invented_args = format!(r#"{{"query":"{secret_query}"}}"#);
         turn.scope(async {
             turn_started();
@@ -682,10 +684,7 @@ mod tests {
         assert_eq!(line["tool_budget_tokens"], 100);
         assert_eq!(line["tool_used_tokens"], 40);
         assert_eq!(line["post_budget_rounds"], 1);
-        assert_eq!(
-            line["rounds"][0]["tools"],
-            json!(["search_index", "unknown"])
-        );
+        assert_eq!(line["rounds"][0]["tools"], json!(["search_index", "unknown"]));
         assert_eq!(line["rounds"][0]["query_counts"], json!([2]));
         assert_eq!(
             line["rounds"][0]["result_codes"],

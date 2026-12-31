@@ -1119,7 +1119,9 @@ fn stored_matches_hit(stored: &str, full: &str) -> bool {
 
 fn body_without_truncation_mark(body: &str) -> &str {
     let body = body.trim();
-    body.strip_suffix(TRUNCATED_MARK).unwrap_or(body).trim_end()
+    body.strip_suffix(TRUNCATED_MARK)
+        .unwrap_or(body)
+        .trim_end()
 }
 
 /// Whether the stored body already contains everything the current body would show.
@@ -2362,7 +2364,7 @@ pub fn tool_keeps_save_confirmation(name: &str, arguments: &str) -> bool {
     {
         return true;
     }
-    if name == TOOL_OUTPUT_FILE || name == "read_output_file" {
+    if name == TOOL_OUTPUT_FILE {
         return output_file_action(arguments) == "rename";
     }
     false
@@ -2412,6 +2414,30 @@ fn metrics_code_is_classified(name: &str) -> bool {
 
 /// Token cap for one closing-phase read, so a later round does not trim it again.
 pub const CLOSING_READ_TOKEN_CAP: usize = 2_048;
+
+/// Record one tool call the same way for chat and routine metrics.
+pub fn note_round_call(
+    round_tools: &mut Vec<String>,
+    round_query_counts: &mut Vec<u32>,
+    round_result_codes: &mut Vec<String>,
+    round_hits_new: &mut u32,
+    round_hits_seen: &mut u32,
+    name: &str,
+    arguments: &str,
+    code: &str,
+    hits_new: u32,
+    hits_seen: u32,
+) {
+    round_tools.push(name.to_string());
+    if name == TOOL_SEARCH {
+        round_query_counts.push(metrics_search_query_count(arguments));
+    }
+    if name == TOOL_SEARCH || name == TOOL_SEARCH_WEB {
+        *round_hits_new = round_hits_new.saturating_add(hits_new);
+        *round_hits_seen = round_hits_seen.saturating_add(hits_seen);
+    }
+    round_result_codes.push(metrics_result_code(name, code).to_string());
+}
 
 fn create_html_reject_code(arguments: &str) -> &'static str {
     let trimmed = arguments.trim();
@@ -2937,15 +2963,13 @@ fn tool_read_unit_batch(
                 };
                 let preview = hit_body_capped(&enrich_hit(state, &hit), READ_BODY_CAP);
                 let mut add = preview.chars().count();
-                if let Ok(Some(pending)) = state
-                    .db
-                    .find_pending_llm_source(thread_id, &hit.path, &hit.id)
+                if let Ok(Some(pending)) =
+                    state.db.find_pending_llm_source(thread_id, &hit.path, &hit.id)
                 {
                     add = add.max(pending.body.chars().count());
                 }
-                if let Ok(Some(cited)) = state
-                    .db
-                    .find_cited_llm_source(thread_id, &hit.path, &hit.id)
+                if let Ok(Some(cited)) =
+                    state.db.find_cited_llm_source(thread_id, &hit.path, &hit.id)
                 {
                     add = add.max(cited.body.chars().count());
                 }
@@ -2976,13 +3000,18 @@ fn tool_read_unit_batch(
     if content.trim().is_empty() {
         content = "本文が空です。".into();
     }
+    let result_code = if new_rows.is_empty() {
+        "err_runtime"
+    } else {
+        "ok"
+    };
     Ok(ToolExec {
         content,
         consumed,
         saved_file: None,
         wrote_note_id: None,
         removed_keep_keys: Vec::new(),
-        result_code: "ok",
+        result_code,
         hits_new: 0,
         hits_seen: 0,
     })
@@ -4874,11 +4903,11 @@ fn read_saved_range(
     let start = match optional_char_pos(args.get("start"), "start") {
         Ok(Some(start)) => start,
         Ok(None) => 1,
-        Err(message) => return finish_read(message, consumed),
+        Err(message) => return finish_read(message, consumed).with_code("err_bad_args"),
     };
     let end = match optional_char_pos(args.get("end"), "end") {
         Ok(end) => end,
-        Err(message) => return finish_read(message, consumed),
+        Err(message) => return finish_read(message, consumed).with_code("err_bad_args"),
     };
     match crate::llm::articles::char_range(&text, start, end) {
         Ok(range) => {
@@ -4891,7 +4920,7 @@ fn read_saved_range(
                 consumed,
             )
         }
-        Err(err) => finish_read(char_range_message(err), consumed),
+        Err(err) => finish_read(char_range_message(err), consumed).with_code("err_bad_args"),
     }
 }
 
@@ -5302,7 +5331,7 @@ fn tool_search_web(
     web_search: bool,
 ) -> Result<ToolExec, String> {
     if !web_search {
-        return Ok(ToolExec::text("ウェブ検索がオフです。"));
+        return Ok(ToolExec::text("ウェブ検索がオフです。").with_code("err_runtime"));
     }
     let query = args
         .get("query")
@@ -5634,7 +5663,8 @@ fn dispatch_tool(
             if !thread_index_search_enabled(state, thread_id) {
                 return Ok(ToolExec::text(
                     "インデックス検索はオフです。添付・ノート・出典は読めます。",
-                ));
+                )
+                .with_code("err_runtime"));
             }
             let queries = search_queries_from_args(&args);
             if queries.is_empty() {
@@ -5682,7 +5712,8 @@ fn dispatch_tool(
                 {
                     return Ok(ToolExec::text(
                         "メールはこの検索範囲の対象外です。別PCの共有ファイルだけが対象です。",
-                    ));
+                    )
+                    .with_code("err_bad_args"));
                 }
             }
             let collected = run_search_queries(
@@ -5721,8 +5752,7 @@ fn dispatch_tool(
                 }
             }
             let outside_prefixes = preferred;
-            let web_outcome: Option<Result<Vec<crate::llm::searxng::WebHit>, String>> = if !ran_web
-            {
+            let web_outcome: Option<Result<Vec<crate::llm::searxng::WebHit>, String>> = if !ran_web {
                 None
             } else if web_successes == 0 {
                 Some(Err(web_errors.join(" ")))
@@ -5933,9 +5963,9 @@ fn dispatch_tool(
                 wrote_note_id: None,
                 removed_keep_keys: Vec::new(),
                 result_code: "ok",
-                hits_new: 0,
-                hits_seen: 0,
-            })
+            hits_new: 0,
+            hits_seen: 0,
+        })
         }
         TOOL_READ_URL => {
             if !web_search {
@@ -5946,9 +5976,9 @@ fn dispatch_tool(
                     wrote_note_id: None,
                     removed_keep_keys: Vec::new(),
                     result_code: "ok",
-                    hits_new: 0,
-                    hits_seen: 0,
-                });
+            hits_new: 0,
+            hits_seen: 0,
+        });
             }
             let url = args
                 .get("url")
@@ -5964,9 +5994,9 @@ fn dispatch_tool(
                     wrote_note_id: None,
                     removed_keep_keys: Vec::new(),
                     result_code: "ok",
-                    hits_new: 0,
-                    hits_seen: 0,
-                });
+            hits_new: 0,
+            hits_seen: 0,
+        });
             }
             if let Some(existing) = state
                 .db
@@ -5985,9 +6015,9 @@ fn dispatch_tool(
                         wrote_note_id: None,
                         removed_keep_keys: Vec::new(),
                         result_code: "ok",
-                        hits_new: 0,
-                        hits_seen: 0,
-                    });
+            hits_new: 0,
+            hits_seen: 0,
+        });
                 }
             }
             let settings = state.settings.read().clone();
@@ -6005,9 +6035,9 @@ fn dispatch_tool(
                         wrote_note_id: None,
                         removed_keep_keys: Vec::new(),
                         result_code: "ok",
-                        hits_new: 0,
-                        hits_seen: 0,
-                    });
+            hits_new: 0,
+            hits_seen: 0,
+        });
                 }
             };
             let mut body = page.body;
@@ -6050,9 +6080,9 @@ fn dispatch_tool(
                 wrote_note_id: None,
                 removed_keep_keys: Vec::new(),
                 result_code: "ok",
-                hits_new: 0,
-                hits_seen: 0,
-            })
+            hits_new: 0,
+            hits_seen: 0,
+        })
         }
         TOOL_LIST_NOTES => Ok(tool_list_notes(state, thread_id, &args)),
         TOOL_READ_NOTE => Ok(tool_read_note(state, thread_id, &args)),
@@ -6841,7 +6871,11 @@ mod tests {
             r#"{"cite_no":1,"start":"abc"}"#,
             r#"{"cite_no":1,"start":20,"end":5}"#,
         ] {
-            assert_eq!(metrics_read_unit_count(arguments), 0, "{arguments}");
+            assert_eq!(
+                metrics_read_unit_count(arguments),
+                0,
+                "{arguments}"
+            );
         }
         assert_eq!(metrics_read_unit_count(r#"{"cite_no":1}"#), 1);
         assert_eq!(
@@ -6854,11 +6888,15 @@ mod tests {
         );
         let huge = i64::MAX;
         assert_eq!(
-            metrics_read_unit_count(&format!(r#"{{"cite_no":1,"start":1,"end":{huge}}}"#)),
+            metrics_read_unit_count(&format!(
+                r#"{{"cite_no":1,"start":1,"end":{huge}}}"#
+            )),
             1
         );
         assert_eq!(
-            metrics_read_unit_count(&format!(r#"{{"cite_no":1,"start":{huge},"end":1}}"#)),
+            metrics_read_unit_count(&format!(
+                r#"{{"cite_no":1,"start":{huge},"end":1}}"#
+            )),
             0
         );
         assert_eq!(
@@ -10597,8 +10635,7 @@ mod tests {
             &state,
             &thread.id,
             TOOL_READ,
-            &serde_json::json!({ "paragraph_id": paragraph_id, "with_neighbors": true })
-                .to_string(),
+            &serde_json::json!({ "paragraph_id": paragraph_id, "with_neighbors": true }).to_string(),
             None,
             false,
             "req",
@@ -10606,11 +10643,7 @@ mod tests {
             Some(memory),
             None,
         );
-        assert!(
-            neighbors.content.contains("段落本文"),
-            "{}",
-            neighbors.content
-        );
+        assert!(neighbors.content.contains("段落本文"), "{}", neighbors.content);
         assert!(
             !neighbors.content.contains("本文が空です"),
             "{}",
@@ -10780,12 +10813,8 @@ mod tests {
         assert_eq!(consecutive_parallel_read_end(&names, 2), 2);
         assert_eq!(consecutive_parallel_read_end(&names, 5), 7);
         assert!(!tool_may_run_in_parallel(TOOL_WRITE_NOTE));
-        assert!(!tool_may_run_in_parallel(
-            crate::llm::output_files::TOOL_OUTPUT_FILE
-        ));
-        assert!(!tool_may_run_in_parallel(
-            crate::llm::subagent::TOOL_DELEGATE
-        ));
+        assert!(!tool_may_run_in_parallel(crate::llm::output_files::TOOL_OUTPUT_FILE));
+        assert!(!tool_may_run_in_parallel(crate::llm::subagent::TOOL_DELEGATE));
     }
 
     #[test]
@@ -10849,10 +10878,8 @@ mod tests {
         );
         let stored = state.db.list_llm_sources(&thread.id).unwrap();
         assert!(
-            stored
-                .iter()
-                .any(|row| row.body.contains("元の本文です。")
-                    && !row.body.contains("追記された一文")),
+            stored.iter().any(|row| row.body.contains("元の本文です。")
+                && !row.body.contains("追記された一文")),
             "{stored:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -10999,7 +11026,11 @@ mod tests {
             &format!(r#"{{"query":"UniqueRank{unique}","k":16}}"#),
             &memory,
         );
-        assert!(!second.content.contains("既読"), "{}", second.content);
+        assert!(
+            !second.content.contains("既読"),
+            "{}",
+            second.content
+        );
         assert!(
             second.content.contains(&"さ".repeat(350)),
             "{}",
@@ -11122,11 +11153,7 @@ mod tests {
             "req",
             &HashMap::new(),
         );
-        assert!(
-            partial.content.contains("WebHitTitle"),
-            "{}",
-            partial.content
-        );
+        assert!(partial.content.contains("WebHitTitle"), "{}", partial.content);
         assert!(
             partial.content.contains("ウェブ検索に失敗"),
             "{}",
@@ -11189,16 +11216,8 @@ mod tests {
             &memory,
         );
         assert!(!promoted.content.contains("既読"), "{}", promoted.content);
-        assert!(
-            !promoted.content.contains(TRUNCATED_MARK),
-            "{}",
-            promoted.content
-        );
-        assert!(
-            promoted.content.contains("EdgeUnique"),
-            "{}",
-            promoted.content
-        );
+        assert!(!promoted.content.contains(TRUNCATED_MARK), "{}", promoted.content);
+        assert!(promoted.content.contains("EdgeUnique"), "{}", promoted.content);
 
         // (b) read_unit must return the complete paragraph, not the earlier truncated stub.
         let read = run_named_tool(
@@ -11262,12 +11281,7 @@ mod tests {
         );
         let stored = state.db.get_llm_source(&short.id).unwrap().unwrap();
         assert!(!stored.body.ends_with(TRUNCATED_MARK), "{}", stored.body);
-        assert_eq!(
-            stored.body.chars().count(),
-            300,
-            "{}",
-            stored.body.chars().count()
-        );
+        assert_eq!(stored.body.chars().count(), 300, "{}", stored.body.chars().count());
         assert_eq!(stored.body, shortened);
         let _ = std::fs::remove_dir_all(&dir);
     }
