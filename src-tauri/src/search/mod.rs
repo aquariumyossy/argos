@@ -687,9 +687,11 @@ fn search_mail(
         )?
     } else {
         let mut merged = Vec::new();
+        let mut ran = false;
         if settings.mail_enabled {
             if let Some(paths) = filter.outlook_mail_paths.as_deref() {
                 if !paths.is_empty() {
+                    ran = true;
                     merged.extend(mail.search_filtered_schemes(
                         query,
                         fetch,
@@ -706,6 +708,7 @@ fn search_mail(
         if settings.chatwork_enabled {
             if let Some(paths) = filter.chatwork_mail_paths.as_deref() {
                 if !paths.is_empty() {
+                    ran = true;
                     merged.extend(mail.search_filtered_schemes(
                         query,
                         fetch,
@@ -718,6 +721,9 @@ fn search_mail(
                     )?);
                 }
             }
+        }
+        if !ran {
+            note_match_search(false);
         }
         merged
     };
@@ -793,9 +799,11 @@ fn search_local_with_mail(
         if filter.skip_files() {
             // Filesystem folder scope does not apply to Outlook paths.
             if !should_query_mail(settings, None, exts, filter) {
+                note_match_search(false);
                 return Ok(Vec::new());
             }
             let Some(mail_be) = mail else {
+                note_match_search(false);
                 return Ok(Vec::new());
             };
             return search_mail(

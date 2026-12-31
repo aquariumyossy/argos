@@ -2691,7 +2691,11 @@ impl TantivyBackend {
             units.sort_by(|a, b| b.score.total_cmp(&a.score));
             let units = dedupe_path_units(units);
             // Count the fetched units before the per-file cap and the result limit.
+            // Keep walking every fetched path after the display list is full.
             note_fetched_hits(&units);
+            if hits.len() >= limit {
+                continue;
+            }
             let match_count = units.len() as u32;
             let paragraphs: Vec<ParagraphHit> = units
                 .iter()
@@ -2716,9 +2720,6 @@ impl TantivyBackend {
                 if hits.len() >= limit {
                     break;
                 }
-            }
-            if hits.len() >= limit {
-                break;
             }
         }
         if opts.per_file_units.is_some() {

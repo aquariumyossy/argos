@@ -6159,6 +6159,7 @@ fn dispatch_tool(
                 };
                 let before_rows = new_rows.len();
                 let before_already = already.len();
+                let before_seen = seen_cites.len();
                 persist_search_hit(
                     state,
                     thread_id,
@@ -6171,7 +6172,9 @@ fn dispatch_tool(
                     &mut consumed,
                 )?;
                 if !hit.source.eq_ignore_ascii_case("remote")
-                    && (new_rows.len() > before_rows || already.len() > before_already)
+                    && (new_rows.len() > before_rows
+                        || already.len() > before_already
+                        || seen_cites.len() > before_seen)
                 {
                     shown_local += 1;
                 }
@@ -6286,12 +6289,33 @@ fn dispatch_tool(
             let mut search_totals = None;
             let search_mode = state.settings.read().search_mode.clone();
             let remote_only_thread = scopes_are_remote_only(&scopes.outer);
-            if local_totals.searched && search_mode != "remote" && !remote_only_thread {
+            if search_mode == "remote" || remote_only_thread {
+                // Keep one metrics row per search_index call. The count is unknown here.
+                search_totals = Some(SearchMatchTotals {
+                    paragraphs: None,
+                    files: None,
+                    shown: None,
+                    at_limit: None,
+                });
+            } else if local_totals.searched {
                 let local_only = search_mode == "hybrid";
                 let mut counted = local_totals.hits;
                 let mut seen = HashSet::new();
                 counted.retain(|hit| seen.insert(hit.id.clone()));
+                // Preferred-folder retrieval can show local hits the outer count skipped.
+                for hit in &hits {
+                    if hit.source.eq_ignore_ascii_case("remote") || hit.id.is_empty() {
+                        continue;
+                    }
+                    if seen.insert(hit.id.clone()) {
+                        counted.push(hit.clone());
+                    }
+                }
                 let (paragraphs, files) = count_fetched_hits(&counted);
+                debug_assert!(
+                    paragraphs >= shown_local,
+                    "match count {paragraphs} is below shown {shown_local}"
+                );
                 let line = format_match_totals_line(
                     paragraphs,
                     files,
@@ -13363,6 +13387,225 @@ mod tests {
             read.content
         );
         assert!(!read.content.contains("absent"), "{}", read.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn totals_line(found: &str) -> &str {
+        found
+            .lines()
+            .find(|line| line.starts_with("一致:") || line.starts_with("このPC:"))
+            .unwrap_or_else(|| panic!("missing totals line: {found}"))
+    }
+
+    fn totals_match_and_shown(found: &str) -> (usize, usize) {
+        let line = totals_line(found);
+        let matched = line
+            .split("段落")
+            .next()
+            .and_then(|head| head.rsplit(':').next())
+            .map(str::trim)
+            .map(|n| n.trim_end_matches("以上"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("bad match count: {line}"));
+        let shown = line
+            .split("表示: ")
+            .nth(1)
+            .and_then(|rest| rest.split("段落").next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("bad shown count: {line}"));
+        (matched, shown)
+    }
+
+    #[test]
+    fn search_index_counts_files_past_the_collapse_window() {
+        let dir = test_dir("match-totals-collapse");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..100 {
+            let path = root.join(format!("collapse{n}.txt"));
+            let body = format!("CollapseMatchTerm 資料{n}の本文です。十分な長さの段落です。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"CollapseMatchTerm","k":8}"#,
+            None,
+        );
+        assert!(found.contains("一致: 100段落 / 100ファイル。"), "{found}");
+        assert!(!found.contains("以上"), "{found}");
+        let (matched, shown) = totals_match_and_shown(&found);
+        assert_eq!(matched, 100, "{found}");
+        assert!(shown < matched, "{found}");
+        assert!(matched >= shown, "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_send_seen_hits_count_toward_shown() {
+        let dir = test_dir("seen-shown");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "SeenShownTerm 同じ段落の本文です。十分な長さの本文を置きます。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let memory = std::sync::Arc::new(parking_lot::Mutex::new(SendHitMemory::default()));
+        let first = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"SeenShownTerm","k":16}"#,
+            &memory,
+        );
+        remember_delivered_hits(&state, &thread.id, &first.consumed, &first.content, &memory);
+        let second = search_with_memory(
+            &state,
+            &thread.id,
+            r#"{"query":"SeenShownTerm","k":16}"#,
+            &memory,
+        );
+        assert!(second.content.contains("既読"), "{}", second.content);
+        let (_, shown) = totals_match_and_shown(&second.content);
+        assert!(shown > 0, "{}", second.content);
+        assert!(
+            !second.content.contains("表示: 0段落。"),
+            "{}",
+            second.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferred_folder_match_count_covers_shown_hits() {
+        let dir = test_dir("prefer-shown");
+        let state = search_test_state(&dir);
+        let root = dir.join("docs");
+        let alpha = root.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..210 {
+            let path = root.join(format!("outer{n}.txt"));
+            let body = format!(
+                "PreferShownTerm PreferShownTerm PreferShownTerm 外側の資料{n}です。十分な長さです。"
+            );
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        for n in 0..4 {
+            let path = alpha.join(format!("inner{n}.txt"));
+            let body = format!("PreferShownTerm 優先フォルダの資料{n}です。十分な長さです。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            &serde_json::json!({
+                "query": "PreferShownTerm",
+                "k": 16,
+                "path_prefix": alpha.to_string_lossy(),
+            })
+            .to_string(),
+            None,
+        );
+        assert!(
+            found.contains("優先フォルダ") || found.contains("inner"),
+            "{found}"
+        );
+        let (matched, shown) = totals_match_and_shown(&found);
+        assert!(shown > 0, "{found}");
+        assert!(matched >= shown, "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_scoped_sender_search_with_no_hits_emits_zero_line() {
+        let dir = test_dir("from-zero-count");
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        let alpha = root.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = alpha.join("memo.txt");
+        let body = "FromZeroTerm 案件のメモです。十分な長さです。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let scope = alpha.to_string_lossy().to_string();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"FromZeroTerm","k":16,"from":"いない送信者"}"#,
+            Some(&scope),
+        );
+        assert!(found.contains("一致: 0段落 / 0ファイル。"), "{found}");
+        assert!(found.contains("表示: 0段落。"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_search_records_null_match_totals() {
+        let dir = test_dir("remote-null-totals");
+        let state = search_test_state(&dir);
+        state.settings.write().search_mode = "remote".into();
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("memo.txt");
+        let body = "RemoteNullTerm 本文です。十分な長さの段落です。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let remote = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"query":"RemoteNullTerm","k":16}"#,
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(!remote.content.contains("一致:"), "{}", remote.content);
+        assert_eq!(
+            remote.search_totals,
+            Some(SearchMatchTotals {
+                paragraphs: None,
+                files: None,
+                shown: None,
+                at_limit: None,
+            })
+        );
+        state.settings.write().search_mode = "local".into();
+        let scoped = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            r#"{"query":"RemoteNullTerm","k":16}"#,
+            Some("source:remote"),
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert!(!scoped.content.contains("一致:"), "{}", scoped.content);
+        assert_eq!(
+            scoped.search_totals,
+            Some(SearchMatchTotals {
+                paragraphs: None,
+                files: None,
+                shown: None,
+                at_limit: None,
+            })
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
