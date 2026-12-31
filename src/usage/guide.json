@@ -68,7 +68,7 @@
     {
       "id": "tools-chat",
       "title": "チャットのツール",
-      "body": "search_index の query は単語を空白区切り。法令は『民法 第555条』。条文本文は law_article。時期は after / before（YYYY-MM-DD）。メール送信者は from。path_prefix は優先するだけで、フォルダ内に限定するには restrict: true も付ける。0件なら語や期間を広げる。ウェブ結果は（ウェブ）と付く。スニペットだけでは足りない URL は read_url。利用者が貼った URL は出典にあるので read_url しない。予定表は list_calendar（索引の期間はファイル用）。画像の原本は look_image だけが画素を送る。"
+      "body": "search_index の queries の各語は単語を空白区切り。法令は『民法 第555条』。条文本文は law_article。時期は after / before（YYYY-MM-DD）。メール送信者は from。path_prefix は優先するだけで、フォルダ内に限定するには restrict: true も付ける。0件なら語や期間を広げる。ウェブ結果は（ウェブ）と付く。スニペットだけでは足りない URL は read_url。利用者が貼った URL は出典にあるので read_url しない。予定表は list_calendar（索引の期間はファイル用）。画像の原本は look_image だけが画素を送る。"
     }
   ]
 }

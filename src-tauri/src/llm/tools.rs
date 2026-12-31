@@ -264,7 +264,7 @@ pub fn tools_schema_with(
                             "type": "array",
                             "minItems": 1,
                             "items": { "type": "string", "minLength": 1 },
-                            "description": "複数の検索語。1回でまとめて検索し、結果を統合する。最大8件。索引のヒット件数上限は全語で共有する。query だけでも従来どおり使える。"
+                            "description": "複数の検索語。1回でまとめて検索し、結果を統合する。最大8件。索引のヒット件数上限は全語で共有する。"
                         },
                         "path_prefix": {
                             "type": "string",
@@ -6852,6 +6852,7 @@ mod tests {
             "{schema}"
         );
         assert!(!schema.contains("足りなければ再検索してよい"), "{schema}");
+        assert!(!schema.contains("query だけでも従来どおり使える"), "{schema}");
         assert_eq!(MAX_SEARCH_QUERIES, 8);
         assert_eq!(MAX_READ_UNITS, 8);
         assert_eq!(MAX_READ_BATCH_CHARS, 24_000);
