@@ -324,6 +324,9 @@ fn plain_paragraph(text: &str) -> DocBlock {
             underline: false,
         }],
         page_break_before: false,
+        indent_left_px: 0,
+        indent_right_px: 0,
+        text_indent_px: 0,
     }
 }
 
