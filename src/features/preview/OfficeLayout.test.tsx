@@ -101,6 +101,7 @@ describe("office layout preview", () => {
     expect(title.closest("span")?.className).toContain("office-italic");
     expect(screen.getByText("改ページ")).toBeTruthy();
     expect(screen.getByText("右寄せ").closest("p")?.className).toContain("office-align-right");
+    expect(screen.getByText("右寄せ").closest("p")?.getAttribute("style")).toBeNull();
     const merged = screen.getByText("横").closest("td");
     expect(merged?.getAttribute("colspan")).toBe("2");
     expect(screen.getByText("縦").closest("td")?.getAttribute("rowspan")).toBe("2");
@@ -174,6 +175,94 @@ describe("office layout preview", () => {
     expect(table?.className).toContain("office-table-plain");
     expect(table?.querySelector("col")?.getAttribute("style")).toContain("120px");
     expect(document.querySelector(".office-page")?.getAttribute("style")).toContain("794px");
+  });
+
+  it("starts a left-aligned sender block at its paragraph indent", () => {
+    const doc: OfficePreview = {
+      kind: "docx",
+      partial: false,
+      notice: null,
+      blocks: [
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          runs: [{ text: "本文の段落です。", bold: false, italic: false }],
+        },
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          indentLeftPx: 280,
+          runs: [{ text: "東京都〇〇区", bold: false, italic: false }],
+        },
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          indentLeftPx: 280,
+          runs: [{ text: "弁護士 甲", bold: false, italic: false }],
+        },
+        {
+          type: "paragraph",
+          heading: 0,
+          align: "left",
+          indentLeftPx: 28,
+          indentRightPx: 48,
+          textIndentPx: -14,
+          runs: [{ text: "ぶら下げ", bold: false, italic: false }],
+        },
+      ],
+      sheets: [],
+    };
+    render(<OfficeLayout doc={doc} query="" />);
+    const body = screen.getByText("本文の段落です。").closest("p");
+    expect(body?.className).not.toContain("office-align-right");
+    expect(body?.getAttribute("style")).toBeNull();
+    const address = screen.getByText("東京都〇〇区").closest("p");
+    expect(address?.className).not.toContain("office-align-right");
+    expect(address?.getAttribute("style")).toContain("margin-left: 280px");
+    const signer = screen.getByText("弁護士 甲").closest("p");
+    expect(signer?.getAttribute("style")).toContain("margin-left: 280px");
+    const hanging = screen.getByText("ぶら下げ").closest("p");
+    expect(hanging?.getAttribute("style")).toContain("margin-left: 28px");
+    expect(hanging?.getAttribute("style")).toContain("margin-right: 48px");
+    expect(hanging?.getAttribute("style")).toContain("text-indent: -14px");
+  });
+
+  it("reads the camelCase indent keys emitted by the preview backend", () => {
+    const doc = JSON.parse(`{
+      "kind": "docx",
+      "partial": false,
+      "notice": null,
+      "blocks": [
+        {
+          "type": "paragraph",
+          "heading": 0,
+          "align": "left",
+          "runs": [{ "text": "東京都〇〇区", "bold": false, "italic": false }],
+          "indentLeftPx": 280
+        },
+        {
+          "type": "paragraph",
+          "heading": 0,
+          "align": "left",
+          "runs": [{ "text": "弁護士 甲", "bold": false, "italic": false }],
+          "indentLeftPx": 280,
+          "indentRightPx": 24,
+          "textIndentPx": -14
+        }
+      ],
+      "sheets": []
+    }`) as OfficePreview;
+    render(<OfficeLayout doc={doc} query="" />);
+    const address = screen.getByText("東京都〇〇区").closest("p");
+    expect(address?.className).not.toContain("office-align-right");
+    expect(address?.getAttribute("style")).toContain("margin-left: 280px");
+    const signer = screen.getByText("弁護士 甲").closest("p");
+    expect(signer?.getAttribute("style")).toContain("margin-left: 280px");
+    expect(signer?.getAttribute("style")).toContain("margin-right: 24px");
+    expect(signer?.getAttribute("style")).toContain("text-indent: -14px");
   });
 
   it("paints Excel column width, bold, fill, border, alignment, wrap and a merge", () => {

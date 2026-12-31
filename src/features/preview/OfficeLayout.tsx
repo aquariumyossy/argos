@@ -513,6 +513,7 @@ function Blocks({
           <p
             key={index}
             className={`office-p${heading}${align}`}
+            style={paragraphIndentStyle(block)}
             data-preview-unit={anchorId && winner === block ? anchorId : undefined}
           >
             {block.runs.length === 0 ? (
@@ -529,6 +530,14 @@ function Blocks({
       })}
     </>
   );
+}
+
+function paragraphIndentStyle(block: ParagraphBlock): CSSProperties | undefined {
+  const style: CSSProperties = {};
+  if (block.indentLeftPx) style.marginLeft = `${block.indentLeftPx}px`;
+  if (block.indentRightPx) style.marginRight = `${block.indentRightPx}px`;
+  if (block.textIndentPx) style.textIndent = `${block.textIndentPx}px`;
+  return Object.keys(style).length ? style : undefined;
 }
 
 function fontStack(name: string): string {

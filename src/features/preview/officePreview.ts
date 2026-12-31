@@ -18,6 +18,12 @@ export type DocBlock =
       runs: TextRun[];
       /** Starts a new sheet when an earlier sheet already has text. */
       pageBreakBefore?: boolean;
+      /** Left indent in CSS pixels. Absent when the paragraph sits on the margin. */
+      indentLeftPx?: number;
+      /** Right indent in CSS pixels. */
+      indentRightPx?: number;
+      /** First-line indent in CSS pixels. Negative for a hanging indent. */
+      textIndentPx?: number;
     }
   | {
       type: "table";

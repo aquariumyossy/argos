@@ -155,6 +155,8 @@ pub(super) fn layout_sections(sections: Vec<SectionIn>) -> (Vec<DocBlock>, Vec<D
                 geom = next_geom.clone();
             }
             let (content_w, limit) = content_box(&geom);
+            let mut block = block;
+            clamp_block_indent(&mut block, content_w);
             let height = block_height(&block, content_w);
             if !indices.is_empty() && used + height > limit {
                 pages.push(geom.to_page(std::mem::take(&mut indices)));
@@ -197,11 +199,72 @@ fn content_box(page: &PageBox) -> (f32, f32) {
     (width, height)
 }
 
+fn clamp_block_indent(block: &mut DocBlock, content_width: f32) {
+    match block {
+        DocBlock::Paragraph {
+            indent_left_px,
+            indent_right_px,
+            text_indent_px,
+            ..
+        } => {
+            let max = content_width.max(0.0).round() as i32;
+            *indent_left_px = (*indent_left_px).clamp(-max, max);
+            *indent_right_px = (*indent_right_px).clamp(-max, max);
+            *text_indent_px = (*text_indent_px).clamp(-max, max);
+        }
+        DocBlock::Table {
+            rows,
+            col_widths_px,
+            ..
+        } => {
+            let span_fallback = content_width;
+            for row in rows {
+                let span: u32 = row.cells.iter().map(|cell| cell.colspan.max(1)).sum();
+                let even = (span_fallback / span.max(1) as f32).max(24.0);
+                let mut col = 0usize;
+                for cell in &mut row.cells {
+                    let width = cell_width(col_widths_px, col, cell.colspan.max(1), even);
+                    for child in &mut cell.blocks {
+                        clamp_block_indent(child, width);
+                    }
+                    col += cell.colspan.max(1) as usize;
+                }
+            }
+        }
+        DocBlock::PageBreak => {}
+    }
+}
+
+fn cell_width(widths: &[u32], start: usize, span: u32, fallback: f32) -> f32 {
+    if widths.is_empty() {
+        return fallback;
+    }
+    let mut sum = 0u32;
+    for offset in 0..span as usize {
+        if let Some(width) = widths.get(start + offset) {
+            sum = sum.saturating_add(*width);
+        }
+    }
+    if sum == 0 {
+        fallback
+    } else {
+        sum as f32
+    }
+}
+
 fn block_height(block: &DocBlock, content_width: f32) -> f32 {
     match block {
         DocBlock::PageBreak => 0.0,
-        DocBlock::Paragraph { heading, runs, .. } => {
-            paragraph_height(*heading, runs, content_width)
+        DocBlock::Paragraph {
+            heading,
+            runs,
+            indent_left_px,
+            indent_right_px,
+            ..
+        } => {
+            let width =
+                (content_width - *indent_left_px as f32 - *indent_right_px as f32).max(24.0);
+            paragraph_height(*heading, runs, width)
         }
         DocBlock::Table { rows, .. } => table_height(rows, content_width),
     }
@@ -324,6 +387,9 @@ fn plain_paragraph(text: &str) -> DocBlock {
             underline: false,
         }],
         page_break_before: false,
+        indent_left_px: 0,
+        indent_right_px: 0,
+        text_indent_px: 0,
     }
 }
 
@@ -383,6 +449,29 @@ mod tests {
         assert!(page_text(&flat, &pages[0]).contains("前"));
         assert!(!page_text(&flat, &pages[0]).contains("後"));
         assert!(page_text(&flat, &pages[1]).contains("後"));
+    }
+
+    #[test]
+    fn indented_paragraphs_wrap_sooner_when_estimating_page_height() {
+        let text = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん";
+        let plain = plain_paragraph(text);
+        let mut indented = plain_paragraph(text);
+        if let DocBlock::Paragraph {
+            indent_left_px,
+            indent_right_px,
+            ..
+        } = &mut indented
+        {
+            *indent_left_px = 280;
+            *indent_right_px = 40;
+        }
+        let width = 220.0;
+        let plain_h = block_height(&plain, width);
+        let indented_h = block_height(&indented, width);
+        assert!(
+            indented_h > plain_h,
+            "indent should narrow the line and add wraps: {indented_h} vs {plain_h}"
+        );
     }
 
     #[test]

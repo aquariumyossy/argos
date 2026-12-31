@@ -49,6 +49,31 @@ struct RawStyle {
     size: Option<f32>,
     font: Option<String>,
     numbered: bool,
+    num_id: Option<u32>,
+    num_ilvl: Option<u32>,
+    indent: IndentSpec,
+}
+
+const DEFAULT_PARAGRAPH_STYLE: &str = "\0defaultParagraph";
+
+/// Paragraph indent from `w:ind`. Character counts are hundredths of a character.
+#[derive(Clone, Default)]
+struct IndentSpec {
+    left: Option<i32>,
+    right: Option<i32>,
+    left_chars: Option<i32>,
+    right_chars: Option<i32>,
+    first_line: Option<i32>,
+    first_line_chars: Option<i32>,
+    hanging: Option<i32>,
+    hanging_chars: Option<i32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct IndentPx {
+    left: i32,
+    right: i32,
+    text: i32,
 }
 
 enum Piece {
@@ -75,6 +100,7 @@ struct PProps {
     num_ilvl: u32,
     page_break_before: bool,
     closes_section: Option<SectionProps>,
+    indent: IndentSpec,
 }
 
 #[derive(Default)]
@@ -88,6 +114,7 @@ struct NumLevel {
     format: String,
     text: String,
     suff: String,
+    indent: IndentSpec,
 }
 
 struct NumDef {
@@ -438,9 +465,25 @@ fn parse_paragraph(
     partial: &mut bool,
     depth: u32,
 ) -> Result<ParsedParagraph, String> {
+    let defaults = paragraph_defaults(styles);
     let mut heading = 0u8;
     let mut align = Align::Left;
-    let mut look = resolve_style(styles, "", 0).look;
+    let mut look = defaults.look;
+    let style_indent = defaults.indent.clone();
+    let mut indent = defaults.indent;
+    if defaults.numbered {
+        if let Some(num_id) = defaults.num_id {
+            indent = merge_paragraph_indent(
+                indent,
+                numbering,
+                true,
+                true,
+                num_id,
+                defaults.num_ilvl.unwrap_or(0),
+                &IndentSpec::default(),
+            );
+        }
+    }
     let mut page_break_before = false;
     let mut closes_section = None;
     let mut pieces = Vec::new();
@@ -448,12 +491,22 @@ fn parse_paragraph(
         match reader.next()? {
             Ev::Start(name, _) => match name.as_str() {
                 "pPr" => {
-                    let props = parse_ppr(reader, styles, look.clone())?;
+                    let props = parse_ppr(
+                        reader,
+                        styles,
+                        numbering,
+                        look.clone(),
+                        style_indent.clone(),
+                        defaults.numbered,
+                        defaults.num_id.unwrap_or(0),
+                        defaults.num_ilvl.unwrap_or(0),
+                    )?;
                     heading = props.heading;
                     if let Some(value) = props.align {
                         align = value;
                     }
                     look = props.look;
+                    indent = props.indent;
                     if props.numbered {
                         if let Some(label) = numbering.label(props.num_id, props.num_ilvl) {
                             pieces.insert(
@@ -492,7 +545,8 @@ fn parse_paragraph(
             Ev::Text(_) => {}
         }
     }
-    let mut blocks = pieces_to_blocks(pieces, heading, align);
+    let indent_px = resolve_indent_px(&indent, look.size);
+    let mut blocks = pieces_to_blocks(pieces, heading, align, indent_px);
     if page_break_before {
         if let Some(DocBlock::Paragraph {
             page_break_before: flag,
@@ -553,15 +607,27 @@ fn parse_inline(
 fn parse_ppr(
     reader: &mut XmlReader<'_>,
     styles: &HashMap<String, RawStyle>,
+    numbering: &NumState,
     base: RunLook,
+    base_indent: IndentSpec,
+    base_numbered: bool,
+    base_num_id: u32,
+    base_num_ilvl: u32,
 ) -> Result<PProps, String> {
     let mut heading = 0u8;
     let mut align = None;
     let mut look = base;
+    let mut indent = base_indent;
+    let mut direct_indent = IndentSpec::default();
     let mut from_style = false;
-    let mut numbered = false;
+    let mut numbered = base_numbered && base_num_id > 0;
+    let mut numbered_from_style = numbered;
     let mut num_id = 0u32;
     let mut num_ilvl = 0u32;
+    let mut direct_num = false;
+    let mut direct_ilvl = false;
+    let mut style_num_id = if numbered { base_num_id } else { 0 };
+    let mut style_num_ilvl = if numbered { base_num_ilvl } else { 0 };
     let mut page_break_before = false;
     let mut closes_section = None;
     loop {
@@ -577,8 +643,13 @@ fn parse_ppr(
                     &mut heading,
                     &mut align,
                     &mut look,
+                    &mut indent,
+                    &mut direct_indent,
                     &mut from_style,
                     &mut numbered,
+                    &mut numbered_from_style,
+                    &mut style_num_id,
+                    &mut style_num_ilvl,
                 );
                 if name == "rPr" {
                     let patch = parse_rpr(reader)?;
@@ -586,10 +657,22 @@ fn parse_ppr(
                 } else if name == "sectPr" {
                     closes_section = Some(read_sect_pr(reader)?);
                 } else if name == "numPr" {
-                    let (id, level) = read_num_pr(reader)?;
-                    if id > 0 {
-                        numbered = true;
-                        num_id = id;
+                    let (id, level, saw_id, saw_ilvl) = read_num_pr(reader)?;
+                    if saw_id {
+                        direct_num = true;
+                        numbered_from_style = false;
+                        if id == 0 {
+                            numbered = false;
+                            num_id = 0;
+                        } else {
+                            numbered = true;
+                            num_id = id;
+                        }
+                    }
+                    if saw_ilvl {
+                        direct_ilvl = true;
+                        num_ilvl = level;
+                    } else if saw_id {
                         num_ilvl = level;
                     }
                 } else {
@@ -599,6 +682,7 @@ fn parse_ppr(
             Ev::Empty(name, attrs) => {
                 if name == "numPr" {
                     numbered = true;
+                    numbered_from_style = false;
                 }
                 if name == "pageBreakBefore" {
                     page_break_before = flag(&attrs);
@@ -613,20 +697,42 @@ fn parse_ppr(
                     &mut heading,
                     &mut align,
                     &mut look,
+                    &mut indent,
+                    &mut direct_indent,
                     &mut from_style,
                     &mut numbered,
+                    &mut numbered_from_style,
+                    &mut style_num_id,
+                    &mut style_num_ilvl,
                 );
             }
             Ev::End(_) | Ev::Eof => {
+                let effective_id = if direct_num { num_id } else { style_num_id };
+                let effective_ilvl = if direct_ilvl || direct_num {
+                    num_ilvl
+                } else {
+                    style_num_ilvl
+                };
+                let numbered = numbered && effective_id > 0;
+                indent = merge_paragraph_indent(
+                    indent,
+                    numbering,
+                    numbered,
+                    numbered_from_style,
+                    effective_id,
+                    effective_ilvl,
+                    &direct_indent,
+                );
                 return Ok(PProps {
                     heading,
                     align,
                     look,
                     numbered,
-                    num_id,
-                    num_ilvl,
+                    num_id: effective_id,
+                    num_ilvl: effective_ilvl,
                     page_break_before,
                     closes_section,
+                    indent,
                 });
             }
             Ev::Text(_) => {}
@@ -641,8 +747,13 @@ fn apply_ppr_tag(
     heading: &mut u8,
     align: &mut Option<Align>,
     look: &mut RunLook,
+    indent: &mut IndentSpec,
+    direct_indent: &mut IndentSpec,
     from_style: &mut bool,
     numbered: &mut bool,
+    numbered_from_style: &mut bool,
+    style_num_id: &mut u32,
+    style_num_ilvl: &mut u32,
 ) {
     match name {
         "pStyle" => {
@@ -656,10 +767,23 @@ fn apply_ppr_tag(
                 }
                 if !*from_style {
                     *look = resolved.look;
+                    *indent = resolved.indent;
                     *from_style = true;
                 }
-                if resolved.numbered {
+                if resolved.num_id == Some(0) {
+                    *numbered = false;
+                    *numbered_from_style = false;
+                    *style_num_id = 0;
+                    *style_num_ilvl = 0;
+                } else if resolved.numbered {
                     *numbered = true;
+                    *numbered_from_style = true;
+                    if let Some(id) = resolved.num_id {
+                        *style_num_id = id;
+                    }
+                    if let Some(level) = resolved.num_ilvl {
+                        *style_num_ilvl = level;
+                    }
                 }
                 if *heading == 0 {
                     if let Some(level) = heading_level(id) {
@@ -678,6 +802,7 @@ fn apply_ppr_tag(
                 *align = Some(value);
             }
         }
+        "ind" => direct_indent.merge(&indent_from_attrs(attrs)),
         _ => {}
     }
 }
@@ -850,18 +975,30 @@ fn note_empty(
     }
 }
 
-fn pieces_to_blocks(pieces: Vec<Piece>, heading: u8, align: Align) -> Vec<DocBlock> {
+fn pieces_to_blocks(
+    pieces: Vec<Piece>,
+    heading: u8,
+    align: Align,
+    indent: IndentPx,
+) -> Vec<DocBlock> {
     let mut blocks = Vec::new();
     let mut runs = Vec::new();
     let mut emitted = false;
+    let mut continuation = false;
     for piece in pieces {
         match piece {
             Piece::Break => {
                 if !runs.is_empty() {
-                    blocks.push(paragraph(heading, align, std::mem::take(&mut runs)));
+                    blocks.push(paragraph(
+                        heading,
+                        align,
+                        std::mem::take(&mut runs),
+                        paragraph_indent(indent, continuation),
+                    ));
                 }
                 push_break(&mut blocks);
                 emitted = true;
+                continuation = true;
             }
             Piece::Text(run) => {
                 if !run.text.is_empty() {
@@ -871,19 +1008,35 @@ fn pieces_to_blocks(pieces: Vec<Piece>, heading: u8, align: Align) -> Vec<DocBlo
         }
     }
     if !runs.is_empty() {
-        blocks.push(paragraph(heading, align, runs));
+        blocks.push(paragraph(
+            heading,
+            align,
+            runs,
+            paragraph_indent(indent, continuation),
+        ));
     } else if !emitted {
-        blocks.push(paragraph(heading, align, Vec::new()));
+        blocks.push(paragraph(heading, align, Vec::new(), indent));
     }
     blocks
 }
 
-fn paragraph(heading: u8, align: Align, runs: Vec<TextRun>) -> DocBlock {
+fn paragraph_indent(indent: IndentPx, continuation: bool) -> IndentPx {
+    if continuation {
+        IndentPx { text: 0, ..indent }
+    } else {
+        indent
+    }
+}
+
+fn paragraph(heading: u8, align: Align, runs: Vec<TextRun>, indent: IndentPx) -> DocBlock {
     DocBlock::Paragraph {
         heading,
         align,
         runs,
         page_break_before: false,
+        indent_left_px: indent.left,
+        indent_right_px: indent.right,
+        text_indent_px: indent.text,
     }
 }
 
@@ -1209,8 +1362,29 @@ fn parse_styles(xml: &str) -> HashMap<String, RawStyle> {
             }
             Ok(Ev::Start(name, attrs)) if name == "style" => {
                 let id = attr(&attrs, "styleId").unwrap_or("").to_string();
+                let paragraph = attr(&attrs, "type").unwrap_or("paragraph") == "paragraph";
+                let is_default = matches!(attr(&attrs, "default"), Some("1" | "true" | "on"));
                 match parse_one_style(&mut reader) {
                     Ok(style) if !id.is_empty() => {
+                        if paragraph && is_default {
+                            map.insert(
+                                DEFAULT_PARAGRAPH_STYLE.to_string(),
+                                RawStyle {
+                                    based_on: Some(id.clone()),
+                                    heading: None,
+                                    align: None,
+                                    bold: None,
+                                    italic: None,
+                                    underline: None,
+                                    size: None,
+                                    font: None,
+                                    numbered: false,
+                                    num_id: None,
+                                    num_ilvl: None,
+                                    indent: IndentSpec::default(),
+                                },
+                            );
+                        }
                         map.insert(id, style);
                     }
                     _ => {}
@@ -1234,6 +1408,9 @@ fn read_doc_defaults(reader: &mut XmlReader<'_>) -> RawStyle {
         size: None,
         font: None,
         numbered: false,
+        num_id: None,
+        num_ilvl: None,
+        indent: IndentSpec::default(),
     };
     let mut depth = 1i32;
     loop {
@@ -1267,13 +1444,16 @@ fn parse_one_style(reader: &mut XmlReader<'_>) -> Result<RawStyle, String> {
         size: None,
         font: None,
         numbered: false,
+        num_id: None,
+        num_ilvl: None,
+        indent: IndentSpec::default(),
     };
     loop {
         match reader.next()? {
             Ev::Start(name, attrs) => {
                 note_style_tag(&name, &attrs, &mut style);
-                if name == "pPr" || name == "rPr" {
-                    // Children carry outline, alignment, and font. Read them, don't skip.
+                if name == "pPr" || name == "rPr" || name == "numPr" {
+                    // Children carry outline, alignment, font, and numbering. Read them, don't skip.
                     continue;
                 }
                 reader.skip_rest()?;
@@ -1310,6 +1490,17 @@ fn note_style_tag(name: &str, attrs: &[(String, String)], style: &mut RawStyle) 
             }
         }
         "numPr" => style.numbered = true,
+        "numId" => {
+            if let Some(id) = attr(attrs, "val").and_then(|v| v.parse().ok()) {
+                style.num_id = Some(id);
+                style.numbered = id > 0;
+            }
+        }
+        "ilvl" => {
+            if let Some(level) = attr(attrs, "val").and_then(|v| v.parse().ok()) {
+                style.num_ilvl = Some(level);
+            }
+        }
         "sz" | "szCs" => {
             if style.size.is_none() || name == "sz" {
                 if let Some(size) = attr(attrs, "val").and_then(half_points) {
@@ -1317,6 +1508,7 @@ fn note_style_tag(name: &str, attrs: &[(String, String)], style: &mut RawStyle) 
                 }
             }
         }
+        "ind" => style.indent.merge(&indent_from_attrs(attrs)),
         _ => {}
     }
 }
@@ -1326,6 +1518,9 @@ struct Resolved {
     align: Option<Align>,
     look: RunLook,
     numbered: bool,
+    num_id: Option<u32>,
+    num_ilvl: Option<u32>,
+    indent: IndentSpec,
 }
 
 fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Resolved {
@@ -1335,6 +1530,9 @@ fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Res
             align: None,
             look: RunLook::default(),
             numbered: false,
+            num_id: None,
+            num_ilvl: None,
+            indent: IndentSpec::default(),
         };
     }
     let Some(style) = styles.get(id).cloned() else {
@@ -1348,6 +1546,9 @@ fn resolve_style(styles: &HashMap<String, RawStyle>, id: &str, depth: u8) -> Res
             align: None,
             look: RunLook::default(),
             numbered: false,
+            num_id: None,
+            num_ilvl: None,
+            indent: IndentSpec::default(),
         };
     };
     resolve_style_from(styles, &style, id, depth)
@@ -1369,6 +1570,9 @@ fn resolve_style_from(
             align: None,
             look: RunLook::default(),
             numbered: false,
+            num_id: None,
+            num_ilvl: None,
+            indent: IndentSpec::default(),
         }
     };
     if let Some(level) = style.heading {
@@ -1377,9 +1581,20 @@ fn resolve_style_from(
     if let Some(align) = style.align {
         resolved.align = Some(align);
     }
-    if style.numbered {
+    if style.num_id == Some(0) {
+        resolved.numbered = false;
+        resolved.num_id = Some(0);
+        resolved.num_ilvl = None;
+    } else if style.numbered {
         resolved.numbered = true;
+        if style.num_id.is_some() {
+            resolved.num_id = style.num_id;
+        }
     }
+    if style.num_ilvl.is_some() && resolved.num_id != Some(0) {
+        resolved.num_ilvl = style.num_ilvl;
+    }
+    resolved.indent.merge(&style.indent);
     if let Some(bold) = style.bold {
         resolved.look.bold = bold;
     }
@@ -1440,6 +1655,171 @@ fn parse_align(val: &str) -> Option<Align> {
         "left" | "start" => Some(Align::Left),
         _ => None,
     }
+}
+
+impl IndentSpec {
+    fn merge(&mut self, other: &IndentSpec) {
+        merge_side(
+            &mut self.left,
+            &mut self.left_chars,
+            other.left,
+            other.left_chars,
+        );
+        merge_side(
+            &mut self.right,
+            &mut self.right_chars,
+            other.right,
+            other.right_chars,
+        );
+        let sets_first = other.first_line.is_some() || other.first_line_chars.is_some();
+        let sets_hanging = other.hanging.is_some() || other.hanging_chars.is_some();
+        let hanging_nonzero = nonzero(other.hanging) || nonzero(other.hanging_chars);
+        if sets_first {
+            merge_side(
+                &mut self.first_line,
+                &mut self.first_line_chars,
+                other.first_line,
+                other.first_line_chars,
+            );
+            if !sets_hanging {
+                self.hanging = None;
+                self.hanging_chars = None;
+            }
+        }
+        if sets_hanging {
+            merge_side(
+                &mut self.hanging,
+                &mut self.hanging_chars,
+                other.hanging,
+                other.hanging_chars,
+            );
+            if hanging_nonzero {
+                self.first_line = None;
+                self.first_line_chars = None;
+            }
+        }
+    }
+}
+
+fn merge_side(
+    twips: &mut Option<i32>,
+    chars: &mut Option<i32>,
+    next_twips: Option<i32>,
+    next_chars: Option<i32>,
+) {
+    if next_twips.is_none() && next_chars.is_none() {
+        return;
+    }
+    if next_twips.is_some() {
+        *twips = next_twips;
+        if next_chars.is_none() {
+            *chars = None;
+        }
+    }
+    if next_chars.is_some() {
+        *chars = next_chars;
+        // `leftChars="0"` cancels a character indent and falls back to twips.
+        if next_twips.is_none() && next_chars != Some(0) {
+            *twips = None;
+        }
+    }
+}
+
+fn nonzero(value: Option<i32>) -> bool {
+    value.is_some_and(|n| n != 0)
+}
+
+fn indent_from_attrs(attrs: &[(String, String)]) -> IndentSpec {
+    IndentSpec {
+        left: twips_attr(attrs, "left").or_else(|| twips_attr(attrs, "start")),
+        right: twips_attr(attrs, "right").or_else(|| twips_attr(attrs, "end")),
+        left_chars: chars_attr(attrs, "leftChars").or_else(|| chars_attr(attrs, "startChars")),
+        right_chars: chars_attr(attrs, "rightChars").or_else(|| chars_attr(attrs, "endChars")),
+        first_line: nonneg_twips_attr(attrs, "firstLine"),
+        first_line_chars: chars_attr(attrs, "firstLineChars"),
+        hanging: nonneg_twips_attr(attrs, "hanging"),
+        hanging_chars: chars_attr(attrs, "hangingChars"),
+    }
+}
+
+fn twips_attr(attrs: &[(String, String)], key: &str) -> Option<i32> {
+    let n: i32 = attr(attrs, key)?.parse().ok()?;
+    if n.unsigned_abs() > 31_680 {
+        return None;
+    }
+    Some(n)
+}
+
+fn nonneg_twips_attr(attrs: &[(String, String)], key: &str) -> Option<i32> {
+    let n = twips_attr(attrs, key)?;
+    (n >= 0).then_some(n)
+}
+
+fn chars_attr(attrs: &[(String, String)], key: &str) -> Option<i32> {
+    let n: i32 = attr(attrs, key)?.parse().ok()?;
+    if n < 0 || n.unsigned_abs() > 10_000 {
+        return None;
+    }
+    Some(n)
+}
+
+fn resolve_indent_px(spec: &IndentSpec, font_pt: Option<f32>) -> IndentPx {
+    let char_twips = font_pt.unwrap_or(10.5) * 20.0;
+    let left = chars_or_twips(spec.left_chars, spec.left, char_twips);
+    let right = chars_or_twips(spec.right_chars, spec.right, char_twips);
+    let hanging = chars_or_twips(spec.hanging_chars, spec.hanging, char_twips);
+    let first = chars_or_twips(spec.first_line_chars, spec.first_line, char_twips);
+    let text = if hanging != 0.0 { -hanging } else { first };
+    IndentPx {
+        left: twips_to_indent_px(left),
+        right: twips_to_indent_px(right),
+        text: twips_to_indent_px(text),
+    }
+}
+
+fn chars_or_twips(chars: Option<i32>, twips: Option<i32>, char_twips: f32) -> f32 {
+    if let Some(count) = chars {
+        if count != 0 {
+            return (count as f32 / 100.0) * char_twips;
+        }
+    }
+    twips.unwrap_or(0) as f32
+}
+
+fn twips_to_indent_px(twips: f32) -> i32 {
+    (twips * 96.0 / 1440.0).round().clamp(-794.0, 794.0) as i32
+}
+
+fn paragraph_defaults(styles: &HashMap<String, RawStyle>) -> Resolved {
+    if styles.contains_key(DEFAULT_PARAGRAPH_STYLE) {
+        resolve_style(styles, DEFAULT_PARAGRAPH_STYLE, 0)
+    } else {
+        resolve_style(styles, "", 0)
+    }
+}
+
+fn merge_paragraph_indent(
+    mut style_indent: IndentSpec,
+    numbering: &NumState,
+    numbered: bool,
+    numbered_from_style: bool,
+    num_id: u32,
+    num_ilvl: u32,
+    direct: &IndentSpec,
+) -> IndentSpec {
+    if numbered {
+        if let Some(level) = numbering.level_indent(num_id, num_ilvl) {
+            if numbered_from_style {
+                let mut merged = level;
+                merged.merge(&style_indent);
+                style_indent = merged;
+            } else {
+                style_indent.merge(&level);
+            }
+        }
+    }
+    style_indent.merge(direct);
+    style_indent
 }
 
 fn heading_level(label: &str) -> Option<u8> {
@@ -1594,17 +1974,25 @@ fn page_number_only(xml: &str) -> bool {
         })
 }
 
-fn read_num_pr(reader: &mut XmlReader<'_>) -> Result<(u32, u32), String> {
+fn read_num_pr(reader: &mut XmlReader<'_>) -> Result<(u32, u32, bool, bool), String> {
     let mut num_id = 0u32;
     let mut ilvl = 0u32;
+    let mut saw_id = false;
+    let mut saw_ilvl = false;
     loop {
         match reader.next()? {
             Ev::Start(name, attrs) => {
+                saw_id |= name == "numId";
+                saw_ilvl |= name == "ilvl";
                 note_num_attr(&name, &attrs, &mut num_id, &mut ilvl);
                 reader.skip_rest()?;
             }
-            Ev::Empty(name, attrs) => note_num_attr(&name, &attrs, &mut num_id, &mut ilvl),
-            Ev::End(_) | Ev::Eof => return Ok((num_id, ilvl)),
+            Ev::Empty(name, attrs) => {
+                saw_id |= name == "numId";
+                saw_ilvl |= name == "ilvl";
+                note_num_attr(&name, &attrs, &mut num_id, &mut ilvl);
+            }
+            Ev::End(_) | Ev::Eof => return Ok((num_id, ilvl, saw_id, saw_ilvl)),
             Ev::Text(_) => {}
         }
     }
@@ -1730,6 +2118,17 @@ impl NumState {
         }
         Some(label)
     }
+
+    fn level_indent(&self, num_id: u32, ilvl: u32) -> Option<IndentSpec> {
+        if num_id == 0 {
+            return None;
+        }
+        let abstract_id = *self.nums.get(&num_id)?;
+        let def = self.abstracts.get(&abstract_id)?;
+        def.levels
+            .get(ilvl as usize)
+            .map(|level| level.indent.clone())
+    }
 }
 
 fn render_lvl_text(text: &str, def: &NumDef, values: &[i64]) -> String {
@@ -1784,9 +2183,29 @@ fn aiueo(n: i64) -> String {
 }
 
 fn kanji_count(n: i64) -> String {
-    const MARKS: &[&str] = &["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
-    let index = (n as usize).saturating_sub(1);
-    MARKS.get(index).copied().unwrap_or("十").to_string()
+    let n = n.max(1);
+    if n > 9_999 {
+        return n.to_string();
+    }
+    let digits = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    let units = [(1_000, "千"), (100, "百"), (10, "十")];
+    let mut rest = n;
+    let mut out = String::new();
+    for (unit, label) in units {
+        let count = rest / unit;
+        rest %= unit;
+        if count == 0 {
+            continue;
+        }
+        if count > 1 {
+            out.push_str(digits[count as usize]);
+        }
+        out.push_str(label);
+    }
+    if rest > 0 {
+        out.push_str(digits[rest as usize]);
+    }
+    out
 }
 
 fn parse_numbering(xml: &str) -> NumState {
@@ -1844,12 +2263,14 @@ fn read_abstract(reader: &mut XmlReader<'_>) -> Result<NumDef, String> {
                         format: "decimal".into(),
                         text: String::new(),
                         suff: "tab".into(),
+                        indent: IndentSpec::default(),
                     });
                 }
                 levels[index] = level;
             }
             Ev::Start(_, _) => reader.skip_rest()?,
-            Ev::End(_) | Ev::Eof => return Ok(NumDef { levels }),
+            Ev::End(name) if name == "abstractNum" => return Ok(NumDef { levels }),
+            Ev::Eof => return Ok(NumDef { levels }),
             _ => {}
         }
     }
@@ -1861,15 +2282,20 @@ fn read_level(reader: &mut XmlReader<'_>) -> Result<NumLevel, String> {
         format: "decimal".into(),
         text: String::new(),
         suff: "tab".into(),
+        indent: IndentSpec::default(),
     };
     loop {
         match reader.next()? {
             Ev::Start(name, attrs) => {
                 note_level(&name, &attrs, &mut level);
+                if name == "pPr" {
+                    continue;
+                }
                 reader.skip_rest()?;
             }
             Ev::Empty(name, attrs) => note_level(&name, &attrs, &mut level),
-            Ev::End(_) | Ev::Eof => return Ok(level),
+            Ev::End(name) if name == "lvl" => return Ok(level),
+            Ev::Eof => return Ok(level),
             _ => {}
         }
     }
@@ -1897,6 +2323,7 @@ fn note_level(name: &str, attrs: &[(String, String)], level: &mut NumLevel) {
                 level.suff = suff.to_string();
             }
         }
+        "ind" => level.indent.merge(&indent_from_attrs(attrs)),
         _ => {}
     }
 }
@@ -2439,5 +2866,738 @@ mod tests {
         let text = page_text(&doc, &doc.pages[0]);
         assert!(text.contains("前") && text.contains("後"), "{text}");
         let _ = std::fs::remove_dir_all(hinted_short.parent().unwrap());
+    }
+
+    fn paragraph_indent(block: &DocBlock) -> (i32, i32, i32) {
+        let DocBlock::Paragraph {
+            indent_left_px,
+            indent_right_px,
+            text_indent_px,
+            align,
+            ..
+        } = block
+        else {
+            panic!("paragraph");
+        };
+        assert_eq!(*align, Align::Left);
+        (*indent_left_px, *indent_right_px, *text_indent_px)
+    }
+
+    #[test]
+    fn docx_preview_keeps_left_aligned_sender_indent() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>本文の段落です。</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:left="4200"/></w:pPr>
+      <w:r><w:t>〒000-0000</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:start="4200"/></w:pPr>
+      <w:r><w:t>東京都〇〇区</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:left="4200"/></w:pPr>
+      <w:r><w:t>弁護士 甲</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:left="4200"/></w:pPr>
+      <w:r><w:t>TEL 00-0000-0000　FAX 00-0000-0001</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let path = write_zip(&[("word/document.xml", document)]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_text(&doc.blocks[0]), "本文の段落です。");
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (0, 0, 0));
+        assert_eq!(paragraph_text(&doc.blocks[1]), "〒000-0000");
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (280, 0, 0));
+        assert_eq!(paragraph_text(&doc.blocks[2]), "東京都〇〇区");
+        assert_eq!(paragraph_indent(&doc.blocks[2]), (280, 0, 0));
+        assert_eq!(paragraph_text(&doc.blocks[3]), "弁護士 甲");
+        assert_eq!(paragraph_indent(&doc.blocks[3]), (280, 0, 0));
+        assert_eq!(
+            paragraph_text(&doc.blocks[4]),
+            "TEL 00-0000-0000　FAX 00-0000-0001"
+        );
+        assert_eq!(paragraph_indent(&doc.blocks[4]), (280, 0, 0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_reads_char_first_line_hanging_and_right_indent() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:ind w:leftChars="2000" w:left="0"/></w:pPr>
+      <w:r><w:t>字下げ</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:startChars="1000"/></w:pPr>
+      <w:r><w:t>開始字下げ</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:left="420" w:firstLine="210"/></w:pPr>
+      <w:r><w:t>一字下げ</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:left="420" w:firstLineChars="100"/></w:pPr>
+      <w:r><w:t>字単位の一字下げ</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:left="420" w:hanging="210"/></w:pPr>
+      <w:r><w:t>ぶら下げ</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:right="720" w:end="360"/></w:pPr>
+      <w:r><w:t>右インデント</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:end="720"/></w:pPr>
+      <w:r><w:t>終端インデント</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr>
+    <w:sz w:val="21"/>
+  </w:rPr></w:rPrDefault></w:docDefaults>
+</w:styles>"#;
+        let path = write_zip(&[("word/document.xml", document), ("word/styles.xml", styles)]);
+        let doc = load(&path).unwrap();
+        // 20 characters at 10.5pt is 4200 twips, 280 CSS pixels.
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (280, 0, 0));
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (140, 0, 0));
+        assert_eq!(paragraph_indent(&doc.blocks[2]), (28, 0, 14));
+        // firstLineChars=100 is one character, 10.5pt = 14px.
+        assert_eq!(paragraph_indent(&doc.blocks[3]), (28, 0, 14));
+        assert_eq!(paragraph_indent(&doc.blocks[4]), (28, 0, -14));
+        // right wins over end when both are present.
+        assert_eq!(paragraph_indent(&doc.blocks[5]), (0, 48, 0));
+        assert_eq!(paragraph_indent(&doc.blocks[6]), (0, 48, 0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_inherits_indent_from_style_and_doc_defaults() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>既定の字下げ</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Sender"/></w:pPr>
+      <w:r><w:t>東京都〇〇区</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Sender"/><w:ind w:left="2100"/></w:pPr>
+      <w:r><w:t>弁護士 甲</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults>
+    <w:pPrDefault><w:pPr><w:ind w:left="210"/></w:pPr></w:pPrDefault>
+    <w:rPrDefault><w:rPr><w:sz w:val="21"/></w:rPr></w:rPrDefault>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:styleId="SenderBase">
+    <w:name w:val="Sender Base"/>
+    <w:pPr><w:ind w:left="4200" w:right="360"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Sender">
+    <w:name w:val="Sender"/>
+    <w:basedOn w:val="SenderBase"/>
+    <w:pPr><w:ind w:firstLine="210"/></w:pPr>
+  </w:style>
+</w:styles>"#;
+        let path = write_zip(&[("word/document.xml", document), ("word/styles.xml", styles)]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_text(&doc.blocks[0]), "既定の字下げ");
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (14, 0, 0));
+        assert_eq!(paragraph_text(&doc.blocks[1]), "東京都〇〇区");
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (280, 24, 14));
+        assert_eq!(paragraph_text(&doc.blocks[2]), "弁護士 甲");
+        assert_eq!(paragraph_indent(&doc.blocks[2]), (140, 24, 14));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_serializes_indent_keys_the_frontend_reads() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:ind w:left="4200" w:right="360" w:hanging="210"/></w:pPr>
+      <w:r><w:t>東京都〇〇区</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let path = write_zip(&[("word/document.xml", document)]);
+        let doc = load(&path).unwrap();
+        let value = serde_json::to_value(&doc.blocks[0]).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(
+            object.get("indentLeftPx").and_then(|v| v.as_i64()),
+            Some(280)
+        );
+        assert_eq!(
+            object.get("indentRightPx").and_then(|v| v.as_i64()),
+            Some(24)
+        );
+        assert_eq!(
+            object.get("textIndentPx").and_then(|v| v.as_i64()),
+            Some(-14)
+        );
+        assert!(!object.contains_key("indent_left_px"));
+        assert!(!object.contains_key("indent_right_px"));
+        assert!(!object.contains_key("text_indent_px"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_lets_twips_and_chars_override_each_other() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Wide"/><w:ind w:left="0"/></w:pPr>
+      <w:r><w:t>ゼロ</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Wide"/><w:ind w:left="2100"/></w:pPr>
+      <w:r><w:t>半分</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Wide"/><w:ind w:firstLine="0"/></w:pPr>
+      <w:r><w:t>先頭なし</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Child"/><w:ind w:leftChars="0"/></w:pPr>
+      <w:r><w:t>字下げ解除</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="21"/></w:rPr></w:rPrDefault></w:docDefaults>
+  <w:style w:type="paragraph" w:styleId="Wide">
+    <w:pPr><w:ind w:left="4200" w:leftChars="2000" w:firstLine="210" w:firstLineChars="100"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Base">
+    <w:pPr><w:ind w:left="4200"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Child">
+    <w:basedOn w:val="Base"/>
+    <w:pPr><w:ind w:leftChars="500"/></w:pPr>
+  </w:style>
+</w:styles>"#;
+        let path = write_zip(&[("word/document.xml", document), ("word/styles.xml", styles)]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (0, 0, 14));
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (140, 0, 14));
+        assert_eq!(paragraph_indent(&doc.blocks[2]), (280, 0, 0));
+        assert_eq!(paragraph_indent(&doc.blocks[3]), (0, 0, 0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_keeps_first_line_when_hanging_is_zero() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:ind w:firstLine="210" w:hanging="0"/></w:pPr>
+      <w:r><w:t>一字下げ</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:firstLineChars="100" w:hangingChars="0"/></w:pPr>
+      <w:r><w:t>字単位</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:left="420" w:hangingChars="0" w:firstLine="210"/></w:pPr>
+      <w:r><w:t>ぶら下げなし</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="21"/></w:rPr></w:rPrDefault></w:docDefaults>
+</w:styles>"#;
+        let path = write_zip(&[("word/document.xml", document), ("word/styles.xml", styles)]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (0, 0, 14));
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (0, 0, 14));
+        assert_eq!(paragraph_indent(&doc.blocks[2]), (28, 0, 14));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_reads_numbering_level_indent() {
+        let japanese = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="ListParagraph"/>
+        <w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>
+        <w:ind w:leftChars="0"/>
+      </w:pPr>
+      <w:r><w:t>項目</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="ListParagraph">
+    <w:name w:val="List Paragraph"/>
+    <w:pPr><w:ind w:leftChars="0"/></w:pPr>
+  </w:style>
+</w:styles>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/>
+      <w:pPr><w:ind w:left="440" w:hanging="440"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", japanese),
+            ("word/styles.xml", styles),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (29, 0, -29));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let generated = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>第1項</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let generated_numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="2">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="第%1　"/>
+      <w:lvlJc w:val="left"/>
+      <w:pPr><w:ind w:left="630" w:hanging="630"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="2"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", generated),
+            ("word/numbering.xml", generated_numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (42, 0, -42));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_lets_style_indent_win_when_numbering_comes_from_the_style() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="StyledList"/></w:pPr>
+      <w:r><w:t>スタイル番号</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="StyledList">
+    <w:pPr>
+      <w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>
+      <w:ind w:left="840"/>
+    </w:pPr>
+  </w:style>
+</w:styles>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/>
+      <w:pPr><w:ind w:left="440" w:hanging="440"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", document),
+            ("word/styles.xml", styles),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (56, 0, -29));
+        assert!(!doc.partial);
+        assert!(
+            paragraph_text(&doc.blocks[0]).starts_with('1'),
+            "{}",
+            paragraph_text(&doc.blocks[0])
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_keeps_labels_and_indent_on_later_numbering_levels() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>第一</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>第二</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="2"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>第三</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="2">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="第%1　"/>
+      <w:pPr><w:ind w:left="630" w:hanging="630"/></w:pPr>
+    </w:lvl>
+    <w:lvl w:ilvl="1">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="%2　"/>
+      <w:pPr><w:ind w:left="1050" w:hanging="420"/></w:pPr>
+    </w:lvl>
+    <w:lvl w:ilvl="2">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="(%3)"/>
+      <w:pPr><w:ind w:left="1680" w:hanging="630"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="2"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", document),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        assert!(!doc.partial, "later numbering levels should still resolve");
+        assert!(
+            paragraph_text(&doc.blocks[0]).starts_with("第1"),
+            "{}",
+            paragraph_text(&doc.blocks[0])
+        );
+        assert!(
+            paragraph_text(&doc.blocks[1]).starts_with('1'),
+            "{}",
+            paragraph_text(&doc.blocks[1])
+        );
+        assert!(
+            paragraph_text(&doc.blocks[2]).starts_with("(1)"),
+            "{}",
+            paragraph_text(&doc.blocks[2])
+        );
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (42, 0, -42));
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (70, 0, -28));
+        assert_eq!(paragraph_indent(&doc.blocks[2]), (112, 0, -42));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_turns_numbering_off_when_num_id_is_zero() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="StyledList"/>
+        <w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr>
+      </w:pPr>
+      <w:r><w:t>直接解除</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="NoNumber"/></w:pPr>
+      <w:r><w:t>スタイル解除</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="StyledList">
+    <w:pPr>
+      <w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>
+      <w:ind w:left="840"/>
+    </w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="NoNumber">
+    <w:basedOn w:val="StyledList"/>
+    <w:pPr><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr>
+  </w:style>
+</w:styles>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/>
+      <w:pPr><w:ind w:left="440" w:hanging="440"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", document),
+            ("word/styles.xml", styles),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        assert!(!doc.partial);
+        assert_eq!(paragraph_text(&doc.blocks[0]), "直接解除");
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (56, 0, 0));
+        assert_eq!(paragraph_text(&doc.blocks[1]), "スタイル解除");
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (56, 0, 0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_uses_the_default_paragraph_style() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>東京都〇〇区</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="21"/></w:rPr></w:rPrDefault></w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:pPr><w:ind w:leftChars="2000"/></w:pPr>
+    <w:rPr><w:sz w:val="21"/></w:rPr>
+  </w:style>
+</w:styles>"#;
+        let path = write_zip(&[("word/document.xml", document), ("word/styles.xml", styles)]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (280, 0, 0));
+        let DocBlock::Paragraph { runs, .. } = &doc.blocks[0] else {
+            panic!("paragraph");
+        };
+        assert_eq!(runs[0].font_size_pt, Some(10.5));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_ignores_invalid_indent_values_and_survives_i32_min() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:ind w:left="-2147483648" w:firstLine="-210" w:hanging="-210" w:leftChars="-100"/></w:pPr>
+      <w:r><w:t>不正値</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:ind w:left="4200"/></w:pPr>
+      <w:r><w:t>東京都〇〇区</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let path = write_zip(&[("word/document.xml", document)]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (0, 0, 0));
+        assert_eq!(paragraph_indent(&doc.blocks[1]), (280, 0, 0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_drops_first_line_indent_after_an_inner_page_break() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:ind w:left="420" w:firstLine="210"/></w:pPr>
+      <w:r><w:t>前</w:t></w:r>
+      <w:r><w:br w:type="page"/></w:r>
+      <w:r><w:t>後</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let path = write_zip(&[("word/document.xml", document)]);
+        let doc = load(&path).unwrap();
+        assert_eq!(paragraph_text(&doc.blocks[0]), "前");
+        assert_eq!(paragraph_indent(&doc.blocks[0]), (28, 0, 14));
+        assert!(matches!(doc.blocks[1], DocBlock::PageBreak));
+        assert_eq!(paragraph_text(&doc.blocks[2]), "後");
+        assert_eq!(paragraph_indent(&doc.blocks[2]), (28, 0, 0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_clamps_indent_to_the_page_text_width() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:ind w:left="31680"/></w:pPr>
+      <w:r><w:t>はみ出し</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tblGrid><w:gridCol w:w="1440"/></w:tblGrid>
+      <w:tr><w:tc>
+        <w:p>
+          <w:pPr><w:ind w:left="4200"/></w:pPr>
+          <w:r><w:t>セル</w:t></w:r>
+        </w:p>
+      </w:tc></w:tr>
+    </w:tbl>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+        let path = write_zip(&[("word/document.xml", document)]);
+        let doc = load(&path).unwrap();
+        let content =
+            doc.pages[0].width_px - doc.pages[0].margin_left_px - doc.pages[0].margin_right_px;
+        let DocBlock::Paragraph { indent_left_px, .. } = &doc.blocks[0] else {
+            panic!("paragraph");
+        };
+        assert_eq!(*indent_left_px, content as i32);
+        let DocBlock::Table {
+            rows,
+            col_widths_px,
+            ..
+        } = &doc.blocks[1]
+        else {
+            panic!("table");
+        };
+        let cell = paragraph_indent(&rows[0].cells[0].blocks[0]);
+        assert!(
+            cell.0 <= col_widths_px[0] as i32,
+            "{cell:?} {:?}",
+            col_widths_px
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_honors_ilvl_without_a_repeated_num_id() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>目的</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading2"/></w:pPr>
+      <w:r><w:t>範囲</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="Heading1"/>
+        <w:numPr><w:ilvl w:val="1"/></w:numPr>
+      </w:pPr>
+      <w:r><w:t>直接の段</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>定義</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading2">
+    <w:name w:val="heading 2"/>
+    <w:basedOn w:val="Heading1"/>
+    <w:pPr><w:numPr><w:ilvl w:val="1"/></w:numPr></w:pPr>
+  </w:style>
+</w:styles>"#;
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="第%1条"/>
+      <w:pPr><w:ind w:left="420" w:hanging="420"/></w:pPr>
+    </w:lvl>
+    <w:lvl w:ilvl="1">
+      <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="%2."/>
+      <w:pPr><w:ind w:left="840" w:hanging="420"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", document),
+            ("word/styles.xml", styles),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        assert!(!doc.partial);
+        let labels: Vec<String> = doc.blocks.iter().map(paragraph_text).collect();
+        assert!(labels[0].starts_with("第1条"), "{labels:?}");
+        assert!(labels[1].starts_with("1."), "{labels:?}");
+        assert!(labels[2].starts_with("2."), "{labels:?}");
+        assert!(labels[3].starts_with("第2条"), "{labels:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn docx_preview_renders_kanji_article_numbers_past_ten() {
+        let mut paragraphs = String::new();
+        for _ in 0..101 {
+            paragraphs.push_str(
+                r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>本文</w:t></w:r></w:p>"#,
+            );
+        }
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>{paragraphs}</w:body>
+</w:document>"#
+        );
+        let numbering = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/><w:numFmt w:val="japaneseLegal"/><w:suff w:val="nothing"/><w:lvlText w:val="第%1条"/>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+</w:numbering>"#;
+        let path = write_zip(&[
+            ("word/document.xml", &document),
+            ("word/numbering.xml", numbering),
+        ]);
+        let doc = load(&path).unwrap();
+        let label = |index: usize| paragraph_text(&doc.blocks[index]);
+        assert_eq!(label(0), "第一条本文");
+        assert_eq!(label(9), "第十条本文");
+        assert_eq!(label(10), "第十一条本文");
+        assert_eq!(label(19), "第二十条本文");
+        assert_eq!(label(20), "第二十一条本文");
+        assert_eq!(label(98), "第九十九条本文");
+        assert_eq!(label(99), "第百条本文");
+        assert_eq!(label(100), "第百一条本文");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

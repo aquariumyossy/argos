@@ -43,6 +43,15 @@ pub enum DocBlock {
         /// This paragraph starts on a new sheet when the current one already has text.
         #[serde(default, skip_serializing_if = "is_false")]
         page_break_before: bool,
+        /// Left indent in CSS pixels. Zero when the paragraph sits on the margin.
+        #[serde(rename = "indentLeftPx", default, skip_serializing_if = "is_zero_i32")]
+        indent_left_px: i32,
+        /// Right indent in CSS pixels.
+        #[serde(rename = "indentRightPx", default, skip_serializing_if = "is_zero_i32")]
+        indent_right_px: i32,
+        /// First-line indent in CSS pixels. Negative for a hanging indent.
+        #[serde(rename = "textIndentPx", default, skip_serializing_if = "is_zero_i32")]
+        text_indent_px: i32,
     },
     Table {
         rows: Vec<TableRow>,
@@ -211,6 +220,10 @@ pub struct SheetCell {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
 }
 
 pub fn load(path: &Path) -> Result<OfficePreview, String> {
