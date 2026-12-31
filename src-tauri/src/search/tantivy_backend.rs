@@ -37,38 +37,33 @@ pub struct MatchCountAcc {
     pub hits: Vec<SearchHit>,
     /// A retrieval stopped at its fetch limit, so the fetched count is a lower bound.
     pub at_limit: bool,
-    pub relaxed: bool,
     pub searched: bool,
+    /// Paragraph ids whose hits came from a later retrieval stage.
+    pub relaxed_ids: HashSet<String>,
+    /// Paragraph ids whose hits came from the first stage that ran.
+    pub exact_ids: HashSet<String>,
 }
 
 thread_local! {
     static MATCH_COUNT_ON: Cell<bool> = const { Cell::new(false) };
+    static MATCH_STAGE_RELAXED: Cell<bool> = const { Cell::new(false) };
     static MATCH_COUNT: RefCell<MatchCountAcc> = RefCell::new(MatchCountAcc {
         hits: Vec::new(),
         at_limit: false,
-        relaxed: false,
         searched: false,
+        relaxed_ids: HashSet::new(),
+        exact_ids: HashSet::new(),
     });
 }
 
-/// Pause or resume counting on this thread without clearing totals already gathered.
-pub fn set_match_count_enabled(on: bool) {
-    MATCH_COUNT_ON.with(|flag| flag.set(on));
-}
-
-pub fn match_counting() -> bool {
-    match_count_enabled()
-}
-
-/// Record that a local search ran and found nothing to add.
+/// Record that a local search ran. The next fetched hits belong to this stage.
 pub fn note_match_search(relaxed: bool) {
     if !match_count_enabled() {
         return;
     }
+    MATCH_STAGE_RELAXED.with(|flag| flag.set(relaxed));
     MATCH_COUNT.with(|acc| {
-        let mut acc = acc.borrow_mut();
-        acc.searched = true;
-        acc.relaxed |= relaxed;
+        acc.borrow_mut().searched = true;
     });
 }
 
@@ -77,11 +72,32 @@ pub fn note_fetched_hits(hits: &[SearchHit]) {
     if !match_count_enabled() {
         return;
     }
+    let relaxed = MATCH_STAGE_RELAXED.with(|flag| flag.get());
     MATCH_COUNT.with(|acc| {
         let mut acc = acc.borrow_mut();
         acc.searched = true;
+        for hit in hits {
+            if hit.id.is_empty() {
+                continue;
+            }
+            if relaxed {
+                acc.relaxed_ids.insert(hit.id.clone());
+            } else {
+                acc.exact_ids.insert(hit.id.clone());
+            }
+        }
         acc.hits.extend(hits.iter().cloned());
     });
+}
+
+/// True when every counted paragraph came from a relaxed stage.
+pub fn counted_hits_all_relaxed(totals: &MatchCountAcc, hits: &[SearchHit]) -> bool {
+    !hits.is_empty()
+        && hits.iter().all(|hit| {
+            !hit.id.is_empty()
+                && totals.relaxed_ids.contains(&hit.id)
+                && !totals.exact_ids.contains(&hit.id)
+        })
 }
 
 /// The retrieval stopped at its fetch limit.
@@ -99,6 +115,7 @@ pub fn note_fetch_limit() {
 /// Start collecting local match totals on this thread. Clears any previous totals.
 pub fn begin_match_count() {
     MATCH_COUNT_ON.with(|on| on.set(true));
+    MATCH_STAGE_RELAXED.with(|flag| flag.set(false));
     MATCH_COUNT.with(|acc| *acc.borrow_mut() = MatchCountAcc::default());
 }
 

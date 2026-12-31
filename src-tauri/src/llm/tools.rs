@@ -2585,9 +2585,10 @@ struct OneQuerySearch {
 
 fn merge_match_counts(into: &mut search::MatchCountAcc, part: search::MatchCountAcc) {
     into.searched |= part.searched;
-    into.relaxed |= part.relaxed;
     into.at_limit |= part.at_limit;
     into.hits.extend(part.hits);
+    into.relaxed_ids.extend(part.relaxed_ids);
+    into.exact_ids.extend(part.exact_ids);
 }
 
 fn count_fetched_hits(hits: &[SearchHit]) -> (usize, usize) {
@@ -3205,11 +3206,8 @@ fn run_index_search_multi(
         return Ok(merge_hits_diversified(all, limit));
     }
 
-    // Preferred-folder retrieval changes ranking only. Count the outer search.
-    let counting = search::match_counting();
-    if counting {
-        search::set_match_count_enabled(false);
-    }
+    // Preferred-folder retrieval can surface hits the outer fetch missed. Count those too.
+    // The later id dedupe drops paragraphs the outer search already counted.
     let mut scoped = Vec::new();
     for folder in &preferred {
         let base =
@@ -3224,9 +3222,6 @@ fn run_index_search_multi(
             list_mail,
             exts,
         )?);
-    }
-    if counting {
-        search::set_match_count_enabled(true);
     }
     Ok(merge_with_folder_quota(scoped, all, &preferred, limit))
 }
@@ -6299,28 +6294,20 @@ fn dispatch_tool(
                 });
             } else if local_totals.searched {
                 let local_only = search_mode == "hybrid";
-                let mut counted = local_totals.hits;
+                let mut counted = local_totals.hits.clone();
                 let mut seen = HashSet::new();
                 counted.retain(|hit| seen.insert(hit.id.clone()));
-                // Preferred-folder retrieval can show local hits the outer count skipped.
-                for hit in &hits {
-                    if hit.source.eq_ignore_ascii_case("remote") || hit.id.is_empty() {
-                        continue;
-                    }
-                    if seen.insert(hit.id.clone()) {
-                        counted.push(hit.clone());
-                    }
-                }
                 let (paragraphs, files) = count_fetched_hits(&counted);
                 debug_assert!(
                     paragraphs >= shown_local,
                     "match count {paragraphs} is below shown {shown_local}"
                 );
+                let relaxed = search::counted_hits_all_relaxed(&local_totals, &counted);
                 let line = format_match_totals_line(
                     paragraphs,
                     files,
                     shown_local,
-                    local_totals.relaxed,
+                    relaxed,
                     local_only,
                     local_totals.at_limit,
                 );
@@ -13417,6 +13404,28 @@ mod tests {
     }
 
     #[test]
+    fn default_k_counts_thirty_files_past_the_display_cap() {
+        let dir = test_dir("match-totals-thirty");
+        let state = search_test_state(&dir);
+        state.settings.write().llm_search_top_k = 16;
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        for n in 0..30 {
+            let path = root.join(format!("thirty{n}.txt"));
+            let body = format!("ThirtyMatchTerm 資料{n}の本文です。十分な長さの段落です。");
+            std::fs::write(&path, &body).unwrap();
+            index_search_doc(&state, folder.id, &path, &body);
+        }
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(&state, &thread.id, r#"{"query":"ThirtyMatchTerm"}"#, None);
+        assert!(found.contains("一致: 30段落 / 30ファイル。"), "{found}");
+        assert!(!found.contains("一致: 24段落"), "{found}");
+        assert!(!found.contains("以上"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn search_index_counts_files_past_the_collapse_window() {
         let dir = test_dir("match-totals-collapse");
         let state = search_test_state(&dir);
@@ -13483,24 +13492,22 @@ mod tests {
     }
 
     #[test]
-    fn preferred_folder_match_count_covers_shown_hits() {
-        let dir = test_dir("prefer-shown");
+    fn preferred_folder_relaxed_search_counts_every_shown_hit() {
+        let dir = test_dir("prefer-relaxed-count");
         let state = search_test_state(&dir);
         let root = dir.join("docs");
         let alpha = root.join("alpha");
         std::fs::create_dir_all(&alpha).unwrap();
         let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
-        for n in 0..210 {
+        for n in 0..3 {
             let path = root.join(format!("outer{n}.txt"));
-            let body = format!(
-                "PreferShownTerm PreferShownTerm PreferShownTerm 外側の資料{n}です。十分な長さです。"
-            );
+            let body = format!("PreferRelaxA だけの外側資料{n}です。十分な長さです。");
             std::fs::write(&path, &body).unwrap();
             index_search_doc(&state, folder.id, &path, &body);
         }
-        for n in 0..4 {
+        for n in 0..2 {
             let path = alpha.join(format!("inner{n}.txt"));
-            let body = format!("PreferShownTerm 優先フォルダの資料{n}です。十分な長さです。");
+            let body = format!("PreferRelaxA だけの優先資料{n}です。十分な長さです。");
             std::fs::write(&path, &body).unwrap();
             index_search_doc(&state, folder.id, &path, &body);
         }
@@ -13509,7 +13516,7 @@ mod tests {
             &state,
             &thread.id,
             &serde_json::json!({
-                "query": "PreferShownTerm",
+                "query": "PreferRelaxA PreferRelaxB PreferRelaxC",
                 "k": 16,
                 "path_prefix": alpha.to_string_lossy(),
             })
@@ -13517,12 +13524,77 @@ mod tests {
             None,
         );
         assert!(
-            found.contains("優先フォルダ") || found.contains("inner"),
+            found.contains("一致: 5段落 / 5ファイル。表示: 5段落。条件を緩めて検索"),
             "{found}"
         );
         let (matched, shown) = totals_match_and_shown(&found);
-        assert!(shown > 0, "{found}");
         assert!(matched >= shown, "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_file_hit_is_not_relaxed_when_mail_search_relaxes() {
+        let dir = test_dir("relax-mail-mixed");
+        let state = search_test_state(&dir);
+        state.settings.write().mail_enabled = true;
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = state.db.add_folder(root.to_str().unwrap(), "").unwrap();
+        let path = root.join("exact.txt");
+        let body = "MixExactA MixExactB MixExactC をすべて含む資料です。十分な長さです。";
+        std::fs::write(&path, body).unwrap();
+        index_search_doc(&state, folder.id, &path, body);
+        let mail_path = "outlook:store/mix-relax";
+        state
+            .db
+            .upsert_email_message(
+                mail_path,
+                "store",
+                "entry",
+                "",
+                "受信トレイ",
+                "送信者",
+                "MixExactA のメール",
+                1_700_000_000,
+                "h",
+                "indexed",
+            )
+            .unwrap();
+        let units = crate::extractor::segment_pages(&[
+            "MixExactA だけのメール本文です。十分な長さです。".into(),
+        ]);
+        state
+            .mail_backend
+            .index_email(
+                mail_path,
+                "MixExactA のメール",
+                1,
+                20,
+                &units,
+                &crate::search::tantivy_backend::EmailDocMeta {
+                    from: "送信者".into(),
+                    date_unix: 1_700_000_000,
+                    conversation_id: String::new(),
+                    folder: "受信トレイ".into(),
+                },
+            )
+            .unwrap();
+        let thread = state.db.create_llm_thread("調査", true).unwrap();
+        let found = run_search_tool(
+            &state,
+            &thread.id,
+            r#"{"query":"MixExactA MixExactB MixExactC","k":16}"#,
+            None,
+        );
+        assert!(
+            found.contains("exact") || found.contains("MixExactA"),
+            "{found}"
+        );
+        assert!(
+            found.contains("メール本文") || found.contains(mail_path),
+            "{found}"
+        );
+        assert!(!found.contains("条件を緩めて検索"), "{found}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

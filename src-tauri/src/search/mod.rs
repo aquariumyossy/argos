@@ -21,8 +21,8 @@ pub use scopes::{
     SearchScopesResult,
 };
 pub use tantivy_backend::{
-    begin_match_count, match_counting, note_fetch_limit, note_fetched_hits, note_match_search,
-    parse_query_syntax, set_match_count_enabled, take_match_count, MatchCountAcc, TantivyBackend,
+    begin_match_count, counted_hits_all_relaxed, note_fetch_limit, note_fetched_hits,
+    note_match_search, parse_query_syntax, take_match_count, MatchCountAcc, TantivyBackend,
 };
 
 use crate::db::{Db, Settings};
