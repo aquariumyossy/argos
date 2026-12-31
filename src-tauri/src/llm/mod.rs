@@ -1792,7 +1792,9 @@ fn ingest_payload(
     let message_calls = v
         .pointer("/choices/0/message/tool_calls")
         .and_then(|x| x.as_array());
-    if let Some(arr) = delta_calls.or(message_calls) {
+    if let Some(arr) =
+        delta_calls.or_else(|| parse.tool_calls.is_empty().then_some(message_calls).flatten())
+    {
         merge_tool_calls(parse, arr, delta_calls.is_none());
         mark_first_output(parse);
     }
@@ -2911,6 +2913,17 @@ mod tests {
         assert_eq!(out.tool_calls[1].id, "c2");
         assert_eq!(out.tool_calls[1].name, "read_unit");
         assert_eq!(out.tool_calls[1].arguments, r#"{"cite_no":1}"#);
+    }
+
+    #[test]
+    fn streamed_tool_call_ignores_a_later_message_resend() {
+        let out = replay_tool_sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"create_note","arguments":"{\"title\":\"メモ\"}"}}]}}]}"#,
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"create_note","arguments":"{\"title\":\"メモ\"}"}}]}}]}"#,
+        ]);
+        assert_eq!(out.tool_calls.len(), 1, "{:?}", out.tool_calls);
+        assert_eq!(out.tool_calls[0].name, "create_note");
+        assert_eq!(out.tool_calls[0].arguments, r#"{"title":"メモ"}"#);
     }
 
     fn decode_utf8_chunks(chunks: &[&[u8]]) -> String {
