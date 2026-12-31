@@ -2336,7 +2336,6 @@ fn plan_chat_request(
         ));
     }
     if index_search {
-        system.push_str(&tools::format_batch_tools_system_line());
         system.push_str(&tools::format_search_folder_system_line());
         if !system.contains(crate::llm::indexed_office::LLM_INDEXED_COPY_SENTINEL) {
             system.push_str(&crate::llm::indexed_office::format_system_line());
@@ -8728,7 +8727,6 @@ mod tests {
         let note_line = tools::format_note_target_system_line(&note.id, &note.title, &note.memo);
         let mut expected = llm::system_for_request(&settings);
         expected.push_str(&tools::format_thread_scope_system_line(&thread.path_prefix).unwrap());
-        expected.push_str(&tools::format_batch_tools_system_line());
         expected.push_str(&tools::format_search_folder_system_line());
         expected.push_str(&crate::llm::indexed_office::format_system_line());
         expected.push_str(&tools::format_web_search_system_line());

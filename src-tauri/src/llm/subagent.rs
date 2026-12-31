@@ -905,9 +905,6 @@ async fn run_child<R: Runtime>(
     if let Some(line) = tools::format_thread_scope_system_line(&thread.path_prefix) {
         system.push_str(&line);
     }
-    if index_search {
-        system.push_str(&tools::format_batch_tools_system_line());
-    }
     if !index_search {
         tools::apply_index_search_off(&mut system);
     }

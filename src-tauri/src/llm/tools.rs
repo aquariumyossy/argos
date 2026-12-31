@@ -236,13 +236,13 @@ pub fn tools_schema_with(
 ) -> Value {
     let _ = look_image;
     let mut search_desc = if remote_only && web_search {
-        "別PC共有の索引とウェブを同時に検索。添付で足りるときは呼ばない。言い換えは queries にまとめる。足りなければ再検索してよい。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
+        "別PC共有の索引とウェブを同時に検索。添付で足りるときは呼ばない。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
     } else if remote_only {
-        "別PC共有の索引だけを検索。添付で足りるときは呼ばない。言い換えは queries にまとめる。足りなければ再検索してよい。クエリ・期間・path_prefix と restrict の詳細は read_usage。"
+        "別PC共有の索引だけを検索。添付で足りるときは呼ばない。クエリ・期間・path_prefix と restrict の詳細は read_usage。"
     } else if web_search {
-        "索引（ファイルとメール）とウェブを同時に検索。添付で足りるときは呼ばない。言い換えは queries にまとめる。足りなければ再検索してよい。クエリ・期間・送信者・ウェブ抜粋の扱いは read_usage。"
+        "索引（ファイルとメール）とウェブを同時に検索。添付で足りるときは呼ばない。クエリ・期間・送信者・ウェブ抜粋の扱いは read_usage。"
     } else {
-        "索引（ファイルとメール）を検索。添付で足りるときは呼ばない。言い換えは queries にまとめる。足りなければ再検索してよい。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
+        "索引（ファイルとメール）を検索。添付で足りるときは呼ばない。クエリ・期間・送信者・path_prefix と restrict の詳細は read_usage。"
     }
     .to_string();
     if remote_index && !remote_only {
@@ -260,11 +260,11 @@ pub fn tools_schema_with(
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "検索語（単語を空白区切り。\"...\" で完全一致、-語 で除外）。queries と併用できる。" },
                         "queries": {
                             "type": "array",
-                            "items": { "type": "string" },
-                            "description": "言い換えや別の呼び方。最初の検索でまとめて渡す。最大8件。索引のヒット件数上限は全語で共有する。ウェブは語ごとに集め、同じURLは除く。query だけでも使える。足りなければ再検索してよい。"
+                            "minItems": 1,
+                            "items": { "type": "string", "minLength": 1 },
+                            "description": "複数の検索語。1回でまとめて検索し、結果を統合する。最大8件。索引のヒット件数上限は全語で共有する。各語は空白区切り。\"...\" で完全一致、-語 で除外。"
                         },
                         "path_prefix": {
                             "type": "string",
@@ -302,7 +302,7 @@ pub fn tools_schema_with(
                             "description": "relevance（既定）または date（新しい順）。直近の一覧では date。"
                         }
                     },
-                    "required": []
+                    "required": ["queries"]
                 }
             }
         }));
@@ -355,7 +355,7 @@ pub fn tools_schema_with(
             "type": "function",
             "function": {
                 "name": TOOL_READ,
-                "description": "段落の本文を読む。既読 [n] は cite_no。根拠の条は articles。条の見出しが無い文書は start と end。末尾が […] で切れた出典の続きは paragraph_id。必要な単位が複数なら cite_nos か paragraph_ids で1回にまとめて読む（最大8件、合計24000字）。超えた分は読めなかった単位として返す。足りなければ続けて読んでよい。articles も範囲も省略すると保存された全文を返す。答える前に読み直す。",
+                "description": "段落の本文を読む。既読 [n] は cite_no。根拠の条は articles。条の見出しが無い文書は start と end。末尾が […] で切れた出典の続きは paragraph_id。cite_nos と paragraph_ids で複数単位をまとめて読める（最大8件、合計24000字）。超えた分は読めなかった単位として返す。articles も範囲も省略すると保存された全文を返す。答える前に読み直す。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -366,7 +366,7 @@ pub fn tools_schema_with(
                         "cite_nos": {
                             "type": "array",
                             "items": { "type": "integer" },
-                            "description": "まとめて読む出典番号。最大8件。足りなければ続けて読んでよい。"
+                            "description": "まとめて読む出典番号。最大8件。条番号ではない。"
                         },
                         "articles": {
                             "type": "array",
@@ -388,7 +388,7 @@ pub fn tools_schema_with(
                         "paragraph_ids": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "まとめて読む段落ID。最大8件。足りなければ続けて読んでよい。"
+                            "description": "まとめて読む段落ID。最大8件。"
                         },
                         "with_neighbors": {
                             "type": "boolean",
@@ -1607,12 +1607,6 @@ pub fn format_calendar_system_line_for(calendar: bool) -> String {
 /// Synced events exist only when the calendar is on and a sync has finished.
 pub fn calendar_data_ready(enabled: bool, last_sync_at: &str) -> bool {
     enabled && !last_sync_at.trim().is_empty()
-}
-
-/// Short batching hint for index search and unit reads. Follow-up calls stay allowed.
-pub fn format_batch_tools_system_line() -> String {
-    "\nsearch_index では言い換えを queries にまとめて検索する。必要な段落が複数なら read_unit を1回でまとめて読む。足りないときは続けて検索や読み取りをしてよい。"
-        .into()
 }
 
 /// Optional folder listing, file-type filter, and folder restriction. The model decides.
@@ -6840,35 +6834,76 @@ mod tests {
         assert!(schema.contains("文字範囲の開始"), "{schema}");
         assert!(schema.contains("文字範囲の終了"), "{schema}");
         assert!(schema.contains("[\"integer\",\"string\"]"), "{schema}");
-        assert!(schema.contains("1回にまとめて読む"), "{schema}");
+        assert!(schema.contains("複数単位をまとめて読める"), "{schema}");
         assert!(schema.contains("最大8件、合計24000字"), "{schema}");
-        assert!(schema.contains("足りなければ続けて読んでよい"), "{schema}");
-        assert!(schema.contains("言い換えは queries にまとめる"), "{schema}");
+        assert!(!schema.contains("1回にまとめて読む"), "{schema}");
+        assert!(!schema.contains("足りなければ続けて読んでよい"), "{schema}");
+        assert!(!schema.contains("言い換えは queries にまとめる"), "{schema}");
         assert!(
             schema.contains("索引のヒット件数上限は全語で共有する"),
             "{schema}"
         );
         assert!(
-            schema.contains("ウェブは語ごとに集め、同じURLは除く"),
+            !schema.contains("ウェブは語ごとに集め、同じURLは除く"),
             "{schema}"
         );
         assert!(
-            !schema.contains("最大8件。ヒット件数の上限は全語で共有する"),
+            schema.contains("最大8件。索引のヒット件数上限は全語で共有する"),
             "{schema}"
         );
-        assert!(schema.contains("足りなければ再検索してよい"), "{schema}");
-        let line = format_batch_tools_system_line();
-        assert!(line.contains("queries にまとめて検索"), "{line}");
-        assert!(line.contains("read_unit を1回でまとめて読む"), "{line}");
-        assert!(line.contains("続けて検索や読み取りをしてよい"), "{line}");
+        assert!(!schema.contains("足りなければ再検索してよい"), "{schema}");
+        assert!(!schema.contains("query だけでも従来どおり使える"), "{schema}");
+        assert!(
+            schema.contains("各語は空白区切り。\\\"...\\\" で完全一致、-語 で除外。"),
+            "{schema}"
+        );
         assert_eq!(MAX_SEARCH_QUERIES, 8);
         assert_eq!(MAX_READ_UNITS, 8);
         assert_eq!(MAX_READ_BATCH_CHARS, 24_000);
         let hint = crate::db::LLM_REREAD_HINT;
         assert!(hint.contains("cite_no と articles"), "{hint}");
-        assert!(!hint.contains("cite_nos"), "{hint}");
+        assert!(hint.contains("cite_nos"), "{hint}");
+        assert!(hint.contains("条番号ではない"), "{hint}");
+        assert!(!hint.contains("まとめて読む"), "{hint}");
         assert!(schema.contains("根拠の条は articles"), "{schema}");
         assert!(schema.contains("まとめて読む出典番号"), "{schema}");
+        assert!(schema.contains("条番号ではない"), "{schema}");
+    }
+
+    #[test]
+    fn search_index_schema_requires_queries_and_hides_query() {
+        let schema = tools_schema(false, false, false, false);
+        let search = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["function"]["name"] == TOOL_SEARCH)
+            .expect("search_index");
+        let params = &search["function"]["parameters"];
+        assert_eq!(params["required"], serde_json::json!(["queries"]));
+        assert_eq!(params["properties"]["queries"]["minItems"], 1);
+        assert_eq!(
+            params["properties"]["queries"]["items"],
+            serde_json::json!({ "type": "string", "minLength": 1 })
+        );
+        assert!(params["properties"].get("query").is_none(), "{params}");
+        let routine = routine_tools_schema(false);
+        let routine_search = routine
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["function"]["name"] == TOOL_SEARCH)
+            .expect("routine search_index");
+        assert_eq!(
+            routine_search["function"]["parameters"]["required"],
+            serde_json::json!(["queries"])
+        );
+        assert!(
+            routine_search["function"]["parameters"]["properties"]
+                .get("query")
+                .is_none(),
+            "{routine_search}"
+        );
     }
 
     #[test]
@@ -10115,6 +10150,10 @@ mod tests {
         );
         assert!(single.contains("案件アルファ"), "{single}");
         assert!(!single.contains("案件ベータ"), "{single}");
+        assert!(
+            !single.contains("指定できない引数は無視しました"),
+            "{single}"
+        );
 
         let multi = run_search_tool(
             &state,
@@ -11651,6 +11690,17 @@ mod tests {
             empty.contains(r#"{"queries": ["term1", "term2"]}"#),
             "{empty}"
         );
+        let empty_exec = execute_tool(
+            &state,
+            &thread.id,
+            TOOL_SEARCH,
+            "{}",
+            None,
+            false,
+            "req",
+            &HashMap::new(),
+        );
+        assert_eq!(empty_exec.result_code, "err_empty_query");
         let nine: Vec<String> = (0..9).map(|n| format!("Term{n}")).collect();
         assert_eq!(
             search_queries_from_args(&serde_json::json!({ "queries": nine })).len(),
