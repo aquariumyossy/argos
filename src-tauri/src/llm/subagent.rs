@@ -1224,6 +1224,8 @@ async fn run_child<R: Runtime>(
                 ToolExec::text(blocked_tool_message(request.mode, &call.name))
             } else if call.name == tools::TOOL_LOOK_IMAGE {
                 match commands::run_child_look_image(
+                    app,
+                    request_id,
                     Arc::clone(&state),
                     thread_id.to_string(),
                     call.arguments.clone(),

@@ -141,7 +141,64 @@ fn with_ignored_note(run: ToolRun, note: Option<String>) -> ToolRun {
     }
 }
 
-async fn run_look_image(
+const VISION_HEARTBEAT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn heartbeat_while<F, T>(
+    every: std::time::Duration,
+    mut beat: impl FnMut(),
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    beat();
+    let mut next = tokio::time::Instant::now() + every;
+    loop {
+        tokio::select! {
+            result = &mut fut => return result,
+            _ = tokio::time::sleep_until(next) => {
+                beat();
+                next = tokio::time::Instant::now() + every;
+            }
+        }
+    }
+}
+
+async fn with_vision_heartbeat<R, F, T>(
+    app: Option<&AppHandle<R>>,
+    request_id: &str,
+    thread_id: &str,
+    fut: F,
+) -> T
+where
+    R: Runtime,
+    F: std::future::Future<Output = T>,
+{
+    let Some(app) = app else {
+        return fut.await;
+    };
+    heartbeat_while(
+        VISION_HEARTBEAT_EVERY,
+        || {
+            let _ = app.emit(
+                "llm-chat-delta",
+                LlmChatDelta {
+                    request_id: request_id.to_string(),
+                    thread_id: thread_id.to_string(),
+                    text: String::new(),
+                    kind: "heartbeat".into(),
+                },
+            );
+        },
+        fut,
+    )
+    .await
+}
+
+async fn run_look_image<R: Runtime>(
+    app: Option<&AppHandle<R>>,
+    request_id: &str,
     state: Arc<AppState>,
     thread_id: String,
     arguments: String,
@@ -180,7 +237,14 @@ async fn run_look_image(
         }
     };
     let prompt = llm::look_image_prompt(&target.focus);
-    match llm::ask_vision(&settings, &mime, &bytes, &prompt, cancel).await {
+    match with_vision_heartbeat(
+        app,
+        request_id,
+        &thread_id,
+        llm::ask_vision(&settings, &mime, &bytes, &prompt, cancel),
+    )
+    .await
+    {
         Ok(text) => ToolRun::Done(ToolExec::text(tools::format_look_image_answer(
             &target.label,
             &text,
@@ -263,7 +327,9 @@ fn prepare_indexed_scan(
     })
 }
 
-async fn run_indexed_scan_look(
+async fn run_indexed_scan_look<R: Runtime>(
+    app: Option<&AppHandle<R>>,
+    request_id: &str,
     state: Arc<AppState>,
     thread_id: String,
     arguments: String,
@@ -289,12 +355,17 @@ async fn run_indexed_scan_look(
         }
     };
     let prompt = llm::look_image_prompt(&prepared.focus);
-    let answer = match llm::ask_vision(
-        &settings,
-        &prepared.mime,
-        &prepared.bytes,
-        &prompt,
-        cancel.clone(),
+    let answer = match with_vision_heartbeat(
+        app,
+        request_id,
+        &thread_id,
+        llm::ask_vision(
+            &settings,
+            &prepared.mime,
+            &prepared.bytes,
+            &prompt,
+            cancel.clone(),
+        ),
     )
     .await
     {
@@ -314,7 +385,14 @@ async fn run_indexed_scan_look(
         region,
         body,
         || async {
-            match llm::transcribe_page(&settings, &prepared.mime, &prepared.bytes, cancel).await {
+            match with_vision_heartbeat(
+                app,
+                request_id,
+                &thread_id,
+                llm::transcribe_page(&settings, &prepared.mime, &prepared.bytes, cancel),
+            )
+            .await
+            {
                 Ok(text) => Ok(text),
                 Err(err) if llm::is_cancelled_error(&err) => Err(IndexedLookStop::Cancelled),
                 Err(_) => Ok(String::new()),
@@ -348,7 +426,9 @@ async fn run_indexed_scan_look(
 }
 
 /// Same look path as the parent turn, for a subagent that uses its own endpoint.
-pub(crate) async fn run_child_look_image(
+pub(crate) async fn run_child_look_image<R: Runtime>(
+    app: Option<&AppHandle<R>>,
+    request_id: &str,
     state: Arc<AppState>,
     thread_id: String,
     arguments: String,
@@ -364,8 +444,16 @@ pub(crate) async fn run_child_look_image(
                 .flatten();
             let sources = state.db.list_llm_sources(&thread_id).unwrap_or_default();
             let run = match tools::resolve_indexed_scan_look(&sources, &args) {
-                Ok(None) => run_look_image(state, thread_id, arguments, cancel, settings).await,
-                _ => run_indexed_scan_look(state, thread_id, arguments, cancel, settings).await,
+                Ok(None) => {
+                    run_look_image(app, request_id, state, thread_id, arguments, cancel, settings)
+                        .await
+                }
+                _ => {
+                    run_indexed_scan_look(
+                        app, request_id, state, thread_id, arguments, cancel, settings,
+                    )
+                    .await
+                }
             };
             match with_ignored_note(run, ignored) {
                 ToolRun::Cancelled => Err(()),
@@ -1072,7 +1160,10 @@ fn emit_send_delta<R: Runtime>(
 
 #[cfg(test)]
 mod partial_buf_tests {
-    use super::PartialBuf;
+    use super::{heartbeat_while, PartialBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn keeps_answer_text_and_resets_on_retry() {
@@ -1101,6 +1192,28 @@ mod partial_buf_tests {
         buf.note("content", "結論です。");
         assert_eq!(buf.visible_text(), "結論です。");
         assert!(!buf.visible_text().contains("調べます。"));
+    }
+
+    #[tokio::test]
+    async fn vision_heartbeat_repeats_while_the_call_is_in_flight_and_stops_after() {
+        let beats = Arc::new(AtomicUsize::new(0));
+        let counted = beats.clone();
+        let result = heartbeat_while(
+            Duration::from_millis(20),
+            || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                "done"
+            },
+        )
+        .await;
+        assert_eq!(result, "done");
+        let during = beats.load(Ordering::SeqCst);
+        assert!(during >= 2, "expected heartbeats while the call was in flight, got {during}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(beats.load(Ordering::SeqCst), during);
     }
 }
 
@@ -4319,6 +4432,8 @@ async fn llm_send_turn<R: Runtime>(
                                         match tools::resolve_indexed_scan_look(&sources, &args) {
                                             Ok(None) => {
                                                 run_look_image(
+                                                    Some(app),
+                                                    &request_id,
                                                     state_arc.clone(),
                                                     thread.id.clone(),
                                                     tc.arguments.clone(),
@@ -4329,6 +4444,8 @@ async fn llm_send_turn<R: Runtime>(
                                             }
                                             _ => {
                                                 run_indexed_scan_look(
+                                                    Some(app),
+                                                    &request_id,
                                                     state_arc.clone(),
                                                     thread.id.clone(),
                                                     tc.arguments.clone(),

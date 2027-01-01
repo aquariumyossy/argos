@@ -1271,6 +1271,18 @@ pub struct RecentSearchScope {
 
 pub const MAX_RECENT_SEARCH_SCOPES: usize = 3;
 const RECENT_SEARCH_SCOPES_KEY: &str = "recent_search_scopes";
+
+fn recent_under_removed_folder(path: &str, folder_path: &str, public_path: &str) -> bool {
+    if path.starts_with("mailfolder:") || path.trim() == "source:remote" {
+        return false;
+    }
+    let under = |root: &str| {
+        let root = root.trim();
+        !root.is_empty()
+            && (crate::pathutil::path_starts_with(path, root) || path.eq_ignore_ascii_case(root))
+    };
+    under(folder_path) || under(public_path)
+}
 const REMOTE_SHARE_FOLDER_IDS_KEY: &str = "remote_share_folder_ids";
 
 /// Cap on remembered search events (co-occurrence source).
@@ -2804,8 +2816,12 @@ impl Db {
     pub fn remove_folder(&self, id: i64) -> Result<Option<String>, rusqlite::Error> {
         let conn = self.conn.lock();
         let _ = conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        let path: Option<String> = conn
-            .query_row("SELECT path FROM folders WHERE id=?1", [id], |r| r.get(0))
+        let folder: Option<(String, String)> = conn
+            .query_row(
+                "SELECT path, public_path FROM folders WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .ok();
         // Explicitly remove file rows (CASCADE may be off on older sessions)
         conn.execute(
@@ -2817,7 +2833,30 @@ impl Db {
         conn.execute("DELETE FROM folders WHERE id=?1", [id])?;
         drop(conn);
         self.prune_remote_share_folder_id(id)?;
-        Ok(path)
+        if let Some((path, public_path)) = folder.as_ref() {
+            self.drop_recent_search_scopes_under(path, public_path)?;
+        }
+        Ok(folder.map(|(path, _)| path))
+    }
+
+    fn drop_recent_search_scopes_under(
+        &self,
+        folder_path: &str,
+        public_path: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let kept: Vec<RecentSearchScope> = self
+            .list_recent_search_scopes()
+            .into_iter()
+            .filter(|scope| !recent_under_removed_folder(&scope.path, folder_path, public_path))
+            .collect();
+        let raw = serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into());
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![RECENT_SEARCH_SCOPES_KEY, raw],
+        )?;
+        Ok(())
     }
 
     pub fn get_folder(&self, id: i64) -> Result<Option<FolderRow>, rusqlite::Error> {
@@ -8837,6 +8876,23 @@ mod remote_share_ids_tests {
         db.set_folder_share_remote(folder.id, true).unwrap();
         db.remove_folder(folder.id).unwrap();
         assert!(db.list_remote_share_folder_ids().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_folder_drops_recent_scopes_under_path_and_public_path() {
+        let (dir, db) = temp_db();
+        let folder = db.add_folder(r"C:\docs", r"\\host\docs").unwrap();
+        db.push_recent_search_scope(r"C:\docs\briefs", "briefs").unwrap();
+        db.push_recent_search_scope(r"\\host\docs\memo", "memo").unwrap();
+        db.push_recent_search_scope(r"\\other\share", "share").unwrap();
+        db.remove_folder(folder.id).unwrap();
+        let recent: Vec<String> = db
+            .list_recent_search_scopes()
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        assert_eq!(recent, vec![r"\\other\share".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

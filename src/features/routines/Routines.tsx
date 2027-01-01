@@ -290,7 +290,7 @@ export default function Routines() {
   const foldersRef = useRef<FolderRow[]>([]);
   foldersRef.current = folders;
   const [listReady, setListReady] = useState(false);
-  const scopeFormOpenRef = useRef(false);
+  const [scopeReloadKey, setScopeReloadKey] = useState(0);
   const [scopeOptions, setScopeOptions] = useState<RoutineScopeOption[]>([]);
   const [minutesText, setMinutesText] = useState("30");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -363,7 +363,6 @@ export default function Routines() {
     ]);
     setRoutines(list);
     setFolders(folderRows.filter((folder) => folder.enabled));
-    setListReady(true);
     setRunningId(running);
     if (!running) setRunningStep("");
     await Promise.all([loadPendingByRoutine(), running ? loadProgress() : Promise.resolve()]);
@@ -372,6 +371,7 @@ export default function Routines() {
       if (current && list.some((row) => row.id === current)) return current;
       return list[0]?.id ?? null;
     });
+    setListReady(true);
   }, [loadPendingByRoutine, loadProgress]);
 
   const loadRuns = useCallback(async (routineId: string | null) => {
@@ -463,6 +463,7 @@ export default function Routines() {
         .onFocusChanged((event) => {
           if (event.payload) {
             setWindowVisible(true);
+            setScopeReloadKey((key) => key + 1);
           } else {
             void syncVisible();
           }
@@ -877,12 +878,7 @@ export default function Routines() {
   const draftPathRef = useRef(draft.pathPrefix);
   draftPathRef.current = draft.pathPrefix;
   useEffect(() => {
-    if (!scopeFormOpen) {
-      scopeFormOpenRef.current = false;
-      return;
-    }
-    if (scopeFormOpenRef.current) return;
-    scopeFormOpenRef.current = true;
+    if (!scopeFormOpen) return;
     let cancelled = false;
     void (async () => {
       let scopes: SearchScopesResult["scopes"] = [];
@@ -915,7 +911,7 @@ export default function Routines() {
     return () => {
       cancelled = true;
     };
-  }, [scopeFormOpen]);
+  }, [scopeFormOpen, scopeReloadKey]);
   const routineDirty =
     formOpen &&
     (editing && selected
@@ -959,6 +955,7 @@ export default function Routines() {
               setCreatingMode(true);
               setSelectedId(null);
               setOpenRun(null);
+              setScopeReloadKey((key) => key + 1);
             }}
           >
             新規

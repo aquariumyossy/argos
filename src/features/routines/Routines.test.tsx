@@ -1182,6 +1182,22 @@ describe("行動予定の検索範囲と間隔", () => {
     });
   });
 
+  it("does not load search scopes on mount while pending runs are still loading", async () => {
+    mockScopes();
+    const base = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; input?: { pathPrefix?: string } }) => {
+      if (cmd === "routine_pending_runs") {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return [];
+      }
+      return base?.(cmd, args);
+    });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "list_search_scopes")).toHaveLength(0);
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "mail_list_selected_folder_names")).toHaveLength(0);
+  });
+
   it("loads search scopes only when the form opens", async () => {
     mockScopes();
     render(<Routines />);
@@ -1214,6 +1230,48 @@ describe("行動予定の検索範囲と間隔", () => {
     await waitFor(() => {
       expect(scopeCalls()).toBe(2);
       expect(mailCalls()).toBe(2);
+    });
+  });
+
+  it("reloads scope options for the first routine when 新規 is pressed or the window gains focus", async () => {
+    let scopes = [
+      { path: "C:\\cases", label: "cases", isRoot: true },
+      { path: subfolder, label: "briefs", isRoot: false },
+    ];
+    mockScopes();
+    const base = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; input?: { pathPrefix?: string } }) => {
+      if (cmd === "routine_list") return [];
+      if (cmd === "list_search_scopes") return { recent: [], scopes };
+      return base?.(cmd, args);
+    });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "行動予定を作成" });
+    const scopeCalls = () =>
+      mockInvoke.mock.calls.filter((call) => call[0] === "list_search_scopes").length;
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(1);
+    });
+
+    scopes = [...scopes, { path: "C:\\cases\\later", label: "later", isRoot: false }];
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(2);
+      expect(
+        [...(screen.getByLabelText("検索範囲") as HTMLSelectElement).options].map((option) => option.value),
+      ).toContain("C:\\cases\\later");
+    });
+
+    scopes = [...scopes, { path: "C:\\cases\\focused", label: "focused", isRoot: false }];
+    await act(async () => {
+      for (const handler of windowState.focusHandlers) handler({ payload: true });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(3);
+      expect(
+        [...(screen.getByLabelText("検索範囲") as HTMLSelectElement).options].map((option) => option.value),
+      ).toContain("C:\\cases\\focused");
     });
   });
 
