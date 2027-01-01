@@ -1,7 +1,24 @@
 export type NoteSourcePlace = {
   label?: string;
   page?: number | null;
+  path?: string;
 };
+
+function isPdfSource(path: string | undefined): boolean {
+  return (path ?? "").trim().toLowerCase().endsWith(".pdf");
+}
+
+function labelHasPage(label: string, page: number): boolean {
+  const digits = String(page);
+  const patterns = [
+    new RegExp(`(?:^|[^0-9])p\\.${digits}(?:[^0-9]|$)`, "i"),
+    new RegExp(`(?:^|[^0-9])${digits}ページ(?:[^0-9]|$)`),
+    new RegExp(`(?:^|[^0-9])ページ${digits}(?:[^0-9]|$)`),
+    new RegExp(`(?:^|[^0-9])${digits}頁(?:[^0-9]|$)`),
+    new RegExp(`(?:^|[^0-9])頁${digits}(?:[^0-9]|$)`),
+  ];
+  return patterns.some((pattern) => pattern.test(label));
+}
 
 const EXCERPT_HEAD_MAX = 80;
 
@@ -10,15 +27,14 @@ export function noteSourcePlaceText(snap: NoteSourcePlace): string {
   const parts: string[] = [];
   const label = (snap.label ?? "").trim();
   if (label) parts.push(label);
-  if (snap.page != null && Number.isFinite(snap.page)) {
+  if (
+    isPdfSource(snap.path) &&
+    snap.page != null &&
+    Number.isFinite(snap.page) &&
+    snap.page > 0
+  ) {
     const pageText = `p.${snap.page}`;
-    const pageDigits = String(snap.page);
-    const labelHasPage =
-      label.includes(pageText) ||
-      label.includes(`${pageDigits}ページ`) ||
-      label.includes(`頁${pageDigits}`) ||
-      label.includes(`ページ${pageDigits}`);
-    if (!labelHasPage) parts.push(pageText);
+    if (!labelHasPage(label, snap.page)) parts.push(pageText);
   }
   return parts.join(" · ");
 }

@@ -76,6 +76,8 @@ describe("notes findability", () => {
     expect(await screen.findByRole("button", { name: "新規" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "取込" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "追加" }));
+    const menu = screen.getByRole("menu");
+    expect(menu.style.position).toBe("fixed");
     expect(screen.getByRole("menuitem", { name: "ひな形から作る" })).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "ファイルを取り込む" })).toBeTruthy();
   });
@@ -105,5 +107,60 @@ describe("notes findability", () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("rename_note", { id: "n1", title: "準備書面" });
     });
+  });
+
+  it("does not end a header rename while Japanese IME is composing", async () => {
+    mockNotes([note]);
+    render(<Notes />);
+    await screen.findByRole("button", { name: "新規" });
+    const title = document.querySelector(".notes-main-title");
+    if (!(title instanceof HTMLButtonElement)) throw new Error("ノート見出しがありません");
+    fireEvent.doubleClick(title);
+    const input = screen.getByRole("textbox", { name: "ノートの名前" });
+    fireEvent.change(input, { target: { value: "準備" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true, keyCode: 229 });
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true, keyCode: 229 });
+    expect(screen.getByRole("textbox", { name: "ノートの名前" })).toBeTruthy();
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "rename_note")).toBe(false);
+  });
+
+  it("drops a header rename when the open note changes", async () => {
+    const other = { ...note, id: "n2", title: "別件", sortOrder: 1 };
+    let current = note;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; title?: string }) => {
+      switch (cmd) {
+        case "list_notes":
+          return [note, other];
+        case "get_active_note":
+          return current;
+        case "set_active_note":
+          current = args?.id === other.id ? other : note;
+          return current;
+        case "list_note_items":
+          return [];
+        case "list_note_versions":
+          return { versions: [], aiUpdatedAt: null };
+        default:
+          return null;
+      }
+    });
+    render(<Notes />);
+    await screen.findByRole("button", { name: "新規" });
+    const title = document.querySelector(".notes-main-title");
+    if (!(title instanceof HTMLButtonElement)) throw new Error("ノート見出しがありません");
+    fireEvent.doubleClick(title);
+    fireEvent.change(screen.getByRole("textbox", { name: "ノートの名前" }), {
+      target: { value: "書き換え" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "別件" }));
+    await waitFor(() => {
+      expect(document.querySelector(".notes-main-title")?.textContent).toBe("別件");
+    });
+    expect(screen.queryByRole("textbox", { name: "ノートの名前" })).toBeNull();
+    expect(
+      mockInvoke.mock.calls.some(
+        (call) => call[0] === "rename_note" && (call[1] as { id?: string } | undefined)?.id === "n2",
+      ),
+    ).toBe(false);
   });
 });

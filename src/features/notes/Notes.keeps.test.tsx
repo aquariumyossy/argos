@@ -75,6 +75,7 @@ const web = {
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("argos.notes.printOpts", JSON.stringify({ noteMemo: false }));
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (cmd: string) => {
     switch (cmd) {
@@ -121,10 +122,9 @@ describe("note keeps", () => {
       expect.anything(),
     );
     expect(screen.queryByText("この本文は出さない")).toBeNull();
-    expect(screen.getByText("第3条 · p.2")).toBeTruthy();
+    expect(screen.getByText("第3条")).toBeTruthy();
+    expect(screen.queryByText("第3条 · p.2")).toBeNull();
     expect(file.getAttribute("title")).toBe("この本文は出さない");
-    fireEvent.mouseEnter(file.closest(".notes-item--badge") as HTMLElement);
-    expect(screen.getByText("この本文は出さない")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "上下" })).toBeNull();
     expect(screen.queryByRole("button", { name: "左右" })).toBeNull();
     expect(screen.queryByRole("button", { name: "リスト" })).toBeNull();
@@ -132,6 +132,9 @@ describe("note keeps", () => {
     expect(screen.queryByRole("button", { name: "整形" })).toBeNull();
     const print = vi.spyOn(window, "print").mockImplementation(() => {});
     fireEvent.click(screen.getByRole("button", { name: "印刷" }));
+    expect(document.querySelector(".notes")?.classList.contains("print-omit-note-memo")).toBe(
+      false,
+    );
     expect(screen.queryByRole("checkbox", { name: "パス" })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: "検索クエリ" })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: "アイテムメモ" })).toBeNull();

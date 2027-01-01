@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type DragEvent,
+  type CSSProperties,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
@@ -42,7 +43,6 @@ import { noteHeadings, scrollTextareaToOffset, type NoteHeading } from "./noteTo
 import { useWindowFontSize } from "../settings/windowFontSize";
 import NotesImportDialog from "./NotesImportDialog";
 import {
-  noteSourceExcerptHead,
   noteSourceHoverTitle,
   noteSourcePlaceText,
 } from "./noteSourceMeta";
@@ -60,7 +60,6 @@ const SIDEBAR_MAX = 420;
 const SIDEBAR_DEFAULT = 220;
 const SIDEBAR_WIDTH_KEY = "argos.notes.sidebarWidth";
 
-const PRINT_OPTS_KEY = "argos.notes.printOpts";
 const SPLIT_RATIO_KEY = "argos.notes.splitRatio";
 const MEMO_EDIT_KEY = "argos.notes.memoEdit";
 const SIDEBAR_FILTER_KEY = "argos.notes.sidebarFilter";
@@ -110,27 +109,25 @@ function memoAttachBody(title: string, memo: string): string {
   return `ノート『${title}』のメモ（長いため要約）\n見出し:\n${outline}\n\n先頭:\n${head}\n…`;
 }
 
-type PrintOpts = {
-  noteMemo: boolean;
-};
+const ADD_MENU_MARGIN = 8;
+const ADD_MENU_MIN_WIDTH = 192;
 
-const DEFAULT_PRINT_OPTS: PrintOpts = {
-  noteMemo: true,
-};
-
-const PRINT_CHOICE_KEYS = ["noteMemo"] as const;
-
-function loadPrintOpts(): PrintOpts {
-  try {
-    const raw = localStorage.getItem(PRINT_OPTS_KEY);
-    if (!raw) return { ...DEFAULT_PRINT_OPTS };
-    const parsed = JSON.parse(raw) as Partial<PrintOpts>;
-    return {
-      noteMemo: parsed.noteMemo !== false,
-    };
-  } catch {
-    return { ...DEFAULT_PRINT_OPTS };
+function placeAddMenu(rect: DOMRect, menuWidth: number, menuHeight: number): CSSProperties {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  let left = rect.right - menuWidth;
+  if (left < ADD_MENU_MARGIN) left = ADD_MENU_MARGIN;
+  if (left + menuWidth > vw - ADD_MENU_MARGIN) {
+    left = Math.max(ADD_MENU_MARGIN, vw - ADD_MENU_MARGIN - menuWidth);
   }
+  const dropUp = rect.bottom + 6 + menuHeight > vh - ADD_MENU_MARGIN && rect.top > menuHeight;
+  return {
+    position: "fixed",
+    top: dropUp ? undefined : rect.bottom + 6,
+    bottom: dropUp ? vh - rect.top + 6 : undefined,
+    left,
+    right: "auto",
+  };
 }
 
 function clampSidebarWidth(w: number, containerWidth?: number): number {
@@ -367,8 +364,7 @@ export default function Notes() {
   const [importOpen, setImportOpen] = useState(false);
   const [importMode, setImportMode] = useState<"bundled" | "files">("bundled");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
-  const [headerRenaming, setHeaderRenaming] = useState(false);
-  const [hoveredKeepId, setHoveredKeepId] = useState<string | null>(null);
+  const [headerRenameId, setHeaderRenameId] = useState<string | null>(null);
   const { confirm, confirmDialog } = useConfirm();
   const [active, setActive] = useState<NoteRow | null>(null);
   const [items, setItems] = useState<NoteItemRow[]>([]);
@@ -381,8 +377,6 @@ export default function Notes() {
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [listQuery, setListQuery] = useState("");
   const [contentHitIds, setContentHitIds] = useState<string[] | null>(null);
-  const [printOpts, setPrintOpts] = useState(loadPrintOpts);
-  const [printMenuOpen, setPrintMenuOpen] = useState(false);
   const [chatNotice, setChatNotice] = useState("");
   const [splitRatio, setSplitRatio] = useState(loadSplitRatio);
   const [resizingSplit, setResizingSplit] = useState(false);
@@ -402,9 +396,10 @@ export default function Notes() {
     hunks: NoteDiffHunk[];
   } | null>(null);
   const [historyBusy, setHistoryBusy] = useState(false);
-  const printMenuRef = useRef<HTMLDivElement | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
   const addButtonRef = useRef<HTMLButtonElement | null>(null);
+  const addDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [addMenuStyle, setAddMenuStyle] = useState<CSSProperties>({});
   const chatNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const noteMemoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -855,14 +850,6 @@ export default function Notes() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(PRINT_OPTS_KEY, JSON.stringify(printOpts));
-    } catch {
-      /* ignore */
-    }
-  }, [printOpts]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(SPLIT_RATIO_KEY, String(splitRatio));
     } catch {
       /* ignore */
@@ -890,25 +877,24 @@ export default function Notes() {
   }, [active]);
 
   useEffect(() => {
-    if (!printMenuOpen) return;
-    const onDocMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (printMenuRef.current && !printMenuRef.current.contains(target)) {
-        setPrintMenuOpen(false);
-      }
+    if (headerRenameId && active?.id !== headerRenameId) {
+      setHeaderRenameId(null);
+    }
+  }, [active?.id, headerRenameId]);
+
+  useLayoutEffect(() => {
+    if (!addMenuOpen || !addButtonRef.current) return;
+    const place = () => {
+      const rect = addButtonRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const width = addDropdownRef.current?.offsetWidth || ADD_MENU_MIN_WIDTH;
+      const height = addDropdownRef.current?.offsetHeight || 72;
+      setAddMenuStyle(placeAddMenu(rect, width, height));
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setPrintMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDocMouseDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDocMouseDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [printMenuOpen]);
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [addMenuOpen]);
 
   useEffect(() => {
     if (!addMenuOpen) return;
@@ -1038,7 +1024,7 @@ export default function Notes() {
       try {
         await invoke<NoteRow>("rename_note", { id, title: renameDraft });
         setRenamingId(null);
-        setHeaderRenaming(false);
+        setHeaderRenameId(null);
         await refresh();
       } catch (e) {
         setError(String(e));
@@ -1436,15 +1422,7 @@ export default function Notes() {
   }, [active, parsedItems]);
 
   const printActiveNote = useCallback(() => {
-    setPrintMenuOpen(false);
-    // Let the menu close before the print dialog paints.
-    requestAnimationFrame(() => {
-      window.print();
-    });
-  }, []);
-
-  const togglePrintOpt = useCallback((key: keyof PrintOpts) => {
-    setPrintOpts((prev) => ({ ...prev, [key]: !prev[key] }));
+    window.print();
   }, []);
 
   async function openWindow(cmd: string) {
@@ -1462,7 +1440,6 @@ export default function Notes() {
         "notes",
         resizingSidebar ? "notes--resizing" : "",
         resizingSplit ? "notes--resizing-split notes--split-row" : "",
-        printOpts.noteMemo ? "" : "print-omit-note-memo",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -1487,7 +1464,12 @@ export default function Notes() {
                 追加
               </button>
               {addMenuOpen ? (
-                <div className="notes-add-dropdown" role="menu">
+                <div
+                  ref={addDropdownRef}
+                  className="notes-add-dropdown"
+                  role="menu"
+                  style={addMenuStyle}
+                >
                   <button
                     type="button"
                     role="menuitem"
@@ -1753,12 +1735,12 @@ export default function Notes() {
         ) : (
           <>
             <header className="notes-main-head">
-              {headerRenaming ? (
+              {headerRenameId && headerRenameId === active.id ? (
                 <form
                   className="notes-rename-form notes-main-rename"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    void commitRename(active.id);
+                    void commitRename(headerRenameId);
                   }}
                 >
                   <input
@@ -1766,11 +1748,19 @@ export default function Notes() {
                     value={renameDraft}
                     aria-label="ノートの名前"
                     onChange={(e) => setRenameDraft(e.target.value)}
-                    onBlur={() => void commitRename(active.id)}
+                    onBlur={() => void commitRename(headerRenameId)}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing) {
+                        if (e.key === "Enter") e.preventDefault();
+                        return;
+                      }
                       if (e.key === "Escape") {
                         e.preventDefault();
-                        setHeaderRenaming(false);
+                        setHeaderRenameId(null);
+                      }
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void commitRename(headerRenameId);
                       }
                     }}
                   />
@@ -1782,7 +1772,7 @@ export default function Notes() {
                     className="notes-main-title"
                     title="ダブルクリックで名前変更"
                     onDoubleClick={() => {
-                      setHeaderRenaming(true);
+                      setHeaderRenameId(active.id);
                       setRenameDraft(active.title);
                     }}
                   >
@@ -1806,52 +1796,14 @@ export default function Notes() {
                 >
                   MD
                 </button>
-                <div className="notes-print-menu" ref={printMenuRef}>
-                  <button
-                    type="button"
-                    className={
-                      printMenuOpen
-                        ? "notes-legal-toggle active"
-                        : "notes-legal-toggle"
-                    }
-                    title={
-                      PRINT_CHOICE_KEYS.length <= 1
-                        ? "印刷（PDF 可）"
-                        : "印刷する項目を選んで印刷（PDF 可）"
-                    }
-                    aria-expanded={PRINT_CHOICE_KEYS.length <= 1 ? undefined : printMenuOpen}
-                    aria-haspopup={PRINT_CHOICE_KEYS.length <= 1 ? undefined : "menu"}
-                    onClick={() => {
-                      if (PRINT_CHOICE_KEYS.length <= 1) {
-                        printActiveNote();
-                        return;
-                      }
-                      setPrintMenuOpen((v) => !v);
-                    }}
-                  >
-                    印刷
-                  </button>
-                  {PRINT_CHOICE_KEYS.length > 1 && printMenuOpen ? (
-                    <div className="notes-print-dropdown" role="menu">
-                      <p className="notes-print-dropdown-title">印刷に含める項目</p>
-                      <label className="notes-print-opt">
-                        <input
-                          type="checkbox"
-                          checked={printOpts.noteMemo}
-                          onChange={() => togglePrintOpt("noteMemo")}
-                        />
-                        ノートメモ
-                      </label>
-                      <button
-                        type="button"
-                        className="notes-btn primary notes-print-go"
-                        onClick={() => printActiveNote()}
-                      >
-                        印刷する
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
+                <button
+                  type="button"
+                  className="notes-legal-toggle"
+                  title="印刷（PDF 可）"
+                  onClick={() => printActiveNote()}
+                >
+                  印刷
+                </button>
               </div>
             </header>
 
@@ -2016,14 +1968,8 @@ export default function Notes() {
                   const web = snap.path.trim().toLowerCase().startsWith("http://")
                     || snap.path.trim().toLowerCase().startsWith("https://");
                   const hover = noteSourceHoverTitle({ body: snap.body, web });
-                  const excerpt = noteSourceExcerptHead(snap.body);
                   return (
-                    <li
-                      key={row.id}
-                      className="notes-item notes-item--badge"
-                      onMouseEnter={() => setHoveredKeepId(row.id)}
-                      onMouseLeave={() => setHoveredKeepId((id) => (id === row.id ? null : id))}
-                    >
+                    <li key={row.id} className="notes-item notes-item--badge">
                       <span className="notes-keep-badge">
                         <button
                           type="button"
@@ -2051,9 +1997,6 @@ export default function Notes() {
                           ×
                         </button>
                       </span>
-                      {excerpt && hoveredKeepId === row.id ? (
-                        <span className="notes-keep-excerpt">{excerpt}</span>
-                      ) : null}
                     </li>
                   );
                 })}

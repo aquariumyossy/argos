@@ -82,9 +82,7 @@
 }
 
 .notes-add-dropdown {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
+  position: fixed;
   z-index: 40;
   min-width: 12rem;
   padding: 6px;
@@ -566,7 +564,6 @@
 
 .notes-item.notes-item--badge {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   min-width: 0;
   padding: 0;
@@ -689,15 +686,6 @@
 .notes-keep-badge-place {
   color: var(--muted);
   font-size: max(12px, 0.8rem);
-}
-
-.notes-keep-excerpt {
-  display: block;
-  flex: 1 0 100%;
-  margin: 4px 8px 0;
-  color: var(--muted);
-  font-size: max(12px, 0.8rem);
-  line-height: 1.4;
 }
 
 .notes-keep-badge-remove {

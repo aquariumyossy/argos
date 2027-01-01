@@ -2,8 +2,11 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import OcrProgressHint from "./OcrProgressHint";
 
-const { mockInvoke } = vi.hoisted(() => ({
+type Handler = (event: { payload: unknown }) => void;
+
+const { mockInvoke, listeners } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
+  listeners: new Map<string, Handler>(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -11,7 +14,12 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: async () => () => {},
+  listen: async (name: string, cb: Handler) => {
+    listeners.set(name, cb);
+    return () => {
+      if (listeners.get(name) === cb) listeners.delete(name);
+    };
+  },
 }));
 
 beforeEach(() => {
@@ -20,6 +28,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  listeners.clear();
 });
 
 describe("OcrProgressHint", () => {
@@ -44,5 +53,30 @@ describe("OcrProgressHint", () => {
     const button = await screen.findByRole("button", { name: "OCR中 2/5。フォルダ設定を開く" });
     fireEvent.click(button);
     expect(mockInvoke).toHaveBeenCalledWith("show_settings_window", { tab: "folders" });
+  });
+
+  it("applies progress events without polling and refetches only on refresh", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "ocr_status") return { current: 0, total: 0, paused: false };
+      return null;
+    });
+    render(<OcrProgressHint />);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("ocr_status");
+    });
+    const callsAfterMount = mockInvoke.mock.calls.filter((call) => call[0] === "ocr_status").length;
+    listeners.get("ocr-progress")?.({
+      payload: { current: 3, total: 12, paused: false, running: true, path: "a.pdf" },
+    });
+    expect(await screen.findByRole("button", { name: "OCR中 3/12。フォルダ設定を開く" })).toBeTruthy();
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "ocr_status")).toHaveLength(
+      callsAfterMount,
+    );
+    listeners.get("ocr-progress")?.({ payload: { refresh: true } });
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.filter((call) => call[0] === "ocr_status").length).toBe(
+        callsAfterMount + 1,
+      );
+    });
   });
 });

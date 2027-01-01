@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ocrProgressLabel, ocrProgressVisible, type OcrProgressStatus } from "./ocrProgress";
@@ -6,45 +6,68 @@ import "./ocrProgressHint.css";
 
 type OcrStatusPayload = OcrProgressStatus & {
   engine?: string;
+  holdMessage?: string;
 };
+
+type OcrProgressEvent = {
+  current?: number;
+  total?: number;
+  paused?: boolean;
+  running?: boolean;
+  path?: string;
+  refresh?: boolean;
+};
+
+function statusFromPayload(next: OcrStatusPayload | null | undefined): OcrProgressStatus | null {
+  if (!next || typeof next.total !== "number") return null;
+  return {
+    current: Number(next.current) || 0,
+    total: Number(next.total) || 0,
+    paused: next.paused === true,
+    holdMessage: typeof next.holdMessage === "string" ? next.holdMessage : "",
+  };
+}
 
 export default function OcrProgressHint() {
   const [status, setStatus] = useState<OcrProgressStatus | null>(null);
+  const disposedRef = useRef(false);
 
   const refresh = useCallback(async () => {
     try {
       const next = await invoke<OcrStatusPayload>("ocr_status");
-      if (!next || typeof next.total !== "number") {
-        setStatus(null);
-        return;
-      }
-      setStatus({
-        current: Number(next.current) || 0,
-        total: Number(next.total) || 0,
-        paused: next.paused === true,
-      });
+      if (disposedRef.current) return;
+      setStatus(statusFromPayload(next));
     } catch {
+      if (disposedRef.current) return;
       setStatus(null);
     }
   }, []);
 
   useEffect(() => {
-    let disposed = false;
+    disposedRef.current = false;
     let unlisten: (() => void) | undefined;
     void refresh();
-    void listen("ocr-progress", () => {
-      if (!disposed) void refresh();
+    void listen<OcrProgressEvent>("ocr-progress", (event) => {
+      if (disposedRef.current) return;
+      const payload = event.payload ?? {};
+      if (payload.refresh === true) {
+        void refresh();
+        return;
+      }
+      if (typeof payload.total !== "number") return;
+      setStatus((prev) => ({
+        current: Number(payload.current) || 0,
+        total: Number(payload.total) || 0,
+        paused: payload.paused === true,
+        holdMessage: prev?.holdMessage ?? "",
+      }));
     }).then((fn) => {
-      if (disposed) fn();
+      if (disposedRef.current) fn();
       else unlisten = fn;
     });
-    const timer = window.setInterval(() => {
-      void refresh();
-    }, 2000);
     return () => {
-      disposed = true;
+      disposedRef.current = true;
       unlisten?.();
-      window.clearInterval(timer);
     };
   }, [refresh]);
 

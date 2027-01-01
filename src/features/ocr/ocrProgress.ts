@@ -2,15 +2,16 @@ export type OcrProgressStatus = {
   current: number;
   total: number;
   paused: boolean;
+  holdMessage?: string;
 };
 
-/** Same condition the folder settings use for 「OCR中 n/m」. */
+/** Show the quiet hint only while OCR is actually reading. */
 export function ocrProgressVisible(status: OcrProgressStatus | null | undefined): boolean {
   if (!status) return false;
-  return status.total > 0 && (status.current < status.total || status.paused);
+  const holdMessage = (status.holdMessage ?? "").trim();
+  return !status.paused && !holdMessage && status.current < status.total;
 }
 
 export function ocrProgressLabel(status: OcrProgressStatus): string {
-  const base = `OCR中 ${status.current}/${status.total}`;
-  return status.paused ? `${base}（一時停止）` : base;
+  return `OCR中 ${status.current}/${status.total}`;
 }
