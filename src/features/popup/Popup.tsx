@@ -59,6 +59,7 @@ import {
   toggleAdjacentQuotes,
 } from "./queryEdit";
 import { isInteractiveTarget } from "../../components/isInteractiveTarget";
+import OcrProgressHint from "../ocr/OcrProgressHint";
 import "./popup.css";
 import "../routines/pendingBadge.css";
 
@@ -2012,7 +2013,7 @@ export default function Popup() {
               }
             }}
           >
-            @
+            <IconFolder />
           </button>
           <button
             type="button"
@@ -2731,6 +2732,7 @@ export default function Popup() {
             Esc 閉じる
           </button>
         </div>
+        <OcrProgressHint />
         <div className="popup-footer-windows">
           <button
             type="button"

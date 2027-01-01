@@ -41,6 +41,12 @@ import {
 import { noteHeadings, scrollTextareaToOffset, type NoteHeading } from "./noteToc";
 import { useWindowFontSize } from "../settings/windowFontSize";
 import NotesImportDialog from "./NotesImportDialog";
+import {
+  noteSourceExcerptHead,
+  noteSourceHoverTitle,
+  noteSourcePlaceText,
+} from "./noteSourceMeta";
+import OcrProgressHint from "../ocr/OcrProgressHint";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
 import { useChatUnread } from "../chat/useChatUnread";
@@ -111,6 +117,8 @@ type PrintOpts = {
 const DEFAULT_PRINT_OPTS: PrintOpts = {
   noteMemo: true,
 };
+
+const PRINT_CHOICE_KEYS = ["noteMemo"] as const;
 
 function loadPrintOpts(): PrintOpts {
   try {
@@ -357,6 +365,10 @@ export default function Notes() {
   const chatUnreadBadge = chatUnreadBadgeLabel(chatUnreadCount);
   const [notes, setNotes] = useState<NoteRow[]>([]);
   const [importOpen, setImportOpen] = useState(false);
+  const [importMode, setImportMode] = useState<"bundled" | "files">("bundled");
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [headerRenaming, setHeaderRenaming] = useState(false);
+  const [hoveredKeepId, setHoveredKeepId] = useState<string | null>(null);
   const { confirm, confirmDialog } = useConfirm();
   const [active, setActive] = useState<NoteRow | null>(null);
   const [items, setItems] = useState<NoteItemRow[]>([]);
@@ -391,6 +403,8 @@ export default function Notes() {
   } | null>(null);
   const [historyBusy, setHistoryBusy] = useState(false);
   const printMenuRef = useRef<HTMLDivElement | null>(null);
+  const addMenuRef = useRef<HTMLDivElement | null>(null);
+  const addButtonRef = useRef<HTMLButtonElement | null>(null);
   const chatNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const noteMemoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -896,6 +910,28 @@ export default function Notes() {
     };
   }, [printMenuOpen]);
 
+  useEffect(() => {
+    if (!addMenuOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (addMenuRef.current && !addMenuRef.current.contains(target)) {
+        setAddMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAddMenuOpen(false);
+        addButtonRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocMouseDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [addMenuOpen]);
+
   const onSidebarResizeStart = useCallback((e: ReactMouseEvent) => {
     if (e.button !== 0) return;
     e.preventDefault();
@@ -1002,6 +1038,7 @@ export default function Notes() {
       try {
         await invoke<NoteRow>("rename_note", { id, title: renameDraft });
         setRenamingId(null);
+        setHeaderRenaming(false);
         await refresh();
       } catch (e) {
         setError(String(e));
@@ -1009,6 +1046,14 @@ export default function Notes() {
     },
     [refresh, renameDraft],
   );
+
+  const openImport = useCallback((mode: "bundled" | "files") => {
+    setAddMenuOpen(false);
+    setImportMode(mode);
+    void flushNoteMemo();
+    addButtonRef.current?.focus();
+    setImportOpen(true);
+  }, [flushNoteMemo]);
 
   const applyMemoLocal = useCallback(
     (memo: string) => {
@@ -1430,16 +1475,38 @@ export default function Notes() {
         <div className="notes-sidebar-head">
           <h1>ノート</h1>
           <div className="notes-sidebar-head-actions">
-            <button
-              type="button"
-              className="notes-btn"
-              onClick={() => {
-                void flushNoteMemo();
-                setImportOpen(true);
-              }}
-            >
-              取込
-            </button>
+            <div className="notes-add-menu" ref={addMenuRef}>
+              <button
+                ref={addButtonRef}
+                type="button"
+                className="notes-btn"
+                aria-expanded={addMenuOpen}
+                aria-haspopup="menu"
+                onClick={() => setAddMenuOpen((v) => !v)}
+              >
+                追加
+              </button>
+              {addMenuOpen ? (
+                <div className="notes-add-dropdown" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="notes-add-item"
+                    onClick={() => openImport("bundled")}
+                  >
+                    ひな形から作る
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="notes-add-item"
+                    onClick={() => openImport("files")}
+                  >
+                    ファイルを取り込む
+                  </button>
+                </div>
+              ) : null}
+            </div>
             <button type="button" className="notes-btn" onClick={() => void createNote()}>
               新規
             </button>
@@ -1610,6 +1677,7 @@ export default function Notes() {
             </ul>
           )}
         </div>
+        <OcrProgressHint />
         <footer className="notes-sidebar-foot">
           <button
             type="button"
@@ -1667,14 +1735,61 @@ export default function Notes() {
         {!active ? (
           <div className="notes-empty-main">
             <p>ノートがありません。新規作成するか、検索結果からキープしてください。</p>
-            <button type="button" className="notes-btn primary" onClick={() => void createNote()}>
-              ノートを作成
-            </button>
+            <div className="notes-empty-main-actions">
+              <button type="button" className="notes-btn primary" onClick={() => void createNote()}>
+                ノートを作成
+              </button>
+              {notes.length === 0 ? (
+                <button
+                  type="button"
+                  className="notes-btn"
+                  onClick={() => openImport("bundled")}
+                >
+                  ひな形から作る
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : (
           <>
             <header className="notes-main-head">
-              <h2>{active.title || "無題のノート"}</h2>
+              {headerRenaming ? (
+                <form
+                  className="notes-rename-form notes-main-rename"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void commitRename(active.id);
+                  }}
+                >
+                  <input
+                    autoFocus
+                    value={renameDraft}
+                    aria-label="ノートの名前"
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={() => void commitRename(active.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        setHeaderRenaming(false);
+                      }
+                    }}
+                  />
+                </form>
+              ) : (
+                <h2>
+                  <button
+                    type="button"
+                    className="notes-main-title"
+                    title="ダブルクリックで名前変更"
+                    onDoubleClick={() => {
+                      setHeaderRenaming(true);
+                      setRenameDraft(active.title);
+                    }}
+                  >
+                    {active.title || "無題のノート"}
+                  </button>
+                </h2>
+              )}
               <div className="notes-main-head-actions">
                 <ChatDestPicker
                   buttonClassName="notes-legal-toggle"
@@ -1699,16 +1814,24 @@ export default function Notes() {
                         ? "notes-legal-toggle active"
                         : "notes-legal-toggle"
                     }
-                    title="印刷する項目を選んで印刷（PDF 可）"
-                    aria-expanded={printMenuOpen}
-                    aria-haspopup="menu"
+                    title={
+                      PRINT_CHOICE_KEYS.length <= 1
+                        ? "印刷（PDF 可）"
+                        : "印刷する項目を選んで印刷（PDF 可）"
+                    }
+                    aria-expanded={PRINT_CHOICE_KEYS.length <= 1 ? undefined : printMenuOpen}
+                    aria-haspopup={PRINT_CHOICE_KEYS.length <= 1 ? undefined : "menu"}
                     onClick={() => {
+                      if (PRINT_CHOICE_KEYS.length <= 1) {
+                        printActiveNote();
+                        return;
+                      }
                       setPrintMenuOpen((v) => !v);
                     }}
                   >
                     印刷
                   </button>
-                  {printMenuOpen ? (
+                  {PRINT_CHOICE_KEYS.length > 1 && printMenuOpen ? (
                     <div className="notes-print-dropdown" role="menu">
                       <p className="notes-print-dropdown-title">印刷に含める項目</p>
                       <label className="notes-print-opt">
@@ -1889,18 +2012,30 @@ export default function Notes() {
               <ul className="notes-items" aria-label="出典">
                 {parsedItems.map(({ row, snap }) => {
                   const label = snap.title.trim() || snap.path.trim() || "出典";
+                  const place = noteSourcePlaceText(snap);
                   const web = snap.path.trim().toLowerCase().startsWith("http://")
                     || snap.path.trim().toLowerCase().startsWith("https://");
+                  const hover = noteSourceHoverTitle({ body: snap.body, web });
+                  const excerpt = noteSourceExcerptHead(snap.body);
                   return (
-                    <li key={row.id} className="notes-item notes-item--badge">
+                    <li
+                      key={row.id}
+                      className="notes-item notes-item--badge"
+                      onMouseEnter={() => setHoveredKeepId(row.id)}
+                      onMouseLeave={() => setHoveredKeepId((id) => (id === row.id ? null : id))}
+                    >
                       <span className="notes-keep-badge">
                         <button
                           type="button"
                           className="notes-keep-badge-open"
-                          title={web ? "ページを開く" : "プレビュー"}
+                          title={hover}
+                          aria-label={label}
                           onClick={() => void openKept(row, snap)}
                         >
-                          {label}
+                          <span className="notes-keep-badge-title">{label}</span>
+                          {place ? (
+                            <span className="notes-keep-badge-place">{place}</span>
+                          ) : null}
                         </button>
                         <button
                           type="button"
@@ -1916,6 +2051,9 @@ export default function Notes() {
                           ×
                         </button>
                       </span>
+                      {excerpt && hoveredKeepId === row.id ? (
+                        <span className="notes-keep-excerpt">{excerpt}</span>
+                      ) : null}
                     </li>
                   );
                 })}
@@ -1932,6 +2070,7 @@ export default function Notes() {
       {importOpen ? (
         <NotesImportDialog
           existingTitles={notes.map((n) => n.title)}
+          initialMode={importMode}
           onClose={() => {
             setImportOpen(false);
             void refresh();

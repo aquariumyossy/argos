@@ -265,15 +265,18 @@ export default function ModelSwitcher({
             </button>
           </div>
           {tab === "sub" ? (
-            <button
-              type="button"
-              className="chat-model-option"
-              aria-pressed={choices?.subagentEndpoint == null}
-              onClick={() => void clearSubagent()}
-            >
-              <span aria-hidden="true">{choices?.subagentEndpoint == null ? "✓" : ""}</span>
-              <span>使わない</span>
-            </button>
+            <>
+              <p className="chat-model-note">調査や文書作業を別モデルへ分担します</p>
+              <button
+                type="button"
+                className="chat-model-option"
+                aria-pressed={choices?.subagentEndpoint == null}
+                onClick={() => void clearSubagent()}
+              >
+                <span aria-hidden="true">{choices?.subagentEndpoint == null ? "✓" : ""}</span>
+                <span>使わない</span>
+              </button>
+            </>
           ) : null}
           {groups.map((group) => (
             <div key={group.endpoint} role="group" aria-label={serverLabel(group)}>

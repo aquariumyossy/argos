@@ -47,6 +47,8 @@ const paragraph = {
     source: "index",
     paragraphId: "C:\\docs\\a.txt#1",
     body: "この本文は出さない",
+    label: "第3条",
+    page: 2,
     badge: false,
   }),
   memo: "",
@@ -119,16 +121,26 @@ describe("note keeps", () => {
       expect.anything(),
     );
     expect(screen.queryByText("この本文は出さない")).toBeNull();
+    expect(screen.getByText("第3条 · p.2")).toBeTruthy();
+    expect(file.getAttribute("title")).toBe("この本文は出さない");
+    fireEvent.mouseEnter(file.closest(".notes-item--badge") as HTMLElement);
+    expect(screen.getByText("この本文は出さない")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "上下" })).toBeNull();
     expect(screen.queryByRole("button", { name: "左右" })).toBeNull();
     expect(screen.queryByRole("button", { name: "リスト" })).toBeNull();
     expect(screen.queryByRole("button", { name: "グリッド" })).toBeNull();
     expect(screen.queryByRole("button", { name: "整形" })).toBeNull();
+    const print = vi.spyOn(window, "print").mockImplementation(() => {});
     fireEvent.click(screen.getByRole("button", { name: "印刷" }));
     expect(screen.queryByRole("checkbox", { name: "パス" })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: "検索クエリ" })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: "アイテムメモ" })).toBeNull();
-    expect(screen.getByRole("checkbox", { name: "ノートメモ" })).toBeTruthy();
+    expect(screen.queryByRole("checkbox", { name: "ノートメモ" })).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+    await vi.waitFor(() => {
+      expect(print).toHaveBeenCalled();
+    });
+    print.mockRestore();
     expect(document.querySelector(".notes-split--row")).not.toBeNull();
     expect(document.querySelector(".notes-split--col")).toBeNull();
 
