@@ -490,7 +490,7 @@ const SEARCH_MODE_OPTIONS = [
   { value: "hybrid", label: "ハイブリッド（ローカル＋ホスト）" },
 ] as const;
 
-const APP_VERSION = "1.48.9";
+const APP_VERSION = "1.48.10";
 
 /** Direct runtime dependencies shown for attribution (not an exhaustive transitive list). */
 const THIRD_PARTY_LICENSES: { name: string; license: string; note?: string }[] = [
