@@ -51,23 +51,7 @@ export default function OcrProgressHint() {
     void listen<OcrProgressEvent>("ocr-progress", (event) => {
       if (disposed) return;
       const payload = event.payload ?? {};
-      if (payload.refresh === true) {
-        void refresh();
-        return;
-      }
-      if (typeof payload.total !== "number") return;
-      const current = Number(payload.current) || 0;
-      const total = Number(payload.total) || 0;
-      const paused = payload.paused === true;
-      const running = payload.running === true;
-      setStatus((prev) => ({
-        current,
-        total,
-        paused,
-        running,
-        holdMessage: running ? "" : (prev?.holdMessage ?? ""),
-      }));
-      if (!running && !paused && current < total) {
+      if (payload.refresh === true || typeof payload.total === "number") {
         void refresh();
       }
     }).then((fn) => {

@@ -55,7 +55,7 @@ describe("OcrProgressHint", () => {
     expect(mockInvoke).toHaveBeenCalledWith("show_settings_window", { tab: "folders" });
   });
 
-  it("applies progress events without polling and refetches only on refresh", async () => {
+  it("re-reads ocr_status on progress events and on refresh", async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "ocr_status") return { current: 0, total: 0, paused: false };
       return null;
@@ -65,17 +65,21 @@ describe("OcrProgressHint", () => {
       expect(mockInvoke).toHaveBeenCalledWith("ocr_status");
     });
     const callsAfterMount = mockInvoke.mock.calls.filter((call) => call[0] === "ocr_status").length;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "ocr_status") return { current: 3, total: 12, paused: false, holdMessage: "" };
+      return null;
+    });
     listeners.get("ocr-progress")?.({
       payload: { current: 3, total: 12, paused: false, running: true, path: "a.pdf" },
     });
     expect(await screen.findByRole("button", { name: "OCR中 3/12。フォルダ設定を開く" })).toBeTruthy();
     expect(mockInvoke.mock.calls.filter((call) => call[0] === "ocr_status")).toHaveLength(
-      callsAfterMount,
+      callsAfterMount + 1,
     );
     listeners.get("ocr-progress")?.({ payload: { refresh: true } });
     await waitFor(() => {
       expect(mockInvoke.mock.calls.filter((call) => call[0] === "ocr_status").length).toBe(
-        callsAfterMount + 1,
+        callsAfterMount + 2,
       );
     });
   });
@@ -83,18 +87,18 @@ describe("OcrProgressHint", () => {
   it("hides the hint when OCR stops running because of a hold", async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "ocr_status") {
-        return { current: 0, total: 12, paused: false, holdMessage: "文字認識を使えません" };
+        return { current: 0, total: 12, paused: false, holdMessage: "" };
       }
       return null;
     });
     render(<OcrProgressHint />);
-    await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith("ocr_status");
-    });
-    listeners.get("ocr-progress")?.({
-      payload: { current: 0, total: 12, paused: false, running: true, path: "a.pdf" },
-    });
     expect(await screen.findByRole("button", { name: "OCR中 0/12。フォルダ設定を開く" })).toBeTruthy();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "ocr_status") {
+        return { current: 0, total: 12, paused: false, holdMessage: "文字認識を使えません" };
+      }
+      return null;
+    });
     listeners.get("ocr-progress")?.({
       payload: { current: 0, total: 12, paused: false, running: false, path: "" },
     });
