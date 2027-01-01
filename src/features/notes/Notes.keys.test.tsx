@@ -91,7 +91,10 @@ describe("notes window keys", () => {
     fireEvent.click(screen.getByRole("button", { name: "編集" }));
     const box = await screen.findByPlaceholderText("このノートについてのメモ（Markdown）");
     fireEvent.change(box, { target: { value: "下書き" } });
-    expect(screen.getByRole("status").textContent).toBe("未保存");
+    const unsaved = screen.getByRole("status");
+    expect(unsaved.textContent).toBe("未保存");
+    expect(unsaved.closest(".notes-main-head")).toBeTruthy();
+    expect(unsaved.closest(".notes-pane-head")).toBeNull();
     fireEvent.keyDown(window, { key: "s", ctrlKey: true });
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("update_note_memo", { id: "n1", memo: "下書き" });
@@ -104,5 +107,58 @@ describe("notes window keys", () => {
     fireEvent.keyDown(window, { key: "n", ctrlKey: true, isComposing: true, keyCode: 229 });
     fireEvent.keyDown(window, { key: "n", ctrlKey: true, altKey: true });
     expect(mockInvoke.mock.calls.some((call) => call[0] === "create_note")).toBe(false);
+  });
+
+  it("ignores a held Ctrl+N so it does not create several notes", async () => {
+    render(<Notes />);
+    await screen.findByRole("button", { name: "新規" });
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true, repeat: true });
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "create_note")).toBe(false);
+  });
+
+  it("ignores Ctrl+N and F2 while typing in the memo", async () => {
+    render(<Notes />);
+    await screen.findByRole("button", { name: "新規" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    const box = await screen.findByPlaceholderText("このノートについてのメモ（Markdown）");
+    fireEvent.keyDown(box, { key: "n", ctrlKey: true });
+    fireEvent.keyDown(box, { key: "F2" });
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "create_note")).toBe(false);
+    expect(screen.queryByRole("textbox", { name: "ノートの名前" })).toBeNull();
+  });
+
+  it("keeps a failed memo unsaved mark on that note only", async () => {
+    const other = { ...note, id: "n2", title: "別件", memo: "別メモ" };
+    let active = note;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string }) => {
+      switch (cmd) {
+        case "list_notes":
+          return [note, other];
+        case "get_active_note":
+          return active;
+        case "set_active_note":
+          active = args?.id === "n2" ? other : note;
+          return active;
+        case "list_note_items":
+          return [];
+        case "list_note_versions":
+          return { versions: [], aiUpdatedAt: null };
+        case "update_note_memo":
+          throw new Error("保存できません");
+        default:
+          return null;
+      }
+    });
+    render(<Notes />);
+    await screen.findByRole("button", { name: "新規" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    const box = await screen.findByPlaceholderText("このノートについてのメモ（Markdown）");
+    fireEvent.change(box, { target: { value: "失敗する下書き" } });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(await screen.findByRole("status")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "別件" }));
+    await waitFor(() => {
+      expect(screen.queryByText("未保存")).toBeNull();
+    });
   });
 });

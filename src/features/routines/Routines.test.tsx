@@ -976,4 +976,59 @@ describe("行動予定の削除", () => {
       expect(mockInvoke).toHaveBeenCalledWith("routine_delete", { id: "r1" }),
     );
   });
+
+  it("resets the create form after the last routine is deleted", async () => {
+    let listed = [routine];
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string }) => {
+      if (cmd === "routine_list") return listed;
+      if (cmd === "routine_delete") {
+        listed = [];
+        return null;
+      }
+      return base(cmd, args);
+    });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    fireEvent.change(screen.getByPlaceholderText("毎朝のメール確認"), {
+      target: { value: "書きかけ" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    fireEvent.click(screen.getByRole("button", { name: "削除" }));
+    await answerConfirm("削除");
+    expect(await screen.findByText("行動予定はまだありません。")).toBeTruthy();
+    expect((screen.getByPlaceholderText("毎朝のメール確認") as HTMLInputElement).value).toBe("");
+    expect(screen.queryByText("未保存")).toBeNull();
+  });
+});
+
+describe("行動予定の保存", () => {
+  it("ignores a second Ctrl+S while the first save is still running", async () => {
+    let release: (() => void) | undefined;
+    const pending = new Promise<typeof routine>((resolve) => {
+      release = () => resolve({ ...routine, id: "r2", name: "新しい予定" });
+    });
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string }) => {
+      if (cmd === "routine_create") return pending;
+      return base(cmd, args);
+    });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    fireEvent.change(screen.getByPlaceholderText("毎朝のメール確認"), {
+      target: { value: "新しい予定" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("新着メールをまとめて"), {
+      target: { value: "まとめて" },
+    });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "routine_create")).toHaveLength(1);
+    release?.();
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.filter((call) => call[0] === "routine_create")).toHaveLength(1);
+    });
+  });
 });

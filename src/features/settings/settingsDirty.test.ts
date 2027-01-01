@@ -15,14 +15,13 @@ describe("settingsFormDirty", () => {
         { ...saved, mailLastSyncAt: "2", ocrEngine: "ppocr-small" },
         saved,
         {},
-        "",
       ),
     ).toBe(false);
   });
 
-  it("detects unsaved form edits, number drafts, and a token draft", () => {
-    expect(settingsFormDirty({ ...saved, shortcut: "Ctrl+Alt+B" }, saved, {}, "")).toBe(true);
-    expect(settingsFormDirty(saved, saved, { maxResults: "12" }, "")).toBe(true);
-    expect(settingsFormDirty(saved, saved, {}, "token")).toBe(true);
+  it("detects unsaved form edits and number drafts", () => {
+    expect(settingsFormDirty({ ...saved, shortcut: "Ctrl+Alt+B" }, saved, {})).toBe(true);
+    expect(settingsFormDirty(saved, saved, { maxResults: "12" })).toBe(true);
+    expect(settingsFormDirty(saved, saved, {})).toBe(false);
   });
 });

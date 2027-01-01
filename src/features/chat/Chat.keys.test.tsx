@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Chat from "./Chat";
 
@@ -95,6 +95,9 @@ describe("chat window keys", () => {
   it("focuses conversation search with Ctrl+F and starts rename with F2", async () => {
     render(<Chat />);
     await screen.findByRole("button", { name: "契約の相談" });
+    await waitFor(() => {
+      expect(document.querySelector(".chat-thread-item.active")).toBeTruthy();
+    });
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
     expect(document.activeElement).toBe(screen.getByRole("searchbox", { name: "会話を検索" }));
     fireEvent.keyDown(window, { key: "F2" });
@@ -108,5 +111,28 @@ describe("chat window keys", () => {
     expect(document.querySelector(".chat-rename")).toBeNull();
     fireEvent.keyDown(window, { key: "c", ctrlKey: true, altKey: true });
     expect(document.querySelector(".chat-rename")).toBeNull();
+  });
+
+  it("ignores F2 while typing in the composer", async () => {
+    render(<Chat />);
+    const composer = await screen.findByPlaceholderText("メッセージを入力（Enter で送信、Shift+Enter で改行）");
+    fireEvent.keyDown(composer, { key: "F2" });
+    expect(document.querySelector(".chat-rename")).toBeNull();
+  });
+
+  it("expands the collapsed sidebar before focusing search or renaming", async () => {
+    render(<Chat />);
+    await screen.findByRole("button", { name: "契約の相談" });
+    await waitFor(() => {
+      expect(document.querySelector(".chat-thread-item.active")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "会話一覧を隠す" }));
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(screen.getByRole("button", { name: "会話一覧を隠す" })).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("searchbox", { name: "会話を検索" }));
+    fireEvent.click(screen.getByRole("button", { name: "会話一覧を隠す" }));
+    fireEvent.keyDown(window, { key: "F2" });
+    expect(screen.getByRole("button", { name: "会話一覧を隠す" })).toBeTruthy();
+    expect(document.querySelector(".chat-rename")).toBeTruthy();
   });
 });

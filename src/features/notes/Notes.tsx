@@ -48,7 +48,7 @@ import {
 } from "./noteSourceMeta";
 import OcrProgressHint from "../ocr/OcrProgressHint";
 import { isImeEnter } from "../chat/imeEnter";
-import { decideAppKey, modalBlocksAppKeys } from "../../appKeys";
+import { decideAppKey, isEditableTarget, modalBlocksAppKeys } from "../../appKeys";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
 import { useChatUnread } from "../chat/useChatUnread";
@@ -406,7 +406,11 @@ export default function Notes() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const noteMemoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const memoDirtyRef = useRef(false);
-  const [memoUnsaved, setMemoUnsaved] = useState(false);
+  const [memoUnsavedId, setMemoUnsavedId] = useState<string | null>(null);
+  const headerRenameIdRef = useRef<string | null>(null);
+  headerRenameIdRef.current = headerRenameId;
+  const renamingIdRef = useRef<string | null>(null);
+  renamingIdRef.current = renamingId;
   const listSearchRef = useRef<HTMLInputElement | null>(null);
   const pendingMemoRef = useRef<PendingMemo | null>(null);
   const flushingMemoRef = useRef<PendingMemo | null>(null);
@@ -476,7 +480,7 @@ export default function Notes() {
     if (pending) {
       pendingMemoRef.current = null;
       memoDirtyRef.current = false;
-      setMemoUnsaved(false);
+      setMemoUnsavedId(null);
       flushingMemoRef.current = pending;
       const epoch = memoEpochRef.current;
       skipMemoReloadRef.current = { id: pending.id, at: Date.now() };
@@ -520,7 +524,7 @@ export default function Notes() {
             return;
           }
           memoDirtyRef.current = true;
-          setMemoUnsaved(true);
+          setMemoUnsavedId(pending.id);
           pendingMemoRef.current = pending;
           setError(formatInvokeError(e));
         }
@@ -744,7 +748,7 @@ export default function Notes() {
                 if (!pendingMemoRef.current) {
                   pendingMemoRef.current = draft;
                   memoDirtyRef.current = true;
-                  setMemoUnsaved(true);
+                  setMemoUnsavedId(draft.id);
                 }
                 setError(formatInvokeError(e));
               }
@@ -989,6 +993,7 @@ export default function Notes() {
       const action = decideAppKey(e);
       if (!action) return;
       if (action === "new-note") {
+        if (isEditableTarget(e.target)) return;
         e.preventDefault();
         void createNote();
         return;
@@ -1005,6 +1010,8 @@ export default function Notes() {
         return;
       }
       if (action === "rename") {
+        if (isEditableTarget(e.target)) return;
+        if (headerRenameIdRef.current || renamingIdRef.current) return;
         const current = activeRef.current;
         if (!current) return;
         e.preventDefault();
@@ -1088,7 +1095,7 @@ export default function Notes() {
       setActive((prev) => (prev && prev.id === id ? { ...prev, memo } : prev));
       setNotes((prev) => prev.map((n) => (n.id === id ? { ...n, memo } : n)));
       memoDirtyRef.current = true;
-      setMemoUnsaved(true);
+      setMemoUnsavedId(id);
       pendingMemoRef.current = { id, memo };
       restoredMemoRef.current = null;
       if (noteMemoTimer.current) clearTimeout(noteMemoTimer.current);
@@ -1777,48 +1784,55 @@ export default function Notes() {
         ) : (
           <>
             <header className="notes-main-head">
-              {headerRenameId && headerRenameId === active.id ? (
-                <form
-                  className="notes-rename-form notes-main-rename"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void commitRename(headerRenameId);
-                  }}
-                >
-                  <input
-                    autoFocus
-                    value={renameDraft}
-                    aria-label="ノートの名前"
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                    onBlur={() => void commitRename(headerRenameId)}
-                    onKeyDown={(e) => {
-                      if (isImeEnter(e)) return;
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        setHeaderRenameId(null);
-                      }
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void commitRename(headerRenameId);
-                      }
-                    }}
-                  />
-                </form>
-              ) : (
-                <h2>
-                  <button
-                    type="button"
-                    className="notes-main-title"
-                    title="ダブルクリックで名前変更"
-                    onDoubleClick={() => {
-                      setHeaderRenameId(active.id);
-                      setRenameDraft(active.title);
+              <div className="notes-main-title-row">
+                {headerRenameId && headerRenameId === active.id ? (
+                  <form
+                    className="notes-rename-form notes-main-rename"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void commitRename(headerRenameId);
                     }}
                   >
-                    {active.title || "無題のノート"}
-                  </button>
-                </h2>
-              )}
+                    <input
+                      autoFocus
+                      value={renameDraft}
+                      aria-label="ノートの名前"
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onBlur={() => void commitRename(headerRenameId)}
+                      onKeyDown={(e) => {
+                        if (isImeEnter(e)) return;
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setHeaderRenameId(null);
+                        }
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void commitRename(headerRenameId);
+                        }
+                      }}
+                    />
+                  </form>
+                ) : (
+                  <h2>
+                    <button
+                      type="button"
+                      className="notes-main-title"
+                      title="ダブルクリックで名前変更"
+                      onDoubleClick={() => {
+                        setHeaderRenameId(active.id);
+                        setRenameDraft(active.title);
+                      }}
+                    >
+                      {active.title || "無題のノート"}
+                    </button>
+                  </h2>
+                )}
+                {memoUnsavedId && active?.id === memoUnsavedId ? (
+                  <span className="notes-unsaved" role="status">
+                    未保存
+                  </span>
+                ) : null}
+              </div>
               <div className="notes-main-head-actions">
                 <ChatDestPicker
                   buttonClassName="notes-legal-toggle"
@@ -1856,14 +1870,7 @@ export default function Notes() {
                 style={{ flex: `${splitRatio} 1 0`, width: 0 }}
               >
                 <div className="notes-pane-head">
-                  <span className="notes-pane-head-title">
-                    ノート
-                    {memoUnsaved ? (
-                      <span className="notes-unsaved" role="status">
-                        未保存
-                      </span>
-                    ) : null}
-                  </span>
+                  <span className="notes-pane-head-title">ノート</span>
                   <div className="notes-pane-head-actions">
                     <NoteHistoryControls
                       history={history}

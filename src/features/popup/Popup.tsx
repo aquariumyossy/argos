@@ -1683,13 +1683,14 @@ export default function Popup() {
         return;
       }
       if (action !== "focus-search") return;
+      if (imeComposingRef.current || folderPickerOpen || extPickerOpen) return;
       e.preventDefault();
       inputRef.current?.focus();
       inputRef.current?.select();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [extPickerOpen, folderPickerOpen]);
 
   const minimizeWindow = useCallback(async () => {
     try {

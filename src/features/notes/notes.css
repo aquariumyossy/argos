@@ -304,6 +304,8 @@
 
 .notes-nav-link {
   padding: 6px;
+  min-width: 24px;
+  min-height: 24px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -493,6 +495,7 @@
 }
 
 .notes-unsaved {
+  flex-shrink: 0;
   color: var(--muted);
   font-size: max(12px, calc(12 * 1rem / 14));
   font-weight: 650;
@@ -795,6 +798,14 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.notes-main-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
 }
 
 .notes-main-head h2 {

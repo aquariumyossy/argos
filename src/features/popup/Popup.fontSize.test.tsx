@@ -44,6 +44,9 @@ describe("popup font size", () => {
   it("applies the setting on open and when settings are saved", async () => {
     expect(popupCss).not.toMatch(/font-size:\s*\d+px/);
     expect(popupCss).toContain("calc(16 * 1rem / 14)");
+    expect(popupCss).toMatch(/\.popup-footer-action\s*\{[^}]*min-height:\s*24px/s);
+    expect(popupCss).toMatch(/\.popup-settings-btn\s*\{[^}]*min-width:\s*24px/s);
+    expect(popupCss).toMatch(/\.popup-settings-btn\s*\{[^}]*min-height:\s*24px/s);
 
     fontSize = 21;
     mockInvoke.mockImplementation(async (cmd: string) => {

@@ -13,6 +13,7 @@ import {
   type ReactNode,
   type SyntheticEvent as ReactSyntheticEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -26,7 +27,7 @@ import PromptLibrary from "./PromptLibrary";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { applyComposerHeight } from "./composerSize";
 import { isImeEnter } from "./imeEnter";
-import { decideAppKey, modalBlocksAppKeys } from "../../appKeys";
+import { decideAppKey, isEditableTarget, modalBlocksAppKeys } from "../../appKeys";
 import { AssistantBody } from "./AssistantBody";
 import { snippetTitle, type ChatSnippet } from "./chatBlockPane";
 import { ChatSnippetPane } from "./ChatSnippetPane";
@@ -2964,21 +2965,29 @@ export default function Chat() {
       }
       if (action === "focus-search") {
         e.preventDefault();
-        setSidebarCollapsed(false);
+        if (sidebarCollapsed) {
+          flushSync(() => setSidebarCollapsed(false));
+        }
         listSearchRef.current?.focus();
         listSearchRef.current?.select();
         return;
       }
       if (action === "rename") {
+        if (isEditableTarget(e.target)) return;
         if (!active || renamingId) return;
         e.preventDefault();
+        if (sidebarCollapsed) {
+          flushSync(() => setSidebarCollapsed(false));
+        } else {
+          setSidebarCollapsed(false);
+        }
         setRenamingId(active.id);
         setRenameDraft(active.title);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, renamingId]);
+  }, [active, renamingId, sidebarCollapsed]);
 
   useEffect(() => {
     if (!threadDragId) return;

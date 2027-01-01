@@ -21,10 +21,8 @@ export function settingsFormDirty(
   current: Record<string, unknown> | null,
   saved: Record<string, unknown> | null,
   numberDrafts: Record<string, string>,
-  chatworkTokenDraft: string,
 ): boolean {
   if (!current || !saved) return false;
-  if (chatworkTokenDraft.trim()) return true;
   for (const [key, draft] of Object.entries(numberDrafts)) {
     if (draft !== String(saved[key] ?? "")) return true;
   }

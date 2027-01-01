@@ -167,6 +167,8 @@
 
 .chat-nav-link {
   padding: 6px;
+  min-width: 24px;
+  min-height: 24px;
   border: none;
   border-radius: 6px;
   background: transparent;

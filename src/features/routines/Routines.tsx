@@ -289,6 +289,7 @@ export default function Routines() {
   const creatingRef = useRef(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [runningStep, setRunningStep] = useState("");
   const [pendingByRoutine, setPendingByRoutine] = useState<Record<string, number>>({});
@@ -612,6 +613,8 @@ export default function Routines() {
   }, []);
 
   async function saveDraft() {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
@@ -635,6 +638,7 @@ export default function Routines() {
     } catch (err) {
       setError(String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -662,6 +666,11 @@ export default function Routines() {
     try {
       await invoke("routine_delete", { id: row.id });
       setOpenRun(null);
+      if (routines.every((item) => item.id === row.id)) {
+        setDraft(emptyDraft());
+        setEditing(false);
+        setCreatingMode(false);
+      }
       await load();
     } catch (err) {
       setError(String(err));
@@ -851,7 +860,7 @@ export default function Routines() {
     const onKey = (e: KeyboardEvent) => {
       if (modalBlocksAppKeys()) return;
       if (decideAppKey(e) !== "save") return;
-      if (!formOpen) return;
+      if (!formOpen || busyRef.current) return;
       e.preventDefault();
       void saveDraft();
     };

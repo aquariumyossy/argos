@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { decideAppKey, type AppKeyEvent } from "./appKeys";
+import { decideAppKey, isEditableTarget, type AppKeyEvent } from "./appKeys";
 
 function key(partial: Partial<AppKeyEvent> & { key: string }): AppKeyEvent {
   return {
@@ -30,6 +30,12 @@ describe("decideAppKey", () => {
     expect(decideAppKey(key({ key: "f", ctrlKey: true, keyCode: 229 }))).toBeNull();
   });
 
+  it("ignores repeated keys so holding Ctrl+N does not create several notes", () => {
+    expect(decideAppKey(key({ key: "n", ctrlKey: true, repeat: true }))).toBeNull();
+    expect(decideAppKey(key({ key: "s", ctrlKey: true, repeat: true }))).toBeNull();
+    expect(decideAppKey(key({ key: "F2", repeat: true }))).toBeNull();
+  });
+
   it("does not override existing shortcuts or text-editing keys", () => {
     expect(decideAppKey(key({ key: "c", ctrlKey: true, altKey: true }))).toBeNull();
     expect(decideAppKey(key({ key: "n", ctrlKey: true, altKey: true }))).toBeNull();
@@ -42,5 +48,21 @@ describe("decideAppKey", () => {
     expect(decideAppKey(key({ key: "z", ctrlKey: true }))).toBeNull();
     expect(decideAppKey(key({ key: "n", ctrlKey: true, shiftKey: true }))).toBeNull();
     expect(decideAppKey(key({ key: "F2", shiftKey: true }))).toBeNull();
+  });
+});
+
+describe("isEditableTarget", () => {
+  it("treats typing fields as editable and buttons as not", () => {
+    const input = document.createElement("input");
+    const area = document.createElement("textarea");
+    const select = document.createElement("select");
+    const button = document.createElement("button");
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    expect(isEditableTarget(input)).toBe(true);
+    expect(isEditableTarget(area)).toBe(true);
+    expect(isEditableTarget(select)).toBe(true);
+    expect(isEditableTarget(button)).toBe(false);
+    expect(isEditableTarget(check)).toBe(false);
   });
 });

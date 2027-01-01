@@ -899,6 +899,11 @@ export default function Settings() {
     error: string;
   } | null>(null);
   const [indexing, setIndexing] = useState(false);
+  const indexingRef = useRef(false);
+  function setIndexingBusy(next: boolean) {
+    indexingRef.current = next;
+    setIndexing(next);
+  }
   const [busyFolderId, setBusyFolderId] = useState<number | null>(null);
   const [indexProgress, setIndexProgress] = useState<IndexProgressPayload | null>(
     null,
@@ -941,6 +946,8 @@ export default function Settings() {
   const [mailIndexedCount, setMailIndexedCount] = useState(0);
   const [chatworkRooms, setChatworkRooms] = useState<ChatworkRoomRow[]>([]);
   const [chatworkTokenDraft, setChatworkTokenDraft] = useState("");
+  const chatworkTokenDraftRef = useRef("");
+  chatworkTokenDraftRef.current = chatworkTokenDraft;
   const [chatworkHasToken, setChatworkHasToken] = useState(false);
   const [chatworkTest, setChatworkTest] = useState<LlmRowTestState | null>(null);
   const [chatworkBusy, setChatworkBusy] = useState(false);
@@ -953,6 +960,14 @@ export default function Settings() {
   const savedSettingsRef = useRef<SettingsData | null>(null);
   const tabRef = useRef<TabId>("howto");
   tabRef.current = tab;
+  const editingWordIdRef = useRef<number | null>(null);
+  editingWordIdRef.current = editingWordId;
+  const editingWordDraftRef = useRef("");
+  editingWordDraftRef.current = editingWordDraft;
+  const publicPathOpenIdRef = useRef<number | null>(null);
+  publicPathOpenIdRef.current = publicPathOpenId;
+  const publicPathDraftsRef = useRef<Record<number, string>>({});
+  publicPathDraftsRef.current = publicPathDrafts;
   const dirtyChatFields = useRef(new Set<ChatEditableField>());
   const numberDraftsRef = useRef<Partial<Record<SettingsNumberKey, string>>>({});
   const [numberEpoch, setNumberEpoch] = useState(0);
@@ -999,13 +1014,17 @@ export default function Settings() {
       if (action !== "save") return;
       e.preventDefault();
       const currentTab = tabRef.current;
-      if (editingWordId != null) {
-        void saveSearchWord(editingWordId);
+      if (currentTab === "words" && editingWordIdRef.current != null) {
+        void saveSearchWord(editingWordIdRef.current);
         return;
       }
-      if (publicPathOpenId != null) {
-        void savePublicPath(publicPathOpenId);
+      if (currentTab === "folders" && publicPathOpenIdRef.current != null) {
+        if (indexingRef.current) return;
+        void savePublicPath(publicPathOpenIdRef.current);
         return;
+      }
+      if (currentTab === "chatwork" && chatworkTokenDraftRef.current.trim()) {
+        void saveChatworkToken();
       }
       if (SETTINGS_SAVE_TABS.has(currentTab)) {
         void saveSettings();
@@ -1013,7 +1032,7 @@ export default function Settings() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [editingWordId, publicPathOpenId]);
+  }, []);
 
   useLayoutEffect(() => {
     if (folderMenuId == null || !folderMenuBtnRef.current) return;
@@ -1037,6 +1056,7 @@ export default function Settings() {
 
   useEffect(() => {
     setFolderMenuId(null);
+    setPublicPathOpenId(null);
   }, [tab]);
 
   async function reload(opts?: { retry?: boolean }) {
@@ -1207,6 +1227,9 @@ export default function Settings() {
               fresh,
               dirtyChatFields.current,
             );
+            if (!dirtyChatFields.current.has("llmEndpoints")) {
+              nextSaved = withEndpoints(nextSaved, nextSaved.llmEndpoints);
+            }
             nextSaved = {
               ...nextSaved,
               mailLastSyncAt: fresh.mailLastSyncAt,
@@ -1472,7 +1495,7 @@ export default function Settings() {
   }
 
   async function saveChatworkToken() {
-    const token = chatworkTokenDraft.trim();
+    const token = chatworkTokenDraftRef.current.trim();
     if (!token) return;
     setChatworkBusy(true);
     try {
@@ -1725,6 +1748,7 @@ export default function Settings() {
 
   function commitNumberField(field: SettingsNumberKey, value: number) {
     delete numberDraftsRef.current[field];
+    setDraftTick((n) => n + 1);
     const base = settingsRef.current;
     if (!base || base[field] === value) return;
     const next = { ...base, [field]: value };
@@ -1772,7 +1796,7 @@ export default function Settings() {
   async function addFolder() {
     const path = folderInput.trim();
     if (!path) return;
-    setIndexing(true);
+    setIndexingBusy(true);
     try {
       const row = await invoke<FolderRow>("add_folder", { path });
       setFolderInput("");
@@ -1800,7 +1824,7 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
@@ -1827,8 +1851,9 @@ export default function Settings() {
   }
 
   async function savePublicPath(id: number) {
-    const publicPath = (publicPathDrafts[id] ?? "").trim();
-    setIndexing(true);
+    if (indexingRef.current) return;
+    const publicPath = (publicPathDraftsRef.current[id] ?? "").trim();
+    setIndexingBusy(true);
     setBusyFolderId(id);
     setIndexProgress(null);
     try {
@@ -1847,7 +1872,7 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
@@ -1873,7 +1898,7 @@ export default function Settings() {
       title: "変更後のフォルダ場所を選択",
     });
     if (typeof selected !== "string" || !selected) return;
-    setIndexing(true);
+    setIndexingBusy(true);
     setBusyFolderId(id);
     setIndexProgress(null);
     try {
@@ -1888,12 +1913,12 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
   async function runReindexFolder(id: number) {
-    setIndexing(true);
+    setIndexingBusy(true);
     setBusyFolderId(id);
     setIndexProgress(null);
     try {
@@ -1911,7 +1936,7 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
@@ -1956,7 +1981,7 @@ export default function Settings() {
   }
 
   async function saveSearchWord(id: number) {
-    const word = editingWordDraft.trim();
+    const word = editingWordDraftRef.current.trim();
     if (!word) return;
     try {
       await invoke("update_search_word", { id, word });
@@ -2117,7 +2142,7 @@ export default function Settings() {
   }
 
   async function runReindex() {
-    setIndexing(true);
+    setIndexingBusy(true);
     setIndexProgress(null);
     setMessage("全フォルダを再構築中…");
     try {
@@ -2135,7 +2160,7 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
@@ -2235,6 +2260,8 @@ export default function Settings() {
     dirtyChatFields.current.delete("llmSubagentModel");
     setSettings(saved);
     settingsRef.current = saved;
+    savedSettingsRef.current = saved;
+    setSavedSettings(saved);
     setLlmModelsByRow((prev) => remapIndexedRecordByEndpoints(prev, before, saved.llmEndpoints));
     const alive = new Set(llmEndpointIdsRef.current);
     setLlmTestByRow((prev) => {
@@ -2500,7 +2527,6 @@ export default function Settings() {
     settings as unknown as Record<string, unknown> | null,
     savedSettings as unknown as Record<string, unknown> | null,
     numberDraftsRef.current as Record<string, string>,
-    chatworkTokenDraft,
   );
   void draftTick;
 
@@ -3250,6 +3276,11 @@ export default function Settings() {
               </label>
             </div>
             <div className="row">
+              {chatworkTokenDraft.trim() ? (
+                <p className="settings-unsaved" role="status">
+                  未保存
+                </p>
+              ) : null}
               <button
                 type="button"
                 className="primary"
