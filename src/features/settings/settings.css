@@ -72,10 +72,22 @@
   overflow: auto;
 }
 
+.settings-nav-group + .settings-nav-group {
+  margin-top: 4px;
+}
+
+.settings-nav-group-title {
+  margin: 10px 12px 2px;
+  color: var(--muted);
+  font-size: max(12px, calc(12 * 1rem / 14));
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
 .settings-nav-list {
   list-style: none;
   margin: 0;
-  padding: 8px;
+  padding: 4px 8px 8px;
 }
 
 .settings-nav-list li {
@@ -123,6 +135,8 @@
 
 .settings-nav-link {
   padding: 6px;
+  min-width: 24px;
+  min-height: 24px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -448,10 +462,10 @@ h3.settings-heading {
   justify-content: center;
   flex: 0 0 auto;
   box-sizing: border-box;
-  width: calc(22 * 1rem / 14);
-  height: calc(22 * 1rem / 14);
-  min-width: calc(22 * 1rem / 14);
-  min-height: calc(22 * 1rem / 14);
+  width: calc(24 * 1rem / 14);
+  height: calc(24 * 1rem / 14);
+  min-width: 24px;
+  min-height: 24px;
   margin: 0;
   padding: 0;
   border: 1px solid var(--line);
@@ -540,11 +554,12 @@ h3.settings-heading {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--bg-elevated);
+  min-height: 24px;
   padding: 6px 12px;
   color: var(--muted);
   cursor: pointer;
   font: inherit;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: 1.2;
 }
 
@@ -683,7 +698,9 @@ h3.settings-heading {
 .settings-main .options-form > label.ui-switch {
   position: relative;
   display: flex;
+  align-items: center;
   width: 100%;
+  min-height: 24px;
   margin-bottom: 10px;
   padding: 0;
   border: none;
@@ -797,7 +814,7 @@ h3.settings-heading {
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: inherit;
   text-align: left;
   padding: 6px 8px;
@@ -880,6 +897,8 @@ h3.settings-heading {
 #panel-folders .folder-public-close {
   flex-shrink: 0;
   margin: -4px -6px 0 0;
+  min-width: 24px;
+  min-height: 24px;
   border: none;
   background: transparent;
   padding: 2px 8px;
@@ -981,7 +1000,7 @@ h3.settings-heading {
   border-radius: 999px;
   background: var(--accent);
   color: #f7faf8;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
@@ -1182,7 +1201,7 @@ h3.settings-heading {
 
 .credits-lib-note {
   grid-column: 1 / -1;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
 }
 
@@ -1204,7 +1223,7 @@ h3.settings-heading {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
-  font-size: 0.78rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: 1.45;
   padding: 12px;
   border: 1px solid var(--line);
@@ -1309,6 +1328,8 @@ h3.settings-heading {
   top: 1px;
   bottom: 1px;
   width: 2em;
+  min-width: 24px;
+  min-height: 24px;
   margin: 0;
   padding: 0;
   border: none;
@@ -1316,7 +1337,7 @@ h3.settings-heading {
   border-radius: 0 3px 3px 0;
   background: var(--bg-elevated);
   cursor: pointer;
-  font-size: 0.72em;
+  font-size: max(12px, calc(12em / 14));
   line-height: 1;
   color: var(--muted);
 }
@@ -1398,6 +1419,13 @@ h3.settings-heading {
 
 .connection-test-result.is-ok {
   color: var(--accent);
+}
+
+.settings-unsaved {
+  margin: 0 8px 0 0;
+  color: var(--muted);
+  font-size: max(12px, calc(12 * 1rem / 14));
+  font-weight: 650;
 }
 
 .connection-test-result.is-error {

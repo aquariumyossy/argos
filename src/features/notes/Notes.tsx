@@ -48,6 +48,7 @@ import {
 } from "./noteSourceMeta";
 import OcrProgressHint from "../ocr/OcrProgressHint";
 import { isImeEnter } from "../chat/imeEnter";
+import { decideAppKey, modalBlocksAppKeys } from "../../appKeys";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
 import { useChatUnread } from "../chat/useChatUnread";
@@ -405,6 +406,8 @@ export default function Notes() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const noteMemoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const memoDirtyRef = useRef(false);
+  const [memoUnsaved, setMemoUnsaved] = useState(false);
+  const listSearchRef = useRef<HTMLInputElement | null>(null);
   const pendingMemoRef = useRef<PendingMemo | null>(null);
   const flushingMemoRef = useRef<PendingMemo | null>(null);
   const flushChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -473,6 +476,7 @@ export default function Notes() {
     if (pending) {
       pendingMemoRef.current = null;
       memoDirtyRef.current = false;
+      setMemoUnsaved(false);
       flushingMemoRef.current = pending;
       const epoch = memoEpochRef.current;
       skipMemoReloadRef.current = { id: pending.id, at: Date.now() };
@@ -516,6 +520,7 @@ export default function Notes() {
             return;
           }
           memoDirtyRef.current = true;
+          setMemoUnsaved(true);
           pendingMemoRef.current = pending;
           setError(formatInvokeError(e));
         }
@@ -739,6 +744,7 @@ export default function Notes() {
                 if (!pendingMemoRef.current) {
                   pendingMemoRef.current = draft;
                   memoDirtyRef.current = true;
+                  setMemoUnsaved(true);
                 }
                 setError(formatInvokeError(e));
               }
@@ -977,6 +983,39 @@ export default function Notes() {
     }
   }, [flushNoteMemo, refresh]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalBlocksAppKeys()) return;
+      const action = decideAppKey(e);
+      if (!action) return;
+      if (action === "new-note") {
+        e.preventDefault();
+        void createNote();
+        return;
+      }
+      if (action === "focus-search") {
+        e.preventDefault();
+        listSearchRef.current?.focus();
+        listSearchRef.current?.select();
+        return;
+      }
+      if (action === "save") {
+        e.preventDefault();
+        void flushNoteMemo();
+        return;
+      }
+      if (action === "rename") {
+        const current = activeRef.current;
+        if (!current) return;
+        e.preventDefault();
+        setHeaderRenameId(current.id);
+        setRenameDraft(current.title);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [createNote, flushNoteMemo]);
+
   const createImportedNote = useCallback(
     async (title: string, memo: string) => {
       const note = await invoke<NoteRow>("create_note", { title });
@@ -1049,6 +1088,7 @@ export default function Notes() {
       setActive((prev) => (prev && prev.id === id ? { ...prev, memo } : prev));
       setNotes((prev) => prev.map((n) => (n.id === id ? { ...n, memo } : n)));
       memoDirtyRef.current = true;
+      setMemoUnsaved(true);
       pendingMemoRef.current = { id, memo };
       restoredMemoRef.current = null;
       if (noteMemoTimer.current) clearTimeout(noteMemoTimer.current);
@@ -1500,6 +1540,7 @@ export default function Notes() {
             <IconSearch />
           </span>
           <input
+            ref={listSearchRef}
             className="notes-sidebar-search-input"
             type="text"
             role="searchbox"
@@ -1815,7 +1856,14 @@ export default function Notes() {
                 style={{ flex: `${splitRatio} 1 0`, width: 0 }}
               >
                 <div className="notes-pane-head">
-                  <span className="notes-pane-head-title">ノート</span>
+                  <span className="notes-pane-head-title">
+                    ノート
+                    {memoUnsaved ? (
+                      <span className="notes-unsaved" role="status">
+                        未保存
+                      </span>
+                    ) : null}
+                  </span>
                   <div className="notes-pane-head-actions">
                     <NoteHistoryControls
                       history={history}

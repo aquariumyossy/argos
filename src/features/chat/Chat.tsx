@@ -26,6 +26,7 @@ import PromptLibrary from "./PromptLibrary";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { applyComposerHeight } from "./composerSize";
 import { isImeEnter } from "./imeEnter";
+import { decideAppKey, modalBlocksAppKeys } from "../../appKeys";
 import { AssistantBody } from "./AssistantBody";
 import { snippetTitle, type ChatSnippet } from "./chatBlockPane";
 import { ChatSnippetPane } from "./ChatSnippetPane";
@@ -884,6 +885,7 @@ export default function Chat() {
   const [continueRuns, setContinueRuns] = useState<ContinueRoutineRun[]>([]);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const listSearchRef = useRef<HTMLInputElement | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [paneWidth, setPaneWidth] = useState(readStoredPaneWidth);
@@ -2953,6 +2955,32 @@ export default function Chat() {
   );
 
   useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalBlocksAppKeys()) return;
+      const action = decideAppKey(e);
+      if (action === "save") {
+        e.preventDefault();
+        return;
+      }
+      if (action === "focus-search") {
+        e.preventDefault();
+        setSidebarCollapsed(false);
+        listSearchRef.current?.focus();
+        listSearchRef.current?.select();
+        return;
+      }
+      if (action === "rename") {
+        if (!active || renamingId) return;
+        e.preventDefault();
+        setRenamingId(active.id);
+        setRenameDraft(active.title);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active, renamingId]);
+
+  useEffect(() => {
     if (!threadDragId) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== "Escape") return;
@@ -3003,6 +3031,7 @@ export default function Chat() {
             <IconSearch />
           </span>
           <input
+            ref={listSearchRef}
             className="chat-sidebar-search-input"
             type="text"
             role="searchbox"

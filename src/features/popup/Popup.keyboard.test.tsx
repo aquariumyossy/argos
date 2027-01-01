@@ -489,4 +489,17 @@ describe("Popup arrows after a result button was clicked", () => {
     expect(calls("show_preview_window")).toHaveLength(2);
     expect(calls("open_hit")).toHaveLength(0);
   });
+
+  it("focuses the query with Ctrl+F and ignores it while the IME is composing", async () => {
+    const { default: Popup } = await import("./Popup");
+    render(<Popup />);
+    const input = screen.getByRole("textbox");
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(document.activeElement).toBe(input);
+    input.blur();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true, isComposing: true, keyCode: 229 });
+    expect(document.activeElement).not.toBe(input);
+    fireEvent.keyDown(window, { key: "Enter", ctrlKey: true });
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === "open_hit")).toHaveLength(0);
+  });
 });

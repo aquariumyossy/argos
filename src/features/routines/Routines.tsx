@@ -22,6 +22,7 @@ import { RoutineResultBody } from "./RoutineResultBody";
 import { usePendingCount } from "./usePendingCount";
 import { useConfirm } from "../../components/ConfirmDialog";
 import OcrProgressHint from "../ocr/OcrProgressHint";
+import { decideAppKey, modalBlocksAppKeys } from "../../appKeys";
 import "./routines.css";
 
 type ScheduleKind = "daily" | "weekly" | "interval" | "once";
@@ -839,6 +840,24 @@ export default function Routines() {
   }, [editing, fontSize, promptExpanded, selected?.prompt, selectedId]);
 
   const badge = pendingBadgeLabel(pendingCount);
+  const formOpen = editing || creatingRef.current || !selected;
+  const routineDirty =
+    formOpen &&
+    (editing && selected
+      ? JSON.stringify(draft) !== JSON.stringify(parseSchedule(selected))
+      : JSON.stringify(draft) !== JSON.stringify(emptyDraft()));
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalBlocksAppKeys()) return;
+      if (decideAppKey(e) !== "save") return;
+      if (!formOpen) return;
+      e.preventDefault();
+      void saveDraft();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [formOpen, draft, editing, selectedId]);
 
   return (
     <div className="routines" style={{ fontSize: `${fontSize}px` }}>
@@ -1265,6 +1284,11 @@ export default function Routines() {
               この行動予定をオンにする
             </label>
             <div className="routines-actions">
+              {routineDirty ? (
+                <span className="routines-unsaved" role="status">
+                  未保存
+                </span>
+              ) : null}
               <button type="submit" className="routines-btn primary" disabled={busy}>
                 保存
               </button>

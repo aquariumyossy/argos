@@ -3,14 +3,14 @@
   top: -3px;
   right: -5px;
   box-sizing: border-box;
-  min-width: 14px;
-  height: 14px;
+  min-width: 16px;
+  height: 16px;
   padding: 0 3px;
   border-radius: 999px;
   background: #c4302b;
   color: #fff;
-  font-size: 10px;
-  line-height: 14px;
+  font-size: 12px;
+  line-height: 16px;
   text-align: center;
 }
 
