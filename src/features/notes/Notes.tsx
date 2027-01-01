@@ -47,6 +47,7 @@ import {
   noteSourcePlaceText,
 } from "./noteSourceMeta";
 import OcrProgressHint from "../ocr/OcrProgressHint";
+import { isImeEnter } from "../chat/imeEnter";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
 import { useChatUnread } from "../chat/useChatUnread";
@@ -1750,10 +1751,7 @@ export default function Notes() {
                     onChange={(e) => setRenameDraft(e.target.value)}
                     onBlur={() => void commitRename(headerRenameId)}
                     onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing) {
-                        if (e.key === "Enter") e.preventDefault();
-                        return;
-                      }
+                      if (isImeEnter(e)) return;
                       if (e.key === "Escape") {
                         e.preventDefault();
                         setHeaderRenameId(null);

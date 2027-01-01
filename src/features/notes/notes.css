@@ -917,53 +917,6 @@
   background: var(--line);
 }
 
-.notes-print-menu {
-  position: relative;
-}
-
-.notes-print-dropdown {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 40;
-  min-width: 14rem;
-  padding: 10px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg-elevated);
-  box-shadow: 0 8px 24px rgba(40, 36, 28, 0.12);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.notes-print-dropdown-title {
-  margin: 0 0 2px;
-  font-size: 0.75rem;
-  color: var(--muted);
-  font-weight: 600;
-}
-
-.notes-print-opt {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 0.85rem;
-  color: var(--ink);
-  cursor: pointer;
-  user-select: none;
-}
-
-.notes-print-opt input {
-  margin: 0;
-}
-
-.notes-print-go {
-  margin-top: 6px;
-  width: 100%;
-  justify-content: center;
-}
-
 .notes-btn {
   border: 1px solid var(--line);
   background: var(--bg-elevated);
@@ -1708,15 +1661,6 @@
   }
 
   .notes.print-omit-item-memo .notes-item-memo {
-    display: none !important;
-  }
-
-  .notes.print-omit-note-memo .notes-memo-block {
-    display: none !important;
-  }
-
-  .notes-print-menu,
-  .notes-print-dropdown {
     display: none !important;
   }
 }

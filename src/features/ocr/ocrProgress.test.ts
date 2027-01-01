@@ -4,7 +4,11 @@ import { ocrProgressLabel, ocrProgressVisible } from "./ocrProgress";
 describe("ocrProgressVisible", () => {
   it("shows progress only while OCR still has work", () => {
     expect(ocrProgressVisible({ current: 2, total: 5, paused: false })).toBe(true);
+    expect(ocrProgressVisible({ current: 2, total: 5, paused: false, running: true })).toBe(true);
     expect(ocrProgressVisible({ current: 5, total: 5, paused: true })).toBe(false);
+    expect(ocrProgressVisible({ current: 0, total: 12, paused: false, running: false })).toBe(
+      false,
+    );
   });
 
   it("hides when OCR is idle, finished, paused, or held", () => {

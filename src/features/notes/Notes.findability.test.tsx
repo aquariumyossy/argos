@@ -124,6 +124,20 @@ describe("notes findability", () => {
     expect(mockInvoke.mock.calls.some((call) => call[0] === "rename_note")).toBe(false);
   });
 
+  it("does not save a header rename on the IME Enter keyCode 229", async () => {
+    mockNotes([note]);
+    render(<Notes />);
+    await screen.findByRole("button", { name: "新規" });
+    const title = document.querySelector(".notes-main-title");
+    if (!(title instanceof HTMLButtonElement)) throw new Error("ノート見出しがありません");
+    fireEvent.doubleClick(title);
+    const input = screen.getByRole("textbox", { name: "ノートの名前" });
+    fireEvent.change(input, { target: { value: "準備書面" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 229 });
+    expect(screen.getByRole("textbox", { name: "ノートの名前" })).toBeTruthy();
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "rename_note")).toBe(false);
+  });
+
   it("drops a header rename when the open note changes", async () => {
     const other = { ...note, id: "n2", title: "別件", sortOrder: 1 };
     let current = note;

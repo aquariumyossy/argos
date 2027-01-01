@@ -79,4 +79,51 @@ describe("OcrProgressHint", () => {
       );
     });
   });
+
+  it("hides the hint when OCR stops running because of a hold", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "ocr_status") {
+        return { current: 0, total: 12, paused: false, holdMessage: "文字認識を使えません" };
+      }
+      return null;
+    });
+    render(<OcrProgressHint />);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("ocr_status");
+    });
+    listeners.get("ocr-progress")?.({
+      payload: { current: 0, total: 12, paused: false, running: true, path: "a.pdf" },
+    });
+    expect(await screen.findByRole("button", { name: "OCR中 0/12。フォルダ設定を開く" })).toBeTruthy();
+    listeners.get("ocr-progress")?.({
+      payload: { current: 0, total: 12, paused: false, running: false, path: "" },
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /OCR中/ })).toBeNull();
+    });
+  });
+
+  it("shows the hint again after a hold clears and OCR starts running", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "ocr_status") {
+        return { current: 0, total: 12, paused: false, holdMessage: "文字認識を使えません" };
+      }
+      return null;
+    });
+    render(<OcrProgressHint />);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("ocr_status");
+    });
+    expect(screen.queryByRole("button", { name: /OCR中/ })).toBeNull();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "ocr_status") {
+        return { current: 1, total: 12, paused: false, holdMessage: "" };
+      }
+      return null;
+    });
+    listeners.get("ocr-progress")?.({
+      payload: { current: 1, total: 12, paused: false, running: true, path: "a.pdf" },
+    });
+    expect(await screen.findByRole("button", { name: "OCR中 1/12。フォルダ設定を開く" })).toBeTruthy();
+  });
 });
