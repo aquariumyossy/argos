@@ -138,6 +138,37 @@ pub fn collect_search_scopes(
     Ok(out)
 }
 
+/// Drop a recent path only when it sits under a local folder that is disabled.
+/// Disabled folders are matched against both `path` and the public root.
+/// Paths that are not under any current local folder stay, including remote-host paths.
+fn recent_scope_kept(path: &str, folders: &[FolderRow]) -> bool {
+    if path.starts_with("mailfolder:") || crate::search::is_remote_only_scope(path) {
+        return true;
+    }
+    let mut under_disabled = false;
+    for folder in folders {
+        if !path_under_folder_roots(path, folder) {
+            continue;
+        }
+        if folder.enabled {
+            return true;
+        }
+        under_disabled = true;
+    }
+    !under_disabled
+}
+
+fn path_under_folder_roots(path: &str, folder: &FolderRow) -> bool {
+    let public = pathutil::effective_public_root(&folder.path, &folder.public_path);
+    let local = pathutil::simplify_windows_path(&folder.path);
+    path_under_root(path, &public) || path_under_root(path, &local)
+}
+
+fn path_under_root(path: &str, root: &str) -> bool {
+    let root = root.trim();
+    !root.is_empty() && (pathutil::path_starts_with(path, root) || path.eq_ignore_ascii_case(root))
+}
+
 fn same_scope_path(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
@@ -183,6 +214,7 @@ pub fn assemble_search_scopes(
     if let Some(share) = opts.share.as_ref() {
         recent.retain(|r| share.path_is_shared(&r.path));
     }
+    recent.retain(|row| recent_scope_kept(&row.path, &folders));
 
     let q = query.map(str::trim).filter(|s| !s.is_empty());
     let (filtered, hits) = match q {
@@ -334,6 +366,20 @@ mod tests {
             collect_search_scopes(&folders, |_| panic!("disabled folders must not list files"))
                 .expect("scopes");
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn recent_scope_kept_drops_only_disabled_local_folders() {
+        let folders = vec![folder(1, r"C:\cases", true), folder(2, r"C:\old", false)];
+        assert!(recent_scope_kept(r"C:\cases\briefs", &folders));
+        assert!(!recent_scope_kept(r"C:\old\memo", &folders));
+        assert!(recent_scope_kept(r"\\host\share\docs", &folders));
+        assert!(recent_scope_kept("source:remote", &folders));
+        assert!(recent_scope_kept("mailfolder:受信トレイ", &folders));
+        let mut disabled = folder(3, r"C:\old", false);
+        disabled.public_path = r"\\host\old".into();
+        assert!(!recent_scope_kept(r"C:\old\memo", &[disabled.clone()]));
+        assert!(!recent_scope_kept(r"\\host\old\memo", &[disabled]));
     }
 
     #[test]

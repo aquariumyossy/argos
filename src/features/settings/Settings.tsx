@@ -389,7 +389,7 @@ function OcrSettings({
             OCR中 {status?.current}/{status?.total}
             {status?.paused ? "（一時停止）" : ""}
           </strong>
-          <button type="button" onClick={() => void run(status?.paused ? "ocr_resume" : "ocr_pause")}>
+          <button type="button" className="btn btn-secondary" onClick={() => void run(status?.paused ? "ocr_resume" : "ocr_pause")}>
             {status?.paused ? "再開" : "一時停止"}
           </button>
         </div>
@@ -429,20 +429,20 @@ function OcrSettings({
       ) : null}
       <div className="ocr-actions">
         <button
-          type="button"
+          type="button" className="btn btn-secondary"
           disabled={status?.downloadRunning}
           onClick={() => void run("ocr_download", { tier: "small" })}
         >
           PP-OCRv6 small をダウンロード（約30MB）
         </button>
         <button
-          type="button"
+          type="button" className="btn btn-secondary"
           disabled={status?.downloadRunning}
           onClick={() => void run("ocr_download", { tier: "medium" })}
         >
           PP-OCRv6 medium をダウンロード（約136MB）
         </button>
-        <button type="button" onClick={() => void run("ocr_check_runtime")}>
+        <button type="button" className="btn btn-secondary" onClick={() => void run("ocr_check_runtime")}>
           ランタイムを確認
         </button>
       </div>
@@ -2571,7 +2571,7 @@ export default function Settings() {
             <p className="msg">{loadError}</p>
             <button
               type="button"
-              className="primary"
+              className="primary btn btn-primary"
               onClick={() => {
                 void bootstrapSettings();
               }}
@@ -2611,9 +2611,7 @@ export default function Settings() {
                     <button
                       type="button"
                       id={`tab-${t.id}`}
-                      className={
-                        tab === t.id ? "settings-nav-item active" : "settings-nav-item"
-                      }
+                      className={`${tab === t.id ? "settings-nav-item active" : "settings-nav-item"} btn btn-text`}
                       aria-current={tab === t.id ? "page" : undefined}
                       onClick={() => {
                         setTab(t.id);
@@ -2634,7 +2632,7 @@ export default function Settings() {
         <footer className="settings-sidebar-foot">
           <button
             type="button"
-            className="settings-nav-link"
+            className="settings-nav-link btn btn-text"
             title="検索"
             aria-label="検索"
             onClick={() => void openWindow("show_popup_window")}
@@ -2643,7 +2641,7 @@ export default function Settings() {
           </button>
           <button
             type="button"
-            className="settings-nav-link chat-nav-link"
+            className="settings-nav-link chat-nav-link btn btn-text"
             title="チャット"
             aria-label={chatUnreadAriaLabel(chatUnreadCount)}
             onClick={() => void openWindow("show_chat_window")}
@@ -2653,7 +2651,7 @@ export default function Settings() {
           </button>
           <button
             type="button"
-            className="settings-nav-link"
+            className="settings-nav-link btn btn-text"
             title="ノート"
             aria-label="ノート"
             onClick={() => void openWindow("show_notes_window")}
@@ -2662,7 +2660,7 @@ export default function Settings() {
           </button>
           <button
             type="button"
-            className="settings-nav-link"
+            className="settings-nav-link btn btn-text"
             title="行動予定"
             aria-label={pendingAriaLabel(pendingCount)}
             onClick={() => void openWindow("show_routines_window")}
@@ -2758,11 +2756,11 @@ export default function Settings() {
                 value={folderInput}
                 onChange={(e) => setFolderInput(e.target.value)}
               />
-              <button type="button" onClick={() => void browseFolder()}>
+              <button type="button" className="btn btn-secondary" onClick={() => void browseFolder()}>
                 参照…
               </button>
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 disabled={indexing}
                 onClick={() => void addFolder()}
               >
@@ -2841,7 +2839,7 @@ export default function Settings() {
                             >
                               <button
                                 type="button"
-                                className={f.shareRemote ? "active" : ""}
+                                className={`${f.shareRemote ? "active" : ""} btn btn-text`}
                                 disabled={indexing}
                                 aria-pressed={!!f.shareRemote}
                                 title={shareHint}
@@ -2855,7 +2853,7 @@ export default function Settings() {
                               </button>
                               <button
                                 type="button"
-                                className={f.shareRemote ? "" : "active"}
+                                className={`${f.shareRemote ? "" : "active"} btn btn-text`}
                                 disabled={indexing}
                                 aria-pressed={!f.shareRemote}
                                 title={shareHint}
@@ -2872,7 +2870,7 @@ export default function Settings() {
                             {isMissing ? (
                               <button
                                 type="button"
-                                className="folder-rebind"
+                                className="folder-rebind btn btn-secondary"
                                 disabled={indexing}
                                 title="リネーム／移動後の新しい場所を指定して既存インデックスを紐づけ直す"
                                 onClick={() => void rebindFolder(f.id)}
@@ -2881,7 +2879,7 @@ export default function Settings() {
                               </button>
                             ) : null}
                             <button
-                              type="button"
+                              type="button" className="btn btn-secondary"
                               disabled={indexing}
                               title="このフォルダを読み込み直す（未変更はスキップ・中断後も続きから可能）"
                               onClick={() => void runReindexFolder(f.id)}
@@ -2890,11 +2888,9 @@ export default function Settings() {
                             </button>
                             <button
                               type="button"
-                              className={
-                                folderMenuId === f.id
+                              className={`${folderMenuId === f.id
                                   ? "folder-more is-open"
-                                  : "folder-more"
-                              }
+                                  : "folder-more"} btn btn-text`}
                               aria-label="その他の操作"
                               aria-haspopup="menu"
                               aria-expanded={folderMenuId === f.id}
@@ -2921,7 +2917,7 @@ export default function Settings() {
                               >
                                 {isMissing ? null : (
                                   <button
-                                    type="button"
+                                    type="button" className="btn btn-text"
                                     role="menuitem"
                                     disabled={indexing}
                                     title="エクスプローラーなどでフォルダ名を変更・移動したときに使います。新しい場所を選び、既存の検索インデックスを紐づけ直します（本文の再読み込みはしません）"
@@ -2936,9 +2932,7 @@ export default function Settings() {
                                 <button
                                   type="button"
                                   role="menuitem"
-                                  className={
-                                    hasPublicPath ? "is-active" : undefined
-                                  }
+                                  className={`${hasPublicPath ? "is-active" : ""} btn btn-text`}
                                   aria-expanded={publicOpen}
                                   title={
                                     hasPublicPath
@@ -2957,7 +2951,7 @@ export default function Settings() {
                                 <button
                                   type="button"
                                   role="menuitem"
-                                  className="danger"
+                                  className="danger btn btn-text btn-danger"
                                   disabled={indexing}
                                   title="このフォルダを検索対象から削除する"
                                   onClick={() => {
@@ -2986,7 +2980,7 @@ export default function Settings() {
                             </span>
                             <button
                               type="button"
-                              className="folder-public-close"
+                              className="folder-public-close btn btn-text"
                               title="閉じる"
                               aria-label="閉じる"
                               onClick={() => setPublicPathOpenId(null)}
@@ -3012,7 +3006,7 @@ export default function Settings() {
                               }}
                             />
                             <button
-                              type="button"
+                              type="button" className="btn btn-primary"
                               disabled={indexing}
                               title="UNCパスを保存し、このフォルダだけ再インデックスする"
                               onClick={() => void savePublicPath(f.id)}
@@ -3036,10 +3030,10 @@ export default function Settings() {
                 value={excludeInput}
                 onChange={(e) => setExcludeInput(e.target.value)}
               />
-              <button type="button" onClick={() => void browseExcludeFolder()}>
+              <button type="button" className="btn btn-secondary" onClick={() => void browseExcludeFolder()}>
                 参照…
               </button>
-              <button type="button" onClick={() => void addExclude()}>
+              <button type="button" className="btn btn-secondary" onClick={() => void addExclude()}>
                 追加
               </button>
             </div>
@@ -3052,7 +3046,7 @@ export default function Settings() {
                     <span>{f.path}</span>
                     <button
                       type="button"
-                      className="danger"
+                      className="danger btn btn-danger"
                       onClick={() => void removeExclude(f.id)}
                     >
                       削除
@@ -3070,7 +3064,7 @@ export default function Settings() {
             </h3>
             <button
               type="button"
-              className="primary"
+              className="primary btn btn-primary"
               disabled={indexing}
               onClick={() => void runReindex()}
             >
@@ -3119,7 +3113,7 @@ export default function Settings() {
             
             <div className="row">
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 onClick={() => void detectOutlook()}
                 disabled={mailBusy}
               >
@@ -3176,7 +3170,7 @@ export default function Settings() {
               ) : null}
               <button
                 type="button"
-                className="primary"
+                className="primary btn btn-primary"
                 onClick={() => void saveSettings()}
               >
                 設定を保存
@@ -3190,7 +3184,7 @@ export default function Settings() {
             
             <div className="row">
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 onClick={() => void refreshMailFolders()}
                 disabled={mailBusy}
               >
@@ -3198,7 +3192,7 @@ export default function Settings() {
               </button>
               <button
                 type="button"
-                className="primary"
+                className="primary btn btn-primary"
                 onClick={() => void runMailSync()}
                 disabled={mailBusy}
               >
@@ -3308,14 +3302,14 @@ export default function Settings() {
               ) : null}
               <button
                 type="button"
-                className="primary"
+                className="primary btn btn-primary"
                 disabled={chatworkBusy}
                 onClick={() => void saveChatworkToken()}
               >
                 トークンを保存
               </button>
               <button
-                type="button"
+                type="button" className="btn btn-danger"
                 disabled={chatworkBusy || !chatworkHasToken}
                 onClick={() => void clearChatworkToken()}
               >
@@ -3333,7 +3327,7 @@ export default function Settings() {
           >
             <div className="row">
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 disabled={chatworkBusy || !chatworkHasToken || chatworkTest?.phase === "testing"}
                 onClick={() => void testChatworkConnection()}
               >
@@ -3381,7 +3375,7 @@ export default function Settings() {
               ) : null}
               <button
                 type="button"
-                className="primary"
+                className="primary btn btn-primary"
                 onClick={() => void saveSettings()}
               >
                 設定を保存
@@ -3395,7 +3389,7 @@ export default function Settings() {
           >
             <div className="row">
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 disabled={chatworkBusy || !chatworkHasToken}
                 onClick={() => void refreshChatworkRooms()}
               >
@@ -3403,7 +3397,7 @@ export default function Settings() {
               </button>
               <button
                 type="button"
-                className="primary"
+                className="primary btn btn-primary"
                 disabled={chatworkBusy || !chatworkHasToken}
                 onClick={() => void runChatworkSync()}
               >
@@ -3511,12 +3505,12 @@ export default function Settings() {
                   未保存
                 </p>
               ) : null}
-              <button type="button" onClick={() => void saveSettings()}>
+              <button type="button" className="btn btn-primary" onClick={() => void saveSettings()}>
                 設定を保存
               </button>
               <button
                 type="button"
-                className="primary"
+                className="primary btn btn-primary"
                 onClick={() => void runCalendarSync()}
                 disabled={calendarBusy}
               >
@@ -3577,7 +3571,7 @@ export default function Settings() {
                       />
                       <button
                         type="button"
-                        className="danger"
+                        className="danger btn btn-danger"
                         onClick={() => removeIcalFeed(feed.id)}
                       >
                         削除
@@ -3601,7 +3595,7 @@ export default function Settings() {
             </ul>
             <div className="row">
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 onClick={addIcalFeed}
                 disabled={
                   calendarBusy ||
@@ -3619,7 +3613,7 @@ export default function Settings() {
             
             <div className="row">
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 onClick={() => void refreshCalendarFolders()}
                 disabled={calendarBusy}
               >
@@ -3691,7 +3685,7 @@ export default function Settings() {
                   }
                 }}
               />
-              <button type="button" onClick={() => void addSearchWord()}>
+              <button type="button" className="btn btn-secondary" onClick={() => void addSearchWord()}>
                 追加
               </button>
             </div>
@@ -3700,11 +3694,11 @@ export default function Settings() {
               <HelpTip text="CSV 形式: 1列（表層）または 表層,品詞,読み。法令から抽出した用語リストの一括登録向けです。" />
             </h3>
             <div className="row">
-              <button type="button" onClick={() => importSearchWordsCsv()}>
+              <button type="button" className="btn btn-secondary" onClick={() => importSearchWordsCsv()}>
                 CSV 取り込み
               </button>
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 onClick={() => exportSearchWordsCsv()}
                 disabled={searchWords.length === 0}
               >
@@ -3712,13 +3706,13 @@ export default function Settings() {
               </button>
               <button
                 type="button"
-                className="danger"
+                className="danger btn btn-danger"
                 onClick={() => void clearAllSearchWords()}
                 disabled={searchWords.length === 0}
               >
                 すべて削除
               </button>
-              <button type="button" onClick={() => void clearSearchHistory()}>
+              <button type="button" className="btn btn-secondary" onClick={() => void clearSearchHistory()}>
                 検索履歴をクリア
               </button>
             </div>
@@ -3752,11 +3746,11 @@ export default function Settings() {
                               未保存
                             </span>
                           ) : null}
-                          <button type="button" onClick={() => void saveSearchWord(w.id)}>
+                          <button type="button" className="btn btn-primary" onClick={() => void saveSearchWord(w.id)}>
                             保存
                           </button>
                           <button
-                            type="button"
+                            type="button" className="btn btn-secondary"
                             onClick={() => {
                               setEditingWordId(null);
                               setEditingWordDraft("");
@@ -3771,7 +3765,7 @@ export default function Settings() {
                         <span>{w.word}</span>
                         <span className="search-word-actions">
                           <button
-                            type="button"
+                            type="button" className="btn btn-secondary"
                             onClick={() => {
                               setEditingWordId(w.id);
                               setEditingWordDraft(w.word);
@@ -3781,7 +3775,7 @@ export default function Settings() {
                           </button>
                           <button
                             type="button"
-                            className="danger"
+                            className="danger btn btn-danger"
                             onClick={() => void removeSearchWord(w.id)}
                           >
                             削除
@@ -3977,7 +3971,7 @@ export default function Settings() {
               未保存
             </p>
           ) : null}
-          <button type="button" className="primary settings-save" onClick={() => void saveSettings()}>
+          <button type="button" className="primary settings-save btn btn-primary" onClick={() => void saveSettings()}>
             設定を保存
           </button>
           {message ? <p className="msg">{message}</p> : null}
@@ -4031,11 +4025,9 @@ export default function Settings() {
                       <span>接続先 {index + 1}</span>
                       <button
                         type="button"
-                        className={
-                          ep.priority
+                        className={`${ep.priority
                             ? "llm-endpoint-priority is-on"
-                            : "llm-endpoint-priority"
-                        }
+                            : "llm-endpoint-priority"} btn btn-text`}
                         aria-label={`接続先 ${index + 1} の優先`}
                         aria-pressed={ep.priority}
                         onClick={() => setLlmPriority(index, !ep.priority)}
@@ -4045,7 +4037,7 @@ export default function Settings() {
                       {settings.llmEndpoints.length > 1 ? (
                         <button
                           type="button"
-                          className="danger"
+                          className="danger btn btn-danger"
                           onClick={() => removeLlmEndpoint(index)}
                         >
                           削除
@@ -4089,7 +4081,7 @@ export default function Settings() {
                     </label>
                     <div className="llm-endpoint-test">
                       <button
-                        type="button"
+                        type="button" className="btn btn-secondary"
                         aria-label={`接続先 ${index + 1} の接続テスト`}
                         disabled={testState?.phase === "testing"}
                         onClick={() => void testLlm(index)}
@@ -4115,7 +4107,7 @@ export default function Settings() {
               })}
             </div>
             <div className="row" style={{ marginBottom: 12 }}>
-              <button type="button" onClick={addLlmEndpoint}>
+              <button type="button" className="btn btn-secondary" onClick={addLlmEndpoint}>
                 接続先を追加
               </button>
             </div>
@@ -4230,7 +4222,7 @@ export default function Settings() {
             </div>
             <div className="connection-test" style={{ marginTop: 12 }}>
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 disabled={shownSearxngTest?.phase === "testing"}
                 onClick={() => void testSearxng()}
               >
@@ -4240,7 +4232,7 @@ export default function Settings() {
                 <ConnectionTestResult test={shownSearxngTest} label="SearXNG 接続テスト結果" />
               ) : null}
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 onClick={() => void invoke("show_chat_window")}
               >
                 チャットを開く
@@ -4253,7 +4245,7 @@ export default function Settings() {
                 未保存
               </p>
             ) : null}
-            <button type="button" className="primary" onClick={() => void saveSettings()}>
+            <button type="button" className="primary btn btn-primary" onClick={() => void saveSettings()}>
               設定を保存
             </button>
             {message ? <p className="msg">{message}</p> : null}
@@ -4317,7 +4309,7 @@ export default function Settings() {
             </div>
             <div className="row">
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 onClick={() =>
                   setSettings({ ...settings, remoteServerToken: newToken() })
                 }
@@ -4390,7 +4382,7 @@ export default function Settings() {
             </div>
             <div className="connection-test">
               <button
-                type="button"
+                type="button" className="btn btn-secondary"
                 disabled={shownRemoteTest?.phase === "testing"}
                 onClick={() => void testRemote()}
               >
@@ -4409,7 +4401,7 @@ export default function Settings() {
                 未保存
               </p>
             ) : null}
-            <button type="button" className="primary" onClick={() => void saveSettings()}>
+            <button type="button" className="primary btn btn-primary" onClick={() => void saveSettings()}>
               設定を保存
             </button>
             {message ? <p className="msg">{message}</p> : null}
@@ -4467,13 +4459,13 @@ export default function Settings() {
               同梱の LICENSE、NOTICE、THIRD_PARTY_LICENSES です。NOTICE に IPADIC、Unicode、e-Gov（公共データ利用規約）、MPL-2.0 の表示があります。
             </p>
             <div className="credits-notice-actions">
-              <button type="button" onClick={() => void showBundledNotice("LICENSE")}>
+              <button type="button" className="btn btn-secondary" onClick={() => void showBundledNotice("LICENSE")}>
                 LICENSE を表示
               </button>
-              <button type="button" onClick={() => void showBundledNotice("NOTICE")}>
+              <button type="button" className="btn btn-secondary" onClick={() => void showBundledNotice("NOTICE")}>
                 NOTICE を表示
               </button>
-              <button type="button" onClick={() => void showBundledNotice("THIRD_PARTY_LICENSES")}>
+              <button type="button" className="btn btn-secondary" onClick={() => void showBundledNotice("THIRD_PARTY_LICENSES")}>
                 THIRD_PARTY_LICENSES を表示
               </button>
             </div>

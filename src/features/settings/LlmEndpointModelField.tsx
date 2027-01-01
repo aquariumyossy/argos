@@ -51,7 +51,7 @@ export function LlmEndpointModelField({ endpointIndex, value, options, onChange 
       {showPicker ? (
         <button
           type="button"
-          className="llm-model-field-picker"
+          className="llm-model-field-picker btn btn-text"
           aria-label={`接続先 ${endpointIndex + 1} のモデル一覧を表示`}
           aria-expanded={open}
           aria-controls={listId}

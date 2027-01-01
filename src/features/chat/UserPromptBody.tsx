@@ -14,7 +14,7 @@ export function UserPromptBody({ text }: { text: string }) {
       {long ? (
         <button
           type="button"
-          className="chat-tpl"
+          className="chat-tpl btn btn-text"
           aria-expanded={expanded}
           onClick={() => setExpanded((open) => !open)}
         >

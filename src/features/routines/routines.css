@@ -3,8 +3,8 @@
   grid-template-columns: minmax(168px, 260px) minmax(0, 1fr);
   height: 100vh;
   background:
-    radial-gradient(900px 420px at 0% 0%, #e4ece7 0%, transparent 55%),
-    linear-gradient(165deg, #f6f2e9 0%, #ebe4d6 100%);
+    radial-gradient(900px 420px at 0% 0%, var(--bg-glow) 0%, transparent 55%),
+    linear-gradient(165deg, var(--bg-grad-top) 0%, var(--bg-grad-bottom) 100%);
   color: var(--ink);
 }
 
@@ -152,21 +152,25 @@
 
 .routines-btn {
   border: 1px solid var(--line);
-  background: #fffdf8;
-  border-radius: 6px;
+  background: var(--bg-elevated);
+  border-radius: var(--radius-md);
   padding: 6px 10px;
   cursor: pointer;
   white-space: nowrap;
+  min-height: var(--btn-min);
 }
 
-.routines-btn.primary {
-  background: #2f5d50;
-  color: #fff;
-  border-color: #2f5d50;
+.routines-btn.primary,
+.routines-btn.btn-primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
 }
 
-.routines-btn.danger {
-  color: #8a2b2b;
+.routines-btn.danger,
+.routines-btn.btn-danger {
+  color: var(--danger);
+  border-color: var(--danger);
 }
 
 .routines-main {
@@ -334,7 +338,7 @@
 }
 
 .routines-result-error {
-  color: #8a2b2b;
+  color: var(--danger);
 }
 
 .routines-badge {
@@ -351,7 +355,7 @@
 }
 
 .routines-error {
-  color: #8a2b2b;
+  color: var(--danger);
 }
 
 @media (max-width: 760px) {

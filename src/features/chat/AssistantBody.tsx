@@ -112,7 +112,7 @@ function MermaidBlock({
       <div className="chat-mermaid-toolbar">
         <button
           type="button"
-          className={mode === "diagram" ? "chat-tpl is-active" : "chat-tpl"}
+          className={`${mode === "diagram" ? "chat-tpl is-active" : "chat-tpl"} btn btn-text`}
           onClick={() => {
             setError(null);
             setMode("diagram");
@@ -122,7 +122,7 @@ function MermaidBlock({
         </button>
         <button
           type="button"
-          className={mode === "source" ? "chat-tpl is-active" : "chat-tpl"}
+          className={`${mode === "source" ? "chat-tpl is-active" : "chat-tpl"} btn btn-text`}
           onClick={() => setMode("source")}
         >
           ソース
@@ -268,7 +268,7 @@ function CopyButton({
   return (
     <button
       type="button"
-      className="chat-tpl chat-inline-copy"
+      className="chat-tpl chat-inline-copy btn btn-text"
       aria-label={label}
       onClick={() => onCopy(text)}
     >
@@ -279,7 +279,7 @@ function CopyButton({
 
 function OpenInPaneButton({ onClick }: { onClick: () => void }) {
   return (
-    <button type="button" className="chat-tpl chat-open-pane" onClick={onClick}>
+    <button type="button" className="chat-tpl chat-open-pane btn btn-text" onClick={onClick}>
       {OPEN_IN_PANE_LABEL}
     </button>
   );
@@ -453,7 +453,7 @@ function BlockView({
           <button
             key={`${i}:${stripHanMarks(line)}`}
             type="button"
-            className="chat-choice"
+            className="chat-choice btn btn-secondary"
             disabled={choicesDisabled}
             onClick={() => onChoice(stripHanMarks(line))}
           >

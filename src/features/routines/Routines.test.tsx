@@ -1032,3 +1032,281 @@ describe("行動予定の保存", () => {
     });
   });
 });
+
+describe("行動予定の検索範囲と間隔", () => {
+  const subfolder = "C:\\cases\\briefs";
+  const mailPath = "mailfolder:受信トレイ";
+
+  function mockScopes(saved?: { pathPrefix: string; minutes?: number }) {
+    const rows = saved
+      ? [
+          {
+            ...routine,
+            id: "r-scope",
+            name: "範囲つき",
+            pathPrefix: saved.pathPrefix,
+            scheduleKind: saved.minutes ? "interval" : "daily",
+            scheduleJson: saved.minutes
+              ? `{"kind":"interval","minutes":${saved.minutes}}`
+              : routine.scheduleJson,
+          },
+        ]
+      : [routine];
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; input?: { pathPrefix?: string } }) => {
+      switch (cmd) {
+        case "get_settings":
+          return { fontSize: 14 };
+        case "routine_list":
+          return rows;
+        case "list_folders":
+          return [{ id: 1, path: "C:\\cases", enabled: true }];
+        case "list_search_scopes":
+          return {
+            recent: [],
+            scopes: [
+              { path: "C:\\cases", label: "cases", isRoot: true },
+              { path: subfolder, label: "briefs", isRoot: false },
+            ],
+          };
+        case "mail_list_selected_folder_names":
+          return ["受信トレイ"];
+        case "routine_pending_count":
+          return 0;
+        case "routine_pending_runs":
+          return [];
+        case "routine_running_progress":
+          return null;
+        case "routine_list_runs":
+          return [];
+        case "routine_running_id":
+          return null;
+        case "routine_create":
+          return {
+            ...routine,
+            id: "r-new",
+            pathPrefix: args?.input?.pathPrefix ?? "",
+          };
+        case "routine_update":
+          return rows[0];
+        default:
+          return null;
+      }
+    });
+  }
+
+  it("lets the create form pick a subfolder or a mail folder and keeps the saved value", async () => {
+    mockScopes();
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    const scope = (await screen.findByLabelText("検索範囲")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect([...scope.options].map((option) => option.value)).toEqual(
+        expect.arrayContaining(["", "C:\\cases", subfolder, mailPath]),
+      );
+    });
+    await waitFor(() => {
+      expect([...scope.options].map((option) => option.textContent)).toEqual(
+        expect.arrayContaining(["briefs（C:\\cases\\briefs）", "cases（C:\\cases）"]),
+      );
+    });
+
+    fireEvent.change(screen.getByPlaceholderText("毎朝のメール確認"), {
+      target: { value: "下位フォルダ" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("新着メールをまとめて"), {
+      target: { value: "要約して" },
+    });
+    fireEvent.change(scope, { target: { value: subfolder } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "routine_create",
+        expect.objectContaining({
+          input: expect.objectContaining({ pathPrefix: subfolder }),
+        }),
+      );
+    });
+
+    cleanup();
+    mockScopes({ pathPrefix: subfolder });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "範囲つき" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    await waitFor(() => {
+      expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(subfolder);
+    });
+
+    cleanup();
+    mockScopes();
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    const mailScope = (await screen.findByLabelText("検索範囲")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect([...mailScope.options].map((option) => option.value)).toContain(mailPath);
+    });
+    fireEvent.change(screen.getByPlaceholderText("毎朝のメール確認"), {
+      target: { value: "メール範囲" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("新着メールをまとめて"), {
+      target: { value: "まとめて" },
+    });
+    fireEvent.change(mailScope, { target: { value: mailPath } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "routine_create",
+        expect.objectContaining({
+          input: expect.objectContaining({ pathPrefix: mailPath }),
+        }),
+      );
+    });
+
+    cleanup();
+    mockScopes({ pathPrefix: mailPath });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "範囲つき" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    await waitFor(() => {
+      expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(mailPath);
+    });
+
+    cleanup();
+    mockScopes({ pathPrefix: "c:/cases/briefs" });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "範囲つき" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    await waitFor(() => {
+      expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(subfolder);
+    });
+  });
+
+  it("does not load search scopes on mount while pending runs are still loading", async () => {
+    mockScopes();
+    const base = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; input?: { pathPrefix?: string } }) => {
+      if (cmd === "routine_pending_runs") {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return [];
+      }
+      return base?.(cmd, args);
+    });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "list_search_scopes")).toHaveLength(0);
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "mail_list_selected_folder_names")).toHaveLength(0);
+  });
+
+  it("loads search scopes only when the form opens", async () => {
+    mockScopes();
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    const scopeCalls = () =>
+      mockInvoke.mock.calls.filter((call) => call[0] === "list_search_scopes").length;
+    const mailCalls = () =>
+      mockInvoke.mock.calls.filter((call) => call[0] === "mail_list_selected_folder_names").length;
+    expect(scopeCalls()).toBe(0);
+    expect(mailCalls()).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    await screen.findByLabelText("検索範囲");
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(1);
+      expect(mailCalls()).toBe(1);
+    });
+
+    await act(async () => {
+      listeners.get("routines-updated")?.();
+      await Promise.resolve();
+    });
+    expect(scopeCalls()).toBe(1);
+    expect(mailCalls()).toBe(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /毎朝のメール確認/ }));
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    await screen.findByLabelText("検索範囲");
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(2);
+      expect(mailCalls()).toBe(2);
+    });
+  });
+
+  it("reloads scope options for the first routine when 新規 is pressed or the window gains focus", async () => {
+    let scopes = [
+      { path: "C:\\cases", label: "cases", isRoot: true },
+      { path: subfolder, label: "briefs", isRoot: false },
+    ];
+    mockScopes();
+    const base = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, args?: { id?: string; input?: { pathPrefix?: string } }) => {
+      if (cmd === "routine_list") return [];
+      if (cmd === "list_search_scopes") return { recent: [], scopes };
+      return base?.(cmd, args);
+    });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "行動予定を作成" });
+    const scopeCalls = () =>
+      mockInvoke.mock.calls.filter((call) => call[0] === "list_search_scopes").length;
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(1);
+    });
+
+    scopes = [...scopes, { path: "C:\\cases\\later", label: "later", isRoot: false }];
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(2);
+      expect(
+        [...(screen.getByLabelText("検索範囲") as HTMLSelectElement).options].map((option) => option.value),
+      ).toContain("C:\\cases\\later");
+    });
+
+    scopes = [...scopes, { path: "C:\\cases\\focused", label: "focused", isRoot: false }];
+    await act(async () => {
+      for (const handler of windowState.focusHandlers) handler({ payload: true });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(3);
+      expect(
+        [...(screen.getByLabelText("検索範囲") as HTMLSelectElement).options].map((option) => option.value),
+      ).toContain("C:\\cases\\focused");
+    });
+  });
+
+  it("rounds the interval only on blur or save", async () => {
+    mockScopes();
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    fireEvent.change(screen.getByLabelText("種類"), { target: { value: "interval" } });
+    const interval = screen.getByLabelText("間隔（分）") as HTMLInputElement;
+    fireEvent.change(interval, { target: { value: "1.6" } });
+    expect(interval.value).toBe("1.6");
+    fireEvent.blur(interval);
+    expect(interval.value).toBe("2");
+
+    fireEvent.change(interval, { target: { value: "0.2" } });
+    expect(interval.value).toBe("0.2");
+    expect(document.querySelector("form.routines-form")?.hasAttribute("novalidate")).toBe(true);
+    expect(interval.getAttribute("step")).toBe("any");
+    fireEvent.change(screen.getByPlaceholderText("毎朝のメール確認"), {
+      target: { value: "間隔の予定" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("新着メールをまとめて"), {
+      target: { value: "確認して" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "routine_create",
+        expect.objectContaining({
+          input: expect.objectContaining({
+            schedule: { kind: "interval", minutes: 1 },
+          }),
+        }),
+      );
+    });
+  });
+});

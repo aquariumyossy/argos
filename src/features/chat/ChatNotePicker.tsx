@@ -137,7 +137,7 @@ export default function ChatNotePicker({
     <div className="chat-scope" ref={wrapRef}>
       <button
         type="button"
-        className={`chat-tpl${noteId ? " is-active" : ""}`}
+        className={`chat-tpl${noteId ? " is-active" : ""} btn btn-text`}
         disabled={disabled}
         title="この会話が読み書きするノート"
         aria-expanded={open}
@@ -155,7 +155,7 @@ export default function ChatNotePicker({
       {noteId ? (
         <button
           type="button"
-          className="chat-scope-clear"
+          className="chat-scope-clear btn btn-text"
           title="対象ノートを外す"
           aria-label="対象ノートを外す"
           disabled={disabled}
@@ -170,7 +170,7 @@ export default function ChatNotePicker({
             <span className="chat-scope-picker-head-label">ノート</span>
             <button
               type="button"
-              className="chat-scope-picker-close"
+              className="chat-scope-picker-close btn btn-text"
               title="閉じる (Esc)"
               aria-label="閉じる"
               onClick={() => close()}
@@ -199,7 +199,7 @@ export default function ChatNotePicker({
               <ul>
                 <li>
                   <button
-                    type="button"
+                    type="button" className="btn btn-text"
                     role="option"
                     aria-selected={!noteId}
                     onClick={() => void apply("")}
@@ -213,7 +213,7 @@ export default function ChatNotePicker({
                 {filtered.map((n) => (
                   <li key={n.id}>
                     <button
-                      type="button"
+                      type="button" className="btn btn-text"
                       role="option"
                       aria-selected={n.id === noteId}
                       onClick={() => void apply(n.id)}

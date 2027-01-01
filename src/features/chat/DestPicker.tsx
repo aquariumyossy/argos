@@ -53,6 +53,8 @@ function itemTitle(t: DestItem, fallback: string): string {
 type Props = {
   className?: string;
   buttonClassName?: string;
+  /** Caller picks the trigger kind so it matches neighbouring buttons. */
+  triggerKind?: "primary" | "secondary" | "text" | "danger";
   title: string;
   ariaLabel?: string;
   disabled?: boolean;
@@ -69,6 +71,7 @@ type Props = {
 export default function DestPicker({
   className,
   buttonClassName,
+  triggerKind = "secondary",
   title,
   ariaLabel,
   disabled,
@@ -172,7 +175,7 @@ export default function DestPicker({
       <button
         ref={triggerRef}
         type="button"
-        className={buttonClassName}
+        className={`${buttonClassName ?? ""} btn btn-${triggerKind}`.trim()}
         title={title}
         aria-label={ariaLabel ?? title}
         aria-expanded={open}
@@ -191,7 +194,7 @@ export default function DestPicker({
         >
           <button
             type="button"
-            className="chat-dest-item"
+            className="chat-dest-item btn btn-text"
             role="menuitem"
             onClick={() => pick("new")}
           >
@@ -208,9 +211,7 @@ export default function DestPicker({
                   <li key={t.id}>
                     <button
                       type="button"
-                      className={
-                        isActive ? "chat-dest-item active" : "chat-dest-item"
-                      }
+                      className={`${isActive ? "chat-dest-item active" : "chat-dest-item"} btn btn-text`}
                       role="menuitem"
                       onClick={() => pick(t.id)}
                     >

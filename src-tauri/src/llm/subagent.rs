@@ -466,6 +466,25 @@ fn limit_summary_hint(mode: Mode) -> String {
     )
 }
 
+fn emit_heartbeat<R: Runtime>(
+    app: Option<&AppHandle<R>>,
+    request_id: &str,
+    thread_id: &str,
+) {
+    let Some(app) = app else {
+        return;
+    };
+    let _ = app.emit(
+        "llm-chat-delta",
+        LlmChatDelta {
+            request_id: request_id.to_string(),
+            thread_id: thread_id.to_string(),
+            text: String::new(),
+            kind: "heartbeat".into(),
+        },
+    );
+}
+
 fn emit_progress<R: Runtime>(
     app: Option<&AppHandle<R>>,
     request_id: &str,
@@ -970,6 +989,9 @@ async fn run_child<R: Runtime>(
         }
         let turns_sent = turns.clone();
         let out = match stream_child_with_recovery(
+            app,
+            request_id,
+            thread_id,
             &child_settings,
             &turns_sent,
             cancel.clone(),
@@ -1202,6 +1224,8 @@ async fn run_child<R: Runtime>(
                 ToolExec::text(blocked_tool_message(request.mode, &call.name))
             } else if call.name == tools::TOOL_LOOK_IMAGE {
                 match commands::run_child_look_image(
+                    app,
+                    request_id,
                     Arc::clone(&state),
                     thread_id.to_string(),
                     call.arguments.clone(),
@@ -1373,7 +1397,10 @@ fn user_facing_child_error(error: &str) -> String {
 /// Same thinking-cap recovery as the parent chat: one thinking-off retry, then
 /// at most one tools-off fallback. Raw `thinking-runaway:*` / `thinking-bridge`
 /// strings are not returned to the parent.
-async fn stream_child_with_recovery(
+async fn stream_child_with_recovery<R: Runtime>(
+    app: Option<&AppHandle<R>>,
+    request_id: &str,
+    thread_id: &str,
     child_settings: &Settings,
     turns: &[ChatTurn],
     cancel: Arc<AtomicBool>,
@@ -1399,6 +1426,8 @@ async fn stream_child_with_recovery(
         } else {
             child_settings
         };
+        emit_heartbeat(app, request_id, thread_id);
+        let mut last_heartbeat = std::time::Instant::now();
         let streamed = crate::llm::stream_chat(
             call_settings,
             turns,
@@ -1407,7 +1436,14 @@ async fn stream_child_with_recovery(
             runaway,
             None,
             None,
-            |_kind, _delta| {},
+            |_kind, _delta| {
+                let now = std::time::Instant::now();
+                if now.duration_since(last_heartbeat) < std::time::Duration::from_secs(5) {
+                    return;
+                }
+                last_heartbeat = now;
+                emit_heartbeat(app, request_id, thread_id);
+            },
         )
         .await;
         match &streamed {

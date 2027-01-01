@@ -1230,7 +1230,7 @@ export default function PreviewView({
           {appLabel ? (
             <button
               type="button"
-              className="preview-open-app"
+              className="preview-open-app btn btn-secondary"
               onClick={() => void openFile()}
               disabled={!preview}
             >
@@ -1239,7 +1239,7 @@ export default function PreviewView({
           ) : (
             <button
               type="button"
-              className="hit-action-btn"
+              className="hit-action-btn btn btn-secondary"
               title={
                 chatwork
                   ? "Chatworkで開く (Enter)"
@@ -1259,7 +1259,7 @@ export default function PreviewView({
           {preview && !hideFolder ? (
             <button
               type="button"
-              className="hit-action-btn"
+              className="hit-action-btn btn btn-secondary"
               title="フォルダを開く (Shift+Enter)"
               aria-label="フォルダを開く"
               onClick={() => void openFolder()}
@@ -1270,7 +1270,7 @@ export default function PreviewView({
           {showOffice && office && (office.limitNotice || textMode) ? (
             <button
               type="button"
-              className="preview-open-app"
+              className="preview-open-app btn btn-secondary"
               onClick={() => {
                 setTextMode((current) => {
                   const next = !current;
@@ -1285,7 +1285,7 @@ export default function PreviewView({
           {windows && isPdf && !remote && !isImage && !pdfError && previewFile ? (
             <button
               type="button"
-              className="preview-open-app"
+              className="preview-open-app btn btn-secondary"
               onClick={() => setPdfMode(pdfToggleToImages ? "image" : "text")}
             >
               {pdfToggleToImages ? "ページ画像で表示" : "文字で表示"}
@@ -1294,7 +1294,7 @@ export default function PreviewView({
           {showHtml ? (
             <button
               type="button"
-              className="preview-open-app"
+              className="preview-open-app btn btn-secondary"
               onClick={() => setTextMode((current) => !current)}
             >
               {textMode ? "HTMLで表示" : "テキストで表示"}
@@ -1303,7 +1303,7 @@ export default function PreviewView({
           {fromSearch ? (
             <button
               type="button"
-              className="hit-action-btn"
+              className="hit-action-btn btn btn-secondary"
               title="このフォルダ内で再検索"
               aria-label="このフォルダ内で再検索"
               onClick={() => void rescopeToHitFolder()}
@@ -1333,7 +1333,7 @@ export default function PreviewView({
           {isImage && canSaveTranscript ? (
             <button
               type="button"
-              className="hit-action-btn"
+              className="hit-action-btn btn btn-secondary"
               title="書き起こしを Markdown で保存"
               aria-label="書き起こしを保存"
               onClick={() => void saveTranscript()}
@@ -1344,7 +1344,7 @@ export default function PreviewView({
           {embedded ? null : (
             <button
               type="button"
-              className="hit-action-btn"
+              className="hit-action-btn btn btn-secondary"
               title="閉じる (Esc)"
               aria-label="閉じる"
               onClick={() => closePreview()}
@@ -1358,7 +1358,7 @@ export default function PreviewView({
         {(previewFile?.matchIds.length ?? 0) > 1 && !isImage && !richPending ? (
           <div className="preview-occ-nav" aria-live="polite">
             <button
-              type="button"
+              type="button" className="btn btn-secondary"
               title="前のマッチへスクロール (←)"
               aria-label="前のマッチ"
               onClick={() => stepMatch(-1)}
@@ -1370,7 +1370,7 @@ export default function PreviewView({
               {preview?.page != null ? ` · p.${preview.page}` : ""}
             </span>
             <button
-              type="button"
+              type="button" className="btn btn-secondary"
               title="次のマッチへスクロール (→)"
               aria-label="次のマッチ"
               onClick={() => stepMatch(1)}

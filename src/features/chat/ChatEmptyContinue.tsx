@@ -33,7 +33,7 @@ export function ChatEmptyContinue({
               <li key={note.id}>
                 <button
                   type="button"
-                  className="chat-continue-item"
+                  className="chat-continue-item btn btn-secondary"
                   onClick={() => onPickNote(note)}
                 >
                   {continueNoteLabel(note)}
@@ -51,7 +51,7 @@ export function ChatEmptyContinue({
               <li key={run.id}>
                 <button
                   type="button"
-                  className="chat-continue-item"
+                  className="chat-continue-item btn btn-secondary"
                   onClick={() => onOpenRun(run)}
                 >
                   {continueRoutineLabel(run)}
@@ -64,7 +64,7 @@ export function ChatEmptyContinue({
       {quiet ? <div className="chat-empty-quiet" aria-hidden="true" /> : null}
       {!modelReady ? (
         <p className="chat-empty-settings">
-          <button type="button" className="chat-empty-settings-link" onClick={onOpenSettings}>
+          <button type="button" className="chat-empty-settings-link btn btn-secondary" onClick={onOpenSettings}>
             設定でモデルを指定
           </button>
         </p>

@@ -145,7 +145,7 @@ export default function NotesImportDialog({
           <h2 id="notes-import-title">
             {mode === "files" ? "ファイルを取り込む" : "ひな形から作る"}
           </h2>
-          <button type="button" className="notes-btn" onClick={onClose}>
+          <button type="button" className="notes-btn btn btn-secondary" onClick={onClose}>
             閉じる
           </button>
         </div>
@@ -154,7 +154,7 @@ export default function NotesImportDialog({
             type="button"
             role="tab"
             aria-selected={mode === "bundled"}
-            className={mode === "bundled" ? "notes-legal-toggle active" : "notes-legal-toggle"}
+            className={`${mode === "bundled" ? "notes-legal-toggle active" : "notes-legal-toggle"} btn btn-text`}
             onClick={() => setMode("bundled")}
           >
             同梱ひな形から追加
@@ -163,7 +163,7 @@ export default function NotesImportDialog({
             type="button"
             role="tab"
             aria-selected={mode === "files"}
-            className={mode === "files" ? "notes-legal-toggle active" : "notes-legal-toggle"}
+            className={`${mode === "files" ? "notes-legal-toggle active" : "notes-legal-toggle"} btn btn-text`}
             onClick={() => setMode("files")}
           >
             ファイルから取り込む
@@ -174,12 +174,12 @@ export default function NotesImportDialog({
             <div className="notes-import-actions">
               <button
                 type="button"
-                className="notes-btn"
+                className="notes-btn btn btn-secondary"
                 onClick={() => setSelected(new Set(BUNDLED_NOTE_TEMPLATES.map((item) => item.id)))}
               >
                 すべて選択
               </button>
-              <button type="button" className="notes-btn" onClick={() => setSelected(new Set())}>
+              <button type="button" className="notes-btn btn btn-secondary" onClick={() => setSelected(new Set())}>
                 選択を解除
               </button>
             </div>
@@ -198,7 +198,7 @@ export default function NotesImportDialog({
             </ul>
             <button
               type="button"
-              className="notes-btn primary"
+              className="notes-btn primary btn btn-primary"
               disabled={busy || selected.size === 0}
               onClick={() => void addSelected()}
             >

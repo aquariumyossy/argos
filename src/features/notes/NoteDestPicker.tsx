@@ -37,6 +37,7 @@ export async function keepToNote(
 type Props = {
   className?: string;
   buttonClassName?: string;
+  triggerKind?: "primary" | "secondary" | "text" | "danger";
   title: string;
   ariaLabel?: string;
   disabled?: boolean;
@@ -47,6 +48,7 @@ type Props = {
 export default function NoteDestPicker({
   className,
   buttonClassName,
+  triggerKind,
   title,
   ariaLabel,
   disabled,
@@ -63,6 +65,7 @@ export default function NoteDestPicker({
     <DestPicker
       className={className}
       buttonClassName={buttonClassName}
+      triggerKind={triggerKind}
       title={title}
       ariaLabel={ariaLabel}
       disabled={disabled}

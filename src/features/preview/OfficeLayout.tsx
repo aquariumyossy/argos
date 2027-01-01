@@ -434,7 +434,7 @@ function Workbook({
             type="button"
             role="tab"
             aria-selected={i === index}
-            className={i === index ? "office-tab is-active" : "office-tab"}
+            className={`${i === index ? "office-tab is-active" : "office-tab"} btn btn-text`}
             onClick={() => select(i)}
           >
             {item.name}
