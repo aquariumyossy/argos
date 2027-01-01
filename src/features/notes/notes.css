@@ -6,8 +6,8 @@
   grid-template-columns: 220px 5px minmax(0, 1fr);
   height: 100vh;
   background:
-    radial-gradient(900px 420px at 0% 0%, #e4ece7 0%, transparent 55%),
-    linear-gradient(165deg, #f6f2e9 0%, #ebe4d6 100%);
+    radial-gradient(900px 420px at 0% 0%, var(--bg-glow) 0%, transparent 55%),
+    linear-gradient(165deg, var(--bg-grad-top) 0%, var(--bg-grad-bottom) 100%);
   color: var(--ink);
 }
 
@@ -946,16 +946,17 @@
   border: 1px solid var(--line);
   background: var(--bg-elevated);
   color: var(--ink);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 6px 10px;
-  min-height: 24px;
-  font-size: max(12px, 1em);
+  min-height: var(--btn-min);
+  font-size: max(var(--text-min), 1em);
 }
 
-.notes-btn.primary {
+.notes-btn.primary,
+.notes-btn.btn-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-ink);
 }
 
 .notes-btn:hover {

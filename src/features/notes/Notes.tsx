@@ -1508,7 +1508,7 @@ export default function Notes() {
               <button
                 ref={addButtonRef}
                 type="button"
-                className="notes-btn"
+                className="notes-btn btn btn-secondary"
                 aria-expanded={addMenuOpen}
                 aria-haspopup="menu"
                 onClick={() => setAddMenuOpen((v) => !v)}
@@ -1525,7 +1525,7 @@ export default function Notes() {
                   <button
                     type="button"
                     role="menuitem"
-                    className="notes-add-item"
+                    className="notes-add-item btn btn-text"
                     onClick={() => openImport("bundled")}
                   >
                     ひな形から作る
@@ -1533,7 +1533,7 @@ export default function Notes() {
                   <button
                     type="button"
                     role="menuitem"
-                    className="notes-add-item"
+                    className="notes-add-item btn btn-text"
                     onClick={() => openImport("files")}
                   >
                     ファイルを取り込む
@@ -1541,7 +1541,7 @@ export default function Notes() {
                 </div>
               ) : null}
             </div>
-            <button type="button" className="notes-btn" onClick={() => void createNote()}>
+            <button type="button" className="notes-btn btn btn-secondary" onClick={() => void createNote()}>
               新規
             </button>
           </div>
@@ -1574,7 +1574,7 @@ export default function Notes() {
           {listQuery ? (
             <button
               type="button"
-              className="notes-sidebar-search-clear"
+              className="notes-sidebar-search-clear btn btn-text"
               title="検索を消す"
               aria-label="検索を消す"
               onClick={() => setListQuery("")}
@@ -1585,11 +1585,9 @@ export default function Notes() {
         </div>
         <button
           type="button"
-          className={
-            sidebarFilter === "tasks"
+          className={`${sidebarFilter === "tasks"
               ? "notes-legal-toggle active notes-filter-toggle"
-              : "notes-legal-toggle notes-filter-toggle"
-          }
+              : "notes-legal-toggle notes-filter-toggle"} btn btn-text`}
           aria-pressed={sidebarFilter === "tasks"}
           onClick={() =>
             setSidebarFilter((v) => (v === "tasks" ? "notes" : "tasks"))
@@ -1618,7 +1616,7 @@ export default function Notes() {
                     </label>
                     <button
                       type="button"
-                      className="notes-task-note"
+                      className="notes-task-note btn btn-text"
                       onClick={() => void selectNote(t.noteId)}
                     >
                       {t.noteTitle}
@@ -1683,7 +1681,7 @@ export default function Notes() {
                   ) : (
                     <button
                       type="button"
-                      className="notes-list-title"
+                      className="notes-list-title btn btn-text"
                       onClick={() => void selectNote(n.id)}
                       onDoubleClick={() => {
                         setRenamingId(n.id);
@@ -1699,7 +1697,7 @@ export default function Notes() {
                   ) : null}
                   <button
                     type="button"
-                    className="notes-icon-btn danger"
+                    className="notes-icon-btn danger btn btn-danger"
                     title="削除"
                     aria-label="削除"
                     onClick={() => void deleteNote(n)}
@@ -1716,7 +1714,7 @@ export default function Notes() {
         <footer className="notes-sidebar-foot">
           <button
             type="button"
-            className="notes-nav-link"
+            className="notes-nav-link btn btn-text"
             title="検索"
             aria-label="検索"
             onClick={() => void openWindow("show_popup_window")}
@@ -1725,7 +1723,7 @@ export default function Notes() {
           </button>
           <button
             type="button"
-            className="notes-nav-link chat-nav-link"
+            className="notes-nav-link chat-nav-link btn btn-text"
             title="チャット"
             aria-label={chatUnreadAriaLabel(chatUnreadCount)}
             onClick={() => void openWindow("show_chat_window")}
@@ -1735,7 +1733,7 @@ export default function Notes() {
           </button>
           <button
             type="button"
-            className="notes-nav-link"
+            className="notes-nav-link btn btn-text"
             title="行動予定"
             aria-label={pendingAriaLabel(pendingCount)}
             onClick={() => void openWindow("show_routines_window")}
@@ -1745,7 +1743,7 @@ export default function Notes() {
           </button>
           <button
             type="button"
-            className="notes-nav-link"
+            className="notes-nav-link btn btn-text"
             title="設定"
             aria-label="設定"
             onClick={() => void openWindow("show_settings_window")}
@@ -1771,13 +1769,13 @@ export default function Notes() {
           <div className="notes-empty-main">
             <p>ノートがありません。新規作成するか、検索結果からキープしてください。</p>
             <div className="notes-empty-main-actions">
-              <button type="button" className="notes-btn primary" onClick={() => void createNote()}>
+              <button type="button" className="notes-btn primary btn btn-primary" onClick={() => void createNote()}>
                 ノートを作成
               </button>
               {notes.length === 0 ? (
                 <button
                   type="button"
-                  className="notes-btn"
+                  className="notes-btn btn btn-secondary"
                   onClick={() => openImport("bundled")}
                 >
                   ひな形から作る
@@ -1820,7 +1818,7 @@ export default function Notes() {
                   <h2>
                     <button
                       type="button"
-                      className="notes-main-title"
+                      className="notes-main-title btn btn-text"
                       title="ダブルクリックで名前変更"
                       onDoubleClick={() => {
                         setHeaderRenameId(active.id);
@@ -1847,7 +1845,7 @@ export default function Notes() {
                 </ChatDestPicker>
                 <button
                   type="button"
-                  className="notes-legal-toggle"
+                  className="notes-legal-toggle btn btn-text"
                   title="見出し付き Markdown を保存"
                   onClick={() => void exportActiveNoteText()}
                 >
@@ -1855,7 +1853,7 @@ export default function Notes() {
                 </button>
                 <button
                   type="button"
-                  className="notes-legal-toggle"
+                  className="notes-legal-toggle btn btn-text"
                   title="印刷（PDF 可）"
                   onClick={() => printActiveNote()}
                 >
@@ -1894,14 +1892,14 @@ export default function Notes() {
                     <div className="notes-view-toggle" role="group" aria-label="メモの表示">
                       <button
                         type="button"
-                        className={!memoEdit ? "active" : ""}
+                        className={`${!memoEdit ? "active" : ""} btn btn-text`}
                         onClick={() => setMemoEdit(false)}
                       >
                         表示
                       </button>
                       <button
                         type="button"
-                        className={memoEdit ? "active" : ""}
+                        className={`${memoEdit ? "active" : ""} btn btn-text`}
                         onClick={() => {
                           setDiffVersionId(null);
                           setMemoEdit(true);
@@ -1961,7 +1959,7 @@ export default function Notes() {
                     <button
                       type="button"
                       role="tab"
-                      className="notes-right-tab"
+                      className="notes-right-tab btn btn-text"
                       id="notes-tab-sources"
                       aria-selected={rightTab === "sources"}
                       aria-controls="notes-panel-sources"
@@ -1972,7 +1970,7 @@ export default function Notes() {
                     <button
                       type="button"
                       role="tab"
-                      className="notes-right-tab"
+                      className="notes-right-tab btn btn-text"
                       id="notes-tab-toc"
                       aria-selected={rightTab === "toc"}
                       aria-controls="notes-panel-toc"
@@ -1996,7 +1994,7 @@ export default function Notes() {
                     {headings.map((heading, index) => (
                       <li key={`${heading.offset}-${heading.level}-${heading.text}`}>
                         <button
-                          type="button"
+                          type="button" className="btn btn-text"
                           style={{ paddingLeft: `${8 + (heading.level - 1) * 14}px` }}
                           onClick={() => scrollNoteToHeading(heading, index)}
                         >
@@ -2030,7 +2028,7 @@ export default function Notes() {
                       <span className="notes-keep-badge">
                         <button
                           type="button"
-                          className="notes-keep-badge-open"
+                          className="notes-keep-badge-open btn btn-text"
                           title={hover}
                           aria-label={label}
                           onClick={() => void openKept(row, snap)}
@@ -2042,7 +2040,7 @@ export default function Notes() {
                         </button>
                         <button
                           type="button"
-                          className="notes-keep-badge-remove"
+                          className="notes-keep-badge-remove btn btn-danger"
                           title="削除"
                           aria-label="削除"
                           onClick={(e) => {

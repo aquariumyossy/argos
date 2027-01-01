@@ -69,11 +69,9 @@ export function NoteHistoryControls({
       {mark ? (
         <button
           type="button"
-          className={
-            selectedId && selectedId === prev
+          className={`${selectedId && selectedId === prev
               ? "notes-ai-mark active"
-              : "notes-ai-mark"
-          }
+              : "notes-ai-mark"} btn btn-text`}
           onClick={() => onSelect(selectedId === prev ? null : prev)}
         >
           {mark}
@@ -81,7 +79,7 @@ export function NoteHistoryControls({
       ) : null}
       <button
         type="button"
-        className={open ? "notes-history-toggle active" : "notes-history-toggle"}
+        className={`${open ? "notes-history-toggle active" : "notes-history-toggle"} btn btn-text`}
         aria-expanded={open}
         onClick={onToggleOpen}
       >
@@ -99,7 +97,7 @@ export function NoteHistoryControls({
                 <li key={v.id}>
                   <button
                     type="button"
-                    className={selectedId === v.id ? "active" : ""}
+                    className={`${selectedId === v.id ? "active" : ""} btn btn-text`}
                     aria-pressed={!latest && selectedId === v.id}
                     onClick={() => onSelect(latest ? null : v.id)}
                   >
@@ -138,13 +136,13 @@ export function NoteVersionDiffView({
         <div className="notes-review-bar-actions">
           <button
             type="button"
-            className="notes-review-ack"
+            className="notes-review-ack btn btn-secondary"
             disabled={busy}
             onClick={onRestore}
           >
             この版に戻す
           </button>
-          <button type="button" disabled={busy} onClick={onClose}>
+          <button type="button" className="btn btn-secondary" disabled={busy} onClick={onClose}>
             閉じる
           </button>
         </div>

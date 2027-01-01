@@ -172,7 +172,7 @@ function OverlayCloseBtn({ onClose }: { onClose: () => void }) {
   return (
     <button
       type="button"
-      className="popup-overlay-close"
+      className="popup-overlay-close btn btn-text"
       title="閉じる (Esc)"
       aria-label="閉じる"
       onMouseDown={(e) => {
@@ -212,7 +212,7 @@ function HitUnitCard({
     <li className="hit-paragraph">
       <button
         type="button"
-        className="hit-paragraph-btn"
+        className="hit-paragraph-btn btn btn-text"
         title={previewTitle}
         onClick={(e) => {
           e.stopPropagation();
@@ -1807,7 +1807,7 @@ export default function Popup() {
           <div className="popup-window-controls">
             <button
               type="button"
-              className="popup-win-btn"
+              className="popup-win-btn btn btn-text"
               title="最小化"
               aria-label="最小化"
               onMouseDown={(e) => e.stopPropagation()}
@@ -1819,7 +1819,7 @@ export default function Popup() {
             </button>
             <button
               type="button"
-              className="popup-win-btn"
+              className="popup-win-btn btn btn-text"
               title={maximized ? "元のサイズに戻す" : "最大化"}
               aria-label={maximized ? "元のサイズに戻す" : "最大化"}
               onMouseDown={(e) => e.stopPropagation()}
@@ -1850,7 +1850,7 @@ export default function Popup() {
             </button>
             <button
               type="button"
-              className="popup-win-btn popup-win-btn-close"
+              className="popup-win-btn popup-win-btn-close btn btn-text"
               title="閉じる"
               aria-label="閉じる"
               onMouseDown={(e) => e.stopPropagation()}
@@ -1885,7 +1885,7 @@ export default function Popup() {
                 {keepNotice.action ? (
                   <button
                     type="button"
-                    className="popup-keep-notice-action"
+                    className="popup-keep-notice-action btn btn-secondary"
                     onMouseDown={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
@@ -1987,7 +1987,7 @@ export default function Popup() {
             {selectChip ? (
               <div className="popup-select-chip" role="toolbar" aria-label="選択した語">
                 <button
-                  type="button"
+                  type="button" className="btn btn-secondary"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => applyQuoteToggle()}
                 >
@@ -2005,7 +2005,7 @@ export default function Popup() {
                     !!word && searchWords.some((w) => w.word === word);
                   return (
                     <button
-                      type="button"
+                      type="button" className="btn btn-secondary"
                       disabled={!word || registered}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => void registerSelectedWord()}
@@ -2020,7 +2020,7 @@ export default function Popup() {
           </div>
           <button
             type="button"
-            className="popup-scope-btn"
+            className="popup-scope-btn btn btn-secondary"
             title="検索対象フォルダを絞る"
             aria-label="検索対象フォルダを絞る"
             aria-expanded={folderPickerOpen}
@@ -2037,7 +2037,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className={`popup-ext-btn${extFilterKeys.length ? " is-active" : ""}`}
+            className={`popup-ext-btn${extFilterKeys.length ? " is-active" : ""} btn btn-text`}
             title="ファイル種別で絞る"
             aria-label="ファイル種別で絞る"
             aria-expanded={extPickerOpen}
@@ -2054,7 +2054,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className={`popup-date-btn${dateAfter || dateBefore ? " is-active" : ""}`}
+            className={`popup-date-btn${dateAfter || dateBefore ? " is-active" : ""} btn btn-text`}
             title="時期で絞る"
             aria-label="時期で絞る"
             aria-expanded={datePickerOpen}
@@ -2086,11 +2086,9 @@ export default function Popup() {
                       type="button"
                       role="option"
                       aria-selected={suggestHighlightActive && i === suggestIndex}
-                      className={
-                        suggestHighlightActive && i === suggestIndex
+                      className={`${suggestHighlightActive && i === suggestIndex
                           ? "is-active"
-                          : undefined
-                      }
+                          : undefined} btn btn-text`}
                       onMouseEnter={() => setSuggestIndex(i)}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => applySuggestion(s)}
@@ -2146,7 +2144,7 @@ export default function Popup() {
                   {remoteScopeAvailable ? (
                     <li>
                       <button
-                        type="button"
+                        type="button" className="btn btn-secondary"
                         role="option"
                         title="別PCの共有ファイルだけ。このPCのファイルとメールは含みません。"
                         onClick={() => applyScope(REMOTE_ONLY_SCOPE, "リモート")}
@@ -2161,7 +2159,7 @@ export default function Popup() {
                       <button
                         type="button"
                         role="option"
-                        className="scope-recent"
+                        className="scope-recent btn btn-text"
                         title={isInternalIdPath(s.path) ? s.label : s.path}
                         onClick={() => applyScope(s.path, s.label)}
                       >
@@ -2178,7 +2176,7 @@ export default function Popup() {
                       <button
                         type="button"
                         role="option"
-                        className={s.isRoot ? "scope-root" : "scope-sub"}
+                        className={`${s.isRoot ? "scope-root" : "scope-sub"} btn btn-text`}
                         title={isInternalIdPath(s.path) ? s.label : s.path}
                         onClick={() => applyScope(s.path, s.label)}
                       >
@@ -2222,7 +2220,7 @@ export default function Popup() {
                         type="button"
                         role="option"
                         aria-selected={selected}
-                        className={selected ? "is-selected" : undefined}
+                        className={`${selected ? "is-selected" : undefined} btn btn-secondary`}
                         onClick={() => toggleExtFilterKey(opt.id)}
                       >
                         <span className="ext-check" aria-hidden="true">
@@ -2238,7 +2236,7 @@ export default function Popup() {
                 <div className="popup-ext-picker-actions">
                   <button
                     type="button"
-                    className="popup-ext-clear-btn"
+                    className="popup-ext-clear-btn btn btn-text"
                     onClick={() => applyExtFilter([])}
                   >
                     種別フィルタを解除
@@ -2258,7 +2256,7 @@ export default function Popup() {
                   <button
                     key={label}
                     type="button"
-                    className={datePreset === label ? "is-selected" : undefined}
+                    className={`${datePreset === label ? "is-selected" : undefined} btn btn-secondary`}
                     onClick={() => applyDatePreset(label)}
                   >
                     {label}
@@ -2295,7 +2293,7 @@ export default function Popup() {
                 <div className="popup-ext-picker-actions">
                   <button
                     type="button"
-                    className="popup-ext-clear-btn"
+                    className="popup-ext-clear-btn btn btn-text"
                     onClick={() => applyDateRange(null, null, null)}
                   >
                     時期を解除
@@ -2322,7 +2320,7 @@ export default function Popup() {
                 </span>
                 <button
                   type="button"
-                  className="popup-scope-chip-clear"
+                  className="popup-scope-chip-clear btn btn-secondary"
                   title="フォルダ絞り込みを解除"
                   aria-label="フォルダ絞り込みを解除"
                   onMouseDown={(e) => e.stopPropagation()}
@@ -2343,7 +2341,7 @@ export default function Popup() {
                 </span>
                 <button
                   type="button"
-                  className="popup-scope-chip-clear"
+                  className="popup-scope-chip-clear btn btn-secondary"
                   title="種別絞り込みを解除"
                   aria-label="種別絞り込みを解除"
                   onMouseDown={(e) => e.stopPropagation()}
@@ -2366,7 +2364,7 @@ export default function Popup() {
                 </span>
                 <button
                   type="button"
-                  className="popup-scope-chip-clear"
+                  className="popup-scope-chip-clear btn btn-secondary"
                   title="時期絞り込みを解除"
                   aria-label="時期絞り込みを解除"
                   onMouseDown={(e) => e.stopPropagation()}
@@ -2384,7 +2382,7 @@ export default function Popup() {
         <div className="related-cal">
           <button
             type="button"
-            className="related-cal-toggle"
+            className="related-cal-toggle btn btn-secondary"
             onClick={() => setRelatedOpen((v) => !v)}
           >
             {relatedOpen ? "▼" : "▶"} 関連する予定 {related.length}件
@@ -2395,7 +2393,7 @@ export default function Popup() {
                 <li key={`${ev.start}-${ev.subject}-${i}`}>
                   <button
                     type="button"
-                    className="related-cal-row"
+                    className="related-cal-row btn btn-secondary"
                     onClick={() => setRelatedRow(relatedRow === i ? null : i)}
                   >
                     <span>
@@ -2586,7 +2584,7 @@ export default function Popup() {
                             <li className="hit-paragraph-more">
                               <button
                                 type="button"
-                                className="hit-paragraph-more-btn"
+                                className="hit-paragraph-more-btn btn btn-text"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   void expandHitParagraphs(hit);
@@ -2612,7 +2610,7 @@ export default function Popup() {
                     <div className="hit-actions">
                       <button
                         type="button"
-                        className="hit-action-btn"
+                        className="hit-action-btn btn btn-secondary"
                         title="プレビュー (Ctrl+Enter)"
                         aria-label="プレビュー"
                         onClick={(e) => {
@@ -2626,7 +2624,7 @@ export default function Popup() {
                       {isStatuteHit(hit) ? null : (
                       <button
                         type="button"
-                        className="hit-action-btn"
+                        className="hit-action-btn btn btn-secondary"
                         title={
                           chatworkHit
                             ? "Chatworkで開く (Enter)"
@@ -2652,7 +2650,7 @@ export default function Popup() {
                       {!mailHit && !chatworkHit && !isStatuteHit(hit) ? (
                         <button
                           type="button"
-                          className="hit-action-btn hit-action-secondary"
+                          className="hit-action-btn hit-action-secondary btn btn-secondary"
                           title="フォルダを開く (Shift+Enter)"
                           aria-label="フォルダを開く"
                           onClick={(e) => {
@@ -2666,7 +2664,7 @@ export default function Popup() {
                       {isStatuteHit(hit) ? null : (
                       <button
                         type="button"
-                        className="hit-action-btn hit-action-secondary"
+                        className="hit-action-btn hit-action-secondary btn btn-secondary"
                         title="このフォルダ内で再検索"
                         aria-label="このフォルダ内で再検索"
                         onClick={(e) => {
@@ -2691,7 +2689,7 @@ export default function Popup() {
           {actionError.includes("場所が変わった") ? (
             <button
               type="button"
-              className="popup-error-action"
+              className="popup-error-action btn btn-secondary"
               onClick={() => void openSettings()}
             >
               設定を開く
@@ -2710,7 +2708,7 @@ export default function Popup() {
           <span>↑↓ 選択</span>
           <button
             type="button"
-            className="popup-footer-action"
+            className="popup-footer-action btn btn-text"
             title={
               currentIsChatwork
                 ? "Chatworkで開く (Enter)"
@@ -2725,7 +2723,7 @@ export default function Popup() {
           {!currentSkipFolder ? (
             <button
               type="button"
-              className="popup-footer-action"
+              className="popup-footer-action btn btn-text"
               title="フォルダを開く (Shift+Enter)"
               onClick={() => void openFolder()}
             >
@@ -2734,7 +2732,7 @@ export default function Popup() {
           ) : null}
           <button
             type="button"
-            className="popup-footer-action"
+            className="popup-footer-action btn btn-text"
             title="プレビュー (Ctrl+Enter)"
             onClick={() => {
               const hit = hits[index];
@@ -2745,7 +2743,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className="popup-footer-action"
+            className="popup-footer-action btn btn-text"
             title="閉じる (Esc)"
             onClick={() => void hidePopup()}
           >
@@ -2756,7 +2754,7 @@ export default function Popup() {
         <div className="popup-footer-windows">
           <button
             type="button"
-            className="popup-settings-btn chat-nav-link"
+            className="popup-settings-btn chat-nav-link btn btn-text"
             title="チャット"
             aria-label={chatUnreadAriaLabel(chatUnreadCount)}
             onClick={() => void openChat()}
@@ -2766,7 +2764,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className="popup-settings-btn"
+            className="popup-settings-btn btn btn-secondary"
             title="ノート"
             aria-label="ノート"
             onClick={() => void openNotes()}
@@ -2775,7 +2773,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className="popup-settings-btn"
+            className="popup-settings-btn btn btn-secondary"
             title="行動予定"
             aria-label={pendingAriaLabel(pendingCount)}
             onClick={() => void openRoutines()}
@@ -2785,7 +2783,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className="popup-settings-btn"
+            className="popup-settings-btn btn btn-secondary"
             title="設定"
             aria-label="設定"
             onClick={() => void openSettings()}

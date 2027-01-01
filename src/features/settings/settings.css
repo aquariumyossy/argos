@@ -5,8 +5,8 @@
   grid-template-columns: 220px 5px minmax(0, 1fr);
   height: 100vh;
   background:
-    radial-gradient(900px 420px at 0% 0%, #e4ece7 0%, transparent 55%),
-    linear-gradient(165deg, #f6f2e9 0%, #ebe4d6 100%);
+    radial-gradient(900px 420px at 0% 0%, var(--bg-glow) 0%, transparent 55%),
+    linear-gradient(165deg, var(--bg-grad-top) 0%, var(--bg-grad-bottom) 100%);
   color: var(--ink);
 }
 
@@ -536,40 +536,47 @@ h3.settings-heading {
   border: 1px solid var(--line);
   background: var(--bg-elevated);
   padding: 8px 12px;
-  border-radius: 4px;
+  border-radius: var(--radius-md);
+  min-height: var(--btn-min);
 }
 
 .settings-main button.primary,
-.loading-error button.primary {
+.settings-main button.btn-primary,
+.loading-error button.primary,
+.loading-error button.btn-primary {
   background: var(--accent);
-  color: #f7faf8;
+  color: var(--accent-ink);
   border-color: var(--accent);
 }
 
-.settings-main button.danger {
+.settings-main button.danger,
+.settings-main button.btn-danger {
   color: var(--danger);
+  border-color: var(--danger);
 }
 
 #panel-folders button {
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: var(--bg-elevated);
-  min-height: 24px;
+  min-height: var(--btn-min);
   padding: 6px 12px;
   color: var(--muted);
   cursor: pointer;
   font: inherit;
-  font-size: max(12px, calc(12 * 1rem / 14));
+  font-size: max(var(--text-min), calc(12 * 1rem / 14));
   line-height: 1.2;
 }
 
-#panel-folders button.primary {
+#panel-folders button.primary,
+#panel-folders button.btn-primary {
   background: var(--accent);
-  color: #f7faf8;
+  color: var(--accent-ink);
   border-color: var(--accent);
 }
 
 #panel-folders button.danger,
+#panel-folders button.btn-danger,
 #panel-folders .folder-rebind {
   color: var(--danger);
 }

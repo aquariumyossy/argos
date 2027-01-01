@@ -23,7 +23,7 @@ export function ChatTimelinePane({
           <span className="chat-timeline-mark" aria-hidden="true" />
           <button
             type="button"
-            className="chat-timeline-node"
+            className="chat-timeline-node btn btn-secondary"
             data-timeline-message={entry.id}
             title={entry.full !== entry.text ? entry.full : undefined}
             aria-label={entry.text ? undefined : "質問"}

@@ -7,8 +7,8 @@
   grid-template-columns: 220px 5px minmax(0, 1fr);
   height: 100vh;
   background:
-    radial-gradient(900px 420px at 0% 0%, #e4ece7 0%, transparent 55%),
-    linear-gradient(165deg, #f6f2e9 0%, #ebe4d6 100%);
+    radial-gradient(900px 420px at 0% 0%, var(--bg-glow) 0%, transparent 55%),
+    linear-gradient(165deg, var(--bg-grad-top) 0%, var(--bg-grad-bottom) 100%);
   color: var(--ink);
 }
 
@@ -370,7 +370,7 @@
   box-sizing: border-box;
   height: calc(32 * 1rem / 14);
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 0 calc(11 * 1rem / 14);
   font-size: calc(13 * 1rem / 14);
   line-height: 1;
@@ -2451,17 +2451,26 @@ body.md-col-resizing {
   border: 1px solid var(--line);
   background: var(--bg-elevated);
   color: var(--ink);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 6px 12px;
+  min-height: var(--btn-min);
 }
 
-.chat-btn.primary {
+.chat-btn.primary,
+.chat-btn.btn-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-ink);
 }
 
 .chat-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+.chat-quiet-status {
+  margin: 0 16px 6px;
+  color: var(--muted);
+  font-size: max(var(--text-min), calc(12 * 1rem / 14));
+  line-height: 1.4;
 }

@@ -66,14 +66,14 @@ function MemoMermaid({ source }: { source: string }) {
       <div className="notes-memo-mermaid-toolbar">
         <button
           type="button"
-          className={mode === "diagram" ? "active" : ""}
+          className={`${mode === "diagram" ? "active" : ""} btn btn-text`}
           onClick={() => setMode("diagram")}
         >
           図
         </button>
         <button
           type="button"
-          className={mode === "source" ? "active" : ""}
+          className={`${mode === "source" ? "active" : ""} btn btn-text`}
           onClick={() => setMode("source")}
         >
           ソース

@@ -23,6 +23,12 @@ import { usePendingCount } from "./usePendingCount";
 import { useConfirm } from "../../components/ConfirmDialog";
 import OcrProgressHint from "../ocr/OcrProgressHint";
 import { decideAppKey, modalBlocksAppKeys } from "../../appKeys";
+import { commitRoutineIntervalMinutes } from "./routineInterval";
+import {
+  buildRoutineScopeOptions,
+  type RoutineScopeOption,
+  type SearchScopesResult,
+} from "./routineScopes";
 import "./routines.css";
 
 type ScheduleKind = "daily" | "weekly" | "interval" | "once";
@@ -280,7 +286,8 @@ export default function Routines() {
   const chatUnreadCount = useChatUnread().count;
   const chatUnreadBadge = chatUnreadBadgeLabel(chatUnreadCount);
   const [routines, setRoutines] = useState<RoutineRow[]>([]);
-  const [folders, setFolders] = useState<FolderRow[]>([]);
+  const [scopeOptions, setScopeOptions] = useState<RoutineScopeOption[]>([]);
+  const [minutesText, setMinutesText] = useState("30");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [runs, setRuns] = useState<RoutineRunRow[]>([]);
   const [openRun, setOpenRun] = useState<RoutineRunRow | null>(null);
@@ -350,7 +357,31 @@ export default function Routines() {
       invoke<string | null>("routine_running_id"),
     ]);
     setRoutines(list);
-    setFolders(folderRows.filter((folder) => folder.enabled));
+    const enabledFolders = folderRows.filter((folder) => folder.enabled);
+    let scopes: SearchScopesResult["scopes"] = [];
+    let recent: SearchScopesResult["recent"] = [];
+    try {
+      const result = await invoke<SearchScopesResult | null>("list_search_scopes", { query: null });
+      scopes = result?.scopes ?? [];
+      recent = result?.recent ?? [];
+    } catch {
+      scopes = [];
+      recent = [];
+    }
+    let mailNames: string[] = [];
+    try {
+      mailNames = (await invoke<string[] | null>("mail_list_selected_folder_names")) ?? [];
+    } catch {
+      mailNames = [];
+    }
+    setScopeOptions(
+      buildRoutineScopeOptions({
+        scopes,
+        recent,
+        mailNames,
+        folders: enabledFolders,
+      }),
+    );
     setRunningId(running);
     if (!running) setRunningStep("");
     await Promise.all([loadPendingByRoutine(), running ? loadProgress() : Promise.resolve()]);
@@ -618,13 +649,20 @@ export default function Routines() {
     setBusy(true);
     setError("");
     try {
+      const minutes =
+        draft.kind === "interval" ? commitRoutineIntervalMinutes(minutesText) : draft.minutes;
+      const committed = draft.kind === "interval" ? { ...draft, minutes } : draft;
+      if (draft.kind === "interval") {
+        setDraft(committed);
+        setMinutesText(String(minutes));
+      }
       const input = {
-        name: draft.name,
-        prompt: draft.prompt,
-        schedule: schedulePayload(draft),
-        pathPrefix: draft.pathPrefix,
-        pendingMode: draft.pendingMode,
-        enabled: draft.enabled,
+        name: committed.name,
+        prompt: committed.prompt,
+        schedule: schedulePayload(committed),
+        pathPrefix: committed.pathPrefix,
+        pendingMode: committed.pendingMode,
+        enabled: committed.enabled,
       };
       if (editing && selectedId) {
         await invoke("routine_update", { id: selectedId, input });
@@ -668,6 +706,7 @@ export default function Routines() {
       setOpenRun(null);
       if (routines.every((item) => item.id === row.id)) {
         setDraft(emptyDraft());
+        setMinutesText(String(emptyDraft().minutes));
         setEditing(false);
         setCreatingMode(false);
       }
@@ -854,7 +893,8 @@ export default function Routines() {
     formOpen &&
     (editing && selected
       ? JSON.stringify(draft) !== JSON.stringify(parseSchedule(selected))
-      : JSON.stringify(draft) !== JSON.stringify(emptyDraft()));
+      : JSON.stringify(draft) !== JSON.stringify(emptyDraft())) ||
+    (formOpen && draft.kind === "interval" && minutesText !== String(draft.minutes));
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -883,9 +923,11 @@ export default function Routines() {
           </h1>
           <button
             type="button"
-            className="routines-btn primary"
+            className="routines-btn primary btn btn-primary"
             onClick={() => {
-              setDraft(emptyDraft());
+              const next = emptyDraft();
+              setDraft(next);
+              setMinutesText(String(next.minutes));
               setEditing(false);
               setCreatingMode(true);
               setSelectedId(null);
@@ -903,11 +945,13 @@ export default function Routines() {
               <li key={row.id}>
                 <button
                   type="button"
-                  className={row.id === selectedId ? "routines-item active" : "routines-item"}
+                  className={`${row.id === selectedId ? "routines-item active" : "routines-item"} btn btn-text`}
                   onClick={() => {
                     setCreatingMode(false);
                     setEditing(false);
-                    setDraft(parseSchedule(row));
+                    const next = parseSchedule(row);
+                    setDraft(next);
+                    setMinutesText(String(next.minutes));
                     if (row.id === selectedId) {
                       skipAutoOpenRef.current = false;
                       void openLatestForSelection(row.id, true);
@@ -942,7 +986,7 @@ export default function Routines() {
         <footer className="routines-sidebar-foot">
           <button
             type="button"
-            className="routines-nav-link"
+            className="routines-nav-link btn btn-text"
             title="検索"
             aria-label="検索"
             onClick={() => void invoke("show_popup_window")}
@@ -951,7 +995,7 @@ export default function Routines() {
           </button>
           <button
             type="button"
-            className="routines-nav-link chat-nav-link"
+            className="routines-nav-link chat-nav-link btn btn-text"
             title="チャット"
             aria-label={chatUnreadAriaLabel(chatUnreadCount)}
             onClick={() => void invoke("show_chat_window")}
@@ -961,7 +1005,7 @@ export default function Routines() {
           </button>
           <button
             type="button"
-            className="routines-nav-link"
+            className="routines-nav-link btn btn-text"
             title="ノート"
             aria-label="ノート"
             onClick={() => void invoke("show_notes_window")}
@@ -970,7 +1014,7 @@ export default function Routines() {
           </button>
           <button
             type="button"
-            className="routines-nav-link"
+            className="routines-nav-link btn btn-text"
             title="設定"
             aria-label="設定"
             onClick={() => void invoke("show_settings_window")}
@@ -1004,21 +1048,21 @@ export default function Routines() {
                 </p>
               </div>
               <div className="routines-actions">
-                <button type="button" className="routines-btn" onClick={() => void toggleEnabled(selected)}>
+                <button type="button" className="routines-btn btn btn-secondary" onClick={() => void toggleEnabled(selected)}>
                   {selected.enabled ? "オフにする" : "オンにする"}
                 </button>
-                <button type="button" className="routines-btn" onClick={() => void runNow(selected)}>
+                <button type="button" className="routines-btn btn btn-secondary" onClick={() => void runNow(selected)}>
                   今すぐ実行
                 </button>
                 {runningId ? (
-                  <button type="button" className="routines-btn" onClick={() => void stopRunning()}>
+                  <button type="button" className="routines-btn btn btn-secondary" onClick={() => void stopRunning()}>
                     停止
                   </button>
                 ) : null}
                 {selected.chatThreadId?.trim() ? (
                   <button
                     type="button"
-                    className="routines-btn"
+                    className="routines-btn btn btn-secondary"
                     onClick={() => void openOriginChat(selected.chatThreadId ?? "")}
                   >
                     元のチャットを開く
@@ -1026,9 +1070,11 @@ export default function Routines() {
                 ) : null}
                 <button
                   type="button"
-                  className="routines-btn"
+                  className="routines-btn btn btn-secondary"
                   onClick={() => {
-                    setDraft(parseSchedule(selected));
+                    const next = parseSchedule(selected);
+                    setDraft(next);
+                    setMinutesText(String(next.minutes));
                     setEditing(true);
                   }}
                 >
@@ -1036,7 +1082,7 @@ export default function Routines() {
                 </button>
                 <button
                   type="button"
-                  className="routines-btn danger"
+                  className="routines-btn danger btn btn-danger"
                   onClick={() => void removeRoutine(selected)}
                 >
                   削除
@@ -1054,7 +1100,7 @@ export default function Routines() {
               {promptOverflow || promptExpanded ? (
                 <button
                   type="button"
-                  className="routines-prompt-toggle"
+                  className="routines-prompt-toggle btn btn-secondary"
                   onClick={() => setPromptExpanded((open) => !open)}
                 >
                   {promptExpanded ? "折りたたむ" : "全文を表示"}
@@ -1074,7 +1120,7 @@ export default function Routines() {
                 <ul className="routines-runs">
                   {runs.map((run) => (
                     <li key={run.id}>
-                      <button type="button" onClick={() => void openResult(run)}>
+                      <button type="button" className="btn btn-secondary" onClick={() => void openResult(run)}>
                         <span>
                           {formatUnix(run.startedAt)} ・ {run.trigger === "manual" ? "手動" : "予定"} ・{" "}
                           {run.status === "ok" ? "完了" : run.status === "running" ? "実行中" : "失敗"}
@@ -1103,7 +1149,7 @@ export default function Routines() {
                     ) : null}
                     <button
                       type="button"
-                      className="routines-btn"
+                      className="routines-btn btn btn-secondary"
                       disabled={!copyText}
                       onClick={() => void copyOpenRun()}
                     >
@@ -1222,10 +1268,13 @@ export default function Routines() {
                   間隔（分）
                   <input
                     type="number"
-                    min={1}
-                    max={1440}
-                    value={draft.minutes}
-                    onChange={(e) => setDraft({ ...draft, minutes: Number(e.target.value) })}
+                    value={minutesText}
+                    onChange={(e) => setMinutesText(e.target.value)}
+                    onBlur={() => {
+                      const minutes = commitRoutineIntervalMinutes(minutesText);
+                      setMinutesText(String(minutes));
+                      setDraft({ ...draft, minutes });
+                    }}
                   />
                 </label>
               ) : null}
@@ -1257,11 +1306,19 @@ export default function Routines() {
                 onChange={(e) => setDraft({ ...draft, pathPrefix: e.target.value })}
               >
                 <option value="">指定なし（横断）</option>
-                {folders.map((folder) => (
-                  <option key={folder.id} value={folder.path}>
-                    {folder.path}
+                {scopeOptions.map((scope) => (
+                  <option key={scope.path} value={scope.path}>
+                    {scope.label}
                   </option>
                 ))}
+                {draft.pathPrefix &&
+                !scopeOptions.some(
+                  (scope) =>
+                    scope.path.replace(/\//g, "\\").toLowerCase() ===
+                    draft.pathPrefix.replace(/\//g, "\\").toLowerCase(),
+                ) ? (
+                  <option value={draft.pathPrefix}>{draft.pathPrefix}</option>
+                ) : null}
               </select>
             </label>
             <fieldset>
@@ -1299,16 +1356,18 @@ export default function Routines() {
                   未保存
                 </span>
               ) : null}
-              <button type="submit" className="routines-btn primary" disabled={busy}>
+              <button type="submit" className="routines-btn primary btn btn-primary" disabled={busy}>
                 保存
               </button>
               {selected ? (
                 <button
                   type="button"
-                  className="routines-btn"
+                  className="routines-btn btn btn-secondary"
                   onClick={() => {
                     setEditing(false);
-                    setDraft(parseSchedule(selected));
+                    const next = parseSchedule(selected);
+                    setDraft(next);
+                    setMinutesText(String(next.minutes));
                   }}
                 >
                   キャンセル

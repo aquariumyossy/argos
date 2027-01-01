@@ -47,7 +47,7 @@ describe("top bar scope picker", () => {
       chatCss.match(/\.chat-main-bar \.chat-sidebar-toggle svg\s*\{[^}]+\}/)?.[0] ?? "";
     expect(shared).toContain("height: calc(32 * 1rem / 14)");
     expect(shared).toContain("font-size: calc(13 * 1rem / 14)");
-    expect(shared).toContain("border-radius: 8px");
+    expect(shared).toContain("border-radius: var(--radius-md)");
     expect(toggle).toContain("width: calc(32 * 1rem / 14)");
     expect(toggle).toContain("padding: 0");
     expect(toggleSvg).toContain("width: calc(16 * 1rem / 14)");

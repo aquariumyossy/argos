@@ -304,7 +304,7 @@ export default function ChatScopePicker({
     <div className="chat-scope" ref={wrapRef}>
       <button
         type="button"
-        className={`chat-tpl${applied.length > 0 ? " is-active" : ""}`}
+        className={`chat-tpl${applied.length > 0 ? " is-active" : ""} btn btn-secondary`}
         disabled={disabled}
         title="この会話の検索対象フォルダを絞る"
         aria-expanded={open}
@@ -318,7 +318,7 @@ export default function ChatScopePicker({
       {applied.length > 0 ? (
         <button
           type="button"
-          className="chat-scope-clear"
+          className="chat-scope-clear btn btn-text"
           title="検索範囲を解除"
           aria-label="検索範囲を解除"
           disabled={disabled}
@@ -338,7 +338,7 @@ export default function ChatScopePicker({
             <span className="chat-scope-picker-head-label">フォルダ</span>
             <button
               type="button"
-              className="chat-scope-picker-close"
+              className="chat-scope-picker-close btn btn-text"
               title="閉じる (Esc)"
               aria-label="閉じる"
               onMouseDown={(e) => {
@@ -370,7 +370,7 @@ export default function ChatScopePicker({
                 <ul>
                   <li>
                     <button
-                      type="button"
+                      type="button" className="btn btn-text"
                       role="option"
                       aria-selected={collapsedPending.length === 0}
                       onClick={() => void apply([])}
@@ -385,7 +385,7 @@ export default function ChatScopePicker({
                   {remoteAvailable ? (
                     <li>
                       <button
-                        type="button"
+                        type="button" className="btn btn-text"
                         role="option"
                         aria-selected={remotePending}
                         title="別PCの共有ファイルだけ。このPCのファイルとメールは含みません。"
@@ -407,7 +407,7 @@ export default function ChatScopePicker({
                             type="button"
                             role="option"
                             aria-selected={isSelected(s.path)}
-                            className="scope-recent"
+                            className="scope-recent btn btn-text"
                             title={s.path}
                             onClick={() => toggle(s.path)}
                           >
@@ -438,7 +438,7 @@ export default function ChatScopePicker({
                               type="button"
                               role="option"
                               aria-selected={selected}
-                              className={s.isRoot ? "scope-root" : "scope-sub"}
+                              className={`${s.isRoot ? "scope-root" : "scope-sub"} btn btn-text`}
                               title={
                                 blocked && atLimit
                                   ? `検索範囲は最大 ${MAX_SCOPES} 件です`
@@ -479,7 +479,7 @@ export default function ChatScopePicker({
             </span>
             <button
               type="button"
-              className="chat-scope-apply"
+              className="chat-scope-apply btn btn-primary"
               onClick={() => void apply(pending)}
             >
               適用

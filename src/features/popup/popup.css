@@ -6,8 +6,8 @@
   flex-direction: column;
   height: 100vh;
   background:
-    radial-gradient(1200px 400px at 10% -10%, #e7efe9 0%, transparent 55%),
-    linear-gradient(180deg, #f7f4ec 0%, #efe9dc 100%);
+    radial-gradient(900px 420px at 0% 0%, var(--bg-glow) 0%, transparent 55%),
+    linear-gradient(165deg, var(--bg-grad-top) 0%, var(--bg-grad-bottom) 100%);
   color: var(--ink);
   border: 1px solid var(--line);
 }
@@ -140,8 +140,8 @@
 }
 
 .popup-win-btn-close:hover {
-  background: #e81123;
-  color: #fff;
+  background: var(--danger);
+  color: var(--danger-ink);
   opacity: 1;
 }
 
@@ -1227,7 +1227,7 @@
   flex-shrink: 0;
   border: 1px solid var(--line);
   background: var(--bg-elevated);
-  border-radius: 5px;
+  border-radius: var(--radius-md);
   color: var(--muted);
   cursor: pointer;
   line-height: 0;

@@ -71,7 +71,7 @@ export default function OcrProgressHint() {
     <div className="ocr-progress-hint-wrap">
       <button
         type="button"
-        className="ocr-progress-hint"
+        className="ocr-progress-hint btn btn-secondary"
         title="フォルダ設定のスキャン文書の読み取りへ"
         aria-label={`${label}。フォルダ設定を開く`}
         onClick={() => {

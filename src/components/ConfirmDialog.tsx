@@ -97,13 +97,13 @@ export function ConfirmDialog({
           <p className="argos-confirm-message">{message}</p>
         </div>
         <div className="argos-confirm-actions">
-          <button ref={cancelRef} type="button" className="argos-confirm-btn" onClick={onCancel}>
+          <button ref={cancelRef} type="button" className="argos-confirm-btn btn btn-secondary" onClick={onCancel}>
             キャンセル
           </button>
           <button
             ref={confirmRef}
             type="button"
-            className={`argos-confirm-btn ${destructive ? "is-danger" : "is-primary"}`}
+            className={`argos-confirm-btn ${destructive ? "is-danger" : "is-primary"} ${destructive ? "btn btn-danger" : "btn btn-primary"}`}
             onClick={onConfirm}
           >
             {confirmLabel}

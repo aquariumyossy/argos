@@ -216,7 +216,7 @@ export default function ModelSwitcher({
     <div className="chat-model-wrap" ref={rootRef}>
       <button
         type="button"
-        className="chat-tpl chat-model-button"
+        className="chat-tpl chat-model-button btn btn-text"
         title={
           subagentOn
             ? `${model || "モデル未設定"}（サブ: ${subagentModel}）`
@@ -245,7 +245,7 @@ export default function ModelSwitcher({
             <button
               type="button"
               role="tab"
-              className={`chat-model-tab${tab === "main" ? " is-on" : ""}`}
+              className={`chat-model-tab${tab === "main" ? " is-on" : ""} btn btn-secondary`}
               aria-selected={tab === "main"}
               onClick={() => setTab("main")}
             >
@@ -257,7 +257,7 @@ export default function ModelSwitcher({
             <button
               type="button"
               role="tab"
-              className={`chat-model-tab${tab === "sub" ? " is-on" : ""}`}
+              className={`chat-model-tab${tab === "sub" ? " is-on" : ""} btn btn-secondary`}
               aria-selected={tab === "sub"}
               onClick={() => setTab("sub")}
             >
@@ -269,7 +269,7 @@ export default function ModelSwitcher({
               <p className="chat-model-note">調査や文書作業を別モデルへ分担します</p>
               <button
                 type="button"
-                className="chat-model-option"
+                className="chat-model-option btn btn-secondary"
                 aria-pressed={choices?.subagentEndpoint == null}
                 onClick={() => void clearSubagent()}
               >
@@ -293,7 +293,7 @@ export default function ModelSwitcher({
                   <button
                     key={`${tab}-${name}`}
                     type="button"
-                    className="chat-model-option"
+                    className="chat-model-option btn btn-secondary"
                     title={name}
                     aria-pressed={current}
                     onClick={() =>

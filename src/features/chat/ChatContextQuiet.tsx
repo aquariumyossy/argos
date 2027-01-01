@@ -31,7 +31,7 @@ export function ChatContextQuiet({ used, limit, nearBudget, thinkingBudget }: Pr
     <span className="chat-context-meter">
       <button
         type="button"
-        className={nearBudget ? "chat-context-quiet warn" : "chat-context-quiet"}
+        className={`${nearBudget ? "chat-context-quiet warn" : "chat-context-quiet"} btn btn-secondary`}
         title={title}
         aria-expanded={showDetail}
         aria-label={`コンテキストの目安 ${meter}`}

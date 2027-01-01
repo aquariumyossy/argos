@@ -172,7 +172,7 @@ export default function DestPicker({
       <button
         ref={triggerRef}
         type="button"
-        className={buttonClassName}
+        className={`${buttonClassName} btn btn-secondary`}
         title={title}
         aria-label={ariaLabel ?? title}
         aria-expanded={open}
@@ -191,7 +191,7 @@ export default function DestPicker({
         >
           <button
             type="button"
-            className="chat-dest-item"
+            className="chat-dest-item btn btn-secondary"
             role="menuitem"
             onClick={() => pick("new")}
           >
@@ -208,9 +208,7 @@ export default function DestPicker({
                   <li key={t.id}>
                     <button
                       type="button"
-                      className={
-                        isActive ? "chat-dest-item active" : "chat-dest-item"
-                      }
+                      className={`${isActive ? "chat-dest-item active" : "chat-dest-item"} btn btn-text`}
                       role="menuitem"
                       onClick={() => pick(t.id)}
                     >

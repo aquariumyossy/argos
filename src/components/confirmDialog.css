@@ -69,21 +69,24 @@
   min-width: 6.5rem;
   padding: 6px 16px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: var(--bg-elevated);
   color: var(--ink);
+  min-height: var(--btn-min);
 }
 
-.argos-confirm-btn.is-primary {
+.argos-confirm-btn.is-primary,
+.argos-confirm-btn.btn-primary {
   border-color: var(--accent);
   background: var(--accent);
-  color: #f7faf8;
+  color: var(--accent-ink);
 }
 
-.argos-confirm-btn.is-danger {
+.argos-confirm-btn.is-danger,
+.argos-confirm-btn.btn-danger {
   border-color: var(--danger);
   background: var(--danger);
-  color: #fff;
+  color: var(--danger-ink);
 }
 
 .argos-confirm-btn:focus {

@@ -161,7 +161,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
     <div className="chat-prompt-wrap" ref={rootRef}>
       <button
         type="button"
-        className="chat-tpl"
+        className="chat-tpl btn btn-text"
         title="プロンプトの保存と呼出"
         aria-label="プロンプトの保存と呼出"
         aria-expanded={open}
@@ -192,10 +192,10 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
                 />
               </label>
               <div className="chat-prompt-actions">
-                <button type="button" className="chat-btn primary" onClick={commitSave}>
+                <button type="button" className="chat-btn primary btn btn-primary" onClick={commitSave}>
                   保存
                 </button>
-                <button type="button" className="chat-btn" onClick={showList}>
+                <button type="button" className="chat-btn btn btn-secondary" onClick={showList}>
                   戻る
                 </button>
               </div>
@@ -228,13 +228,13 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
               <div className="chat-prompt-actions">
                 <button
                   type="button"
-                  className="chat-btn primary"
+                  className="chat-btn primary btn btn-primary"
                   disabled={draftBody.trim().length === 0}
                   onClick={commitEdit}
                 >
                   保存
                 </button>
-                <button type="button" className="chat-btn" onClick={showList}>
+                <button type="button" className="chat-btn btn btn-secondary" onClick={showList}>
                   戻る
                 </button>
               </div>
@@ -244,10 +244,10 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
               <p className="chat-prompt-title">今のプロンプトを置き換えます</p>
               <p className="chat-prompt-preview">{pending.title}</p>
               <div className="chat-prompt-actions">
-                <button type="button" className="chat-btn primary" onClick={confirmRecall}>
+                <button type="button" className="chat-btn primary btn btn-primary" onClick={confirmRecall}>
                   呼び出す
                 </button>
-                <button type="button" className="chat-btn" onClick={showList}>
+                <button type="button" className="chat-btn btn btn-secondary" onClick={showList}>
                   戻る
                 </button>
               </div>
@@ -256,7 +256,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
             <>
               <button
                 type="button"
-                className="chat-btn primary"
+                className="chat-btn primary btn btn-primary"
                 disabled={text.trim().length === 0}
                 onClick={startSave}
               >
@@ -275,7 +275,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
                       <div className="chat-prompt-row" key={prompt.id}>
                         <button
                           type="button"
-                          className="chat-prompt-pick"
+                          className="chat-prompt-pick btn btn-text"
                           onClick={() => pick(prompt)}
                         >
                           <span className="chat-prompt-title">{prompt.title}</span>
@@ -285,7 +285,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
                         </button>
                         <button
                           type="button"
-                          className="chat-prompt-drop"
+                          className="chat-prompt-drop btn btn-text"
                           aria-label={`${prompt.title} を編集`}
                           onClick={() => startEdit(prompt)}
                         >
@@ -293,7 +293,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
                         </button>
                         <button
                           type="button"
-                          className="chat-prompt-drop"
+                          className="chat-prompt-drop btn btn-danger"
                           aria-label={`${prompt.title} を削除`}
                           onClick={() => void removePrompt(prompt)}
                         >
@@ -306,7 +306,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
               </div>
               <button
                 type="button"
-                className="chat-btn"
+                className="chat-btn btn btn-secondary"
                 title="要約・要点・要件事実・時系列・過去書式で作成を元の文に戻します。自分で保存したプロンプトはそのままです。"
                 onClick={restoreDefaults}
               >

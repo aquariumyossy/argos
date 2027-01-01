@@ -97,7 +97,7 @@ export default function MemoMdHelper({ onPick, onCapture }: Props) {
     <div className="notes-md-helper" ref={wrapRef}>
       <button
         type="button"
-        className={open ? "notes-legal-toggle active" : "notes-legal-toggle"}
+        className={`${open ? "notes-legal-toggle active" : "notes-legal-toggle"} btn btn-text`}
         title="見出し・リスト・ToDo・今日の日付を入れる"
         aria-label="記法を挿入"
         aria-expanded={open}
@@ -123,7 +123,7 @@ export default function MemoMdHelper({ onPick, onCapture }: Props) {
                 <button
                   key={item.kind}
                   type="button"
-                  className="notes-md-helper-item"
+                  className="notes-md-helper-item btn btn-text"
                   role="menuitem"
                   onClick={() => pick(item.kind)}
                 >
@@ -134,7 +134,7 @@ export default function MemoMdHelper({ onPick, onCapture }: Props) {
               <div className="notes-md-helper-sep" />
               <button
                 type="button"
-                className="notes-md-helper-item"
+                className="notes-md-helper-item btn btn-text"
                 role="menuitem"
                 onClick={() => pick("date")}
               >

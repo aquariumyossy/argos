@@ -117,6 +117,8 @@ import {
   toolCallNames,
   UNCITED_ANSWER_NOTICE,
 } from "./chatReadability";
+import { CHAT_STALL_LABEL, CHAT_STALL_MS } from "./chatStall";
+import { isSubagentWorking, SUBAGENT_WORKING_LABEL } from "./chatSubagent";
 import { ProcessDisclosure, SearchResultDisclosure } from "./chatTranscript";
 import { answerMetricsLabel } from "./answerMetrics";
 import { useWindowFontSize } from "../settings/windowFontSize";
@@ -554,7 +556,7 @@ function CiteChip({
       {path ? (
         <button
           type="button"
-          className="chat-cite-badge clickable"
+          className="chat-cite-badge clickable btn btn-text"
           title={sourceOpenTitle(source)}
           onClick={() => onOpen(source)}
         >
@@ -703,7 +705,7 @@ function OriginalReply({ text }: { text: string }) {
     <div className="chat-original-reply">
       <button
         type="button"
-        className="chat-original-toggle"
+        className="chat-original-toggle btn btn-secondary"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
@@ -863,6 +865,8 @@ export default function Chat() {
     setSummaryNoteId(noteId);
   }
   const [busy, setBusy] = useState(false);
+  const [stalled, setStalled] = useState(false);
+  const lastProgressAtRef = useRef(Date.now());
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const confirmingRef = useRef<string | null>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
@@ -1365,6 +1369,8 @@ export default function Chat() {
       const current = liveRef.current;
       if (!current || event.payload.threadId !== current.threadId) return;
       const next = applyChatDelta(current, event.payload);
+      lastProgressAtRef.current = Date.now();
+      setStalled(false);
       if (next === current) return;
       liveRef.current = next;
       liveBatcherRef.current?.onDelta(event.payload.kind);
@@ -1496,6 +1502,7 @@ export default function Chat() {
   const toolHint = viewingLive?.toolHint ?? "";
   const status = viewingLive?.status ?? "";
   const liveSteps = viewingLive?.steps ?? [];
+  const subagentWorking = isSubagentWorking({ toolHint, status });
   const liveStepCounts = countLiveSteps(liveSteps);
   const activityLabel = liveActivityLabel({ thinking, toolHint, steps: liveSteps });
   const showLive =
@@ -1516,6 +1523,18 @@ export default function Chat() {
     if (showLive) return;
     listRef.current?.classList.remove("chat-log-no-anchor");
   }, [showLive]);
+  useEffect(() => {
+    if (!busy) {
+      setStalled(false);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastProgressAtRef.current >= CHAT_STALL_MS) {
+        setStalled(true);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy]);
   useEffect(() => {
     if (!busy) return;
     const threadId = live?.threadId;
@@ -2572,6 +2591,8 @@ export default function Chat() {
     searchSeenRef.current.clear();
     busyRef.current = true;
     setBusy(true);
+    lastProgressAtRef.current = Date.now();
+    setStalled(false);
     setError("");
     setChatNotice("");
     setRetryPrompt("");
@@ -2591,6 +2612,7 @@ export default function Chat() {
     } catch (e) {
       busyRef.current = false;
       setBusy(false);
+      setStalled(false);
       if (source === "draft") setDraft(text);
       setError(formatInvokeError(e));
       return;
@@ -2725,6 +2747,7 @@ export default function Chat() {
       liveBatcherRef.current?.reset();
       busyRef.current = false;
       setBusy(false);
+      setStalled(false);
     }
   }
 
@@ -3030,7 +3053,7 @@ export default function Chat() {
           <h1>チャット</h1>
           <button
             type="button"
-            className="chat-btn primary"
+            className="chat-btn primary btn btn-primary"
             onClick={() => void createThread()}
             disabled={blocked}
           >
@@ -3065,7 +3088,7 @@ export default function Chat() {
           {listQuery ? (
             <button
               type="button"
-              className="chat-sidebar-search-clear"
+              className="chat-sidebar-search-clear btn btn-text"
               title="検索を消す"
               aria-label="検索を消す"
               onClick={() => setListQuery("")}
@@ -3129,7 +3152,7 @@ export default function Chat() {
                   ) : (
                     <button
                       type="button"
-                      className="chat-thread-title"
+                      className="chat-thread-title btn btn-text"
                       title="ダブルクリックで名前変更"
                       onClick={() => void selectThread(t.id)}
                       onDoubleClick={() => {
@@ -3151,7 +3174,7 @@ export default function Chat() {
                   ) : null}
                   <button
                     type="button"
-                    className="chat-icon-btn danger"
+                    className="chat-icon-btn danger btn btn-danger"
                     title="削除"
                     aria-label="会話を削除"
                     disabled={blocked}
@@ -3169,7 +3192,7 @@ export default function Chat() {
         <footer className="chat-sidebar-foot">
           <button
             type="button"
-            className="chat-nav-link"
+            className="chat-nav-link btn btn-text"
             title="検索"
             aria-label="検索"
             onClick={() => void openWindow("show_popup_window")}
@@ -3178,7 +3201,7 @@ export default function Chat() {
           </button>
           <button
             type="button"
-            className="chat-nav-link"
+            className="chat-nav-link btn btn-text"
             title="ノート"
             aria-label="ノート"
             onClick={() => void openWindow("show_notes_window")}
@@ -3187,7 +3210,7 @@ export default function Chat() {
           </button>
           <button
             type="button"
-            className="chat-nav-link"
+            className="chat-nav-link btn btn-text"
             title="行動予定"
             aria-label={pendingAriaLabel(pendingCount)}
             onClick={() => void openWindow("show_routines_window")}
@@ -3197,7 +3220,7 @@ export default function Chat() {
           </button>
           <button
             type="button"
-            className="chat-nav-link"
+            className="chat-nav-link btn btn-text"
             title="設定"
             aria-label="設定"
             onClick={() => void openWindow("show_settings_window")}
@@ -3224,7 +3247,7 @@ export default function Chat() {
         <div className="chat-main-bar">
           <button
             type="button"
-            className="chat-btn chat-sidebar-toggle"
+            className="chat-btn chat-sidebar-toggle btn btn-secondary"
             aria-expanded={!sidebarCollapsed}
             aria-label={sidebarCollapsed ? "会話一覧を表示" : "会話一覧を隠す"}
             title={sidebarCollapsed ? "会話一覧を表示" : "会話一覧を隠す"}
@@ -3258,7 +3281,7 @@ export default function Chat() {
           <div className="chat-main-bar-end">
             <button
               type="button"
-              className="chat-btn"
+              className="chat-btn btn btn-secondary"
               aria-expanded={chatPreview?.kind === "timeline"}
               title="この会話の質問をタイムラインで見る"
               disabled={!active}
@@ -3268,7 +3291,7 @@ export default function Chat() {
             </button>
             <button
               type="button"
-              className="chat-btn"
+              className="chat-btn btn btn-secondary"
               title="Argos の出力フォルダを開く"
               onClick={() => void openOutputFolder()}
             >
@@ -3299,7 +3322,7 @@ export default function Chat() {
                 <div className="chat-starters">
                   <button
                     type="button"
-                    className="chat-starter"
+                    className="chat-starter btn btn-secondary"
                     disabled={blocked}
                     onClick={() => void send("初期設定を一緒に進める", "resend")}
                   >
@@ -3307,7 +3330,7 @@ export default function Chat() {
                   </button>
                   <button
                     type="button"
-                    className="chat-starter"
+                    className="chat-starter btn btn-secondary"
                     disabled={blocked}
                     onClick={() => void send("できることを聞く", "resend")}
                   >
@@ -3520,7 +3543,7 @@ export default function Chat() {
                           <span>{settingConfirm.line}</span>
                           <button
                             type="button"
-                            className="chat-office-open"
+                            className="chat-office-open btn btn-text"
                             disabled={confirmingId !== null}
                             onClick={() => void confirmSetting(settingConfirm.id)}
                           >
@@ -3579,7 +3602,7 @@ export default function Chat() {
                       <UserPromptSentAt createdAt={m.createdAt} />
                       <button
                         type="button"
-                        className="chat-tpl"
+                        className="chat-tpl btn btn-text"
                         disabled={blocked}
                         onClick={() => void send(m.content, "resend")}
                       >
@@ -3587,7 +3610,7 @@ export default function Chat() {
                       </button>
                       <button
                         type="button"
-                        className="chat-tpl"
+                        className="chat-tpl btn btn-text"
                         onClick={() => void copyMessage(m.content)}
                       >
                         コピー
@@ -3627,7 +3650,7 @@ export default function Chat() {
                     <div className="chat-msg-actions">
                       <button
                         type="button"
-                        className="chat-tpl"
+                        className="chat-tpl btn btn-text"
                         aria-label="回答をコピー"
                         onClick={() => void copyMessage(m.content)}
                       >
@@ -3706,7 +3729,7 @@ export default function Chat() {
                         <UserPromptSentAt createdAt={piece.createdAt} />
                         <button
                           type="button"
-                          className="chat-tpl"
+                          className="chat-tpl btn btn-text"
                           disabled={blocked}
                           onClick={() => void send(piece.text, "resend")}
                         >
@@ -3714,7 +3737,7 @@ export default function Chat() {
                         </button>
                         <button
                           type="button"
-                          className="chat-tpl"
+                          className="chat-tpl btn btn-text"
                           onClick={() => void copyMessage(piece.text)}
                         >
                           コピー
@@ -3769,7 +3792,7 @@ export default function Chat() {
                       <div className="chat-msg-actions">
                         <button
                           type="button"
-                          className="chat-tpl"
+                          className="chat-tpl btn btn-text"
                           aria-label="回答をコピー"
                           onClick={() => void copyMessage(stream)}
                         >
@@ -3816,7 +3839,7 @@ export default function Chat() {
           </div>
         </div>
         {!followBottom ? (
-          <button type="button" className="chat-jump-latest" onClick={jumpToLatest}>
+          <button type="button" className="chat-jump-latest btn btn-text" onClick={jumpToLatest}>
             ↓最新へ
           </button>
         ) : null}
@@ -3827,7 +3850,7 @@ export default function Chat() {
             {retryPrompt ? (
               <button
                 type="button"
-                className="chat-error-retry"
+                className="chat-error-retry btn btn-secondary"
                 disabled={blocked}
                 onClick={() => {
                   if (draft.trim() === retryPrompt.trim()) setDraft("");
@@ -3847,7 +3870,7 @@ export default function Chat() {
                 {" "}
                 <button
                   type="button"
-                  className="chat-notice-undo"
+                  className="chat-notice-undo btn btn-secondary"
                   onClick={() => void openNote(summaryNoteId)}
                 >
                   ノートを開く
@@ -3896,7 +3919,7 @@ export default function Chat() {
                     {expandable ? (
                       <button
                         type="button"
-                        className="chat-source-grain"
+                        className="chat-source-grain btn btn-secondary"
                         disabled={blocked}
                         title={
                           fileGrain
@@ -3913,7 +3936,7 @@ export default function Chat() {
                     ) : (
                       <button
                         type="button"
-                        className="chat-source-grain"
+                        className="chat-source-grain btn btn-secondary"
                         title={sourceOpenTitle(s)}
                         onClick={() => void openSource(s)}
                       >
@@ -3926,7 +3949,7 @@ export default function Chat() {
                     {ocr.interrupted ? (
                       <button
                         type="button"
-                        className="chat-source-retry"
+                        className="chat-source-retry btn btn-secondary"
                         title="再読み取り"
                         aria-label="再読み取り"
                         disabled={blocked}
@@ -3938,7 +3961,7 @@ export default function Chat() {
                     {s.path.trim() ? (
                       <button
                         type="button"
-                        className="chat-source-openfile"
+                        className="chat-source-openfile btn btn-secondary"
                         title={sourceOpenTitle(s)}
                         aria-label={sourceOpenTitle(s)}
                         onClick={() => void openSource(s)}
@@ -3948,7 +3971,7 @@ export default function Chat() {
                     ) : null}
                     <button
                       type="button"
-                      className="chat-source-remove"
+                      className="chat-source-remove btn btn-secondary"
                       title="出典を外す"
                       aria-label={`${label}を外す`}
                       disabled={blocked}
@@ -3964,7 +3987,7 @@ export default function Chat() {
           <div className="chat-composer-tools">
             <button
               type="button"
-              className="chat-tpl"
+              className="chat-tpl btn btn-text"
               title="ファイルを会話に添付"
               disabled={blocked}
               onClick={() => void pickFiles()}
@@ -3974,7 +3997,7 @@ export default function Chat() {
             {searxngUrl ? (
               <button
                 type="button"
-                className={`chat-tpl chat-web-toggle${webSearch ? " is-active" : ""}`}
+                className={`chat-tpl chat-web-toggle${webSearch ? " is-active" : ""} btn btn-text`}
                 disabled={busy}
                 title={
                   webSearch
@@ -3996,7 +4019,7 @@ export default function Chat() {
             ) : null}
             <button
               type="button"
-              className={`chat-tpl chat-web-toggle${indexSearch ? " is-active" : ""}`}
+              className={`chat-tpl chat-web-toggle${indexSearch ? " is-active" : ""} btn btn-text`}
               disabled={busy || !active}
               title={
                 indexSearch
@@ -4025,6 +4048,16 @@ export default function Chat() {
               thinkingBudget={thinkingBudget}
             />
           </div>
+          {subagentWorking ? (
+            <p className="chat-quiet-status" role="status">
+              {SUBAGENT_WORKING_LABEL}
+            </p>
+          ) : null}
+          {stalled && busy ? (
+            <p className="chat-quiet-status" role="status">
+              {CHAT_STALL_LABEL}
+            </p>
+          ) : null}
           <div className="chat-composer-row">
             <textarea
               ref={textareaRef}
@@ -4052,23 +4085,23 @@ export default function Chat() {
                 <>
                   <button
                     type="submit"
-                    className="chat-btn primary"
+                    className="chat-btn primary btn btn-primary"
                     disabled={!draft.trim() || attaching}
                   >
                     送信
                   </button>
-                  <button type="button" className="chat-btn" onClick={() => void stop()}>
+                  <button type="button" className="chat-btn btn btn-secondary" onClick={() => void stop()}>
                     停止
                   </button>
                 </>
               ) : ocrBusy || summarizing ? (
-                <button type="button" className="chat-btn" onClick={() => void stop()}>
+                <button type="button" className="chat-btn btn btn-secondary" onClick={() => void stop()}>
                   停止
                 </button>
               ) : (
                 <button
                   type="submit"
-                  className="chat-btn primary"
+                  className="chat-btn primary btn btn-primary"
                   disabled={busy || !draft.trim() || attaching}
                 >
                   送信
@@ -4119,7 +4152,7 @@ export default function Chat() {
               {chatPreview.kind === "output" ? (
                 <button
                   type="button"
-                  className="chat-preview-open"
+                  className="chat-preview-open btn btn-secondary"
                   onClick={() => void openPreviewItem(chatPreview)}
                 >
                   開く
@@ -4127,7 +4160,7 @@ export default function Chat() {
               ) : null}
               <button
                 type="button"
-                className="chat-preview-close"
+                className="chat-preview-close btn btn-secondary"
                 onClick={() => closeChatPreview()}
               >
                 閉じる

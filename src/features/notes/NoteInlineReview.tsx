@@ -71,13 +71,13 @@ export function NoteReviewBar({ review, onChange, onError }: ChangeProps) {
       <div className="notes-review-bar-actions">
         <button
           type="button"
-          className="notes-review-ack"
+          className="notes-review-ack btn btn-primary"
           disabled={busy}
           onClick={() => void run("ack")}
         >
           すべて確定
         </button>
-        <button type="button" disabled={busy} onClick={() => void run("revert")}>
+        <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void run("revert")}>
           すべて戻す
         </button>
       </div>
@@ -185,7 +185,7 @@ export function NoteInlineDiff({
             {hunkIndex != null ? (
               <button
                 type="button"
-                className="notes-inline-revert"
+                className="notes-inline-revert btn btn-text"
                 disabled={busy}
                 onClick={() => revertHunk(hunkIndex)}
               >

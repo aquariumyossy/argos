@@ -1,13 +1,26 @@
 :root {
   --bg: #f3f0e8;
   --bg-elevated: #fffdf8;
+  --bg-glow: #e4ece7;
+  --bg-grad-top: #f6f2e9;
+  --bg-grad-bottom: #ebe4d6;
   --ink: #1c1a16;
   --muted: #6a6458;
   --line: #d4cdc0;
   --accent: #1f4d3a;
   --accent-soft: #dce8e2;
+  --accent-ink: #f7faf8;
   --highlight: #ffe566;
   --danger: #8b2e2e;
+  --danger-ink: #fff;
+  --select-bg: var(--accent-soft);
+  --select-ink: var(--ink);
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+  --btn-min: 24px;
+  --text-min: 12px;
   --font-ui: "Segoe UI Variable", "Segoe UI", "Yu Gothic UI", "Hiragino Sans", "Meiryo",
     sans-serif;
   --font-mono: "Consolas", monospace;
@@ -29,6 +42,11 @@ body,
   min-height: 100%;
 }
 
+::selection {
+  background: var(--select-bg);
+  color: var(--select-ink);
+}
+
 button,
 input,
 select {
@@ -39,10 +57,73 @@ button {
   cursor: pointer;
 }
 
+/* Shared window chrome. Feature stylesheets reuse these tokens. */
+.popup,
+.notes,
+.chat,
+.routines,
+.settings,
+.preview-window {
+  background:
+    radial-gradient(900px 420px at 0% 0%, var(--bg-glow) 0%, transparent 55%),
+    linear-gradient(165deg, var(--bg-grad-top) 0%, var(--bg-grad-bottom) 100%);
+  color: var(--ink);
+}
+
+/*
+ * Four button kinds. Existing labels and click handlers stay on the element.
+ * Layout-only rules (icon size, toolbar height) remain in each window stylesheet.
+ */
+.btn {
+  box-sizing: border-box;
+  min-height: var(--btn-min);
+  min-width: var(--btn-min);
+  border-radius: var(--radius-md);
+  font-size: max(var(--text-min), 1em);
+  line-height: 1.2;
+}
+
+.btn-primary {
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.btn-secondary {
+  border: 1px solid var(--line);
+  background: var(--bg-elevated);
+  color: var(--ink);
+}
+
+.btn-text {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+}
+
+.btn-danger {
+  border: 1px solid var(--danger);
+  background: var(--bg-elevated);
+  color: var(--danger);
+}
+
+.btn-text.btn-danger,
+.chat-icon-btn.btn-danger,
+.notes-icon-btn.btn-danger {
+  border-color: transparent;
+  background: transparent;
+  color: var(--danger);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 ::-webkit-scrollbar {
   width: 8px;
 }
 ::-webkit-scrollbar-thumb {
   background: #c3bbae;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }

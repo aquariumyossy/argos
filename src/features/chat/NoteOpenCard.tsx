@@ -17,7 +17,7 @@ export function NoteOpenCards({
           <button
             key={note.id}
             type="button"
-            className="chat-note-open"
+            className="chat-note-open btn btn-text"
             onClick={() => onOpen(note.id)}
           >
             {label}

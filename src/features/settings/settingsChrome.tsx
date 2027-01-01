@@ -83,7 +83,7 @@ export function HelpTip({ text }: { text: string }) {
       <button
         ref={buttonRef}
         type="button"
-        className="help-tip-btn"
+        className="help-tip-btn btn btn-text"
         aria-label="説明"
         aria-expanded={open}
         onMouseEnter={show}
