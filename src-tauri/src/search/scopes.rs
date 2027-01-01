@@ -99,7 +99,7 @@ pub fn collect_search_scopes(
         let root = pathutil::effective_public_root(&folder.path, &folder.public_path);
         out.push(SearchScopeRow {
             path: root.clone(),
-            label: folder_display_name(&root),
+            label: root.clone(),
             is_root: true,
         });
 
@@ -123,7 +123,7 @@ pub fn collect_search_scopes(
         let mut subs: Vec<SearchScopeRow> = subdirs
             .into_values()
             .map(|path| SearchScopeRow {
-                label: relative_label(&root, &path),
+                label: format!("{}（{}）", relative_label(&root, &path), path),
                 path,
                 is_root: false,
             })
@@ -183,6 +183,15 @@ pub fn assemble_search_scopes(
     if let Some(share) = opts.share.as_ref() {
         recent.retain(|r| share.path_is_shared(&r.path));
     }
+    recent.retain(|row| {
+        if row.path.starts_with("mailfolder:") {
+            return true;
+        }
+        folders.iter().filter(|folder| folder.enabled).any(|folder| {
+            let root = pathutil::effective_public_root(&folder.path, &folder.public_path);
+            pathutil::path_starts_with(&row.path, &root)
+        })
+    });
 
     let q = query.map(str::trim).filter(|s| !s.is_empty());
     let (filtered, hits) = match q {

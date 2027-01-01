@@ -1529,6 +1529,17 @@ export default function Chat() {
       return;
     }
     const timer = window.setInterval(() => {
+      const liveNow = liveRef.current;
+      const statusNow = liveNow?.status ?? "";
+      const subagentNow = isSubagentWorking({
+        toolHint: liveNow?.toolHint ?? "",
+        status: statusNow,
+      });
+      if (subagentNow || statusNow.trim()) {
+        lastProgressAtRef.current = Date.now();
+        setStalled(false);
+        return;
+      }
       if (Date.now() - lastProgressAtRef.current >= CHAT_STALL_MS) {
         setStalled(true);
       }
@@ -3543,7 +3554,7 @@ export default function Chat() {
                           <span>{settingConfirm.line}</span>
                           <button
                             type="button"
-                            className="chat-office-open btn btn-text"
+                            className="chat-office-open btn btn-primary"
                             disabled={confirmingId !== null}
                             onClick={() => void confirmSetting(settingConfirm.id)}
                           >
@@ -3658,6 +3669,7 @@ export default function Chat() {
                       </button>
                       <NoteDestPicker
                         buttonClassName="chat-tpl"
+                        triggerKind="text"
                         title="ここまでの会話を要約してノートへ"
                         disabled={blocked || summarizing}
                         onPick={(id) => void summarizeToNote(m.id, id)}
@@ -3839,7 +3851,7 @@ export default function Chat() {
           </div>
         </div>
         {!followBottom ? (
-          <button type="button" className="chat-jump-latest btn btn-text" onClick={jumpToLatest}>
+          <button type="button" className="chat-jump-latest btn btn-secondary" onClick={jumpToLatest}>
             ↓最新へ
           </button>
         ) : null}
@@ -3919,7 +3931,7 @@ export default function Chat() {
                     {expandable ? (
                       <button
                         type="button"
-                        className="chat-source-grain btn btn-secondary"
+                        className="chat-source-grain btn btn-text"
                         disabled={blocked}
                         title={
                           fileGrain
@@ -3936,7 +3948,7 @@ export default function Chat() {
                     ) : (
                       <button
                         type="button"
-                        className="chat-source-grain btn btn-secondary"
+                        className="chat-source-grain btn btn-text"
                         title={sourceOpenTitle(s)}
                         onClick={() => void openSource(s)}
                       >
@@ -3949,7 +3961,7 @@ export default function Chat() {
                     {ocr.interrupted ? (
                       <button
                         type="button"
-                        className="chat-source-retry btn btn-secondary"
+                        className="chat-source-retry btn btn-text"
                         title="再読み取り"
                         aria-label="再読み取り"
                         disabled={blocked}
@@ -3961,7 +3973,7 @@ export default function Chat() {
                     {s.path.trim() ? (
                       <button
                         type="button"
-                        className="chat-source-openfile btn btn-secondary"
+                        className="chat-source-openfile btn btn-text"
                         title={sourceOpenTitle(s)}
                         aria-label={sourceOpenTitle(s)}
                         onClick={() => void openSource(s)}
@@ -3971,7 +3983,7 @@ export default function Chat() {
                     ) : null}
                     <button
                       type="button"
-                      className="chat-source-remove btn btn-secondary"
+                      className="chat-source-remove btn btn-text"
                       title="出典を外す"
                       aria-label={`${label}を外す`}
                       disabled={blocked}
@@ -4053,7 +4065,7 @@ export default function Chat() {
               {SUBAGENT_WORKING_LABEL}
             </p>
           ) : null}
-          {stalled && busy ? (
+          {stalled && onGeneratingThread && !subagentWorking && !status.trim() ? (
             <p className="chat-quiet-status" role="status">
               {CHAT_STALL_LABEL}
             </p>

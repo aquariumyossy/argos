@@ -40,6 +40,7 @@ export async function attachToChat(
 type Props = {
   className?: string;
   buttonClassName?: string;
+  triggerKind?: "primary" | "secondary" | "text" | "danger";
   title: string;
   ariaLabel?: string;
   disabled?: boolean;
@@ -50,6 +51,7 @@ type Props = {
 export default function ChatDestPicker({
   className,
   buttonClassName,
+  triggerKind,
   title,
   ariaLabel,
   disabled,
@@ -69,6 +71,7 @@ export default function ChatDestPicker({
     <DestPicker
       className={className}
       buttonClassName={buttonClassName}
+      triggerKind={triggerKind}
       title={title}
       ariaLabel={ariaLabel}
       disabled={disabled}

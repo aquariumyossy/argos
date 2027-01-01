@@ -286,6 +286,7 @@ export default function Routines() {
   const chatUnreadCount = useChatUnread().count;
   const chatUnreadBadge = chatUnreadBadgeLabel(chatUnreadCount);
   const [routines, setRoutines] = useState<RoutineRow[]>([]);
+  const [folders, setFolders] = useState<FolderRow[]>([]);
   const [scopeOptions, setScopeOptions] = useState<RoutineScopeOption[]>([]);
   const [minutesText, setMinutesText] = useState("30");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -357,31 +358,7 @@ export default function Routines() {
       invoke<string | null>("routine_running_id"),
     ]);
     setRoutines(list);
-    const enabledFolders = folderRows.filter((folder) => folder.enabled);
-    let scopes: SearchScopesResult["scopes"] = [];
-    let recent: SearchScopesResult["recent"] = [];
-    try {
-      const result = await invoke<SearchScopesResult | null>("list_search_scopes", { query: null });
-      scopes = result?.scopes ?? [];
-      recent = result?.recent ?? [];
-    } catch {
-      scopes = [];
-      recent = [];
-    }
-    let mailNames: string[] = [];
-    try {
-      mailNames = (await invoke<string[] | null>("mail_list_selected_folder_names")) ?? [];
-    } catch {
-      mailNames = [];
-    }
-    setScopeOptions(
-      buildRoutineScopeOptions({
-        scopes,
-        recent,
-        mailNames,
-        folders: enabledFolders,
-      }),
-    );
+    setFolders(folderRows.filter((folder) => folder.enabled));
     setRunningId(running);
     if (!running) setRunningStep("");
     await Promise.all([loadPendingByRoutine(), running ? loadProgress() : Promise.resolve()]);
@@ -650,7 +627,9 @@ export default function Routines() {
     setError("");
     try {
       const minutes =
-        draft.kind === "interval" ? commitRoutineIntervalMinutes(minutesText) : draft.minutes;
+        draft.kind === "interval"
+          ? commitRoutineIntervalMinutes(minutesText, draft.minutes)
+          : draft.minutes;
       const committed = draft.kind === "interval" ? { ...draft, minutes } : draft;
       if (draft.kind === "interval") {
         setDraft(committed);
@@ -889,6 +868,41 @@ export default function Routines() {
 
   const badge = pendingBadgeLabel(pendingCount);
   const formOpen = editing || creatingRef.current || !selected;
+  useEffect(() => {
+    if (!formOpen) return;
+    let cancelled = false;
+    void (async () => {
+      let scopes: SearchScopesResult["scopes"] = [];
+      let recent: SearchScopesResult["recent"] = [];
+      try {
+        const result = await invoke<SearchScopesResult | null>("list_search_scopes", { query: null });
+        scopes = result?.scopes ?? [];
+        recent = result?.recent ?? [];
+      } catch {
+        scopes = [];
+        recent = [];
+      }
+      let mailNames: string[] = [];
+      try {
+        mailNames = (await invoke<string[] | null>("mail_list_selected_folder_names")) ?? [];
+      } catch {
+        mailNames = [];
+      }
+      if (cancelled) return;
+      setScopeOptions(
+        buildRoutineScopeOptions({
+          scopes,
+          recent,
+          mailNames,
+          folders,
+          savedPath: draft.pathPrefix,
+        }),
+      );
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [formOpen, folders]);
   const routineDirty =
     formOpen &&
     (editing && selected
@@ -907,7 +921,7 @@ export default function Routines() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [formOpen, draft, editing, selectedId]);
+  }, [formOpen, draft, editing, selectedId, minutesText]);
 
   return (
     <div className="routines" style={{ fontSize: `${fontSize}px` }}>
@@ -1194,6 +1208,7 @@ export default function Routines() {
         ) : (
           <form
             className="routines-form"
+            noValidate
             onSubmit={(event) => {
               event.preventDefault();
               void saveDraft();
@@ -1268,10 +1283,11 @@ export default function Routines() {
                   間隔（分）
                   <input
                     type="number"
+                    step="any"
                     value={minutesText}
                     onChange={(e) => setMinutesText(e.target.value)}
                     onBlur={() => {
-                      const minutes = commitRoutineIntervalMinutes(minutesText);
+                      const minutes = commitRoutineIntervalMinutes(minutesText, draft.minutes);
                       setMinutesText(String(minutes));
                       setDraft({ ...draft, minutes });
                     }}
@@ -1302,13 +1318,23 @@ export default function Routines() {
             <label>
               検索範囲
               <select
-                value={draft.pathPrefix}
+                value={
+                  scopeOptions.find(
+                    (scope) =>
+                      scope.path.replace(/\//g, "\\").toLowerCase() ===
+                      draft.pathPrefix.replace(/\//g, "\\").toLowerCase(),
+                  )?.path ?? draft.pathPrefix
+                }
                 onChange={(e) => setDraft({ ...draft, pathPrefix: e.target.value })}
               >
                 <option value="">指定なし（横断）</option>
                 {scopeOptions.map((scope) => (
                   <option key={scope.path} value={scope.path}>
-                    {scope.label}
+                    {scope.path.startsWith("mailfolder:")
+                      ? scope.label
+                      : scope.label && scope.label !== scope.path
+                        ? `${scope.label}（${scope.path}）`
+                        : scope.path}
                   </option>
                 ))}
                 {draft.pathPrefix &&

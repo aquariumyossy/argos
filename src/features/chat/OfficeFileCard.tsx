@@ -55,7 +55,7 @@ function OfficeFileCard({
       </button>
       <button
         type="button"
-        className="chat-office-open btn btn-text"
+        className="chat-office-open btn btn-primary"
         aria-label={`${file.name} を開く`}
         onClick={() => onOpen(file.name)}
       >

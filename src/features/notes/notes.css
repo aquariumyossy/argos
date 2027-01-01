@@ -1098,9 +1098,9 @@
 }
 
 .notes-review-ack {
-  background: var(--accent) !important;
-  color: #fff !important;
-  border-color: transparent !important;
+  background: var(--bg-elevated);
+  color: var(--ink);
+  border-color: var(--line);
 }
 
 .notes-inline-diff {

@@ -1103,6 +1103,9 @@ describe("行動予定の検索範囲と間隔", () => {
     expect([...scope.options].map((option) => option.value)).toEqual(
       expect.arrayContaining(["", "C:\\cases", subfolder, mailPath]),
     );
+    expect([...scope.options].map((option) => option.textContent)).toEqual(
+      expect.arrayContaining(["briefs（C:\\cases\\briefs）", "cases（C:\\cases）"]),
+    );
 
     fireEvent.change(screen.getByPlaceholderText("毎朝のメール確認"), {
       target: { value: "下位フォルダ" },
@@ -1157,6 +1160,13 @@ describe("行動予定の検索範囲と間隔", () => {
     await screen.findByRole("heading", { name: "範囲つき" });
     fireEvent.click(screen.getByRole("button", { name: "編集" }));
     expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(mailPath);
+
+    cleanup();
+    mockScopes({ pathPrefix: "c:/cases/briefs" });
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "範囲つき" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(subfolder);
   });
 
   it("rounds the interval only on blur or save", async () => {
@@ -1173,6 +1183,8 @@ describe("行動予定の検索範囲と間隔", () => {
 
     fireEvent.change(interval, { target: { value: "0.2" } });
     expect(interval.value).toBe("0.2");
+    expect(document.querySelector("form.routines-form")?.hasAttribute("novalidate")).toBe(true);
+    expect(interval.getAttribute("step")).toBe("any");
     fireEvent.change(screen.getByPlaceholderText("毎朝のメール確認"), {
       target: { value: "間隔の予定" },
     });

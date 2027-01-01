@@ -610,6 +610,7 @@ struct StreamParse {
     completion_tokens: Option<u32>,
     predicted_ms: Option<f64>,
     first_output_at: Option<std::time::Instant>,
+    last_heartbeat_at: Option<std::time::Instant>,
     usage: harness_metrics::TokenUsage,
 }
 
@@ -1754,6 +1755,20 @@ fn merge_tool_calls(parse: &mut StreamParse, arr: &[Value], complete_items: bool
     }
 }
 
+const HEARTBEAT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn maybe_heartbeat(parse: &mut StreamParse, on_delta: &mut impl FnMut(&str, &str)) {
+    let now = std::time::Instant::now();
+    if parse
+        .last_heartbeat_at
+        .is_some_and(|prev| now.duration_since(prev) < HEARTBEAT_EVERY)
+    {
+        return;
+    }
+    parse.last_heartbeat_at = Some(now);
+    on_delta("heartbeat", "");
+}
+
 fn ingest_payload(
     data: &str,
     parse: &mut StreamParse,
@@ -1797,10 +1812,12 @@ fn ingest_payload(
         parse.saw_delta_tool_calls = true;
         merge_tool_calls(parse, arr, false);
         mark_first_output(parse);
+        maybe_heartbeat(parse, on_delta);
     } else if !parse.saw_delta_tool_calls {
         if let Some(arr) = message_calls {
             merge_tool_calls(parse, arr, true);
             mark_first_output(parse);
+            maybe_heartbeat(parse, on_delta);
         }
     }
     if let Some(fc) = v
@@ -1818,6 +1835,7 @@ fn ingest_payload(
                 false,
             );
             mark_first_output(parse);
+            maybe_heartbeat(parse, on_delta);
         }
     }
     for (kind, text) in pieces_from_payload(&v) {
@@ -5166,6 +5184,7 @@ mod tests {
             completion_tokens: None,
             predicted_ms: None,
             first_output_at: None,
+            last_heartbeat_at: None,
             usage: Default::default(),
         };
         let out = parse.into_outcome(None);
@@ -5189,6 +5208,7 @@ mod tests {
             completion_tokens: None,
             predicted_ms: None,
             first_output_at: None,
+            last_heartbeat_at: None,
             usage: Default::default(),
         };
         let out = parse.into_outcome(None);
@@ -5213,6 +5233,7 @@ mod tests {
             completion_tokens: None,
             predicted_ms: None,
             first_output_at: None,
+            last_heartbeat_at: None,
             usage: Default::default(),
         };
         let out = parse.into_outcome(None);
@@ -5236,6 +5257,7 @@ mod tests {
             completion_tokens: None,
             predicted_ms: None,
             first_output_at: None,
+            last_heartbeat_at: None,
             usage: Default::default(),
         };
         let out = structured.into_outcome(None);

@@ -1838,6 +1838,7 @@ export default function Notes() {
               <div className="notes-main-head-actions">
                 <ChatDestPicker
                   buttonClassName="notes-legal-toggle"
+                  triggerKind="text"
                   title="このノートをチャットに送る"
                   onPick={(id) => void sendNoteToChat(id)}
                 >
@@ -2040,7 +2041,7 @@ export default function Notes() {
                         </button>
                         <button
                           type="button"
-                          className="notes-keep-badge-remove btn btn-danger"
+                          className="notes-keep-badge-remove btn btn-text btn-danger"
                           title="削除"
                           aria-label="削除"
                           onClick={(e) => {

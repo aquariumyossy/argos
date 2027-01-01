@@ -392,7 +392,7 @@ export function applyChatDelta(live: LiveGeneration, delta: ChatDelta): LiveGene
   }
   const base = closeOpenBatch(live);
   const steps = base.steps ?? [];
-  if (kind === "quick" || kind === "quick-reset") return base;
+  if (kind === "quick" || kind === "quick-reset" || kind === "heartbeat") return base;
   if (kind === "reset") {
     return { ...base, stream: "", thinking: "", toolHint: "", status: "", steps };
   }
@@ -433,7 +433,13 @@ export function applyChatDelta(live: LiveGeneration, delta: ChatDelta): LiveGene
     };
   }
   if (kind === "status") {
-    return { ...base, status: delta.text, steps };
+    let next = steps;
+    let toolHint = base.toolHint;
+    if (toolHint.trim()) {
+      next = pushStep(next, { kind: "tool", text: toolHint });
+      toolHint = "";
+    }
+    return { ...base, status: delta.text, steps: next, toolHint };
   }
   let next = steps;
   let thinking = base.thinking;

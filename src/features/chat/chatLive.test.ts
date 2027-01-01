@@ -430,6 +430,33 @@ describe("stream routing", () => {
     expect(shown.some((piece) => piece.kind === "instruction")).toBe(true);
   });
 
+  it("ignores a heartbeat so the live answer stays unchanged", () => {
+    const current = live("thread-a", "途中");
+    const next = applyChatDelta(current, {
+      threadId: "thread-a",
+      kind: "heartbeat",
+      text: "",
+    });
+    expect(next).toBe(current);
+  });
+
+  it("clears the subagent tool hint when a status line arrives", () => {
+    const working = applyChatDelta(live("thread-a"), {
+      threadId: "thread-a",
+      kind: "tool",
+      text: "サブエージェント（調査）…",
+    });
+    expect(working.toolHint).toContain("サブエージェント");
+    const status = applyChatDelta(working, {
+      threadId: "thread-a",
+      kind: "status",
+      text: "回答を書いています…",
+    });
+    expect(status.toolHint).toBe("");
+    expect(status.status).toBe("回答を書いています…");
+    expect(status.steps.some((step) => step.text.includes("サブエージェント"))).toBe(true);
+  });
+
   it("keeps a summary status out of the answer stream", () => {
     const status = applyChatDelta(live("thread-a", "途中"), {
       threadId: "thread-a",
@@ -438,6 +465,7 @@ describe("stream routing", () => {
     });
     expect(status.stream).toBe("途中");
     expect(status.status).toContain("要約しています");
+    expect(status.toolHint).toBe("");
     const answer = applyChatDelta(status, {
       threadId: "thread-a",
       text: "続き",

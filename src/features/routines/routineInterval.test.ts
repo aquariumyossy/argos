@@ -7,6 +7,7 @@ describe("commitRoutineIntervalMinutes", () => {
     expect(commitRoutineIntervalMinutes("0")).toBe(1);
     expect(commitRoutineIntervalMinutes("2000")).toBe(1440);
     expect(commitRoutineIntervalMinutes("")).toBe(30);
+    expect(commitRoutineIntervalMinutes("", 60)).toBe(60);
     expect(commitRoutineIntervalMinutes("45")).toBe(45);
   });
 });

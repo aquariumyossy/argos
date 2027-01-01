@@ -2917,7 +2917,7 @@ export default function Settings() {
                               >
                                 {isMissing ? null : (
                                   <button
-                                    type="button" className="btn btn-secondary"
+                                    type="button" className="btn btn-text"
                                     role="menuitem"
                                     disabled={indexing}
                                     title="エクスプローラーなどでフォルダ名を変更・移動したときに使います。新しい場所を選び、既存の検索インデックスを紐づけ直します（本文の再読み込みはしません）"
@@ -2932,7 +2932,7 @@ export default function Settings() {
                                 <button
                                   type="button"
                                   role="menuitem"
-                                  className={`${hasPublicPath ? "is-active" : undefined} btn btn-text`}
+                                  className={`${hasPublicPath ? "is-active" : ""} btn btn-text`}
                                   aria-expanded={publicOpen}
                                   title={
                                     hasPublicPath
@@ -2951,7 +2951,7 @@ export default function Settings() {
                                 <button
                                   type="button"
                                   role="menuitem"
-                                  className="danger btn btn-danger"
+                                  className="danger btn btn-text btn-danger"
                                   disabled={indexing}
                                   title="このフォルダを検索対象から削除する"
                                   onClick={() => {

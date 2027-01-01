@@ -53,13 +53,13 @@ export function buildRoutineScopeOptions(input: {
 
   for (const row of input.recent ?? []) add(row.path, row.label);
   for (const row of input.scopes ?? []) add(row.path, row.label);
+  if (out.length === 0) {
+    for (const folder of input.folders ?? []) add(folder.path, folder.path);
+  }
   for (const name of input.mailNames ?? []) {
     const trimmed = name.trim();
     if (!trimmed) continue;
     add(`mailfolder:${trimmed}`, formatMailScopeLabel(trimmed));
-  }
-  if (out.length === 0) {
-    for (const folder of input.folders ?? []) add(folder.path, folder.path);
   }
 
   const saved = input.savedPath?.trim() ?? "";

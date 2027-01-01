@@ -62,6 +62,16 @@ const threadA = {
   updatedAt: 2,
 };
 
+const threadB = {
+  id: "thread-b",
+  title: "別の会話",
+  pathPrefix: "",
+  noteId: "",
+  sortOrder: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
 const originalUser = {
   id: "m1",
   threadId: "thread-a",
@@ -109,13 +119,16 @@ beforeEach(() => {
       case "llm_thinking_budget":
         return { state: "unset" };
       case "llm_list_threads":
-        return [threadA];
+        return [threadA, threadB];
       case "llm_get_active_thread":
         return threadA;
       case "llm_set_active_thread":
-        return threadA;
+        return args?.id === threadB.id ? threadB : threadA;
       case "llm_list_messages":
-        return messagesA.map((row) => ({ ...row }));
+        return (args?.threadId === threadB.id
+          ? [{ id: "mb", threadId: "thread-b", role: "user", content: "別スレッドの発言", createdAt: 1 }]
+          : messagesA
+        ).map((row) => ({ ...row }));
       case "llm_list_sources":
         return [];
       case "llm_context_meter":
@@ -161,10 +174,13 @@ describe("chat quiet indicators", () => {
     expect(screen.queryByText(SUBAGENT_WORKING_LABEL)).toBeNull();
 
     await emitDelta("delegate_subagent…", "tool");
-    expect(screen.getByText(SUBAGENT_WORKING_LABEL)).toBeTruthy();
+    expect(screen.queryByText(SUBAGENT_WORKING_LABEL)).toBeNull();
 
     await emitDelta("サブエージェント（調査）: search_index…", "tool");
     expect(screen.getByText(SUBAGENT_WORKING_LABEL)).toBeTruthy();
+
+    await emitDelta("回答を書いています…", "status");
+    expect(screen.queryByText(SUBAGENT_WORKING_LABEL)).toBeNull();
 
     await emitDelta("調べた結果です。", "content");
     expect(screen.queryByText(SUBAGENT_WORKING_LABEL)).toBeNull();
@@ -191,7 +207,7 @@ describe("chat quiet indicators", () => {
     listeners.clear();
     messagesA = [originalUser];
     await startReply();
-    await emitDelta("delegate_subagent…", "tool");
+    await emitDelta("サブエージェント（作業）…", "tool");
     expect(screen.getByText(SUBAGENT_WORKING_LABEL)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "停止" }));
     await act(async () => {
@@ -216,6 +232,10 @@ describe("chat quiet indicators", () => {
     expect(screen.getByText(CHAT_STALL_LABEL)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "再試行" })).toBeNull();
 
+    await emitDelta("", "heartbeat");
+    expect(screen.queryByText(CHAT_STALL_LABEL)).toBeNull();
+    expect(screen.queryByText("生成中…")).toBeTruthy();
+
     await emitDelta("途中です。", "content");
     expect(screen.queryByText(CHAT_STALL_LABEL)).toBeNull();
 
@@ -228,5 +248,44 @@ describe("chat quiet indicators", () => {
       releaseSend();
     });
     expect(screen.queryByText(CHAT_STALL_LABEL)).toBeNull();
+  });
+
+  it("does not show a stall on another thread, while a subagent works, or while a status hint is shown", async () => {
+    render(<Chat />);
+    await screen.findByRole("button", { name: "コピー" });
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await emitDelta("サブエージェント（調査）…", "tool");
+    await act(async () => {
+      vi.advanceTimersByTime(CHAT_STALL_MS + 1000);
+    });
+    expect(screen.getByText(SUBAGENT_WORKING_LABEL)).toBeTruthy();
+    expect(screen.queryByText(CHAT_STALL_LABEL)).toBeNull();
+
+    await emitDelta("会話が長くなったため、古いやり取りを要約しています…", "status");
+    await act(async () => {
+      vi.advanceTimersByTime(CHAT_STALL_MS + 1000);
+    });
+    expect(screen.queryByText(CHAT_STALL_LABEL)).toBeNull();
+
+    await emitDelta("途中です。", "content");
+    await act(async () => {
+      vi.advanceTimersByTime(CHAT_STALL_MS + 1000);
+    });
+    expect(screen.getByText(CHAT_STALL_LABEL)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "別の会話" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(CHAT_STALL_LABEL)).toBeNull();
+
+    await act(async () => {
+      releaseSend();
+    });
   });
 });

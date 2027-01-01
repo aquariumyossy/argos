@@ -293,7 +293,7 @@ export default function PromptLibrary({ text, disabled, onRecall }: PromptLibrar
                         </button>
                         <button
                           type="button"
-                          className="chat-prompt-drop btn btn-danger"
+                          className="chat-prompt-drop btn btn-text btn-danger"
                           aria-label={`${prompt.title} を削除`}
                           onClick={() => void removePrompt(prompt)}
                         >

@@ -18,4 +18,13 @@ describe("buildRoutineScopeOptions", () => {
       "C:\\cases\\archive",
     ]);
   });
+
+  it("falls back to registered folders even when mail folders exist", () => {
+    const options = buildRoutineScopeOptions({
+      scopes: [],
+      mailNames: ["受信トレイ"],
+      folders: [{ path: "C:\\cases" }],
+    });
+    expect(options.map((row) => row.path)).toEqual(["C:\\cases", "mailfolder:受信トレイ"]);
+  });
 });

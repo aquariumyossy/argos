@@ -2037,7 +2037,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className={`popup-ext-btn${extFilterKeys.length ? " is-active" : ""} btn btn-text`}
+            className={`popup-ext-btn${extFilterKeys.length ? " is-active" : ""} btn btn-secondary`}
             title="ファイル種別で絞る"
             aria-label="ファイル種別で絞る"
             aria-expanded={extPickerOpen}
@@ -2054,7 +2054,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className={`popup-date-btn${dateAfter || dateBefore ? " is-active" : ""} btn btn-text`}
+            className={`popup-date-btn${dateAfter || dateBefore ? " is-active" : ""} btn btn-secondary`}
             title="時期で絞る"
             aria-label="時期で絞る"
             aria-expanded={datePickerOpen}
@@ -2086,9 +2086,7 @@ export default function Popup() {
                       type="button"
                       role="option"
                       aria-selected={suggestHighlightActive && i === suggestIndex}
-                      className={`${suggestHighlightActive && i === suggestIndex
-                          ? "is-active"
-                          : undefined} btn btn-text`}
+                      className={`${suggestHighlightActive && i === suggestIndex ? "is-active" : ""} btn btn-text`}
                       onMouseEnter={() => setSuggestIndex(i)}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => applySuggestion(s)}
@@ -2144,7 +2142,7 @@ export default function Popup() {
                   {remoteScopeAvailable ? (
                     <li>
                       <button
-                        type="button" className="btn btn-secondary"
+                        type="button" className="btn btn-text"
                         role="option"
                         title="別PCの共有ファイルだけ。このPCのファイルとメールは含みません。"
                         onClick={() => applyScope(REMOTE_ONLY_SCOPE, "リモート")}
@@ -2220,7 +2218,7 @@ export default function Popup() {
                         type="button"
                         role="option"
                         aria-selected={selected}
-                        className={`${selected ? "is-selected" : undefined} btn btn-secondary`}
+                        className={`${selected ? "is-selected" : ""} btn btn-text`}
                         onClick={() => toggleExtFilterKey(opt.id)}
                       >
                         <span className="ext-check" aria-hidden="true">
@@ -2256,7 +2254,7 @@ export default function Popup() {
                   <button
                     key={label}
                     type="button"
-                    className={`${datePreset === label ? "is-selected" : undefined} btn btn-secondary`}
+                    className={`${datePreset === label ? "is-selected" : ""} btn btn-text`}
                     onClick={() => applyDatePreset(label)}
                   >
                     {label}
@@ -2320,7 +2318,7 @@ export default function Popup() {
                 </span>
                 <button
                   type="button"
-                  className="popup-scope-chip-clear btn btn-secondary"
+                  className="popup-scope-chip-clear btn btn-text"
                   title="フォルダ絞り込みを解除"
                   aria-label="フォルダ絞り込みを解除"
                   onMouseDown={(e) => e.stopPropagation()}
@@ -2341,7 +2339,7 @@ export default function Popup() {
                 </span>
                 <button
                   type="button"
-                  className="popup-scope-chip-clear btn btn-secondary"
+                  className="popup-scope-chip-clear btn btn-text"
                   title="種別絞り込みを解除"
                   aria-label="種別絞り込みを解除"
                   onMouseDown={(e) => e.stopPropagation()}
@@ -2364,7 +2362,7 @@ export default function Popup() {
                 </span>
                 <button
                   type="button"
-                  className="popup-scope-chip-clear btn btn-secondary"
+                  className="popup-scope-chip-clear btn btn-text"
                   title="時期絞り込みを解除"
                   aria-label="時期絞り込みを解除"
                   onMouseDown={(e) => e.stopPropagation()}
@@ -2764,7 +2762,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className="popup-settings-btn btn btn-secondary"
+            className="popup-settings-btn btn btn-text"
             title="ノート"
             aria-label="ノート"
             onClick={() => void openNotes()}
@@ -2773,7 +2771,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className="popup-settings-btn btn btn-secondary"
+            className="popup-settings-btn btn btn-text"
             title="行動予定"
             aria-label={pendingAriaLabel(pendingCount)}
             onClick={() => void openRoutines()}
@@ -2783,7 +2781,7 @@ export default function Popup() {
           </button>
           <button
             type="button"
-            className="popup-settings-btn btn btn-secondary"
+            className="popup-settings-btn btn btn-text"
             title="設定"
             aria-label="設定"
             onClick={() => void openSettings()}

@@ -2,14 +2,11 @@
 export const SUBAGENT_WORKING_LABEL = "サブエージェントが作業中…";
 
 /**
- * True when the live tool or status text is a parent delegate or a child progress line.
- * Existing events use `delegate_subagent…` and `サブエージェント（…）`.
+ * True only for child progress lines such as `サブエージェント（調査）…`.
+ * The parent `delegate_subagent…` hint is sent after the children finish.
  */
 export function isSubagentProgressText(text: string): boolean {
-  const value = text.trim();
-  if (!value) return false;
-  if (value.includes("サブエージェント")) return true;
-  return /^delegate_subagent\b/i.test(value);
+  return text.trim().includes("サブエージェント（");
 }
 
 export function isSubagentWorking(input: {
