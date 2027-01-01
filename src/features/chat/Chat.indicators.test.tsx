@@ -250,7 +250,7 @@ describe("chat quiet indicators", () => {
     expect(screen.queryByText(CHAT_STALL_LABEL)).toBeNull();
   });
 
-  it("does not show a stall on another thread, while a subagent works, or while a status hint is shown", async () => {
+  it("does not show a stall on another thread, and a heartbeat clears it during subagent or status waits", async () => {
     render(<Chat />);
     await screen.findByRole("button", { name: "コピー" });
     vi.useFakeTimers();
@@ -260,16 +260,24 @@ describe("chat quiet indicators", () => {
     });
 
     await emitDelta("サブエージェント（調査）…", "tool");
+    await emitDelta("", "heartbeat");
     await act(async () => {
       vi.advanceTimersByTime(CHAT_STALL_MS + 1000);
     });
     expect(screen.getByText(SUBAGENT_WORKING_LABEL)).toBeTruthy();
+    expect(screen.getByText(CHAT_STALL_LABEL)).toBeTruthy();
+
+    await emitDelta("", "heartbeat");
     expect(screen.queryByText(CHAT_STALL_LABEL)).toBeNull();
 
     await emitDelta("会話が長くなったため、古いやり取りを要約しています…", "status");
+    await emitDelta("", "heartbeat");
     await act(async () => {
       vi.advanceTimersByTime(CHAT_STALL_MS + 1000);
     });
+    expect(screen.getByText(CHAT_STALL_LABEL)).toBeTruthy();
+
+    await emitDelta("", "heartbeat");
     expect(screen.queryByText(CHAT_STALL_LABEL)).toBeNull();
 
     await emitDelta("途中です。", "content");

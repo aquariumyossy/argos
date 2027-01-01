@@ -1134,15 +1134,25 @@ fn paced_retry_wait(wait: Duration) -> Duration {
     }
 }
 
-async fn wait_for_retry(cancel: &AtomicBool, wait: Duration) -> bool {
+async fn wait_for_retry(
+    cancel: &AtomicBool,
+    wait: Duration,
+    on_delta: &mut impl FnMut(&str, &str),
+) -> bool {
     if cancel.load(Ordering::SeqCst) {
         return false;
     }
     let wait = paced_retry_wait(wait);
     let start = Instant::now();
+    let mut last_heartbeat = Instant::now();
+    on_delta("heartbeat", "");
     while start.elapsed() < wait {
         if cancel.load(Ordering::SeqCst) {
             return false;
+        }
+        if last_heartbeat.elapsed() >= Duration::from_secs(5) {
+            on_delta("heartbeat", "");
+            last_heartbeat = Instant::now();
         }
         let slice = Duration::from_millis(50).min(wait.saturating_sub(start.elapsed()));
         if slice.is_zero() {
@@ -1274,7 +1284,7 @@ async fn stream_chat_inner(
                         on_delta("reset", "");
                     }
                     on_delta("status", http_error::RETRY_STATUS);
-                    if !wait_for_retry(&cancel, wait).await {
+                    if !wait_for_retry(&cancel, wait, &mut on_delta).await {
                         return Err("cancelled".into());
                     }
                 }

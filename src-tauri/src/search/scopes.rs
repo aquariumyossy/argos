@@ -99,7 +99,7 @@ pub fn collect_search_scopes(
         let root = pathutil::effective_public_root(&folder.path, &folder.public_path);
         out.push(SearchScopeRow {
             path: root.clone(),
-            label: root.clone(),
+            label: folder_display_name(&root),
             is_root: true,
         });
 
@@ -123,7 +123,7 @@ pub fn collect_search_scopes(
         let mut subs: Vec<SearchScopeRow> = subdirs
             .into_values()
             .map(|path| SearchScopeRow {
-                label: format!("{}（{}）", relative_label(&root, &path), path),
+                label: relative_label(&root, &path),
                 path,
                 is_root: false,
             })
@@ -136,6 +136,25 @@ pub fn collect_search_scopes(
         out.extend(subs);
     }
     Ok(out)
+}
+
+/// Drop a recent path only when it sits under a local folder that is disabled.
+/// Paths that are not under any current local folder stay, including remote-host paths.
+fn recent_scope_kept(path: &str, folders: &[FolderRow]) -> bool {
+    if path.starts_with("mailfolder:") || crate::search::is_remote_only_scope(path) {
+        return true;
+    }
+    let mut under_disabled = false;
+    for folder in folders {
+        let root = pathutil::effective_public_root(&folder.path, &folder.public_path);
+        if pathutil::path_starts_with(path, &root) || path.eq_ignore_ascii_case(&root) {
+            if folder.enabled {
+                return true;
+            }
+            under_disabled = true;
+        }
+    }
+    !under_disabled
 }
 
 fn same_scope_path(a: &str, b: &str) -> bool {
@@ -183,15 +202,7 @@ pub fn assemble_search_scopes(
     if let Some(share) = opts.share.as_ref() {
         recent.retain(|r| share.path_is_shared(&r.path));
     }
-    recent.retain(|row| {
-        if row.path.starts_with("mailfolder:") {
-            return true;
-        }
-        folders.iter().filter(|folder| folder.enabled).any(|folder| {
-            let root = pathutil::effective_public_root(&folder.path, &folder.public_path);
-            pathutil::path_starts_with(&row.path, &root)
-        })
-    });
+    recent.retain(|row| recent_scope_kept(&row.path, &folders));
 
     let q = query.map(str::trim).filter(|s| !s.is_empty());
     let (filtered, hits) = match q {
@@ -343,6 +354,16 @@ mod tests {
             collect_search_scopes(&folders, |_| panic!("disabled folders must not list files"))
                 .expect("scopes");
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn recent_scope_kept_drops_only_disabled_local_folders() {
+        let folders = vec![folder(1, r"C:\cases", true), folder(2, r"C:\old", false)];
+        assert!(recent_scope_kept(r"C:\cases\briefs", &folders));
+        assert!(!recent_scope_kept(r"C:\old\memo", &folders));
+        assert!(recent_scope_kept(r"\\host\share\docs", &folders));
+        assert!(recent_scope_kept("source:remote", &folders));
+        assert!(recent_scope_kept("mailfolder:受信トレイ", &folders));
     }
 
     #[test]

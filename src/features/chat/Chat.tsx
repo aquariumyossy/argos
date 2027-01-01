@@ -1529,17 +1529,6 @@ export default function Chat() {
       return;
     }
     const timer = window.setInterval(() => {
-      const liveNow = liveRef.current;
-      const statusNow = liveNow?.status ?? "";
-      const subagentNow = isSubagentWorking({
-        toolHint: liveNow?.toolHint ?? "",
-        status: statusNow,
-      });
-      if (subagentNow || statusNow.trim()) {
-        lastProgressAtRef.current = Date.now();
-        setStalled(false);
-        return;
-      }
       if (Date.now() - lastProgressAtRef.current >= CHAT_STALL_MS) {
         setStalled(true);
       }
@@ -4065,7 +4054,7 @@ export default function Chat() {
               {SUBAGENT_WORKING_LABEL}
             </p>
           ) : null}
-          {stalled && onGeneratingThread && !subagentWorking && !status.trim() ? (
+          {stalled && onGeneratingThread ? (
             <p className="chat-quiet-status" role="status">
               {CHAT_STALL_LABEL}
             </p>

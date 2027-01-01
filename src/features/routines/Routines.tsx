@@ -287,6 +287,10 @@ export default function Routines() {
   const chatUnreadBadge = chatUnreadBadgeLabel(chatUnreadCount);
   const [routines, setRoutines] = useState<RoutineRow[]>([]);
   const [folders, setFolders] = useState<FolderRow[]>([]);
+  const foldersRef = useRef<FolderRow[]>([]);
+  foldersRef.current = folders;
+  const [listReady, setListReady] = useState(false);
+  const scopeFormOpenRef = useRef(false);
   const [scopeOptions, setScopeOptions] = useState<RoutineScopeOption[]>([]);
   const [minutesText, setMinutesText] = useState("30");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -359,6 +363,7 @@ export default function Routines() {
     ]);
     setRoutines(list);
     setFolders(folderRows.filter((folder) => folder.enabled));
+    setListReady(true);
     setRunningId(running);
     if (!running) setRunningStep("");
     await Promise.all([loadPendingByRoutine(), running ? loadProgress() : Promise.resolve()]);
@@ -868,8 +873,16 @@ export default function Routines() {
 
   const badge = pendingBadgeLabel(pendingCount);
   const formOpen = editing || creatingRef.current || !selected;
+  const scopeFormOpen = listReady && formOpen;
+  const draftPathRef = useRef(draft.pathPrefix);
+  draftPathRef.current = draft.pathPrefix;
   useEffect(() => {
-    if (!formOpen) return;
+    if (!scopeFormOpen) {
+      scopeFormOpenRef.current = false;
+      return;
+    }
+    if (scopeFormOpenRef.current) return;
+    scopeFormOpenRef.current = true;
     let cancelled = false;
     void (async () => {
       let scopes: SearchScopesResult["scopes"] = [];
@@ -894,15 +907,15 @@ export default function Routines() {
           scopes,
           recent,
           mailNames,
-          folders,
-          savedPath: draft.pathPrefix,
+          folders: foldersRef.current,
+          savedPath: draftPathRef.current,
         }),
       );
     })();
     return () => {
       cancelled = true;
     };
-  }, [formOpen, folders]);
+  }, [scopeFormOpen]);
   const routineDirty =
     formOpen &&
     (editing && selected

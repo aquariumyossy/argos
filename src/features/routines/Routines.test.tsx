@@ -1100,12 +1100,16 @@ describe("行動予定の検索範囲と間隔", () => {
     await screen.findByRole("heading", { name: "毎朝のメール確認" });
     fireEvent.click(screen.getByRole("button", { name: "新規" }));
     const scope = (await screen.findByLabelText("検索範囲")) as HTMLSelectElement;
-    expect([...scope.options].map((option) => option.value)).toEqual(
-      expect.arrayContaining(["", "C:\\cases", subfolder, mailPath]),
-    );
-    expect([...scope.options].map((option) => option.textContent)).toEqual(
-      expect.arrayContaining(["briefs（C:\\cases\\briefs）", "cases（C:\\cases）"]),
-    );
+    await waitFor(() => {
+      expect([...scope.options].map((option) => option.value)).toEqual(
+        expect.arrayContaining(["", "C:\\cases", subfolder, mailPath]),
+      );
+    });
+    await waitFor(() => {
+      expect([...scope.options].map((option) => option.textContent)).toEqual(
+        expect.arrayContaining(["briefs（C:\\cases\\briefs）", "cases（C:\\cases）"]),
+      );
+    });
 
     fireEvent.change(screen.getByPlaceholderText("毎朝のメール確認"), {
       target: { value: "下位フォルダ" },
@@ -1129,7 +1133,9 @@ describe("行動予定の検索範囲と間隔", () => {
     render(<Routines />);
     await screen.findByRole("heading", { name: "範囲つき" });
     fireEvent.click(screen.getByRole("button", { name: "編集" }));
-    expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(subfolder);
+    await waitFor(() => {
+      expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(subfolder);
+    });
 
     cleanup();
     mockScopes();
@@ -1137,6 +1143,9 @@ describe("行動予定の検索範囲と間隔", () => {
     await screen.findByRole("heading", { name: "毎朝のメール確認" });
     fireEvent.click(screen.getByRole("button", { name: "新規" }));
     const mailScope = (await screen.findByLabelText("検索範囲")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect([...mailScope.options].map((option) => option.value)).toContain(mailPath);
+    });
     fireEvent.change(screen.getByPlaceholderText("毎朝のメール確認"), {
       target: { value: "メール範囲" },
     });
@@ -1159,14 +1168,53 @@ describe("行動予定の検索範囲と間隔", () => {
     render(<Routines />);
     await screen.findByRole("heading", { name: "範囲つき" });
     fireEvent.click(screen.getByRole("button", { name: "編集" }));
-    expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(mailPath);
+    await waitFor(() => {
+      expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(mailPath);
+    });
 
     cleanup();
     mockScopes({ pathPrefix: "c:/cases/briefs" });
     render(<Routines />);
     await screen.findByRole("heading", { name: "範囲つき" });
     fireEvent.click(screen.getByRole("button", { name: "編集" }));
-    expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(subfolder);
+    await waitFor(() => {
+      expect((screen.getByLabelText("検索範囲") as HTMLSelectElement).value).toBe(subfolder);
+    });
+  });
+
+  it("loads search scopes only when the form opens", async () => {
+    mockScopes();
+    render(<Routines />);
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    const scopeCalls = () =>
+      mockInvoke.mock.calls.filter((call) => call[0] === "list_search_scopes").length;
+    const mailCalls = () =>
+      mockInvoke.mock.calls.filter((call) => call[0] === "mail_list_selected_folder_names").length;
+    expect(scopeCalls()).toBe(0);
+    expect(mailCalls()).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "新規" }));
+    await screen.findByLabelText("検索範囲");
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(1);
+      expect(mailCalls()).toBe(1);
+    });
+
+    await act(async () => {
+      listeners.get("routines-updated")?.();
+      await Promise.resolve();
+    });
+    expect(scopeCalls()).toBe(1);
+    expect(mailCalls()).toBe(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /毎朝のメール確認/ }));
+    await screen.findByRole("heading", { name: "毎朝のメール確認" });
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    await screen.findByLabelText("検索範囲");
+    await waitFor(() => {
+      expect(scopeCalls()).toBe(2);
+      expect(mailCalls()).toBe(2);
+    });
   });
 
   it("rounds the interval only on blur or save", async () => {

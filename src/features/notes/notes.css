@@ -1103,6 +1103,12 @@
   border-color: var(--line);
 }
 
+.notes-review-bar-actions .btn-primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+
 .notes-inline-diff {
   flex: 1;
   min-height: 0;

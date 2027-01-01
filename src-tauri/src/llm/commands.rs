@@ -3120,6 +3120,7 @@ async fn llm_send_turn<R: Runtime>(
             let app_status = app.clone();
             let req_status = request_id.clone();
             let tid_status = thread.id.clone();
+            let mut last_heartbeat = std::time::Instant::now();
             let summarized = llm::stream_chat(
                 &settings,
                 &call.turns,
@@ -3139,7 +3140,22 @@ async fn llm_send_turn<R: Runtime>(
                                 kind: kind.to_string(),
                             },
                         );
+                        return;
                     }
+                    let now = std::time::Instant::now();
+                    if now.duration_since(last_heartbeat) < std::time::Duration::from_secs(5) {
+                        return;
+                    }
+                    last_heartbeat = now;
+                    let _ = app_status.emit(
+                        "llm-chat-delta",
+                        LlmChatDelta {
+                            request_id: req_status.clone(),
+                            thread_id: tid_status.clone(),
+                            text: String::new(),
+                            kind: "heartbeat".into(),
+                        },
+                    );
                 },
             )
             .await;
@@ -6943,6 +6959,7 @@ async fn rewrite_foreign_reply<R: Runtime>(
     let app_status = app.clone();
     let req_status = request_id.to_string();
     let tid_status = thread_id.to_string();
+    let mut last_heartbeat = std::time::Instant::now();
     let call = llm::stream_chat(
         &thinking_off,
         &turns,
@@ -6963,7 +6980,22 @@ async fn rewrite_foreign_reply<R: Runtime>(
                         kind: kind.to_string(),
                     },
                 );
+                return;
             }
+            let now = std::time::Instant::now();
+            if now.duration_since(last_heartbeat) < std::time::Duration::from_secs(5) {
+                return;
+            }
+            last_heartbeat = now;
+            let _ = app_status.emit(
+                "llm-chat-delta",
+                LlmChatDelta {
+                    request_id: req_status.clone(),
+                    thread_id: tid_status.clone(),
+                    text: String::new(),
+                    kind: "heartbeat".into(),
+                },
+            );
         },
     );
     let streamed = match tokio::time::timeout(
