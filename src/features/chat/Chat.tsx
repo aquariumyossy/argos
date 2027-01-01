@@ -2965,6 +2965,7 @@ export default function Chat() {
       }
       if (action === "focus-search") {
         e.preventDefault();
+        if (e.repeat) return;
         if (sidebarCollapsed) {
           flushSync(() => setSidebarCollapsed(false));
         }
@@ -2976,6 +2977,7 @@ export default function Chat() {
         if (isEditableTarget(e.target)) return;
         if (!active || renamingId) return;
         e.preventDefault();
+        if (e.repeat) return;
         if (sidebarCollapsed) {
           flushSync(() => setSidebarCollapsed(false));
         } else {

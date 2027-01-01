@@ -24,7 +24,6 @@ function letter(event: AppKeyEvent): string {
  * IME composition is ignored so conversion keys are not stolen.
  */
 export function decideAppKey(event: AppKeyEvent): AppKeyAction | null {
-  if (event.repeat) return null;
   if (isImeKey(event)) return null;
   if (event.altKey) return null;
   if (event.key === "F2" && !event.ctrlKey && !event.metaKey && !event.shiftKey) {

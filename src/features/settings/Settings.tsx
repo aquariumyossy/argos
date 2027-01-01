@@ -951,6 +951,7 @@ export default function Settings() {
   const [chatworkHasToken, setChatworkHasToken] = useState(false);
   const [chatworkTest, setChatworkTest] = useState<LlmRowTestState | null>(null);
   const [chatworkBusy, setChatworkBusy] = useState(false);
+  const chatworkBusyRef = useRef(false);
   const [chatworkProgress, setChatworkProgress] = useState<ChatworkSyncProgressPayload | null>(
     null,
   );
@@ -1013,6 +1014,7 @@ export default function Settings() {
       const action = decideAppKey(e);
       if (action !== "save") return;
       e.preventDefault();
+      if (e.repeat) return;
       const currentTab = tabRef.current;
       if (currentTab === "words" && editingWordIdRef.current != null) {
         void saveSearchWord(editingWordIdRef.current);
@@ -1023,8 +1025,9 @@ export default function Settings() {
         void savePublicPath(publicPathOpenIdRef.current);
         return;
       }
-      if (currentTab === "chatwork" && chatworkTokenDraftRef.current.trim()) {
-        void saveChatworkToken();
+      if (currentTab === "chatwork") {
+        void saveChatworkTab();
+        return;
       }
       if (SETTINGS_SAVE_TABS.has(currentTab)) {
         void saveSettings();
@@ -1495,8 +1498,10 @@ export default function Settings() {
   }
 
   async function saveChatworkToken() {
+    if (chatworkBusyRef.current) return false;
     const token = chatworkTokenDraftRef.current.trim();
-    if (!token) return;
+    if (!token) return false;
+    chatworkBusyRef.current = true;
     setChatworkBusy(true);
     try {
       await invoke("chatwork_set_token", { token });
@@ -1504,10 +1509,30 @@ export default function Settings() {
       setChatworkHasToken(true);
       setMessage("API トークンを保存しました");
       setChatworkTest(null);
+      return true;
     } catch (err) {
       setMessage(`トークンの保存に失敗: ${String(err)}`);
+      return false;
     } finally {
+      chatworkBusyRef.current = false;
       setChatworkBusy(false);
+    }
+  }
+
+  async function saveChatworkTab() {
+    if (chatworkBusyRef.current) return;
+    const tokenDirty = Boolean(chatworkTokenDraftRef.current.trim());
+    const settingsDirty = settingsFormDirty(
+      settingsRef.current as unknown as Record<string, unknown> | null,
+      savedSettingsRef.current as unknown as Record<string, unknown> | null,
+      numberDraftsRef.current as Record<string, string>,
+    );
+    if (tokenDirty) {
+      const saved = await saveChatworkToken();
+      if (!saved) return;
+    }
+    if (settingsDirty) {
+      await saveSettings();
     }
   }
 

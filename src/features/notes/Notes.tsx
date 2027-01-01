@@ -995,17 +995,20 @@ export default function Notes() {
       if (action === "new-note") {
         if (isEditableTarget(e.target)) return;
         e.preventDefault();
+        if (e.repeat) return;
         void createNote();
         return;
       }
       if (action === "focus-search") {
         e.preventDefault();
+        if (e.repeat) return;
         listSearchRef.current?.focus();
         listSearchRef.current?.select();
         return;
       }
       if (action === "save") {
         e.preventDefault();
+        if (e.repeat) return;
         void flushNoteMemo();
         return;
       }
@@ -1015,6 +1018,7 @@ export default function Notes() {
         const current = activeRef.current;
         if (!current) return;
         e.preventDefault();
+        if (e.repeat) return;
         setHeaderRenameId(current.id);
         setRenameDraft(current.title);
       }

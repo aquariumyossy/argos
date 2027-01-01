@@ -860,8 +860,9 @@ export default function Routines() {
     const onKey = (e: KeyboardEvent) => {
       if (modalBlocksAppKeys()) return;
       if (decideAppKey(e) !== "save") return;
-      if (!formOpen || busyRef.current) return;
       e.preventDefault();
+      if (e.repeat) return;
+      if (!formOpen || busyRef.current) return;
       void saveDraft();
     };
     window.addEventListener("keydown", onKey);

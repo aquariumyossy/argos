@@ -30,10 +30,11 @@ describe("decideAppKey", () => {
     expect(decideAppKey(key({ key: "f", ctrlKey: true, keyCode: 229 }))).toBeNull();
   });
 
-  it("ignores repeated keys so holding Ctrl+N does not create several notes", () => {
-    expect(decideAppKey(key({ key: "n", ctrlKey: true, repeat: true }))).toBeNull();
-    expect(decideAppKey(key({ key: "s", ctrlKey: true, repeat: true }))).toBeNull();
-    expect(decideAppKey(key({ key: "F2", repeat: true }))).toBeNull();
+  it("still maps repeated keys so the handler can block the native shortcut", () => {
+    expect(decideAppKey(key({ key: "n", ctrlKey: true, repeat: true }))).toBe("new-note");
+    expect(decideAppKey(key({ key: "s", ctrlKey: true, repeat: true }))).toBe("save");
+    expect(decideAppKey(key({ key: "f", ctrlKey: true, repeat: true }))).toBe("focus-search");
+    expect(decideAppKey(key({ key: "F2", repeat: true }))).toBe("rename");
   });
 
   it("does not override existing shortcuts or text-editing keys", () => {

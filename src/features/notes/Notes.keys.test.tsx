@@ -109,11 +109,15 @@ describe("notes window keys", () => {
     expect(mockInvoke.mock.calls.some((call) => call[0] === "create_note")).toBe(false);
   });
 
-  it("ignores a held Ctrl+N so it does not create several notes", async () => {
+  it("prevents the native shortcut on a repeated keydown without running the action twice", async () => {
     render(<Notes />);
     await screen.findByRole("button", { name: "新規" });
-    fireEvent.keyDown(window, { key: "n", ctrlKey: true, repeat: true });
-    expect(mockInvoke.mock.calls.some((call) => call[0] === "create_note")).toBe(false);
+    expect(fireEvent.keyDown(window, { key: "n", ctrlKey: true })).toBe(false);
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.filter((call) => call[0] === "create_note")).toHaveLength(1);
+    });
+    expect(fireEvent.keyDown(window, { key: "n", ctrlKey: true, repeat: true })).toBe(false);
+    expect(mockInvoke.mock.calls.filter((call) => call[0] === "create_note")).toHaveLength(1);
   });
 
   it("ignores Ctrl+N and F2 while typing in the memo", async () => {

@@ -521,7 +521,7 @@ describe("Popup arrows after a result button was clicked", () => {
     });
     const filter = screen.getByPlaceholderText("フォルダ名で絞り込み…");
     filter.focus();
-    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(fireEvent.keyDown(window, { key: "f", ctrlKey: true })).toBe(false);
     expect(document.activeElement).toBe(filter);
   });
 

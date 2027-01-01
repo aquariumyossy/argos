@@ -327,6 +327,35 @@ describe("settings grouping", () => {
     await waitFor(() => {
       expect(screen.queryByText("未保存")).toBeNull();
     });
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "update_settings")).toBe(false);
+  });
+
+  it("keeps a Chatwork token save error and does not save the token twice", async () => {
+    let release: (() => void) | undefined;
+    install();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "chatwork_set_token") {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        throw new Error("保存できません");
+      }
+      return base(cmd, args);
+    });
+    render(<Settings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Chatwork" }));
+    const token = await screen.findByLabelText("Chatwork API トークン");
+    fireEvent.change(token, { target: { value: "token-draft" } });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.filter((call) => call[0] === "chatwork_set_token")).toHaveLength(1);
+    });
+    release?.();
+    expect(await screen.findByText(/トークンの保存に失敗/)).toBeTruthy();
+    expect(screen.queryByText(/設定を保存しました/)).toBeNull();
+    expect(mockInvoke.mock.calls.some((call) => call[0] === "update_settings")).toBe(false);
   });
 
   it("skips the public-path save while indexing is running", async () => {

@@ -1683,8 +1683,9 @@ export default function Popup() {
         return;
       }
       if (action !== "focus-search") return;
-      if (imeComposingRef.current || folderPickerOpen || extPickerOpen) return;
       e.preventDefault();
+      if (e.repeat) return;
+      if (imeComposingRef.current || folderPickerOpen || extPickerOpen) return;
       inputRef.current?.focus();
       inputRef.current?.select();
     };
