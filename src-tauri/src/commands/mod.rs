@@ -1181,11 +1181,16 @@ pub fn get_lan_ip_hint() -> Option<String> {
 }
 
 #[tauri::command]
-pub async fn show_settings_window(app: AppHandle) {
+pub async fn show_settings_window(app: AppHandle, tab: Option<String>) {
+    let tab = tab.filter(|value| !value.trim().is_empty());
+    let app_for_tab = app.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || {
         show_main(&app);
     })
     .await;
+    if let Some(tab) = tab {
+        let _ = app_for_tab.emit_to("main", "settings-open-tab", tab);
+    }
 }
 
 #[tauri::command]

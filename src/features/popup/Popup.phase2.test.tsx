@@ -106,6 +106,13 @@ async function search() {
 }
 
 describe("Popup Phase 2 H4", () => {
+  it("uses a folder icon for the folder filter instead of @", async () => {
+    await search();
+    const folder = screen.getByRole("button", { name: "検索対象フォルダを絞る" });
+    expect(folder.textContent).not.toContain("@");
+    expect(folder.querySelector("svg")).toBeTruthy();
+  });
+
   it("puts 行動予定 and unread badges on the bottom navigation", async () => {
     await search();
     expect(await screen.findByRole("button", { name: "行動予定（確認待ち 2）" })).toBeTruthy();

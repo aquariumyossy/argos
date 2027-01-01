@@ -21,6 +21,7 @@ import { pendingAriaLabel, pendingBadgeLabel } from "./pendingBadge";
 import { RoutineResultBody } from "./RoutineResultBody";
 import { usePendingCount } from "./usePendingCount";
 import { useConfirm } from "../../components/ConfirmDialog";
+import OcrProgressHint from "../ocr/OcrProgressHint";
 import "./routines.css";
 
 type ScheduleKind = "daily" | "weekly" | "interval" | "once";
@@ -908,6 +909,7 @@ export default function Routines() {
             ))
           )}
         </ul>
+        <OcrProgressHint />
         <footer className="routines-sidebar-foot">
           <button
             type="button"

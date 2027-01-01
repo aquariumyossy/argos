@@ -111,6 +111,8 @@ describe("操作方法", () => {
     expect(overview?.textContent).toContain("法律実務向けのローカルAIエージェントハーネス");
     expect(overview?.textContent).toContain("日本語の全文検索");
     expect(overview?.textContent).toContain("最初にやること");
+    expect(panel.textContent).toContain("Ctrl+Alt+C");
+    expect(panel.textContent).toContain("ひな形から作る");
     expect(overview?.textContent).toContain("フォルダ設定で、検索するフォルダを追加する。");
     expect(overview?.textContent).toContain(
       "チャットに書いた内容は、利用者が設定した LLM の接続先へだけ送ります。",

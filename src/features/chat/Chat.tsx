@@ -78,6 +78,7 @@ import { parseSettingConfirm } from "./settingConfirm";
 import { fileGrainConfirmMessage } from "./contextEstimate";
 import { ChatContextQuiet } from "./ChatContextQuiet";
 import { ChatEmptyContinue } from "./ChatEmptyContinue";
+import OcrProgressHint from "../ocr/OcrProgressHint";
 import {
   recentNotesForContinue,
   unreadRoutineRunsForContinue,
@@ -3089,6 +3090,7 @@ export default function Chat() {
                     <button
                       type="button"
                       className="chat-thread-title"
+                      title="ダブルクリックで名前変更"
                       onClick={() => void selectThread(t.id)}
                       onDoubleClick={() => {
                         setRenamingId(t.id);
@@ -3123,6 +3125,7 @@ export default function Chat() {
             </ul>
           )}
         </div>
+        <OcrProgressHint />
         <footer className="chat-sidebar-foot">
           <button
             type="button"

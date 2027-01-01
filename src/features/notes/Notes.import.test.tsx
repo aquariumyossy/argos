@@ -92,8 +92,9 @@ afterEach(() => {
 describe("notes import dialog", () => {
   it("adds a bundled template and skips a duplicate title", async () => {
     render(<Notes />);
-    fireEvent.click(await screen.findByRole("button", { name: "取込" }));
-    expect(screen.getByRole("dialog", { name: "ノートを取り込む" })).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "追加" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "ひな形から作る" }));
+    expect(screen.getByRole("dialog", { name: "ひな形から作る" })).toBeTruthy();
     expect(screen.getByText("同名あり")).toBeTruthy();
     fireEvent.click(screen.getByLabelText("【手順】時系列表の作り方"));
     fireEvent.click(screen.getByLabelText("【手順】契約書レビュー整理ノート"));
@@ -112,8 +113,9 @@ describe("notes import dialog", () => {
 
   it("imports markdown files and strips a leading heading", async () => {
     render(<Notes />);
-    fireEvent.click(await screen.findByRole("button", { name: "取込" }));
-    fireEvent.click(screen.getByRole("tab", { name: "ファイルから取り込む" }));
+    fireEvent.click(await screen.findByRole("button", { name: "追加" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "ファイルを取り込む" }));
+    expect(screen.getByRole("dialog", { name: "ファイルを取り込む" })).toBeTruthy();
     const input = screen.getByLabelText("取り込むファイル") as HTMLInputElement;
     const file = new File(["# 打合せメモ\n\n本文です。"], "打合せメモ.md", {
       type: "text/markdown",
@@ -133,13 +135,14 @@ describe("notes import dialog Esc", () => {
     const behind = vi.fn();
     document.addEventListener("keydown", behind);
     render(<Notes />);
-    const trigger = await screen.findByRole("button", { name: "取込" });
+    const trigger = await screen.findByRole("button", { name: "追加" });
     trigger.focus();
     fireEvent.click(trigger);
-    const dialog = screen.getByRole("dialog", { name: "ノートを取り込む" });
+    fireEvent.click(screen.getByRole("menuitem", { name: "ひな形から作る" }));
+    const dialog = screen.getByRole("dialog", { name: "ひな形から作る" });
 
     fireEvent.keyDown(dialog, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "ノートを取り込む" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "ひな形から作る" })).toBeNull();
     expect(document.activeElement).toBe(trigger);
     expect(behind).not.toHaveBeenCalled();
     document.removeEventListener("keydown", behind);

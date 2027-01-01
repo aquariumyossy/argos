@@ -114,6 +114,9 @@ describe("chat toolbar", () => {
     mockChat("");
     render(<Chat />);
     expect(await screen.findByText("質問")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "契約の相談" }).getAttribute("title")).toBe(
+      "ダブルクリックで名前変更",
+    );
     const bar = document.querySelector(".chat-main-bar");
     expect(bar?.textContent).toContain("契約の相談");
     expect(bar?.textContent).toContain("検索範囲");

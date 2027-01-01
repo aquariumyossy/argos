@@ -386,6 +386,9 @@
 }
 
 .popup-scope-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
   width: 32px;
   height: 32px;
@@ -394,8 +397,6 @@
   border-radius: 4px;
   background: var(--bg-elevated);
   color: var(--ink);
-  font-size: calc(15 * 1rem / 14);
-  font-weight: 700;
   line-height: 1;
   cursor: pointer;
 }

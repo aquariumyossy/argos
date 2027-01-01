@@ -12,12 +12,18 @@ type Mode = "bundled" | "files";
 
 type Props = {
   existingTitles: string[];
+  initialMode?: Mode;
   onClose: () => void;
   onCreateNote: (title: string, memo: string) => Promise<void>;
 };
 
-export default function NotesImportDialog({ existingTitles, onClose, onCreateNote }: Props) {
-  const [mode, setMode] = useState<Mode>("bundled");
+export default function NotesImportDialog({
+  existingTitles,
+  initialMode = "bundled",
+  onClose,
+  onCreateNote,
+}: Props) {
+  const [mode, setMode] = useState<Mode>(initialMode);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [copyIds, setCopyIds] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
@@ -136,7 +142,9 @@ export default function NotesImportDialog({ existingTitles, onClose, onCreateNot
         onClick={(e) => e.stopPropagation()}
       >
         <div className="notes-import-head">
-          <h2 id="notes-import-title">ノートを取り込む</h2>
+          <h2 id="notes-import-title">
+            {mode === "files" ? "ファイルを取り込む" : "ひな形から作る"}
+          </h2>
           <button type="button" className="notes-btn" onClick={onClose}>
             閉じる
           </button>

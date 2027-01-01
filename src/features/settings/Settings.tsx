@@ -23,6 +23,7 @@ import { usePendingCount } from "../routines/usePendingCount";
 import "../routines/pendingBadge.css";
 import { SettingsNumberInput } from "./SettingsNumberInput";
 import { useWindowFontSize } from "./windowFontSize";
+import OcrProgressHint from "../ocr/OcrProgressHint";
 import { LlmEndpointModelField } from "./LlmEndpointModelField";
 import { ConnectionTestResult, type ConnectionTest } from "./ConnectionTestResult";
 import { useConfirm } from "../../components/ConfirmDialog";
@@ -1134,10 +1135,32 @@ export default function Settings() {
       if (cancelled) fn();
       else unlistenReady = fn;
     });
+    let unlistenTab: (() => void) | undefined;
+    void listen<string>("settings-open-tab", (event) => {
+      const next = event.payload;
+      if (
+        next === "howto" ||
+        next === "folders" ||
+        next === "mail" ||
+        next === "chatwork" ||
+        next === "calendar" ||
+        next === "words" ||
+        next === "options" ||
+        next === "llm" ||
+        next === "remote" ||
+        next === "credits"
+      ) {
+        setTab(next);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenTab = fn;
+    });
     return () => {
       cancelled = true;
       unlistenFocus?.();
       unlistenReady?.();
+      unlistenTab?.();
     };
   }, []);
 
@@ -2508,6 +2531,7 @@ export default function Settings() {
             ))}
           </ul>
         </nav>
+        <OcrProgressHint />
         <footer className="settings-sidebar-foot">
           <button
             type="button"
@@ -3707,6 +3731,11 @@ export default function Settings() {
                     ),
                   )}
                 </select>
+              </label>
+              <label>
+                <span className="field-label">チャットを開く</span>
+                <span className="field-leader" aria-hidden="true" />
+                <span>Ctrl + Alt + C</span>
               </label>
             </div>
           </SettingsSection>

@@ -122,6 +122,7 @@ describe("ModelSwitcher", () => {
     fireEvent.click(screen.getByRole("button", { name: "モデルの切り替え（使用中: model-a）" }));
     await screen.findByRole("tab", { name: "サブ" });
     fireEvent.click(screen.getByRole("tab", { name: "サブ" }));
+    expect(screen.getByText("調査や文書作業を別モデルへ分担します")).toBeTruthy();
     expect(screen.getByRole("button", { name: "使わない", pressed: true })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "model-c" }));

@@ -2256,7 +2256,7 @@ body.md-col-resizing {
   margin: 0;
   padding: 4px 6px;
   color: var(--muted);
-  font-size: 0.8em;
+  font-size: max(12px, 0.86em);
 }
 
 .chat-model-option {
