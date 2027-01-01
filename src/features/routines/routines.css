@@ -56,7 +56,7 @@
 .routines-main-head .routines-btn {
   flex-shrink: 0;
   white-space: nowrap;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: 1.2;
   padding: 4px 8px;
 }
@@ -116,7 +116,7 @@
 .routines-muted,
 .routines-empty {
   color: var(--muted);
-  font-size: 0.85em;
+  font-size: max(12px, calc(12em / 14));
 }
 
 .routines-sidebar-foot {
@@ -131,6 +131,8 @@
 .routines-nav-link {
   position: relative;
   padding: 6px;
+  min-width: 24px;
+  min-height: 24px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -344,7 +346,7 @@
   border-radius: 999px;
   background: #c4302b;
   color: #fff;
-  font-size: 0.75em;
+  font-size: max(12px, calc(12em / 14));
   line-height: 1.4;
 }
 
@@ -373,7 +375,7 @@
   }
 
   .routines-main-head .routines-btn {
-    font-size: min(0.85rem, 15px);
+    font-size: max(12px, min(calc(12 * 1rem / 14), 15px));
     padding: 3px 5px;
   }
 }
@@ -383,15 +385,21 @@
   top: -3px;
   right: -5px;
   box-sizing: border-box;
-  min-width: 14px;
-  height: 14px;
+  min-width: 16px;
+  height: 16px;
   padding: 0 3px;
   border-radius: 999px;
   background: #c4302b;
   color: #fff;
-  font-size: 10px;
-  line-height: 14px;
+  font-size: 12px;
+  line-height: 16px;
   text-align: center;
+}
+
+.routines-unsaved {
+  color: var(--muted);
+  font-size: max(12px, calc(12 * 1rem / 14));
+  font-weight: 650;
 }
 
 .chat-nav-link,

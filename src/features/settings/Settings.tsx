@@ -27,6 +27,9 @@ import OcrProgressHint from "../ocr/OcrProgressHint";
 import { LlmEndpointModelField } from "./LlmEndpointModelField";
 import { ConnectionTestResult, type ConnectionTest } from "./ConnectionTestResult";
 import { useConfirm } from "../../components/ConfirmDialog";
+import { decideAppKey, modalBlocksAppKeys } from "../../appKeys";
+import { SETTINGS_SAVE_TABS, SETTINGS_TAB_GROUPS, type SettingsTabId } from "./settingsNav";
+import { settingsFormDirty } from "./settingsDirty";
 import {
   applyNumberDrafts,
   clampSettingsData,
@@ -189,17 +192,7 @@ type CalendarFolderRow = {
   eventCount?: number;
 };
 
-type TabId =
-  | "howto"
-  | "folders"
-  | "mail"
-  | "chatwork"
-  | "calendar"
-  | "words"
-  | "options"
-  | "llm"
-  | "remote"
-  | "credits";
+type TabId = SettingsTabId;
 
 type IndexProgressPayload = {
   folderId: number;
@@ -383,7 +376,7 @@ function OcrSettings({
 
   const showProgress = status != null && status.total > 0 && (status.current < status.total || status.paused);
   return (
-    <section>
+    <div className="ocr-settings">
       <h2 className="settings-heading">
         <span className="settings-heading-text">スキャン文書の読み取り</span>
         <HelpTip
@@ -464,7 +457,7 @@ function OcrSettings({
         <p className="msg">{textLine(status?.downloadMessage)}</p>
       ) : null}
       {busy ? <p className="msg">{busy}</p> : null}
-    </section>
+    </div>
   );
 }
 
@@ -496,19 +489,6 @@ const SEARCH_MODE_OPTIONS = [
   { value: "remote", label: "ホストのみ" },
   { value: "hybrid", label: "ハイブリッド（ローカル＋ホスト）" },
 ] as const;
-
-const TABS: { id: TabId; label: string }[] = [
-  { id: "howto", label: "操作方法" },
-  { id: "folders", label: "フォルダ設定" },
-  { id: "mail", label: "メール設定" },
-  { id: "chatwork", label: "Chatwork" },
-  { id: "calendar", label: "予定表" },
-  { id: "words", label: "辞書登録" },
-  { id: "options", label: "各種設定" },
-  { id: "llm", label: "ローカルLLM" },
-  { id: "remote", label: "インデックス共有" },
-  { id: "credits", label: "クレジット" },
-];
 
 const APP_VERSION = "1.48.9";
 
@@ -919,6 +899,11 @@ export default function Settings() {
     error: string;
   } | null>(null);
   const [indexing, setIndexing] = useState(false);
+  const indexingRef = useRef(false);
+  function setIndexingBusy(next: boolean) {
+    indexingRef.current = next;
+    setIndexing(next);
+  }
   const [busyFolderId, setBusyFolderId] = useState<number | null>(null);
   const [indexProgress, setIndexProgress] = useState<IndexProgressPayload | null>(
     null,
@@ -961,17 +946,33 @@ export default function Settings() {
   const [mailIndexedCount, setMailIndexedCount] = useState(0);
   const [chatworkRooms, setChatworkRooms] = useState<ChatworkRoomRow[]>([]);
   const [chatworkTokenDraft, setChatworkTokenDraft] = useState("");
+  const chatworkTokenDraftRef = useRef("");
+  chatworkTokenDraftRef.current = chatworkTokenDraft;
   const [chatworkHasToken, setChatworkHasToken] = useState(false);
   const [chatworkTest, setChatworkTest] = useState<LlmRowTestState | null>(null);
   const [chatworkBusy, setChatworkBusy] = useState(false);
+  const chatworkBusyRef = useRef(false);
   const [chatworkProgress, setChatworkProgress] = useState<ChatworkSyncProgressPayload | null>(
     null,
   );
   const [chatworkIndexedCount, setChatworkIndexedCount] = useState(0);
   const settingsRef = useRef<SettingsData | null>(null);
+  const [savedSettings, setSavedSettings] = useState<SettingsData | null>(null);
+  const savedSettingsRef = useRef<SettingsData | null>(null);
+  const tabRef = useRef<TabId>("howto");
+  tabRef.current = tab;
+  const editingWordIdRef = useRef<number | null>(null);
+  editingWordIdRef.current = editingWordId;
+  const editingWordDraftRef = useRef("");
+  editingWordDraftRef.current = editingWordDraft;
+  const publicPathOpenIdRef = useRef<number | null>(null);
+  publicPathOpenIdRef.current = publicPathOpenId;
+  const publicPathDraftsRef = useRef<Record<number, string>>({});
+  publicPathDraftsRef.current = publicPathDrafts;
   const dirtyChatFields = useRef(new Set<ChatEditableField>());
   const numberDraftsRef = useRef<Partial<Record<SettingsNumberKey, string>>>({});
   const [numberEpoch, setNumberEpoch] = useState(0);
+  const [draftTick, setDraftTick] = useState(0);
   const bootstrappingRef = useRef(false);
 
   useEffect(() => {
@@ -1007,6 +1008,35 @@ export default function Settings() {
     return () => window.removeEventListener("keydown", onKey);
   }, [publicPathOpenId]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalBlocksAppKeys()) return;
+      const action = decideAppKey(e);
+      if (action !== "save") return;
+      e.preventDefault();
+      if (e.repeat) return;
+      const currentTab = tabRef.current;
+      if (currentTab === "words" && editingWordIdRef.current != null) {
+        void saveSearchWord(editingWordIdRef.current);
+        return;
+      }
+      if (currentTab === "folders" && publicPathOpenIdRef.current != null) {
+        if (indexingRef.current) return;
+        void savePublicPath(publicPathOpenIdRef.current);
+        return;
+      }
+      if (currentTab === "chatwork") {
+        void saveChatworkTab();
+        return;
+      }
+      if (SETTINGS_SAVE_TABS.has(currentTab)) {
+        void saveSettings();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   useLayoutEffect(() => {
     if (folderMenuId == null || !folderMenuBtnRef.current) return;
     const rect = folderMenuBtnRef.current.getBoundingClientRect();
@@ -1029,6 +1059,7 @@ export default function Settings() {
 
   useEffect(() => {
     setFolderMenuId(null);
+    setPublicPathOpenId(null);
   }, [tab]);
 
   async function reload(opts?: { retry?: boolean }) {
@@ -1039,6 +1070,8 @@ export default function Settings() {
     dirtyChatFields.current.clear();
     setSettings(s);
     settingsRef.current = s;
+    savedSettingsRef.current = s;
+    setSavedSettings(s);
     replaceLlmEndpointIds(s.llmEndpoints.map(() => allocLlmEndpointId()));
     setLoadError(null);
     const nextFolders = await invoke<FolderRow[]>("list_folders");
@@ -1186,6 +1219,31 @@ export default function Settings() {
             next.calendarTruncated = fresh.calendarTruncated;
             settingsRef.current = next;
             return next;
+          });
+          setSavedSettings((current) => {
+            if (!current) {
+              savedSettingsRef.current = fresh;
+              return fresh;
+            }
+            let nextSaved = mergeUntouchedChatFields(
+              current,
+              fresh,
+              dirtyChatFields.current,
+            );
+            if (!dirtyChatFields.current.has("llmEndpoints")) {
+              nextSaved = withEndpoints(nextSaved, nextSaved.llmEndpoints);
+            }
+            nextSaved = {
+              ...nextSaved,
+              mailLastSyncAt: fresh.mailLastSyncAt,
+              calendarLastSyncAt: fresh.calendarLastSyncAt,
+              calendarTruncated: fresh.calendarTruncated,
+              chatworkLastSyncAt: fresh.chatworkLastSyncAt,
+              ocrEngine: fresh.ocrEngine,
+              ocrPaused: fresh.ocrPaused,
+            };
+            savedSettingsRef.current = nextSaved;
+            return nextSaved;
           });
           void invoke<EmailFolderRow[]>("mail_list_folders")
             .then(setMailFolders)
@@ -1440,8 +1498,10 @@ export default function Settings() {
   }
 
   async function saveChatworkToken() {
-    const token = chatworkTokenDraft.trim();
-    if (!token) return;
+    if (chatworkBusyRef.current) return false;
+    const token = chatworkTokenDraftRef.current.trim();
+    if (!token) return false;
+    chatworkBusyRef.current = true;
     setChatworkBusy(true);
     try {
       await invoke("chatwork_set_token", { token });
@@ -1449,10 +1509,30 @@ export default function Settings() {
       setChatworkHasToken(true);
       setMessage("API トークンを保存しました");
       setChatworkTest(null);
+      return true;
     } catch (err) {
       setMessage(`トークンの保存に失敗: ${String(err)}`);
+      return false;
     } finally {
+      chatworkBusyRef.current = false;
       setChatworkBusy(false);
+    }
+  }
+
+  async function saveChatworkTab() {
+    if (chatworkBusyRef.current) return;
+    const tokenDirty = Boolean(chatworkTokenDraftRef.current.trim());
+    const settingsDirty = settingsFormDirty(
+      settingsRef.current as unknown as Record<string, unknown> | null,
+      savedSettingsRef.current as unknown as Record<string, unknown> | null,
+      numberDraftsRef.current as Record<string, string>,
+    );
+    if (tokenDirty) {
+      const saved = await saveChatworkToken();
+      if (!saved) return;
+    }
+    if (settingsDirty) {
+      await saveSettings();
     }
   }
 
@@ -1693,6 +1773,7 @@ export default function Settings() {
 
   function commitNumberField(field: SettingsNumberKey, value: number) {
     delete numberDraftsRef.current[field];
+    setDraftTick((n) => n + 1);
     const base = settingsRef.current;
     if (!base || base[field] === value) return;
     const next = { ...base, [field]: value };
@@ -1709,6 +1790,7 @@ export default function Settings() {
         draftsRef={numberDraftsRef}
         epoch={numberEpoch}
         onCommit={commitNumberField}
+        onDraftChange={() => setDraftTick((n) => n + 1)}
       />
     );
   }
@@ -1727,6 +1809,8 @@ export default function Settings() {
       dirtyChatFields.current.clear();
       settingsRef.current = normalized;
       setSettings(normalized);
+      savedSettingsRef.current = normalized;
+      setSavedSettings(normalized);
       syncLlmEndpointIds(next.llmEndpoints, normalized.llmEndpoints);
       setMessage("設定を保存しました（ショートカット変更はすぐに反映されます）");
     } catch (e) {
@@ -1737,7 +1821,7 @@ export default function Settings() {
   async function addFolder() {
     const path = folderInput.trim();
     if (!path) return;
-    setIndexing(true);
+    setIndexingBusy(true);
     try {
       const row = await invoke<FolderRow>("add_folder", { path });
       setFolderInput("");
@@ -1765,7 +1849,7 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
@@ -1792,8 +1876,9 @@ export default function Settings() {
   }
 
   async function savePublicPath(id: number) {
-    const publicPath = (publicPathDrafts[id] ?? "").trim();
-    setIndexing(true);
+    if (indexingRef.current) return;
+    const publicPath = (publicPathDraftsRef.current[id] ?? "").trim();
+    setIndexingBusy(true);
     setBusyFolderId(id);
     setIndexProgress(null);
     try {
@@ -1812,7 +1897,7 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
@@ -1838,7 +1923,7 @@ export default function Settings() {
       title: "変更後のフォルダ場所を選択",
     });
     if (typeof selected !== "string" || !selected) return;
-    setIndexing(true);
+    setIndexingBusy(true);
     setBusyFolderId(id);
     setIndexProgress(null);
     try {
@@ -1853,12 +1938,12 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
   async function runReindexFolder(id: number) {
-    setIndexing(true);
+    setIndexingBusy(true);
     setBusyFolderId(id);
     setIndexProgress(null);
     try {
@@ -1876,7 +1961,7 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
@@ -1921,7 +2006,7 @@ export default function Settings() {
   }
 
   async function saveSearchWord(id: number) {
-    const word = editingWordDraft.trim();
+    const word = editingWordDraftRef.current.trim();
     if (!word) return;
     try {
       await invoke("update_search_word", { id, word });
@@ -2082,7 +2167,7 @@ export default function Settings() {
   }
 
   async function runReindex() {
-    setIndexing(true);
+    setIndexingBusy(true);
     setIndexProgress(null);
     setMessage("全フォルダを再構築中…");
     try {
@@ -2100,7 +2185,7 @@ export default function Settings() {
     } finally {
       setBusyFolderId(null);
       setIndexProgress(null);
-      setIndexing(false);
+      setIndexingBusy(false);
     }
   }
 
@@ -2200,6 +2285,8 @@ export default function Settings() {
     dirtyChatFields.current.delete("llmSubagentModel");
     setSettings(saved);
     settingsRef.current = saved;
+    savedSettingsRef.current = saved;
+    setSavedSettings(saved);
     setLlmModelsByRow((prev) => remapIndexedRecordByEndpoints(prev, before, saved.llmEndpoints));
     const alive = new Set(llmEndpointIdsRef.current);
     setLlmTestByRow((prev) => {
@@ -2461,6 +2548,13 @@ export default function Settings() {
   const shownRemoteTest =
     settings && remoteTest?.key === remoteTestKey(settings) ? remoteTest : null;
 
+  const formDirty = settingsFormDirty(
+    settings as unknown as Record<string, unknown> | null,
+    savedSettings as unknown as Record<string, unknown> | null,
+    numberDraftsRef.current as Record<string, string>,
+  );
+  void draftTick;
+
   const clientUrlHint =
     lanIp && settings
       ? `http://${lanIp}:${settings.remoteServerPort}`
@@ -2508,28 +2602,33 @@ export default function Settings() {
           <h1>設定</h1>
         </header>
         <nav className="settings-sidebar-body" aria-label="設定グループ">
-          <ul className="settings-nav-list">
-            {TABS.map((t) => (
-              <li key={t.id}>
-                <button
-                  type="button"
-                  id={`tab-${t.id}`}
-                  className={
-                    tab === t.id ? "settings-nav-item active" : "settings-nav-item"
-                  }
-                  aria-current={tab === t.id ? "page" : undefined}
-                  onClick={() => {
-                    setTab(t.id);
-                    setMessage("");
-                    setEditingWordId(null);
-                    setEditingWordDraft("");
-                  }}
-                >
-                  {t.label}
-                </button>
-              </li>
-            ))}
-          </ul>
+          {SETTINGS_TAB_GROUPS.map((group) => (
+            <div key={group.id} className="settings-nav-group">
+              <p className="settings-nav-group-title">{group.label}</p>
+              <ul className="settings-nav-list">
+                {group.tabs.map((t) => (
+                  <li key={t.id}>
+                    <button
+                      type="button"
+                      id={`tab-${t.id}`}
+                      className={
+                        tab === t.id ? "settings-nav-item active" : "settings-nav-item"
+                      }
+                      aria-current={tab === t.id ? "page" : undefined}
+                      onClick={() => {
+                        setTab(t.id);
+                        setMessage("");
+                        setEditingWordId(null);
+                        setEditingWordDraft("");
+                      }}
+                    >
+                      {t.label}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
         </nav>
         <OcrProgressHint />
         <footer className="settings-sidebar-foot">
@@ -2649,11 +2748,10 @@ export default function Settings() {
           id="panel-folders"
           aria-labelledby="tab-folders"
         >
-          <section>
-            <h2 className="settings-heading">
-              <span className="settings-heading-text">検索対象フォルダ</span>
-              <HelpTip text="ここに追加したフォルダ内の文書がこの PC の検索対象になります。LAN 共有がオンのときは、出すフォルダだけ「共有」にしてください。入れ子の登録フォルダがあるときは、内側の切替が勝ちます。" />
-            </h2>
+          <SettingsSection
+            title="検索対象フォルダ"
+            tip="ここに追加したフォルダ内の文書がこの PC の検索対象になります。LAN 共有がオンのときは、出すフォルダだけ「共有」にしてください。入れ子の登録フォルダがあるときは、内側の切替が勝ちます。"
+          >
             <div className="row">
               <input
                 placeholder="例: D:\事件 または \\他PC\共有"
@@ -2929,13 +3027,9 @@ export default function Settings() {
                 })
               )}
             </ul>
-          </section>
+          </SettingsSection>
 
-          <section>
-            <h2 className="settings-heading">
-              <span className="settings-heading-text">除外フォルダ</span>
-              <HelpTip text="検索・インデックスから除外するパスを指定します。" />
-            </h2>
+          <SettingsSection title="除外フォルダ" tip="検索・インデックスから除外するパスを指定します。">
             <div className="row">
               <input
                 placeholder="除外するフォルダパス"
@@ -2967,13 +3061,13 @@ export default function Settings() {
                 ))
               )}
             </ul>
-          </section>
+          </SettingsSection>
 
-          <section>
-            <h2 className="settings-heading">
+          <SettingsSection title="インデックスと読み取り">
+            <h3 className="settings-heading">
               <span className="settings-heading-text">インデックス</span>
               <HelpTip text="登録フォルダ内の PDF / DOCX / DOC / JTD / XLS / XLSX / TXT / Markdown / HTML / JSON を検索用に登録します。文字のないスキャン PDF と JPG / PNG は、そのインデックスが終わってから 1 件ずつ OCR します。既存フォルダのファイル変更は自動監視されるため、通常はフォルダ追加時の自動インデックスだけで十分です。全フォルダ再構築は、インデックスの不整合を直すときだけ使ってください。" />
-            </h2>
+            </h3>
             <button
               type="button"
               className="primary"
@@ -2987,7 +3081,6 @@ export default function Settings() {
                 : "全フォルダを再構築"}
             </button>
             {message ? <p className="msg">{message}</p> : null}
-          </section>
 
           <OcrSettings
             onSynced={(engine, paused) => {
@@ -2999,6 +3092,7 @@ export default function Settings() {
               });
             }}
           />
+          </SettingsSection>
         </div>
       ) : null}
 
@@ -3075,6 +3169,11 @@ export default function Settings() {
               />
             </div>
             <div className="row">
+              {formDirty ? (
+                <p className="settings-unsaved" role="status">
+                  未保存
+                </p>
+              ) : null}
               <button
                 type="button"
                 className="primary"
@@ -3202,6 +3301,11 @@ export default function Settings() {
               </label>
             </div>
             <div className="row">
+              {chatworkTokenDraft.trim() ? (
+                <p className="settings-unsaved" role="status">
+                  未保存
+                </p>
+              ) : null}
               <button
                 type="button"
                 className="primary"
@@ -3270,6 +3374,11 @@ export default function Settings() {
               />
             </div>
             <div className="row">
+              {formDirty ? (
+                <p className="settings-unsaved" role="status">
+                  未保存
+                </p>
+              ) : null}
               <button
                 type="button"
                 className="primary"
@@ -3397,6 +3506,11 @@ export default function Settings() {
               </SettingNumberRow>
             </div>
             <div className="row">
+              {formDirty ? (
+                <p className="settings-unsaved" role="status">
+                  未保存
+                </p>
+              ) : null}
               <button type="button" onClick={() => void saveSettings()}>
                 設定を保存
               </button>
@@ -3633,6 +3747,11 @@ export default function Settings() {
                           }}
                         />
                         <span className="search-word-actions">
+                          {editingWordDraft !== w.word ? (
+                            <span className="settings-unsaved" role="status">
+                              未保存
+                            </span>
+                          ) : null}
                           <button type="button" onClick={() => void saveSearchWord(w.id)}>
                             保存
                           </button>
@@ -3737,6 +3856,26 @@ export default function Settings() {
                 <span className="field-leader" aria-hidden="true" />
                 <span>Ctrl + Alt + C</span>
               </label>
+              <label>
+                <span className="field-label">新しいノート</span>
+                <span className="field-leader" aria-hidden="true" />
+                <span>Ctrl + N</span>
+              </label>
+              <label>
+                <span className="field-label">検索・絞り込み</span>
+                <span className="field-leader" aria-hidden="true" />
+                <span>Ctrl + F</span>
+              </label>
+              <label>
+                <span className="field-label">保存</span>
+                <span className="field-leader" aria-hidden="true" />
+                <span>Ctrl + S</span>
+              </label>
+              <label>
+                <span className="field-label">名前の変更</span>
+                <span className="field-leader" aria-hidden="true" />
+                <span>F2</span>
+              </label>
             </div>
           </SettingsSection>
           <SettingsSection
@@ -3833,6 +3972,11 @@ export default function Settings() {
               </label>
             </div>
           </SettingsSection>
+          {formDirty ? (
+            <p className="settings-unsaved" role="status">
+              未保存
+            </p>
+          ) : null}
           <button type="button" className="primary settings-save" onClick={() => void saveSettings()}>
             設定を保存
           </button>
@@ -3847,11 +3991,10 @@ export default function Settings() {
           id="panel-llm"
           aria-labelledby="tab-llm"
         >
-          <section>
-            <h2 className="settings-heading">
-              <span className="settings-heading-text">ローカルLLM</span>
-              <HelpTip text="OpenAI 互換の /v1/chat/completions に接続します。ホストとポートだけ書いた場合は保存時に /v1 を付けます。接続先は複数登録できます。優先は1つまでです。優先がないとき、オフでは先頭の接続先だけを使い、オンでは送る直前に動いている接続先と処理件数を見て選び、その回答が終わるまで変えません。優先があるとき、オンでもその接続先が応答すればそれを使います。処理中でも応答すれば優先のままです。応答しないときだけ、ほかの動いている接続先から処理件数が少ないものを選びます。オフのときは優先の接続先だけを使い、そこへ接続できないときはほかへは接続しません。モデルが空のときは一覧の先頭を選びます。思考は常にオンです。待ち時間、往復回数、検索件数、コンテキスト上限はサーバに合わせて内部で大きめに取ります。" />
-            </h2>
+          <SettingsSection
+            title="接続"
+            tip="OpenAI 互換の /v1/chat/completions に接続します。ホストとポートだけ書いた場合は保存時に /v1 を付けます。接続先は複数登録できます。優先は1つまでです。優先がないとき、オフでは先頭の接続先だけを使い、オンでは送る直前に動いている接続先と処理件数を見て選び、その回答が終わるまで変えません。優先があるとき、オンでもその接続先が応答すればそれを使います。処理中でも応答すれば優先のままです。応答しないときだけ、ほかの動いている接続先から処理件数が少ないものを選びます。オフのときは優先の接続先だけを使い、そこへ接続できないときはほかへは接続しません。モデルが空のときは一覧の先頭を選びます。思考は常にオンです。待ち時間、往復回数、検索件数、コンテキスト上限はサーバに合わせて内部で大きめに取ります。"
+          >
             {settings.llmEndpoints.some((ep) => llmUrlLooksRemote(ep.url)) ? (
               <p className="msg">
                 URL がこの PC 以外を指しています。インデックスの本文が外部へ送られる可能性があります。
@@ -3874,59 +4017,6 @@ export default function Settings() {
                 >
                   <option value="off">オフ</option>
                   <option value="on">オン</option>
-                </select>
-              </label>
-              <label>
-                <span className="field-label">
-                  サブエージェントの接続先
-                  <HelpTip text="調査や文書作業を、登録した接続先のモデルへ任せます。同じ接続先でも、親とは別のモデルを選べます。使わないときは親の会話だけで動きます。自動切り替えは使わず、選んだ接続先だけへ送ります。接続できないときは親が自分で続けます。" />
-                </span>
-                <span className="field-leader" aria-hidden="true" />
-                <select
-                  aria-label="サブエージェントの接続先"
-                  value={(() => {
-                    const model = displayedSubagentModel(settings);
-                    return settings.llmSubagentEndpoint >= 0 && model
-                      ? subagentOptionValue(settings.llmSubagentEndpoint, model)
-                      : "";
-                  })()}
-                  onChange={(e) => {
-                    dirtyChatFields.current.add("llmSubagentEndpoint");
-                    dirtyChatFields.current.add("llmSubagentModel");
-                    const picked = parseSubagentOption(e.target.value);
-                    setSettings({
-                      ...settings,
-                      llmSubagentEndpoint: picked ? picked.endpoint : -1,
-                      llmSubagentModel: picked ? picked.model : "",
-                    });
-                  }}
-                >
-                  <option value="">使わない</option>
-                  {settings.llmEndpoints.map((ep, index) => {
-                    if (!ep.url.trim()) return null;
-                    const extra =
-                      settings.llmSubagentEndpoint === index
-                        ? displayedSubagentModel(settings)
-                        : "";
-                    const models = subagentModelsForRow(
-                      ep.model,
-                      llmModelsByRow[index] ?? [],
-                      extra,
-                    );
-                    if (!models.length) return null;
-                    return (
-                      <optgroup key={`subagent-endpoint-${index}`} label={`接続先 ${index + 1}`}>
-                        {models.map((model) => (
-                          <option
-                            key={`subagent-model-${index}-${model}`}
-                            value={subagentOptionValue(index, model)}
-                          >
-                            {model}
-                          </option>
-                        ))}
-                      </optgroup>
-                    );
-                  })}
                 </select>
               </label>
             </div>
@@ -4029,6 +4119,65 @@ export default function Settings() {
                 接続先を追加
               </button>
             </div>
+          </SettingsSection>
+          <SettingsSection title="モデル">
+            <div className="options-form">
+              <label>
+                <span className="field-label">
+                  サブエージェントの接続先
+                  <HelpTip text="調査や文書作業を、登録した接続先のモデルへ任せます。同じ接続先でも、親とは別のモデルを選べます。使わないときは親の会話だけで動きます。自動切り替えは使わず、選んだ接続先だけへ送ります。接続できないときは親が自分で続けます。" />
+                </span>
+                <span className="field-leader" aria-hidden="true" />
+                <select
+                  aria-label="サブエージェントの接続先"
+                  value={(() => {
+                    const model = displayedSubagentModel(settings);
+                    return settings.llmSubagentEndpoint >= 0 && model
+                      ? subagentOptionValue(settings.llmSubagentEndpoint, model)
+                      : "";
+                  })()}
+                  onChange={(e) => {
+                    dirtyChatFields.current.add("llmSubagentEndpoint");
+                    dirtyChatFields.current.add("llmSubagentModel");
+                    const picked = parseSubagentOption(e.target.value);
+                    setSettings({
+                      ...settings,
+                      llmSubagentEndpoint: picked ? picked.endpoint : -1,
+                      llmSubagentModel: picked ? picked.model : "",
+                    });
+                  }}
+                >
+                  <option value="">使わない</option>
+                  {settings.llmEndpoints.map((ep, index) => {
+                    if (!ep.url.trim()) return null;
+                    const extra =
+                      settings.llmSubagentEndpoint === index
+                        ? displayedSubagentModel(settings)
+                        : "";
+                    const models = subagentModelsForRow(
+                      ep.model,
+                      llmModelsByRow[index] ?? [],
+                      extra,
+                    );
+                    if (!models.length) return null;
+                    return (
+                      <optgroup key={`subagent-endpoint-${index}`} label={`接続先 ${index + 1}`}>
+                        {models.map((model) => (
+                          <option
+                            key={`subagent-model-${index}-${model}`}
+                            value={subagentOptionValue(index, model)}
+                          >
+                            {model}
+                          </option>
+                        ))}
+                      </optgroup>
+                    );
+                  })}
+                </select>
+              </label>
+            </div>
+          </SettingsSection>
+          <SettingsSection title="動作">
             <div className="options-form">
               <label>
                 <span className="field-label">
@@ -4097,8 +4246,13 @@ export default function Settings() {
                 チャットを開く
               </button>
             </div>
-          </section>
+          </SettingsSection>
           <section>
+            {formDirty ? (
+              <p className="settings-unsaved" role="status">
+                未保存
+              </p>
+            ) : null}
             <button type="button" className="primary" onClick={() => void saveSettings()}>
               設定を保存
             </button>
@@ -4250,6 +4404,11 @@ export default function Settings() {
 </SettingsSection>
 
           <section>
+            {formDirty ? (
+              <p className="settings-unsaved" role="status">
+                未保存
+              </p>
+            ) : null}
             <button type="button" className="primary" onClick={() => void saveSettings()}>
               設定を保存
             </button>

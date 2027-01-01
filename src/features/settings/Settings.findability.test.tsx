@@ -120,6 +120,12 @@ describe("settings findability", () => {
     const panel = await screen.findByRole("region", { name: "各種設定" });
     expect(panel.textContent).toContain("チャットを開く");
     expect(panel.textContent).toContain("Ctrl + Alt + C");
+    expect(panel.textContent).toContain("新しいノート");
+    expect(panel.textContent).toContain("Ctrl + N");
+    expect(panel.textContent).toContain("検索・絞り込み");
+    expect(panel.textContent).toContain("Ctrl + F");
+    expect(panel.textContent).toContain("Ctrl + S");
+    expect(panel.textContent).toContain("F2");
     expect(panel.querySelector("details")).toBeNull();
   });
 

@@ -232,7 +232,7 @@
   background: var(--accent-soft);
   color: inherit;
   font: inherit;
-  font-size: 0.85em;
+  font-size: max(12px, calc(12em / 14));
   border-radius: 999px;
   padding: 0 0.4em;
   margin: 0 0.1em;

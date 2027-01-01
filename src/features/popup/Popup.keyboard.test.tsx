@@ -489,4 +489,49 @@ describe("Popup arrows after a result button was clicked", () => {
     expect(calls("show_preview_window")).toHaveLength(2);
     expect(calls("open_hit")).toHaveLength(0);
   });
+
+  it("focuses the query with Ctrl+F and ignores it while the IME is composing", async () => {
+    const { default: Popup } = await import("./Popup");
+    render(<Popup />);
+    const input = screen.getByRole("textbox");
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(document.activeElement).toBe(input);
+    input.blur();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true, isComposing: true, keyCode: 229 });
+    expect(document.activeElement).not.toBe(input);
+    fireEvent.keyDown(window, { key: "Enter", ctrlKey: true });
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === "open_hit")).toHaveLength(0);
+  });
+
+  it("leaves Ctrl+F in the folder filter and ignores it while composing", async () => {
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_search_scopes") {
+        return { scopes: [{ path: "C:/cases", label: "cases", isRoot: true }] };
+      }
+      return base(cmd, args);
+    });
+    const { default: Popup } = await import("./Popup");
+    render(<Popup />);
+    await typeQuery("売掛金");
+    fireEvent.click(screen.getByRole("button", { name: "検索対象フォルダを絞る" }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const filter = screen.getByPlaceholderText("フォルダ名で絞り込み…");
+    filter.focus();
+    expect(fireEvent.keyDown(window, { key: "f", ctrlKey: true })).toBe(false);
+    expect(document.activeElement).toBe(filter);
+  });
+
+  it("ignores Ctrl+F while the query is composing", async () => {
+    const { default: Popup } = await import("./Popup");
+    render(<Popup />);
+    const input = screen.getByPlaceholderText('検索 "隣接" -除外');
+    fireEvent.compositionStart(input);
+    input.blur();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(document.activeElement).not.toBe(input);
+  });
 });

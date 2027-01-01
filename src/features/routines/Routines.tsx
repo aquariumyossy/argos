@@ -22,6 +22,7 @@ import { RoutineResultBody } from "./RoutineResultBody";
 import { usePendingCount } from "./usePendingCount";
 import { useConfirm } from "../../components/ConfirmDialog";
 import OcrProgressHint from "../ocr/OcrProgressHint";
+import { decideAppKey, modalBlocksAppKeys } from "../../appKeys";
 import "./routines.css";
 
 type ScheduleKind = "daily" | "weekly" | "interval" | "once";
@@ -288,6 +289,7 @@ export default function Routines() {
   const creatingRef = useRef(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [runningStep, setRunningStep] = useState("");
   const [pendingByRoutine, setPendingByRoutine] = useState<Record<string, number>>({});
@@ -611,6 +613,8 @@ export default function Routines() {
   }, []);
 
   async function saveDraft() {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
@@ -634,6 +638,7 @@ export default function Routines() {
     } catch (err) {
       setError(String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -661,6 +666,11 @@ export default function Routines() {
     try {
       await invoke("routine_delete", { id: row.id });
       setOpenRun(null);
+      if (routines.every((item) => item.id === row.id)) {
+        setDraft(emptyDraft());
+        setEditing(false);
+        setCreatingMode(false);
+      }
       await load();
     } catch (err) {
       setError(String(err));
@@ -839,6 +849,25 @@ export default function Routines() {
   }, [editing, fontSize, promptExpanded, selected?.prompt, selectedId]);
 
   const badge = pendingBadgeLabel(pendingCount);
+  const formOpen = editing || creatingRef.current || !selected;
+  const routineDirty =
+    formOpen &&
+    (editing && selected
+      ? JSON.stringify(draft) !== JSON.stringify(parseSchedule(selected))
+      : JSON.stringify(draft) !== JSON.stringify(emptyDraft()));
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalBlocksAppKeys()) return;
+      if (decideAppKey(e) !== "save") return;
+      e.preventDefault();
+      if (e.repeat) return;
+      if (!formOpen || busyRef.current) return;
+      void saveDraft();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [formOpen, draft, editing, selectedId]);
 
   return (
     <div className="routines" style={{ fontSize: `${fontSize}px` }}>
@@ -1265,6 +1294,11 @@ export default function Routines() {
               この行動予定をオンにする
             </label>
             <div className="routines-actions">
+              {routineDirty ? (
+                <span className="routines-unsaved" role="status">
+                  未保存
+                </span>
+              ) : null}
               <button type="submit" className="routines-btn primary" disabled={busy}>
                 保存
               </button>

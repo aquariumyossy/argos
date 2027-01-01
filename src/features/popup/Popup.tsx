@@ -44,6 +44,7 @@ import { loadShotSeed } from "./popupShot";
 import { openPreview } from "../preview/openPreview";
 import { IconPreview } from "../preview/previewIcons";
 import { useWindowFontSize } from "../settings/windowFontSize";
+import { decideAppKey, modalBlocksAppKeys } from "../../appKeys";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
 import { useChatUnread } from "../chat/useChatUnread";
 import { pendingAriaLabel, pendingBadgeLabel } from "../routines/pendingBadge";
@@ -1672,6 +1673,25 @@ export default function Popup() {
     suggestOpen,
     suggestions,
   ]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalBlocksAppKeys()) return;
+      const action = decideAppKey(e);
+      if (action === "save") {
+        e.preventDefault();
+        return;
+      }
+      if (action !== "focus-search") return;
+      e.preventDefault();
+      if (e.repeat) return;
+      if (imeComposingRef.current || folderPickerOpen || extPickerOpen) return;
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [extPickerOpen, folderPickerOpen]);
 
   const minimizeWindow = useCallback(async () => {
     try {

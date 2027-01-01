@@ -12,13 +12,21 @@ type Props = {
   /** Bumped on save so a field that is still focused shows the committed number. */
   epoch: number;
   onCommit: (field: SettingsNumberKey, value: number) => void;
+  onDraftChange?: () => void;
 };
 
 /**
  * The visible text is whatever the user has typed, including an empty field.
  * Min, max, and the fallback are applied on blur (and by the parent on save).
  */
-export function SettingsNumberInput({ field, value, draftsRef, epoch, onCommit }: Props) {
+export function SettingsNumberInput({
+  field,
+  value,
+  draftsRef,
+  epoch,
+  onCommit,
+  onDraftChange,
+}: Props) {
   const bound = SETTINGS_NUMBER_BOUNDS[field];
   const [draft, setDraft] = useState<string | null>(null);
   const [seenEpoch, setSeenEpoch] = useState(epoch);
@@ -44,6 +52,7 @@ export function SettingsNumberInput({ field, value, draftsRef, epoch, onCommit }
     draftsRef.current[field] = raw;
     setSeenEpoch(epoch);
     setDraft(raw);
+    onDraftChange?.();
   }
 
   return (

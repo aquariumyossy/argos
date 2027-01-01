@@ -48,6 +48,7 @@ import {
 } from "./noteSourceMeta";
 import OcrProgressHint from "../ocr/OcrProgressHint";
 import { isImeEnter } from "../chat/imeEnter";
+import { decideAppKey, isEditableTarget, modalBlocksAppKeys } from "../../appKeys";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { chatUnreadAriaLabel, chatUnreadBadgeLabel } from "../chat/chatUnreadBadge";
 import { useChatUnread } from "../chat/useChatUnread";
@@ -405,6 +406,12 @@ export default function Notes() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const noteMemoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const memoDirtyRef = useRef(false);
+  const [memoUnsavedId, setMemoUnsavedId] = useState<string | null>(null);
+  const headerRenameIdRef = useRef<string | null>(null);
+  headerRenameIdRef.current = headerRenameId;
+  const renamingIdRef = useRef<string | null>(null);
+  renamingIdRef.current = renamingId;
+  const listSearchRef = useRef<HTMLInputElement | null>(null);
   const pendingMemoRef = useRef<PendingMemo | null>(null);
   const flushingMemoRef = useRef<PendingMemo | null>(null);
   const flushChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -473,6 +480,7 @@ export default function Notes() {
     if (pending) {
       pendingMemoRef.current = null;
       memoDirtyRef.current = false;
+      setMemoUnsavedId(null);
       flushingMemoRef.current = pending;
       const epoch = memoEpochRef.current;
       skipMemoReloadRef.current = { id: pending.id, at: Date.now() };
@@ -516,6 +524,7 @@ export default function Notes() {
             return;
           }
           memoDirtyRef.current = true;
+          setMemoUnsavedId(pending.id);
           pendingMemoRef.current = pending;
           setError(formatInvokeError(e));
         }
@@ -739,6 +748,7 @@ export default function Notes() {
                 if (!pendingMemoRef.current) {
                   pendingMemoRef.current = draft;
                   memoDirtyRef.current = true;
+                  setMemoUnsavedId(draft.id);
                 }
                 setError(formatInvokeError(e));
               }
@@ -977,6 +987,46 @@ export default function Notes() {
     }
   }, [flushNoteMemo, refresh]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalBlocksAppKeys()) return;
+      const action = decideAppKey(e);
+      if (!action) return;
+      if (action === "new-note") {
+        if (isEditableTarget(e.target)) return;
+        e.preventDefault();
+        if (e.repeat) return;
+        void createNote();
+        return;
+      }
+      if (action === "focus-search") {
+        e.preventDefault();
+        if (e.repeat) return;
+        listSearchRef.current?.focus();
+        listSearchRef.current?.select();
+        return;
+      }
+      if (action === "save") {
+        e.preventDefault();
+        if (e.repeat) return;
+        void flushNoteMemo();
+        return;
+      }
+      if (action === "rename") {
+        if (isEditableTarget(e.target)) return;
+        if (headerRenameIdRef.current || renamingIdRef.current) return;
+        const current = activeRef.current;
+        if (!current) return;
+        e.preventDefault();
+        if (e.repeat) return;
+        setHeaderRenameId(current.id);
+        setRenameDraft(current.title);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [createNote, flushNoteMemo]);
+
   const createImportedNote = useCallback(
     async (title: string, memo: string) => {
       const note = await invoke<NoteRow>("create_note", { title });
@@ -1049,6 +1099,7 @@ export default function Notes() {
       setActive((prev) => (prev && prev.id === id ? { ...prev, memo } : prev));
       setNotes((prev) => prev.map((n) => (n.id === id ? { ...n, memo } : n)));
       memoDirtyRef.current = true;
+      setMemoUnsavedId(id);
       pendingMemoRef.current = { id, memo };
       restoredMemoRef.current = null;
       if (noteMemoTimer.current) clearTimeout(noteMemoTimer.current);
@@ -1500,6 +1551,7 @@ export default function Notes() {
             <IconSearch />
           </span>
           <input
+            ref={listSearchRef}
             className="notes-sidebar-search-input"
             type="text"
             role="searchbox"
@@ -1736,48 +1788,55 @@ export default function Notes() {
         ) : (
           <>
             <header className="notes-main-head">
-              {headerRenameId && headerRenameId === active.id ? (
-                <form
-                  className="notes-rename-form notes-main-rename"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void commitRename(headerRenameId);
-                  }}
-                >
-                  <input
-                    autoFocus
-                    value={renameDraft}
-                    aria-label="ノートの名前"
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                    onBlur={() => void commitRename(headerRenameId)}
-                    onKeyDown={(e) => {
-                      if (isImeEnter(e)) return;
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        setHeaderRenameId(null);
-                      }
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void commitRename(headerRenameId);
-                      }
-                    }}
-                  />
-                </form>
-              ) : (
-                <h2>
-                  <button
-                    type="button"
-                    className="notes-main-title"
-                    title="ダブルクリックで名前変更"
-                    onDoubleClick={() => {
-                      setHeaderRenameId(active.id);
-                      setRenameDraft(active.title);
+              <div className="notes-main-title-row">
+                {headerRenameId && headerRenameId === active.id ? (
+                  <form
+                    className="notes-rename-form notes-main-rename"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void commitRename(headerRenameId);
                     }}
                   >
-                    {active.title || "無題のノート"}
-                  </button>
-                </h2>
-              )}
+                    <input
+                      autoFocus
+                      value={renameDraft}
+                      aria-label="ノートの名前"
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onBlur={() => void commitRename(headerRenameId)}
+                      onKeyDown={(e) => {
+                        if (isImeEnter(e)) return;
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setHeaderRenameId(null);
+                        }
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void commitRename(headerRenameId);
+                        }
+                      }}
+                    />
+                  </form>
+                ) : (
+                  <h2>
+                    <button
+                      type="button"
+                      className="notes-main-title"
+                      title="ダブルクリックで名前変更"
+                      onDoubleClick={() => {
+                        setHeaderRenameId(active.id);
+                        setRenameDraft(active.title);
+                      }}
+                    >
+                      {active.title || "無題のノート"}
+                    </button>
+                  </h2>
+                )}
+                {memoUnsavedId && active?.id === memoUnsavedId ? (
+                  <span className="notes-unsaved" role="status">
+                    未保存
+                  </span>
+                ) : null}
+              </div>
               <div className="notes-main-head-actions">
                 <ChatDestPicker
                   buttonClassName="notes-legal-toggle"

@@ -195,7 +195,7 @@
   padding: 1px 6px;
   border-radius: 999px;
   border: 1px solid var(--line);
-  font-size: 0.75rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
 }
 
@@ -213,12 +213,12 @@
   align-items: center;
   gap: 4px;
   margin: 4px 0 0 8px;
-  font-size: 0.8rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
 }
 
 .notes-import-desc {
   margin: 4px 0 0 22px;
-  font-size: 0.82rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
 }
 
@@ -258,7 +258,7 @@
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 0.85em;
+  font-size: max(12px, calc(12em / 14));
   padding: 6px 4px;
   outline: none;
 }
@@ -267,6 +267,8 @@
   border: none;
   background: transparent;
   color: var(--muted);
+  min-width: 24px;
+  min-height: 24px;
   padding: 2px 6px;
   border-radius: 6px;
   line-height: 1;
@@ -302,6 +304,8 @@
 
 .notes-nav-link {
   padding: 6px;
+  min-width: 24px;
+  min-height: 24px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -340,7 +344,8 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 18px;
+  width: 24px;
+  min-width: 24px;
   height: 28px;
   color: var(--muted);
   cursor: grab;
@@ -380,7 +385,7 @@
 
 .notes-list-hit {
   flex-shrink: 0;
-  font-size: 0.7rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
   border: 1px solid var(--line);
   border-radius: 999px;
@@ -481,9 +486,19 @@
 }
 
 .notes-pane-head-title {
-  font-size: 0.75rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
   min-width: 0;
+}
+
+.notes-unsaved {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: max(12px, calc(12 * 1rem / 14));
+  font-weight: 650;
 }
 
 .notes-pane-head-actions {
@@ -510,7 +525,8 @@
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.78rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
+  min-height: 24px;
   border-radius: 999px;
   padding: 2px 8px;
   cursor: pointer;
@@ -545,7 +561,7 @@
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 0.8rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   padding: 4px 8px;
   border-radius: 6px;
   cursor: pointer;
@@ -559,7 +575,7 @@
   margin: 0;
   padding: 6px 8px;
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
 }
 
 .notes-item.notes-item--badge {
@@ -586,7 +602,8 @@
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.75rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
+  min-height: 24px;
   border-radius: 999px;
   padding: 2px 8px;
   cursor: pointer;
@@ -616,7 +633,7 @@
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: 1.4;
   padding: 4px 8px;
   border-radius: 6px;
@@ -633,7 +650,7 @@
 .notes-toc-empty {
   margin: 0;
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
 }
 
 .notes-keep-badge {
@@ -783,6 +800,14 @@
   gap: 12px;
 }
 
+.notes-main-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
 .notes-main-head h2 {
   margin: 0;
   font-size: 1.2rem;
@@ -836,7 +861,7 @@
   color: var(--muted);
   cursor: pointer;
   font: inherit;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: 1.2;
 }
 
@@ -854,7 +879,7 @@
   color: var(--muted);
   cursor: pointer;
   font: inherit;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: 1.2;
 }
 
@@ -893,7 +918,7 @@
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   text-align: left;
   padding: 6px 8px;
   border-radius: 6px;
@@ -906,7 +931,7 @@
 
 .notes-md-helper-hint {
   flex-shrink: 0;
-  font-size: 0.75rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -941,6 +966,8 @@
   border: none;
   background: transparent;
   color: var(--muted);
+  min-width: 24px;
+  min-height: 24px;
   padding: 4px;
   border-radius: 6px;
   display: inline-flex;
@@ -1001,9 +1028,10 @@
   border: 1px solid var(--line);
   background: var(--bg-elevated);
   border-radius: 6px;
+  min-height: 24px;
   padding: 2px 8px;
   font: inherit;
-  font-size: 0.75rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
   cursor: pointer;
 }
@@ -1016,7 +1044,7 @@
 .notes-memo-mermaid-src {
   margin: 0;
   white-space: pre-wrap;
-  font-size: 0.8rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
 }
 
 .notes-memo-mermaid-host {
@@ -1035,7 +1063,7 @@
   border-radius: 6px;
   background: var(--bg-elevated);
   color: var(--ink);
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: 1.4;
   white-space: nowrap;
 }
@@ -1057,8 +1085,9 @@
 .notes-review-bar-actions button,
 .notes-inline-revert {
   font: inherit;
-  font-size: 0.75rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: 1.4;
+  min-height: 24px;
   padding: 1px 8px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -1146,12 +1175,12 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
 }
 
 .notes-task-due {
   flex-shrink: 0;
-  font-size: 0.75rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
 }
 
@@ -1160,7 +1189,8 @@
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.75rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
+  min-height: 24px;
   text-align: left;
   padding: 0 22px;
   cursor: pointer;
@@ -1173,7 +1203,7 @@
 }
 
 .notes-memo-label {
-  font-size: 0.75rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
 }
 
@@ -1320,7 +1350,7 @@
 .notes-item-page {
   color: var(--muted);
   font-weight: 500;
-  font-size: 0.85rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   flex-shrink: 0;
 }
 
@@ -1336,7 +1366,7 @@
   max-width: 100%;
   box-sizing: border-box;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   line-height: 1.35;
   overflow-wrap: anywhere;
   word-break: break-all;
@@ -1418,7 +1448,7 @@
 .notes-item-body--court-case .notes-court-row dt {
   margin: 0;
   color: var(--muted);
-  font-size: 0.85em;
+  font-size: max(12px, calc(12em / 14));
   font-weight: 600;
   line-height: 1.55;
 }
@@ -1489,7 +1519,7 @@
   justify-content: flex-start;
   gap: 6px 10px;
   width: 100%;
-  font-size: 0.72rem;
+  font-size: max(12px, calc(12 * 1rem / 14));
   color: var(--muted);
   line-height: 1.3;
   text-align: left;
