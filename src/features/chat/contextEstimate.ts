@@ -1,18 +1,8 @@
-/** Japanese text is about 1.6 characters per token. Same default as the server. */
-export const CHARS_PER_TOKEN = 1.6;
 export const WARN_RATIO = 0.8;
 /** In-turn tool results. Reserved so a send stays inside the configured limit. */
 export const TOOL_RESULT_BUDGET_RATIO = 0.25;
 /** Share of the context window reserved for the model's reply. */
 export const REPLY_HEADROOM_RATIO = 0.1;
-
-export function charCount(text: string): number {
-  return [...(text || "")].length;
-}
-
-export function estimateTokens(text: string): number {
-  return Math.ceil(charCount(text) / CHARS_PER_TOKEN);
-}
 
 export function replyHeadroomTokens(limit: number): number {
   if (!(limit > 0)) return 0;
@@ -22,11 +12,6 @@ export function replyHeadroomTokens(limit: number): number {
 export function toolResultAllowanceTokens(limit: number): number {
   if (!(limit > 0)) return 0;
   return Math.floor(limit * TOOL_RESULT_BUDGET_RATIO);
-}
-
-/** Same character estimate the server uses for the tool-schema JSON. */
-export function toolSchemaTokens(schemaJson: string): number {
-  return estimateTokens(schemaJson || "");
 }
 
 /**
