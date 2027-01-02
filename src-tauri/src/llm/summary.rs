@@ -2,9 +2,10 @@
 //! The original messages stay in the database.
 
 use crate::db::{LlmMessageRow, LlmSourceRow};
+use crate::llm::calibration::Calibration;
 use crate::llm::context::{
-    estimate_tokens, message_is_replayed, reply_headroom_tokens, summary_stub_line,
-    summary_stubs_for_tool, tokens_to_chars, turn_tokens, ChatTurn, SUMMARY_TURN_ID,
+    message_is_replayed, reply_headroom_tokens, request_ceiling, summary_stub_line,
+    summary_stubs_for_tool, turn_tokens, ChatTurn, SUMMARY_TURN_ID,
 };
 
 pub const SUMMARY_PREFIX: &str = "【ここまでの要約】";
@@ -14,6 +15,8 @@ pub const SUMMARY_STATUS_TEXT: &str = "会話が長くなったため、古い�
 pub const SUMMARY_FAILURE_WARNING: &str = "要約できなかったため、古い部分を省いて送りました";
 /// Model output cap for one summary call. The disclaimer is appended after this.
 pub const SUMMARY_OUTPUT_TOKENS: usize = 2_000;
+/// Longest summary body that is stored.
+const SUMMARY_BODY_MAX_CHARS: usize = 3_200;
 /// One send summarizes at most this many fitting chunks. The rest waits for later sends.
 pub const SUMMARY_CHUNKS_PER_SEND: usize = 3;
 const SUMMARY_CLIP_NOTE: &str = "…（長いので省略しました）";
@@ -24,6 +27,12 @@ pub fn summary_request_budget(limit_tokens: usize) -> usize {
     limit_tokens
         .saturating_sub(reply_headroom_tokens(limit_tokens))
         .saturating_sub(SUMMARY_OUTPUT_TOKENS)
+}
+
+/// [`summary_request_budget`] in estimated tokens. The output reserves are taken
+/// off first, in the server's tokens; only the input is an estimate.
+pub fn calibrated_request_budget(limit_tokens: usize, calibration: Calibration) -> usize {
+    request_ceiling(calibration.window(summary_request_budget(limit_tokens)))
 }
 
 pub fn summary_system_prompt() -> String {
@@ -80,19 +89,19 @@ pub fn finalize_summary(raw: &str) -> Result<String, String> {
     if body.is_empty() {
         return Err("要約が空です".into());
     }
-    let body = clip_summary_body(body, SUMMARY_OUTPUT_TOKENS);
+    let body = clip_summary_body(body);
     if body.is_empty() {
         return Err("要約が空です".into());
     }
     Ok(format!("{body}\n{SUMMARY_DISCLAIMER}"))
 }
 
-fn clip_summary_body(body: &str, max_tokens: usize) -> String {
-    if estimate_tokens(body) <= max_tokens {
-        return body.to_string();
-    }
-    let max_chars = tokens_to_chars(max_tokens).max(1);
-    body.chars().take(max_chars).collect::<String>().trim_end().to_string()
+fn clip_summary_body(body: &str) -> String {
+    body.chars()
+        .take(SUMMARY_BODY_MAX_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 /// Shorten a summary turn by clipping its body. The prefix and the disclaimer stay.
@@ -578,7 +587,8 @@ mod tests {
     use crate::db::LLM_MESSAGE_NOTICE;
     use crate::llm::context::{
         assemble_turns, context_budget, estimate_tokens, meter_denominator, meter_usage_tokens,
-        reply_headroom_tokens, summary_trigger_reached, turn_tokens, SUMMARY_TRIGGER_RATIO,
+        reply_headroom_tokens, summary_trigger_reached, tokens_to_chars, turn_tokens,
+        SUMMARY_TRIGGER_RATIO,
     };
     use crate::llm::tools::TOOL_READ_NOTE;
 
@@ -1025,8 +1035,7 @@ mod tests {
         assert!(stored.ends_with(SUMMARY_DISCLAIMER));
         assert_eq!(stored.matches(SUMMARY_DISCLAIMER).count(), 1);
         let body = stored.trim_end_matches(SUMMARY_DISCLAIMER).trim();
-        assert!(estimate_tokens(body) <= SUMMARY_OUTPUT_TOKENS);
-        assert!(body.chars().count() < 80_000);
+        assert!(body.chars().count() <= SUMMARY_BODY_MAX_CHARS);
         let injected = summary_turn_content(&stored);
         assert_eq!(stored_text_from_turn(&injected), stored);
         assert_eq!(injected.matches(SUMMARY_DISCLAIMER).count(), 1);
@@ -1046,7 +1055,7 @@ mod tests {
         let body = "要".repeat(tokens_to_chars(1_924));
         assert_eq!(estimate_tokens(&body), 1_924);
         let stored = format!("{body}\n{SUMMARY_DISCLAIMER}");
-        let question = "問".repeat(45_000);
+        let question = "問".repeat(tokens_to_chars(28_125));
         assert_eq!(estimate_tokens(&question), 28_125);
         let history = vec![
             msg("u0", "user", "古い質問"),
@@ -1164,7 +1173,7 @@ mod tests {
         let body = "要".repeat(tokens_to_chars(1_924));
         assert_eq!(estimate_tokens(&body), 1_924);
         let stored = format!("{body}\n{SUMMARY_DISCLAIMER}");
-        let question = "問".repeat(32_000);
+        let question = "問".repeat(tokens_to_chars(20_000));
         let history = vec![
             msg("u0", "user", "古い質問"),
             msg("a1", "assistant", "古い答え"),
@@ -1321,8 +1330,8 @@ mod tests {
     fn dropped_summary_host_does_not_leave_adjacent_users() {
         let body = "要".repeat(tokens_to_chars(1_924));
         let stored = format!("{body}\n{SUMMARY_DISCLAIMER}");
-        for (limit, question_chars) in [(32_768usize, 32_000usize), (16_384, 15_000)] {
-            let question = "問".repeat(question_chars);
+        for (limit, question_tokens) in [(32_768usize, 20_000usize), (16_384, 9_375)] {
+            let question = "問".repeat(tokens_to_chars(question_tokens));
             let history = vec![
                 msg("u0", "user", "古い"),
                 msg("a1", "assistant", "答え"),
@@ -1377,7 +1386,7 @@ mod tests {
     fn minimum_summary_that_does_not_fit_is_omitted_from_the_request() {
         let body = "要".repeat(tokens_to_chars(1_924));
         let stored = format!("{body}\n{SUMMARY_DISCLAIMER}");
-        let question = "問".repeat(36_000);
+        let question = "問".repeat(tokens_to_chars(22_500));
         let history = vec![
             msg("u0", "user", "古い"),
             msg("a1", "assistant", "答え"),
@@ -1411,7 +1420,7 @@ mod tests {
             row.path = format!(r"C:\docs\資料{n}.docx");
             sources.push(row);
         }
-        let wide = "問".repeat(33_800);
+        let wide = "問".repeat(tokens_to_chars(21_125));
         let wide_history = vec![
             msg("u0", "user", "古い"),
             msg("a1", "assistant", "答え"),
@@ -1448,7 +1457,7 @@ mod tests {
     fn read_stub_moves_with_the_summary_when_the_host_turn_is_dropped() {
         let body = "要".repeat(tokens_to_chars(1_924));
         let stored = format!("{body}\n{SUMMARY_DISCLAIMER}");
-        let question = "問".repeat(32_000);
+        let question = "問".repeat(tokens_to_chars(20_000));
         let history = vec![
             msg("u0", "user", "古い"),
             msg("a1", "assistant", "答え"),
@@ -1581,12 +1590,12 @@ mod tests {
         let mut file = source("s1", "u0", 1, "契約書本文SECRET");
         file.grain = "file".into();
         file.paragraph_id.clear();
-        let question = "問".repeat(15_300);
+        let question = "問".repeat(tokens_to_chars(9_563));
         let history = vec![
             msg("u0", "user", "添付した"),
             msg("a0", "assistant", "読みました"),
             msg("u1", "user", "ホストの質問"),
-            msg("a1", "assistant", &"あ".repeat(4_000)),
+            msg("a1", "assistant", &"あ".repeat(tokens_to_chars(2_500))),
             msg("u2", "user", "その次"),
             msg("a2", "assistant", "了解"),
             msg("u3", "user", &question),
@@ -1632,7 +1641,8 @@ mod tests {
     fn summary_does_not_stub_a_recent_attachment_that_almost_fits() {
         let summary = format!("{}\n{SUMMARY_DISCLAIMER}", "要".repeat(tokens_to_chars(1_000)));
         let question = "短い質問";
-        for (limit, chars) in [(16_384usize, 15_500usize), (32_768, 33_000), (131_072, 136_000)] {
+        for (limit, body_tokens) in [(16_384usize, 9_688usize), (32_768, 20_625), (131_072, 85_000)] {
+            let chars = tokens_to_chars(body_tokens);
             let body = "添".repeat(chars);
             let mut host = source("host", "u1", 2, &body);
             host.grain = "file".into();
@@ -1663,12 +1673,12 @@ mod tests {
                 "limit {limit} budget {budget} without {without_chars} with {with_chars}"
             );
         }
-        let paragraph_body = "段".repeat(15_500);
+        let paragraph_body = "段".repeat(tokens_to_chars(9_688));
         let mut paragraph = source("para", "u1", 3, &paragraph_body);
         paragraph.grain = "unit".into();
         paragraph.paragraph_id = "p1".into();
         paragraph.origin = "tool".into();
-        let mut url = source("url", "u1", 4, &"頁".repeat(15_500));
+        let mut url = source("url", "u1", 4, &"頁".repeat(tokens_to_chars(9_688)));
         url.kind = "web".into();
         url.origin = "tool".into();
         url.path = "https://example.com/case".into();
@@ -1692,7 +1702,7 @@ mod tests {
             let blob = with.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
             let sent = repeated(&blob, ch);
             assert!(
-                sent > 15_500 / 2,
+                sent > tokens_to_chars(9_688) / 2,
                 "{label} collapsed to {sent} chars"
             );
         }

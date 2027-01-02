@@ -12,9 +12,11 @@ use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::db::{LlmEndpoint, Settings};
+use crate::llm::calibration::Calibration;
 use crate::llm::commands::{self, LlmChatDelta, ThisSendRead};
 use crate::llm::context::{
-    fit_followup_request, tool_schema_tokens, turn_tokens, ChatTurn, STOP_TOOLS_HINT,
+    cap_chars, fit_followup_request, followup_ceiling, tool_schema_tokens, turn_tokens, ChatTurn,
+    REASONING_CARRY_CAP, STOP_TOOLS_HINT,
 };
 use crate::llm::harness_metrics;
 use crate::llm::tools::{self, ToolExec};
@@ -958,7 +960,7 @@ async fn run_child<R: Runtime>(
     let mut length_prefix: Option<String> = None;
     let mut cut_hold = crate::llm::thinking::CutHold::default();
     let runaway = crate::llm::runaway_chars_for(&child_settings.llm_base_url);
-    let inject_budget = child_inject_budget(&child_settings, &schema, &turns);
+    let mut calibration = Calibration::default();
 
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -984,6 +986,8 @@ async fn run_child<R: Runtime>(
             }
         }
         if rounds > 0 {
+            let inject_budget =
+                child_inject_budget(&child_settings, &schema, &turns[..2], calibration);
             fit_followup_request(&mut turns, inject_budget);
             tools::sync_hit_memory_with_turns(&hit_memory, &turns);
         }
@@ -999,6 +1003,7 @@ async fn run_child<R: Runtime>(
             use_tools,
             runaway,
             &mut cut_hold,
+            &mut calibration,
         )
         .await
         {
@@ -1192,11 +1197,8 @@ async fn run_child<R: Runtime>(
             name: None,
             tool_call_id: None,
             tool_calls: Some(tool_calls_json),
-            reasoning: if out.reasoning.trim().is_empty() {
-                None
-            } else {
-                Some(out.reasoning.clone())
-            },
+            reasoning: Some(cap_chars(out.reasoning.trim(), REASONING_CARRY_CAP))
+                .filter(|text| !text.is_empty()),
             images: Vec::new(),
         });
 
@@ -1408,6 +1410,7 @@ async fn stream_child_with_recovery<R: Runtime>(
     use_tools: bool,
     runaway: usize,
     cut_hold: &mut crate::llm::thinking::CutHold,
+    calibration: &mut Calibration,
 ) -> Result<crate::llm::StreamOutcome, String> {
     let thinking_on =
         crate::llm::thinking::thinking_enabled(child_settings) && !cut_hold.thinking_off;
@@ -1457,6 +1460,14 @@ async fn stream_child_with_recovery<R: Runtime>(
                 return Err(crate::llm::thinking::thinking_bridge_error());
             }
             _ => {}
+        }
+        if let Ok(out) = &streamed {
+            let schema_tokens = if request.tools {
+                tool_schema_tokens(schema)
+            } else {
+                0
+            };
+            calibration.observe(out.prompt_tokens, turns, schema_tokens);
         }
         let reply = commands::cut_reply(&streamed);
         if reply == crate::llm::thinking::CutReply::OverCap {
@@ -1640,14 +1651,18 @@ fn partial_report(mode: Mode, gathered: &[String], files: &[String], limited: bo
     text
 }
 
-fn child_inject_budget(settings: &Settings, schema: &Value, turns: &[ChatTurn]) -> usize {
+fn child_inject_budget(
+    settings: &Settings,
+    schema: &Value,
+    turns: &[ChatTurn],
+    calibration: Calibration,
+) -> usize {
     let limit = crate::db::effective_context_tokens(settings) as usize;
-    let schema_tokens = tool_schema_tokens(schema);
-    let required: usize = turns.iter().map(turn_tokens).sum();
-    limit
-        .saturating_sub(schema_tokens)
-        .saturating_sub(required.min(limit / 4))
-        .max(1)
+    followup_ceiling(
+        calibration.window(limit),
+        tool_schema_tokens(schema),
+        turns.iter().map(turn_tokens).sum(),
+    )
 }
 
 /// Deduplicate consumed source ids while keeping the first cite number.

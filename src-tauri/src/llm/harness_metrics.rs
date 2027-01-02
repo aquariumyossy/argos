@@ -44,7 +44,7 @@ impl TokenUsage {
     pub fn from_payload(value: &Value) -> Self {
         let read = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64);
         Self {
-            prompt: read("/usage/prompt_tokens"),
+            prompt: read("/usage/prompt_tokens").filter(|&n| n > 0),
             cached: read("/usage/prompt_tokens_details/cached_tokens"),
             completion: read("/usage/completion_tokens"),
         }
@@ -636,6 +636,19 @@ mod tests {
         assert!(line["cached_tokens"].is_null());
         assert!(line["completion_tokens"].is_null());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_trailing_zero_prompt_count_keeps_the_real_one() {
+        let chunk = |prompt: u64| {
+            TokenUsage::from_payload(&serde_json::json!({
+                "usage": { "prompt_tokens": prompt, "completion_tokens": 3 }
+            }))
+        };
+        let mut usage = chunk(1_200);
+        usage.update(chunk(0));
+        assert_eq!(usage.prompt, Some(1_200));
+        assert_eq!(chunk(0).prompt, None);
     }
 
     #[test]

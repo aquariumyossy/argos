@@ -1,26 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
-  CHARS_PER_TOKEN,
   REPLY_HEADROOM_RATIO,
   TOOL_RESULT_BUDGET_RATIO,
   WARN_RATIO,
   contextIsNearLimit,
   contextMeterLabel,
   contextMeterLimit,
-  estimateTokens,
   fileGrainConfirmMessage,
   replyHeadroomTokens,
   toolResultAllowanceTokens,
-  toolSchemaTokens,
 } from "./contextEstimate";
 
 describe("context tokens", () => {
-  it("counts Japanese at 1.6 characters a token", () => {
-    expect(CHARS_PER_TOKEN).toBe(1.6);
-    expect(estimateTokens("あ".repeat(16))).toBe(10);
-    expect(estimateTokens("")).toBe(0);
-  });
-
   it("warns from 80 percent of the limit", () => {
     expect(WARN_RATIO).toBe(0.8);
     expect(contextIsNearLimit(79, 100)).toBe(false);
@@ -33,10 +24,8 @@ describe("context tokens", () => {
     expect(contextMeterLabel(null, 78000)).toBe("— / 78,000 トークン");
   });
 
-  it("counts schema text the same way as other text", () => {
+  it("reserves room for the reply and the tool results", () => {
     expect(REPLY_HEADROOM_RATIO).toBe(0.1);
-    expect(toolSchemaTokens("あ".repeat(16))).toBe(10);
-    expect(toolSchemaTokens("")).toBe(0);
     const limit = 260_000;
     expect(replyHeadroomTokens(limit)).toBe(26_000);
     expect(toolResultAllowanceTokens(limit)).toBe(65_000);

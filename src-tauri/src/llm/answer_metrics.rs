@@ -134,7 +134,7 @@ fn json_u32(value: &Value) -> Option<u32> {
     None
 }
 
-/// Japanese text is about 1.6 characters per token, same as the context meter.
+/// Same default estimate as the context meter.
 pub fn estimate_generated_tokens(text: &str) -> u32 {
     u32::try_from(estimate_tokens(text)).unwrap_or(u32::MAX)
 }

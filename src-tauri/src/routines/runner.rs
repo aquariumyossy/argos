@@ -12,10 +12,11 @@ use super::pending::{display_result, should_mark_pending, QUIET_SENTINEL};
 use super::safety::{routine_allows_tool, routine_blocked_tool_message};
 use super::schedule::next_after_run;
 use crate::db::{RoutineRow, RoutineRunRow, Settings};
+use crate::llm::calibration::Calibration;
 use crate::llm::commands::{stamps_granted_for_write, ThisSendRead};
 use crate::llm::context::{
-    context_budget, fit_followup_request, reply_headroom_tokens, tool_schema_tokens, turn_tokens,
-    ChatTurn, STOP_TOOLS_HINT,
+    cap_chars, fit_followup_request, followup_ceiling, tool_schema_tokens, turn_tokens, ChatTurn,
+    REASONING_CARRY_CAP, STOP_TOOLS_HINT,
 };
 use crate::llm::harness_metrics::{self, TurnMetrics};
 use crate::llm::tools;
@@ -219,21 +220,14 @@ pub fn routine_inject_budget(
     settings: &Settings,
     schema: &serde_json::Value,
     turns: &[ChatTurn],
+    calibration: Calibration,
 ) -> usize {
     let limit = crate::db::effective_context_tokens(settings) as usize;
-    let schema_tokens = tool_schema_tokens(schema);
-    let required: usize = turns.iter().map(turn_tokens).sum();
-    match context_budget(
-        limit,
-        schema_tokens,
-        required.min(limit.saturating_sub(schema_tokens)),
-    ) {
-        Some(split) => split.messages.saturating_add(split.tool_allowance).max(1),
-        None => limit
-            .saturating_sub(schema_tokens)
-            .saturating_sub(reply_headroom_tokens(limit))
-            .max(1),
-    }
+    followup_ceiling(
+        calibration.window(limit),
+        tool_schema_tokens(schema),
+        turns.iter().map(turn_tokens).sum(),
+    )
 }
 
 pub fn notify_routine_note_write<R: tauri::Runtime>(
@@ -348,7 +342,7 @@ async fn execute_prompt<R: tauri::Runtime>(
     let mut this_send_reads: Vec<ThisSendRead> = Vec::new();
     let hit_memory = Arc::new(parking_lot::Mutex::new(tools::SendHitMemory::default()));
     let runaway = crate::llm::runaway_chars_for(&settings.llm_base_url);
-    let inject_budget = routine_inject_budget(&settings, &schema, &turns);
+    let mut calibration = Calibration::default();
     let mut tool_used = 0usize;
     let mut stop_reason = "normal";
 
@@ -368,6 +362,8 @@ async fn execute_prompt<R: tauri::Runtime>(
             }
         }
         if rounds > 0 {
+            let inject_budget =
+                routine_inject_budget(&settings, &schema, &turns[..2], calibration);
             fit_followup_request(&mut turns, inject_budget);
             tools::sync_hit_memory_with_turns(&hit_memory, &turns);
         }
@@ -406,6 +402,16 @@ async fn execute_prompt<R: tauri::Runtime>(
                 return Err(err);
             }
         };
+
+        calibration.observe(
+            out.prompt_tokens,
+            &turns_sent,
+            if use_tools {
+                tool_schema_tokens(&schema)
+            } else {
+                0
+            },
+        );
 
         if out.unclosed_tool_call
             && use_tools
@@ -472,11 +478,8 @@ async fn execute_prompt<R: tauri::Runtime>(
             name: None,
             tool_call_id: None,
             tool_calls: Some(tool_calls_json.clone()),
-            reasoning: if out.reasoning.trim().is_empty() {
-                None
-            } else {
-                Some(out.reasoning.clone())
-            },
+            reasoning: Some(cap_chars(out.reasoning.trim(), REASONING_CARRY_CAP))
+                .filter(|text| !text.is_empty()),
             images: Vec::new(),
         });
         let _ = state.db.insert_llm_message_full(
@@ -921,7 +924,8 @@ mod tests {
                 images: Vec::new(),
             },
         ];
-        let ceiling = routine_inject_budget(&settings, &schema, &turns[..2]);
+        let ceiling =
+            routine_inject_budget(&settings, &schema, &turns[..2], Calibration::default());
         let before: usize = turns.iter().map(turn_tokens).sum();
         assert!(before > ceiling, "fixture must overflow the budget");
         fit_followup_request(&mut turns, ceiling);
