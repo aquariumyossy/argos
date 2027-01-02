@@ -295,6 +295,18 @@ pub fn tokens_ignoring_images(turns: &[ChatTurn]) -> usize {
         .sum()
 }
 
+/// Tokens left under `ceiling` for the results of `pending` tool calls.
+/// Reasoning is not counted: [`fit_followup_request`] clears it before a result.
+pub fn tool_room(turns: &[ChatTurn], ceiling: usize, pending: usize) -> usize {
+    let reasoning: usize = turns
+        .iter()
+        .filter_map(|turn| turn.reasoning.as_deref())
+        .map(estimate_tokens)
+        .sum();
+    let used = tokens_ignoring_images(turns).saturating_sub(reasoning);
+    ceiling.saturating_sub(used.saturating_add(pending.saturating_mul(4)))
+}
+
 pub fn silent_end_notice(finish_reason: &str) -> String {
     let reason = finish_reason.trim();
     let reason = if reason.is_empty() { "不明" } else { reason };
@@ -3291,6 +3303,25 @@ mod tests {
         assert_eq!(chars_within("法法法法法", 3), 4);
         assert_eq!(chars_within("123456", 3), 3);
         assert_eq!(chars_within("abcdefghij", 3), 9);
+    }
+
+    #[test]
+    fn a_whole_note_that_fits_the_tool_room_is_kept() {
+        let ceiling = 10_000;
+        let mut assistant = ChatTurn::text("assistant", "ノートを読みます。");
+        assistant.reasoning = Some("考".repeat(REASONING_CARRY_CAP));
+        let mut turns = vec![
+            ChatTurn::text("user", "問".repeat(tokens_to_chars(9_000))),
+            assistant,
+        ];
+        let room = tool_room(&turns, ceiling, 1);
+        let mut note = ChatTurn::text("tool", "記".repeat(tokens_to_chars(room / 4 * 4)));
+        note.name = Some(crate::llm::tools::TOOL_READ_NOTE.into());
+        let body = note.content.clone();
+        turns.push(note);
+        fit_followup_request(&mut turns, ceiling);
+        assert_eq!(turns[2].content, body);
+        assert!(turn_list_tokens(&turns) <= ceiling);
     }
 
     #[test]

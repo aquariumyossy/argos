@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::db::{Db, LlmMessageRow, NoteRow};
+use crate::llm::calibration::Calibration;
 use crate::llm::context::{estimate_tokens, reply_headroom_tokens, request_ceiling, ChatTurn};
 use crate::state::AppState;
 
@@ -68,6 +69,12 @@ pub fn summary_input_budget(limit_tokens: usize) -> usize {
     limit_tokens
         .saturating_sub(reply_headroom_tokens(limit_tokens))
         .saturating_sub(SUMMARY_MAX_TOKENS as usize)
+}
+
+/// [`summary_input_budget`] in estimated tokens. The output reserves are taken
+/// off first, in the server's tokens.
+fn calibrated_input_budget(limit_tokens: usize, calibration: Calibration) -> usize {
+    request_ceiling(calibration.window(summary_input_budget(limit_tokens)))
 }
 
 /// Drop oldest lines until `summary_prompt` fits in `budget_tokens`.
@@ -177,10 +184,14 @@ pub async fn summarize_into_note(
     crate::llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await?;
     let transcript = fit_transcript(
         &lines,
-        summary_input_budget(request_ceiling(
-            crate::llm::calibration::for_thread(thread_id)
-                .window(crate::db::effective_context_tokens(&settings) as usize),
-        )),
+        calibrated_input_budget(
+            crate::db::effective_context_tokens(&settings) as usize,
+            crate::llm::calibration::for_thread(
+                thread_id,
+                &settings.llm_base_url,
+                &settings.llm_model,
+            ),
+        ),
     );
     if transcript.trim().is_empty() {
         return Err("要約する会話がありません。".into());
@@ -311,6 +322,21 @@ mod tests {
         assert_eq!(history.versions.last().unwrap().source, "ai");
         assert!(history.ai_updated_at.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_high_ratio_still_leaves_room_for_the_input() {
+        let mut calibration = Calibration::default();
+        let turns = [ChatTurn::text("user", "abc".repeat(1_000))];
+        calibration.observe(Some(90_000), &turns, 0);
+        assert_eq!(calibration.tokens(1_000), 2_000);
+        // 4_096 - 409 - 1_500 = 2_187 real tokens, halved, then the margin.
+        assert_eq!(calibrated_input_budget(4_096, calibration), 993);
+        // 4_096 - 409 - 2_000 = 1_687.
+        assert_eq!(
+            crate::llm::summary::calibrated_request_budget(4_096, calibration),
+            766
+        );
     }
 
     #[test]

@@ -13,9 +13,9 @@ use crate::llm::context::{
     followup_ceiling, request_ceiling,
     is_synthetic_user_turn, meter_question, meter_request_tokens, meter_usage_tokens_with_suffix,
     parse_cited_nos, sent_usage_tokens_with_suffix, silent_end_notice, sources_for_consumed,
-    summary_trigger_reached, thread_sources_cited_in_answer, tool_schema_tokens, with_turn_hints,
-    ChatTurn, ContextBudget, PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS, REASONING_CARRY_CAP,
-    STOP_TOOLS_HINT,
+    summary_trigger_reached, thread_sources_cited_in_answer, tool_room, tool_schema_tokens,
+    with_turn_hints, ChatTurn, ContextBudget, PHANTOM_CITE_HINT, PHANTOM_CITE_HINT_NO_TOOLS,
+    REASONING_CARRY_CAP, STOP_TOOLS_HINT,
 };
 use crate::llm::calibration;
 use crate::llm::harness_metrics::{self, TurnMetrics};
@@ -2425,6 +2425,7 @@ fn plan_chat_request(
     web_search: bool,
     sources: &[LlmSourceRow],
     extra_system: Option<&str>,
+    calibration: calibration::Calibration,
 ) -> ChatRequestPlan {
     let index_search = thread.search_enabled;
     let mut system = llm::system_for_request(settings);
@@ -2508,11 +2509,10 @@ fn plan_chat_request(
         system.push_str(crate::llm::subagent::PARENT_SYSTEM_LINE);
     }
     let schema_tokens = tool_schema_tokens(&tools_schema);
-    let full_limit = calibration::for_thread(&thread.id)
-        .window(crate::db::effective_context_tokens(settings) as usize);
+    let full_limit = calibration.window(crate::db::effective_context_tokens(settings) as usize);
     let required = required_prompt_tokens(&system, content, sources, &user_suffix);
     let counted_question = with_turn_hints(content, &user_suffix);
-    let Some(split) = context_budget(full_limit, schema_tokens, required) else {
+    let Some(split) = context_budget(request_ceiling(full_limit), schema_tokens, required) else {
         return ChatRequestPlan {
             system,
             user_suffix,
@@ -2537,11 +2537,7 @@ fn plan_chat_request(
     .min(tool_budget);
     prompt_budget = prompt_budget.saturating_add(excerpt);
     tool_budget = tool_budget.saturating_sub(excerpt);
-    prompt_budget = prompt_budget.min(
-        request_ceiling(full_limit)
-            .saturating_sub(schema_tokens)
-            .max(1),
-    );
+    prompt_budget = prompt_budget.min(followup_ceiling(full_limit, schema_tokens, required));
     ChatRequestPlan {
         system,
         user_suffix,
@@ -3156,6 +3152,8 @@ async fn llm_send_turn<R: Runtime>(
     );
     let thread_scope = Some(thread.path_prefix.trim().to_string()).filter(|s| !s.is_empty());
     let paste_line = paste.system_line();
+    let mut calibration =
+        calibration::for_thread(&thread.id, &settings.llm_base_url, &settings.llm_model);
     let plan = plan_chat_request(
         &state,
         &settings,
@@ -3164,6 +3162,7 @@ async fn llm_send_turn<R: Runtime>(
         web_search,
         &sources,
         paste_line.as_deref(),
+        calibration,
     );
     let system = plan.system;
     let user_suffix = plan.user_suffix;
@@ -3179,10 +3178,9 @@ async fn llm_send_turn<R: Runtime>(
         ));
     }
     let prompt_budget = plan.prompt_budget;
-    let tool_budget = plan.tool_budget;
+    let mut tool_budget = plan.tool_budget;
     harness_metrics::set_tool_budget(tool_budget);
     let schema_tokens = plan.schema_tokens;
-    let mut calibration = calibration::for_thread(&thread.id);
     let context_limit = crate::db::effective_context_tokens(&settings) as usize;
     // Messages plus the tool allowance leave the reply reserve untouched.
     let mut inject_budget = followup_ceiling(
@@ -3195,20 +3193,27 @@ async fn llm_send_turn<R: Runtime>(
     // instruction does not by itself fold the thread.
     let baseline =
         summary::prepare_model_history(&history, &thread.summary, &thread.summary_through_id);
+    // Measured without the request margin. Trimming to `prompt_budget` first
+    // would keep the history under the trigger, and it would never be summarized.
+    let measure_budget = context_budget(
+        calibration.window(context_limit),
+        schema_tokens,
+        plan.required_tokens,
+    )
+    .map_or(prompt_budget, |split| split.messages.max(prompt_budget));
     let usage = sent_usage_tokens_with_suffix(
         &system,
         &sources,
         &baseline,
         schema_tokens,
-        prompt_budget,
+        measure_budget,
         &user_suffix,
     );
     let mut summary_now = thread.summary.clone();
     let mut through_now = thread.summary_through_id.clone();
     let mut attempt = SummaryAttempt::NotRun;
     if summary_trigger_reached(calibration.tokens(usage), context_limit) {
-        let chunk_budget =
-            summary::summary_request_budget(request_ceiling(calibration.window(context_limit)));
+        let chunk_budget = summary::calibrated_request_budget(context_limit, calibration);
         let mut announced = false;
         for _ in 0..summary::SUMMARY_CHUNKS_PER_SEND {
             let Some(chunk) = summary::next_summary_chunk(
@@ -3904,7 +3909,12 @@ async fn llm_send_turn<R: Runtime>(
                     &turns_now,
                     if tools_sent { schema_tokens } else { 0 },
                 );
-                calibration::remember(&thread.id, calibration);
+                calibration::remember(
+                    &thread.id,
+                    &settings.llm_base_url,
+                    &settings.llm_model,
+                    calibration,
+                );
                 inject_budget = followup_ceiling(
                     calibration.window(context_limit),
                     schema_tokens,
@@ -4108,6 +4118,13 @@ async fn llm_send_turn<R: Runtime>(
                     };
                     store_turn(&state.db, &thread.id, &assistant_turn)?;
                     current_turns.push(assistant_turn);
+                    // Never promise tool results more than the next request can
+                    // hold, or a whole note that fit would be dropped again.
+                    tool_budget = plan.tool_budget.min(tool_used.saturating_add(tool_room(
+                        &current_turns,
+                        inject_budget,
+                        out.tool_calls.len(),
+                    )));
                     let mut read_url_in_round = 0usize;
                     let mut cancel_tools = false;
                     let round_started = std::time::Instant::now();
@@ -5782,8 +5799,17 @@ fn measure_context_meter(
     if let Some(id) = expand_id.as_deref() {
         sources = expand_pending_file(&state, sources, id)?;
     }
+    let (url, model) = llm::endpoints::displayed_target(&settings, &thread.id);
+    let calibration = calibration::for_thread(&thread.id, &url, &model);
     let plan = plan_chat_request(
-        &state, &settings, &thread, &question, web_search, &sources, None,
+        &state,
+        &settings,
+        &thread,
+        &question,
+        web_search,
+        &sources,
+        None,
+        calibration,
     );
     let history =
         summary::prepare_model_history(&history, &thread.summary, &thread.summary_through_id);
@@ -5798,13 +5824,10 @@ fn measure_context_meter(
             id,
             &plan.user_suffix,
         );
-        return Ok((
-            calibration::for_thread(&thread.id).tokens(reading.tokens),
-            reading.body_trimmed,
-        ));
+        return Ok((calibration.tokens(reading.tokens), reading.body_trimmed));
     }
     Ok((
-        calibration::for_thread(&thread.id).tokens(meter_usage_tokens_with_suffix(
+        calibration.tokens(meter_usage_tokens_with_suffix(
             &plan.system,
             &sources,
             &history,
@@ -8634,6 +8657,7 @@ mod tests {
             web_search,
             &sources,
             None,
+            calibration::Calibration::default(),
         );
         assert_eq!(
             tokens,
@@ -8918,7 +8942,16 @@ mod tests {
             settings.mail_days_back,
         ));
 
-        let both = plan_chat_request(&state, &settings, &thread, question, true, &sources, None);
+        let both = plan_chat_request(
+            &state,
+            &settings,
+            &thread,
+            question,
+            true,
+            &sources,
+            None,
+            calibration::Calibration::default(),
+        );
         assert_eq!(both.system, expected);
         assert!(both.user_suffix.contains(note_line.trim()));
         assert!(both.user_suffix.contains("請求原因"));
@@ -8933,8 +8966,16 @@ mod tests {
         assert!(schema_names(&both.tools_schema).contains(&tools::TOOL_SEARCH.to_string()));
         assert!(!schema_names(&both.tools_schema).contains(&tools::TOOL_SEARCH_WEB.to_string()));
 
-        let index_only =
-            plan_chat_request(&state, &settings, &thread, question, false, &sources, None);
+        let index_only = plan_chat_request(
+            &state,
+            &settings,
+            &thread,
+            question,
+            false,
+            &sources,
+            None,
+            calibration::Calibration::default(),
+        );
         assert!(!index_only.system.contains("ウェブ検索が有効です"));
         assert!(index_only
             .system
@@ -8947,8 +8988,16 @@ mod tests {
         state.db.set_llm_thread_search(&created.id, false).unwrap();
         let thread = state.db.get_llm_thread(&created.id).unwrap().unwrap();
         assert!(!thread.search_enabled);
-        let web_only =
-            plan_chat_request(&state, &settings, &thread, question, true, &sources, None);
+        let web_only = plan_chat_request(
+            &state,
+            &settings,
+            &thread,
+            question,
+            true,
+            &sources,
+            None,
+            calibration::Calibration::default(),
+        );
         assert!(
             !web_only.system.contains("search_index"),
             "{}",
@@ -8976,8 +9025,16 @@ mod tests {
         });
         assert!(!web_only.tools_schema.to_string().contains("search_index"));
 
-        let neither =
-            plan_chat_request(&state, &settings, &thread, question, false, &sources, None);
+        let neither = plan_chat_request(
+            &state,
+            &settings,
+            &thread,
+            question,
+            false,
+            &sources,
+            None,
+            calibration::Calibration::default(),
+        );
         assert!(!neither.web_search);
         assert!(!neither.system.contains("search_index"));
         assert!(!neither.system.contains("search_web"));
@@ -9036,6 +9093,7 @@ mod tests {
             false,
             &sources,
             None,
+            calibration::Calibration::default(),
         );
         assert!(schema_names(&enabled_plan.tools_schema)
             .contains(&crate::llm::subagent::TOOL_DELEGATE.to_string()));
@@ -9141,7 +9199,16 @@ mod tests {
         };
         let plan_now = |state: &std::sync::Arc<crate::state::AppState>, thread: &LlmThreadRow| {
             let settings = state.settings.read().clone();
-            plan_chat_request(state, &settings, thread, question, false, &sources, None)
+            plan_chat_request(
+                state,
+                &settings,
+                thread,
+                question,
+                false,
+                &sources,
+                None,
+                calibration::Calibration::default(),
+            )
         };
         let off = plan_now(&state, &thread);
         assert_eq!(offered(&off), (false, false), "{}", off.system);
@@ -9721,6 +9788,7 @@ mod tests {
             false,
             &[],
             None,
+            calibration::Calibration::default(),
         );
         let (priority_meter, _) = measure_context_meter(
             std::sync::Arc::clone(&state),
@@ -9744,6 +9812,7 @@ mod tests {
             false,
             &[],
             None,
+            calibration::Calibration::default(),
         );
         let (first_meter, _) = measure_context_meter(
             std::sync::Arc::clone(&state),
@@ -13496,10 +13565,15 @@ mod tests {
                     .0
                 };
                 let shown = meter();
-                let learned = calibration::for_thread(&id);
-                calibration::remember(&id, calibration::Calibration::default());
+                let (url, model) = {
+                    let settings = state.settings.read();
+                    (settings.llm_base_url.clone(), settings.llm_model.clone())
+                };
+                let learned = calibration::for_thread(&id, &url, &model);
+                let default = calibration::Calibration::default();
+                calibration::remember(&id, &url, &model, default);
                 meters = (shown, meter());
-                calibration::remember(&id, learned);
+                calibration::remember(&id, &url, &model, learned);
             }
             let result = llm_send_inner(
                 app.handle(),
@@ -13534,6 +13608,153 @@ mod tests {
         assert!(shown >= 17_040, "{shown}");
         assert_eq!(requests.len(), 5, "the summary runs before the fourth send");
         assert!(requests[3].contains("会話の要約係"));
+    }
+
+    /// A thread with `exchanges` stored questions and answers, at 32_768 context.
+    fn long_thread(
+        script: Vec<Vec<u8>>,
+        exchanges: usize,
+    ) -> (
+        std::path::PathBuf,
+        std::sync::Arc<crate::state::AppState>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        String,
+    ) {
+        let dir = std::env::temp_dir().join(format!("argos-long-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (port, seen) = serve_script(script);
+        let state = test_state(&dir, port, 4);
+        {
+            let mut settings = state.settings.write();
+            settings.llm_max_context_tokens = 32_768;
+            settings.llm_thinking = "off".into();
+        }
+        let thread = state.db.create_llm_thread("長い会話", true).unwrap();
+        for n in 0..exchanges {
+            let question = format!("質問{n}{}", "問".repeat(600));
+            let answer = format!("回答{n}{}", "答".repeat(600));
+            state
+                .db
+                .insert_llm_message(&thread.id, "user", &question)
+                .unwrap();
+            state
+                .db
+                .insert_llm_message(&thread.id, "assistant", &answer)
+                .unwrap();
+        }
+        (dir, state, seen, thread.id)
+    }
+
+    fn test_plan(
+        state: &std::sync::Arc<crate::state::AppState>,
+        thread_id: &str,
+        content: &str,
+    ) -> ChatRequestPlan {
+        let settings = state.settings.read().clone();
+        let thread = state.db.get_llm_thread(thread_id).unwrap().unwrap();
+        plan_chat_request(
+            state,
+            &settings,
+            &thread,
+            content,
+            false,
+            &[],
+            None,
+            calibration::Calibration::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_long_history_is_summarized_before_it_is_trimmed_away() {
+        let (dir, state, seen, thread_id) = long_thread(vec![content_stop("要約です。"); 4], 0);
+        let question = "続きを教えて";
+        let plan = test_plan(&state, &thread_id, question);
+        let usage = |budget: usize| {
+            let history = state.db.list_llm_messages(&thread_id).unwrap();
+            sent_usage_tokens_with_suffix(
+                &plan.system,
+                &[],
+                &history,
+                plan.schema_tokens,
+                budget,
+                &plan.user_suffix,
+            )
+        };
+        // Grow the thread one short exchange at a time, until trimming to the
+        // request budget would take it back under the trigger.
+        while !summary_trigger_reached(usage(usize::MAX / 2), 32_768)
+            || summary_trigger_reached(usage(plan.prompt_budget), 32_768)
+        {
+            for (role, text) in [("user", "問"), ("assistant", "答")] {
+                state
+                    .db
+                    .insert_llm_message(&thread_id, role, &text.repeat(100))
+                    .unwrap();
+            }
+        }
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread_id.clone()),
+            question.into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(seen.lock().unwrap()[0].contains("会話の要約係"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_question_over_the_request_ceiling_is_refused_before_any_summary() {
+        let (dir, state, seen, thread_id) = long_thread(vec![content_stop("使わない"); 4], 20);
+        let plan = test_plan(&state, &thread_id, "短い質問");
+        let fixed = plan.required_tokens - estimate_tokens("短い質問");
+        // Inside the window beside the schema, but past the request ceiling.
+        let tokens = request_ceiling(32_768) - plan.schema_tokens - fixed + 500;
+        let question = "問".repeat(tokens * 4 / 3);
+        let over = test_plan(&state, &thread_id, &question);
+        assert!(over.required_tokens + over.schema_tokens <= 32_768);
+        assert!(over.split.is_none());
+
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread_id.clone()),
+            question,
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert_eq!(
+            result.error.as_deref(),
+            Some(crate::llm::http_error::QUESTION_DOES_NOT_FIT_ERROR)
+        );
+        assert!(seen.lock().unwrap().is_empty(), "no summary call");
+        let thread = state.db.get_llm_thread(&thread_id).unwrap().unwrap();
+        assert!(thread.summary.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_request_and_its_tool_results_stay_under_the_follow_up_ceiling() {
+        let (dir, state, _seen, thread_id) = long_thread(Vec::new(), 1);
+        for tokens in [10, 5_000, 12_000, 16_000] {
+            let plan = test_plan(&state, &thread_id, &"問".repeat(tokens * 4 / 3));
+            assert!(plan.split.is_some(), "{tokens}");
+            let ceiling = followup_ceiling(32_768, plan.schema_tokens, plan.required_tokens);
+            assert!(plan.prompt_budget <= ceiling, "{tokens}");
+            assert!(plan.prompt_budget + plan.tool_budget <= ceiling, "{tokens}");
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn note_tool_call(id: &str, name: &str, arguments: &str) -> Vec<u8> {
@@ -13883,6 +14104,7 @@ mod tests {
             false,
             &sources,
             extra_system,
+            calibration::Calibration::default(),
         );
         let (turns, _) = assemble_turns_with_suffix(
             &plan.system,

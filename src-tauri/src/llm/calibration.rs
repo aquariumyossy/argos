@@ -1,8 +1,9 @@
 //! Corrects the default token estimate with the prompt size the server reported.
 //!
 //! The ratio is real tokens over estimated tokens for the last request of a
-//! conversation. `estimate * ratio` is then the reported count for what was
-//! already sent, plus a scaled estimate for what was not sent yet.
+//! conversation. It is never below 1: a report can only make the estimate larger
+//! and the budgets smaller. A high report therefore stands for what was already
+//! sent, plus a scaled estimate for what was not sent yet.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -11,7 +12,7 @@ use parking_lot::Mutex;
 
 use crate::llm::context::{meter_request_tokens, ChatTurn};
 
-const MIN_RATIO: f64 = 0.75;
+const MIN_RATIO: f64 = 1.0;
 const MAX_RATIO: f64 = 2.0;
 /// A report below this is not the whole prompt. Some servers count only the
 /// part that was not cached.
@@ -67,19 +68,36 @@ impl Calibration {
     }
 }
 
-fn threads() -> &'static Mutex<HashMap<String, Calibration>> {
-    static MAP: OnceLock<Mutex<HashMap<String, Calibration>>> = OnceLock::new();
+/// A ratio belongs to one conversation on one model of one endpoint.
+type Key = (String, String, String);
+
+fn key(thread_id: &str, base_url: &str, model: &str) -> Key {
+    (
+        thread_id.to_string(),
+        crate::llm::normalize_base_url(base_url),
+        model.trim().to_string(),
+    )
+}
+
+fn ratios() -> &'static Mutex<HashMap<Key, Calibration>> {
+    static MAP: OnceLock<Mutex<HashMap<Key, Calibration>>> = OnceLock::new();
     MAP.get_or_init(Default::default)
 }
 
 /// Kept for this run of the app only. Until a reply arrives the ratio is 1.
-pub fn for_thread(thread_id: &str) -> Calibration {
-    threads().lock().get(thread_id).copied().unwrap_or_default()
+pub fn for_thread(thread_id: &str, base_url: &str, model: &str) -> Calibration {
+    ratios()
+        .lock()
+        .get(&key(thread_id, base_url, model))
+        .copied()
+        .unwrap_or_default()
 }
 
-pub fn remember(thread_id: &str, calibration: Calibration) {
+pub fn remember(thread_id: &str, base_url: &str, model: &str, calibration: Calibration) {
     if !thread_id.is_empty() {
-        threads().lock().insert(thread_id.to_string(), calibration);
+        ratios()
+            .lock()
+            .insert(key(thread_id, base_url, model), calibration);
     }
 }
 
@@ -102,26 +120,36 @@ mod tests {
     #[test]
     fn real_usage_replaces_the_estimate_of_what_was_sent() {
         assert_eq!(meter_request_tokens(&request(), 996), 2_000);
-        let calibration = observed(Some(1_600));
-        assert_eq!(calibration.tokens(2_000), 1_600);
+        let calibration = observed(Some(2_500));
+        assert_eq!(calibration.tokens(2_000), 2_500);
         // The unsent part is estimated at the same ratio.
-        assert_eq!(calibration.tokens(2_500), 2_000);
-        assert_eq!(calibration.window(100_000), 125_000);
+        assert_eq!(calibration.tokens(2_400), 3_000);
+        assert_eq!(calibration.window(100_000), 80_000);
     }
 
     #[test]
     fn missing_or_implausible_usage_keeps_the_previous_ratio() {
         assert_eq!(observed(None), Calibration::default());
         assert_eq!(observed(Some(999)), Calibration::default());
-        let mut calibration = observed(Some(1_600));
+        let mut calibration = observed(Some(2_500));
         calibration.observe(None, &request(), 996);
         calibration.observe(Some(40), &request(), 996);
-        assert_eq!(calibration.tokens(2_000), 1_600);
+        assert_eq!(calibration.tokens(2_000), 2_500);
+    }
+
+    #[test]
+    fn a_report_never_enlarges_the_window() {
+        // 55% to 99% of the estimate, as a tool-heavy or partly cached prompt reports.
+        for real in [1_100, 1_500, 1_999] {
+            let calibration = observed(Some(real));
+            assert_eq!(calibration.tokens(2_000), 2_000, "{real}");
+            assert_eq!(calibration.window(100_000), 100_000, "{real}");
+        }
     }
 
     #[test]
     fn the_ratio_is_clamped() {
-        assert_eq!(observed(Some(1_100)).tokens(2_000), 1_500);
+        assert_eq!(observed(Some(1_100)).tokens(2_000), 2_000);
         assert_eq!(observed(Some(90_000)).tokens(2_000), 4_000);
     }
 
@@ -139,8 +167,8 @@ mod tests {
 
     #[test]
     fn budgets_move_in_steps() {
-        assert_eq!(observed(Some(1_610)).window(100_000), 117_647);
-        assert_eq!(observed(Some(1_690)).window(100_000), 117_647);
+        assert_eq!(observed(Some(2_410)).window(100_000), 80_000);
+        assert_eq!(observed(Some(2_490)).window(100_000), 80_000);
         assert_eq!(Calibration::default().window(100_000), 100_000);
     }
 
@@ -157,14 +185,6 @@ mod tests {
             120_000
         ));
         assert!(!summary_trigger_reached(
-            Calibration(0.8).tokens(77_998),
-            120_000
-        ));
-        assert!(summary_trigger_reached(
-            Calibration(0.8).tokens(78_000),
-            120_000
-        ));
-        assert!(!summary_trigger_reached(
             Calibration(1.5).tokens(41_599),
             120_000
         ));
@@ -175,11 +195,20 @@ mod tests {
     }
 
     #[test]
-    fn each_thread_keeps_its_own_ratio() {
+    fn the_ratio_is_reset_by_another_model_or_endpoint() {
         let id = uuid::Uuid::new_v4().to_string();
-        assert_eq!(for_thread(&id), Calibration::default());
-        remember(&id, observed(Some(1_600)));
-        assert_eq!(for_thread(&id).tokens(2_000), 1_600);
-        assert_eq!(for_thread(""), Calibration::default());
+        let url = "http://127.0.0.1:1/v1";
+        assert_eq!(for_thread(&id, url, "a"), Calibration::default());
+        remember(&id, url, "a", observed(Some(2_500)));
+        assert_eq!(
+            for_thread(&id, "http://127.0.0.1:1/v1/", "a").tokens(2_000),
+            2_500
+        );
+        assert_eq!(for_thread(&id, url, "b"), Calibration::default());
+        assert_eq!(
+            for_thread(&id, "http://127.0.0.1:2/v1", "a"),
+            Calibration::default()
+        );
+        assert_eq!(for_thread("", url, "a"), Calibration::default());
     }
 }

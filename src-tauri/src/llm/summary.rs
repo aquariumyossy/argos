@@ -2,9 +2,10 @@
 //! The original messages stay in the database.
 
 use crate::db::{LlmMessageRow, LlmSourceRow};
+use crate::llm::calibration::Calibration;
 use crate::llm::context::{
-    message_is_replayed, reply_headroom_tokens, summary_stub_line, summary_stubs_for_tool,
-    turn_tokens, ChatTurn, SUMMARY_TURN_ID,
+    message_is_replayed, reply_headroom_tokens, request_ceiling, summary_stub_line,
+    summary_stubs_for_tool, turn_tokens, ChatTurn, SUMMARY_TURN_ID,
 };
 
 pub const SUMMARY_PREFIX: &str = "【ここまでの要約】";
@@ -26,6 +27,12 @@ pub fn summary_request_budget(limit_tokens: usize) -> usize {
     limit_tokens
         .saturating_sub(reply_headroom_tokens(limit_tokens))
         .saturating_sub(SUMMARY_OUTPUT_TOKENS)
+}
+
+/// [`summary_request_budget`] in estimated tokens. The output reserves are taken
+/// off first, in the server's tokens; only the input is an estimate.
+pub fn calibrated_request_budget(limit_tokens: usize, calibration: Calibration) -> usize {
+    request_ceiling(calibration.window(summary_request_budget(limit_tokens)))
 }
 
 pub fn summary_system_prompt() -> String {
