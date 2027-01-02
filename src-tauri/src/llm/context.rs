@@ -10,8 +10,12 @@ pub const CITATION_GUIDE: &str = "\n\n出典ブロックがあるときは、そ
 pub const IMAGE_TRANSCRIPT_NOTE: &str = "（画像の書き起こし。原本の画素ではない）";
 
 pub const REASONING_CARRY_CAP: usize = 4_000;
-/// Japanese text is about 1.6 characters per token.
-pub const CHARS_PER_TOKEN: f64 = 1.6;
+/// Without real usage from the server: an ASCII digit is 1 token, other ASCII
+/// is 1/3, and any other character (Japanese) is 3/4. Kept in twelfths.
+const UNITS_PER_TOKEN: usize = 12;
+/// Every request is kept this far inside the context limit, because the estimate
+/// can run low and the server rejects a request that does not fit.
+pub const ESTIMATE_SAFETY_MARGIN: f64 = 1.1;
 /// In-turn tool results may take this share of the context window.
 /// The allowance is reserved up front so history plus a later tool round still fit.
 pub const TOOL_RESULT_BUDGET_RATIO: f64 = 0.25;
@@ -34,7 +38,7 @@ pub const TOOL_STUB_USER_BATCH: usize = 2;
 pub const OLD_TOOL_STUB: &str = "既読 （ツール結果の本文は省略しました）";
 /// A single tool result longer than this may be compressed once it is two or
 /// more completed user turns old and still waiting for [`tool_stub_cutoff_index`].
-/// About 2,000 tokens at [`CHARS_PER_TOKEN`]. The trigger is turn age plus this
+/// A character count, not a token estimate. The trigger is turn age plus this
 /// size. Context-usage ratio and remaining token budget are not consulted.
 pub const EARLY_TOOL_COMPRESS_CHARS: usize = 3_200;
 /// Head kept from a long non-source tool result. Shorter than the trigger so a
@@ -44,16 +48,39 @@ pub const EARLY_OLD_TOOL_HEAD_CHARS: usize = 1_600;
 /// Appended after the kept head of a compressed non-source tool result.
 pub const EARLY_OLD_TOOL_OMITTED: &str = "…（前のターンのツール結果。長いので後半を省略）";
 
-pub fn estimate_tokens(text: &str) -> usize {
-    let chars = char_len(text);
-    if chars == 0 {
-        return 0;
+fn char_units(ch: char) -> usize {
+    if ch.is_ascii_digit() {
+        12
+    } else if ch.is_ascii() {
+        4
+    } else {
+        9
     }
-    ((chars as f64) / CHARS_PER_TOKEN).ceil() as usize
 }
 
+pub fn estimate_tokens(text: &str) -> usize {
+    text.chars()
+        .map(char_units)
+        .sum::<usize>()
+        .div_ceil(UNITS_PER_TOKEN)
+}
+
+/// Length in characters of the longest prefix estimated at `max_tokens` or less.
+fn chars_within(text: &str, max_tokens: usize) -> usize {
+    let budget = max_tokens.saturating_mul(UNITS_PER_TOKEN);
+    let mut used = 0usize;
+    text.chars()
+        .take_while(|ch| {
+            used = used.saturating_add(char_units(*ch));
+            used <= budget
+        })
+        .count()
+}
+
+/// Japanese characters estimated at exactly `tokens`.
+#[cfg(test)]
 pub fn tokens_to_chars(tokens: usize) -> usize {
-    ((tokens as f64) * CHARS_PER_TOKEN).floor() as usize
+    tokens * UNITS_PER_TOKEN / char_units('あ')
 }
 
 pub fn reply_headroom_tokens(limit_tokens: usize) -> usize {
@@ -114,6 +141,27 @@ pub fn context_budget(
         messages: limit_tokens - schema_tokens - reply - tool_allowance,
         tool_allowance,
     })
+}
+
+/// Largest request, in estimated tokens, that is sent into this window.
+pub fn request_ceiling(window_tokens: usize) -> usize {
+    (window_tokens as f64 / ESTIMATE_SAFETY_MARGIN).floor() as usize
+}
+
+/// Message ceiling for the rounds after tool results arrive: the request ceiling
+/// minus the schema and the reply reserve.
+pub fn followup_ceiling(
+    window_tokens: usize,
+    schema_tokens: usize,
+    required_tokens: usize,
+) -> usize {
+    let limit = request_ceiling(window_tokens);
+    let required = required_tokens.min(limit.saturating_sub(schema_tokens));
+    match context_budget(limit, schema_tokens, required) {
+        Some(split) => split.messages.saturating_add(split.tool_allowance),
+        None => 0,
+    }
+    .max(1)
 }
 
 /// Fixed line that replaces an older source body. Citation number, file name, and
@@ -480,7 +528,7 @@ pub(crate) const TOOL_RESULT_OMITTED: &str = "（文脈の上限に達したた�
 pub(crate) const TOOL_RESULT_TRUNCATION_NOTE: &str = "\n…（長いので省略しました）";
 
 fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
-    let max_chars = tokens_to_chars(max_tokens);
+    let max_chars = chars_within(text, max_tokens);
     if char_len(text) <= max_chars {
         return text.to_string();
     }
@@ -975,7 +1023,8 @@ fn select_sources(
         })
         .collect();
 
-    let over = |rows: &[LlmSourceRow]| char_len(&format_sources_with_pool(rows, pool)) > budget;
+    let over =
+        |rows: &[LlmSourceRow]| estimate_tokens(&format_sources_with_pool(rows, pool)) > budget;
     let is_protected = |s: &LlmSourceRow| pending_ids.contains(&s.id) && s.origin == "attach";
 
     while over(&rows) {
@@ -1076,7 +1125,7 @@ fn fit_pending_prefix(
         } else {
             attachment_excerpt(&full, mid, page.as_ref())
         };
-        let fits = char_len(&format_sources_with_pool(rows, pool)) <= budget;
+        let fits = estimate_tokens(&format_sources_with_pool(rows, pool)) <= budget;
         if fits {
             best = mid;
             if mid == hi {
@@ -2614,7 +2663,7 @@ fn drop_empty_image_pages(rows: &mut Vec<LlmSourceRow>) {
     });
 }
 
-fn source_char_room(
+fn source_token_room(
     built: &[BuiltTurn],
     max_tokens: usize,
     carried: Option<&CarriedSummary>,
@@ -2651,7 +2700,7 @@ fn source_char_room(
         }
     }
     // A few tokens of slack, so omission notes and rounding cannot stub the attachment.
-    tokens_to_chars(max_tokens.saturating_sub(base).saturating_sub(16))
+    max_tokens.saturating_sub(base).saturating_sub(16)
 }
 
 fn summary_overhead_tokens(content: &str) -> usize {
@@ -2703,7 +2752,7 @@ fn refit_sources(
     let (kept, dropped, shortened) = select_sources(
         &current,
         pool,
-        source_char_room(built, max_tokens, carried),
+        source_token_room(built, max_tokens, carried),
         pending_ids,
         ledger,
         carried.is_some(),
@@ -3230,6 +3279,30 @@ fn must_fit_tokens(built: &[BuiltTurn]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_estimate_weighs_digits_ascii_and_japanese_separately() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens(&"7".repeat(120)), 120);
+        assert_eq!(estimate_tokens(&"a".repeat(120)), 40);
+        assert_eq!(estimate_tokens(&"{\"}".repeat(40)), 40);
+        assert_eq!(estimate_tokens(&"法".repeat(120)), 90);
+        assert_eq!(estimate_tokens("第1条abc"), 4);
+        assert_eq!(chars_within("法法法法法", 3), 4);
+        assert_eq!(chars_within("123456", 3), 3);
+        assert_eq!(chars_within("abcdefghij", 3), 9);
+    }
+
+    #[test]
+    fn requests_keep_an_explicit_margin_inside_the_window() {
+        assert_eq!(request_ceiling(110_000), 99_999);
+        assert_eq!(request_ceiling(32_768), 29_789);
+        let limit = request_ceiling(32_768);
+        let ceiling = followup_ceiling(32_768, 10_000, 500);
+        assert_eq!(ceiling, limit - 10_000 - reply_headroom_tokens(limit));
+        assert!(((ceiling + 10_000) as f64) * ESTIMATE_SAFETY_MARGIN < 32_768.0);
+        assert_eq!(followup_ceiling(4_000, 10_000, 500), 1);
+    }
 
     fn src(id: &str, origin: &str, sort: i64, body: &str) -> LlmSourceRow {
         LlmSourceRow {
@@ -3950,7 +4023,7 @@ mod tests {
             history.extend(exchange(n, &"あ".repeat(80)));
         }
         history.push(msg("u8", "user", "今回の質問"));
-        let (turns, stats) = assemble_turns("役割", &[attach], &history, 400);
+        let (turns, stats) = assemble_turns("役割", &[attach], &history, 480);
         let users: Vec<&str> = turns
             .iter()
             .filter(|turn| turn.role == "user")
@@ -4923,7 +4996,7 @@ mod tests {
     fn paste_that_fits_beside_the_schema_keeps_its_full_text() {
         let limit = 131_072;
         let schema = 2_105;
-        let question = "あ".repeat(200_000);
+        let question = "あ".repeat(tokens_to_chars(125_000));
         let system = "役割";
         let required = estimate_tokens(system) + 4 + estimate_tokens(&question) + 4;
         assert!(required + schema <= limit);
@@ -5598,15 +5671,15 @@ mod tests {
             .map(|turn| turn.reasoning.as_deref().map(estimate_tokens).unwrap_or(0))
             .filter(|tokens| *tokens > 0)
             .collect();
-        assert_eq!(reasoning_at, vec![2_500; 7]);
+        assert_eq!(reasoning_at, vec![3_000; 7]);
         let fixed = turn_list_tokens(&turns);
-        let user_tokens = ceiling + 14_000 - fixed;
+        let user_tokens = ceiling + 17_500 - fixed;
         let user = ChatTurn::text("user", "問".repeat(tokens_to_chars(user_tokens - 4)));
         assert_eq!(turn_tokens(&user), user_tokens);
         turns.insert(1, user);
         let before = turn_list_tokens(&turns);
-        assert_eq!(before, ceiling + 14_000);
-        assert!(before - 17_500 <= ceiling);
+        assert_eq!(before, ceiling + 17_500);
+        assert!(before - 21_000 <= ceiling);
         fit_followup_request(&mut turns, ceiling);
         let after = turn_list_tokens(&turns);
         assert!(after + schema + reply <= limit, "{after}");
@@ -5632,21 +5705,21 @@ mod tests {
         let reply = reply_headroom_tokens(limit);
         let ceiling = limit - schema - reply;
         assert_eq!(ceiling, 12_641);
-        let body = "あ".repeat(25);
+        let body = "あ".repeat(tokens_to_chars(16));
         let mut first = ChatTurn::text("tool", body.clone());
         first.name = Some("search_index".into());
         let mut second = ChatTurn::text("tool", body.clone());
         second.name = Some("search_index".into());
         assert_eq!(turn_tokens(&first), 20);
         let system = ChatTurn::text("system", "役割");
-        let room = 34;
+        let room = 35;
         let user = ChatTurn::text(
             "user",
             "問".repeat(tokens_to_chars(ceiling - room - turn_tokens(&system) - 4)),
         );
         assert_eq!(ceiling - turn_tokens(&system) - turn_tokens(&user), room);
         let mut turns = vec![system, user, first, second];
-        assert_eq!(turn_list_tokens(&turns) - ceiling, 6);
+        assert_eq!(turn_list_tokens(&turns) - ceiling, 5);
         fit_followup_request(&mut turns, ceiling);
         let after = turn_list_tokens(&turns);
         assert!(after + schema + reply <= limit, "{after}");
@@ -5654,7 +5727,7 @@ mod tests {
         assert!(turns[3].content.starts_with('あ'));
         assert!(turns[3].content.contains("…（長いので省略しました）"));
         assert_ne!(turns[3].content, TOOL_RESULT_OMITTED);
-        assert_eq!(turn_tokens(&turns[3]), 14);
+        assert_eq!(turn_tokens(&turns[3]), 15);
     }
 
     #[test]
@@ -5663,7 +5736,7 @@ mod tests {
         let schema = 2_105;
         let reply = reply_headroom_tokens(limit);
         let ceiling = limit - schema - reply;
-        let body = "読".repeat(200);
+        let body = "読".repeat(tokens_to_chars(125));
         let mut first = ChatTurn::text("tool", body.clone());
         first.name = Some("read_unit".into());
         let mut second = ChatTurn::text("tool", body);
@@ -5681,7 +5754,7 @@ mod tests {
         let after = turn_list_tokens(&turns);
         assert!(after + schema + reply <= limit, "{after}");
         assert_eq!(turn_tokens(&turns[2]), 15);
-        assert_eq!(turn_tokens(&turns[3]), 14);
+        assert_eq!(turn_tokens(&turns[3]), 15);
         assert!(turns[2].content.starts_with('読'));
         assert!(turns[3].content.starts_with('読'));
         assert_ne!(turns[2].content, TOOL_RESULT_OMITTED);
@@ -5787,8 +5860,8 @@ mod tests {
         let after = turn_list_tokens(&turns);
         assert!(after + schema + reply <= limit, "{after}");
         assert_eq!(turns[4].content, note_body);
-        assert_eq!(turn_tokens(&turns[2]), 18);
-        assert_eq!(turn_tokens(&turns[3]), 14);
+        assert_eq!(turn_tokens(&turns[2]), 16);
+        assert_eq!(turn_tokens(&turns[3]), 15);
         assert!(turns[2].content.starts_with('索'));
         assert!(turns[3].content.starts_with('索'));
         assert!(turns[2].content.contains("…（長いので省略しました）"));
@@ -5932,7 +6005,7 @@ mod tests {
         );
         let assembled = meter_tokens(&turns, schema);
         let naive = naive_meter_tokens(&history, &sources, schema);
-        assert_eq!(naive, 64_952, "the old meter counted the full attachment");
+        assert_eq!(naive, 77_452, "the old meter counted the full attachment");
         assert!(system_turn_tokens(&turns) > 0);
         assert_eq!(used, assembled);
         assert!(
@@ -6000,9 +6073,9 @@ mod tests {
         );
         let assistant_turn = turns.iter().find(|turn| turn.role == "assistant").unwrap();
         assert!(turn_tokens(assistant_turn) < estimate_tokens(calls) + 4);
-        assert_eq!(before, 2_515);
-        assert_eq!(used, 2_586);
-        assert_eq!(naive, 92_578);
+        assert_eq!(before, 2_497);
+        assert_eq!(used, 2_578);
+        assert_eq!(naive, 110_529);
         assert_eq!(used, assembled);
         assert!(used < 62_400, "warning stays off: {used} / 78,000");
     }
@@ -6016,14 +6089,14 @@ mod tests {
         let (turns, _) = assemble_turns(system, &[], &history_with_question(&[], ""), budget);
         assert_eq!(empty, meter_tokens(&turns, schema));
         assert_eq!(system_turn_tokens(&turns), 6);
-        assert_eq!(empty, 2_439);
+        assert_eq!(empty, 2_443);
 
         let draft = " 質問です ";
         let used = meter_usage_tokens(system, &[], &[], draft, schema, budget);
         let history = history_with_question(&[], draft);
         let (turns, _) = assemble_turns(system, &[], &history, budget);
         assert_eq!(used, meter_tokens(&turns, schema));
-        assert_eq!(used, 2_441);
+        assert_eq!(used, 2_445);
     }
 
     fn history_with_question(history: &[LlmMessageRow], draft: &str) -> Vec<LlmMessageRow> {
@@ -6076,8 +6149,8 @@ mod tests {
             .iter()
             .filter(|turn| turn.role != "system")
             .all(|turn| !turn.content.contains(&body)));
-        assert_eq!(before, 64_947);
-        assert_eq!(used, 2_554);
+        assert_eq!(before, 77_443);
+        assert_eq!(used, 2_555);
         assert!(
             before > 62_400,
             "empty meter without the extra turn warned: {before}"
@@ -6118,8 +6191,8 @@ mod tests {
         let next = history_with_question(&history, "");
         let (turns, _) = assemble_turns("役割", std::slice::from_ref(&hit), &next, 200_000);
         assert!(turns.iter().all(|turn| !turn.content.contains(&body)));
-        assert_eq!(before, 2_492);
-        assert_eq!(used, 2_563);
+        assert_eq!(before, 2_480);
+        assert_eq!(used, 2_561);
     }
 
     #[test]
@@ -6148,8 +6221,8 @@ mod tests {
         assert!(turns
             .iter()
             .any(|turn| turn.content.contains(OLD_TOOL_STUB)));
-        assert_eq!(before, 2_469);
-        assert_eq!(used, 2_495);
+        assert_eq!(before, 2_468);
+        assert_eq!(used, 2_497);
     }
 
     #[test]
@@ -6171,7 +6244,7 @@ mod tests {
             );
             assert_eq!(before, 2_410);
             let chars = body.chars().count();
-            let expected = if chars == 20_000 { 15_001 } else { 65_001 };
+            let expected = if chars == 20_000 { 17_508 } else { 77_508 };
             assert_eq!(used, expected, "{chars} chars");
         }
     }

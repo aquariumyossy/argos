@@ -2,6 +2,7 @@
 
 pub mod answer_metrics;
 pub mod articles;
+pub mod calibration;
 pub mod chat_settings;
 pub mod commands;
 pub mod completeness;
@@ -633,6 +634,8 @@ pub struct StreamOutcome {
     pub tool_calls_from_content_or_structured: bool,
     /// The body held a `<tool_call>` that was never closed. It was removed and not run.
     pub unclosed_tool_call: bool,
+    /// Server `usage.prompt_tokens` when the response included it.
+    pub prompt_tokens: Option<u64>,
     /// Server `usage.completion_tokens` when the response included it.
     pub completion_tokens: Option<u32>,
     /// llama.cpp `timings.predicted_ms` when the server reported decode time.
@@ -672,6 +675,7 @@ impl StreamParse {
             reasoning: self.reasoning,
             finish_reason: self.finish_reason,
             request_id: self.request_id,
+            prompt_tokens: self.usage.prompt,
             completion_tokens: self.completion_tokens,
             predicted_ms: self.predicted_ms,
             decode_ms,
@@ -2752,7 +2756,9 @@ mod tests {
         drain_sse_lines(&mut buf, &mut parse, 0, &mut |_, _| {}).unwrap();
         assert_eq!(parse.content, "答え");
         assert_eq!(parse.completion_tokens, Some(21));
-        assert_eq!(parse.into_outcome(None).completion_tokens, Some(21));
+        let out = parse.into_outcome(None);
+        assert_eq!(out.completion_tokens, Some(21));
+        assert_eq!(out.prompt_tokens, Some(8));
     }
 
     #[test]

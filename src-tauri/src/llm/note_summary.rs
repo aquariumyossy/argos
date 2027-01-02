@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::db::{Db, LlmMessageRow, NoteRow};
-use crate::llm::context::{estimate_tokens, reply_headroom_tokens, ChatTurn};
+use crate::llm::context::{estimate_tokens, reply_headroom_tokens, request_ceiling, ChatTurn};
 use crate::state::AppState;
 
 pub const SUMMARY_HEADING: &str = "会話の要約";
@@ -177,7 +177,10 @@ pub async fn summarize_into_note(
     crate::llm::endpoints::pin_settings_stopping(&mut settings, Some(cancel.as_ref())).await?;
     let transcript = fit_transcript(
         &lines,
-        summary_input_budget(crate::db::effective_context_tokens(&settings) as usize),
+        summary_input_budget(request_ceiling(
+            crate::llm::calibration::for_thread(thread_id)
+                .window(crate::db::effective_context_tokens(&settings) as usize),
+        )),
     );
     if transcript.trim().is_empty() {
         return Err("要約する会話がありません。".into());
