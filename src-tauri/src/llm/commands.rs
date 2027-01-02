@@ -3193,14 +3193,9 @@ async fn llm_send_turn<R: Runtime>(
     // instruction does not by itself fold the thread.
     let baseline =
         summary::prepare_model_history(&history, &thread.summary, &thread.summary_through_id);
-    // Measured without the request margin. Trimming to `prompt_budget` first
-    // would keep the history under the trigger, and it would never be summarized.
-    let measure_budget = context_budget(
-        calibration.window(context_limit),
-        schema_tokens,
-        plan.required_tokens,
-    )
-    .map_or(prompt_budget, |split| split.messages.max(prompt_budget));
+    // Judged before any trimming. A trimmed count can sit under the trigger while
+    // old turns are being dropped, and they would never be summarized.
+    let measure_budget = usize::MAX / 4;
     let usage = sent_usage_tokens_with_suffix(
         &system,
         &sources,
@@ -13692,6 +13687,57 @@ mod tests {
                     .unwrap();
             }
         }
+        let app = tauri::test::mock_app();
+        let result = llm_send_inner(
+            app.handle(),
+            &state,
+            Some(thread_id.clone()),
+            question.into(),
+            Some(false),
+            false,
+        )
+        .await
+        .expect("llm_send");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(seen.lock().unwrap()[0].contains("会話の要約係"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn long_replies_are_summarized_at_24k_rather_than_only_dropped() {
+        let (dir, state, seen, thread_id) = long_thread(vec![content_stop("要約です。"); 5], 0);
+        state.settings.write().llm_max_context_tokens = 24_576;
+        let question = "続きを教えて";
+        let plan = test_plan(&state, &thread_id, question);
+        // The widest history a request at this size keeps.
+        let request_width = context_budget(24_576, plan.schema_tokens, plan.required_tokens)
+            .expect("question fits")
+            .messages;
+        let usage = |budget: usize| {
+            let history = state.db.list_llm_messages(&thread_id).unwrap();
+            sent_usage_tokens_with_suffix(
+                &plan.system,
+                &[],
+                &history,
+                plan.schema_tokens,
+                budget,
+                &plan.user_suffix,
+            )
+        };
+        while !summary_trigger_reached(usage(usize::MAX / 4), 24_576)
+            || summary_trigger_reached(usage(request_width), 24_576)
+        {
+            state
+                .db
+                .insert_llm_message(&thread_id, "user", "質問です")
+                .unwrap();
+            state
+                .db
+                .insert_llm_message(&thread_id, "assistant", &"答".repeat(2_000))
+                .unwrap();
+        }
+
         let app = tauri::test::mock_app();
         let result = llm_send_inner(
             app.handle(),
