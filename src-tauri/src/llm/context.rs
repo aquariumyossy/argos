@@ -324,7 +324,8 @@ pub fn fit_tool_text(content: String, budget_tokens: usize, used_tokens: usize) 
     if estimate_tokens(&content) <= left {
         return content;
     }
-    truncate_to_tokens(&content, left.saturating_sub(8).max(1))
+    let note_tokens = estimate_tokens(TOOL_RESULT_TRUNCATION_NOTE);
+    truncate_to_tokens(&content, left.saturating_sub(note_tokens).max(1))
 }
 
 /// Before a later tool round, keep the request inside `ceiling`.
@@ -3303,6 +3304,13 @@ mod tests {
         assert_eq!(chars_within("法法法法法", 3), 4);
         assert_eq!(chars_within("123456", 3), 3);
         assert_eq!(chars_within("abcdefghij", 3), 9);
+    }
+
+    #[test]
+    fn a_trimmed_tool_result_with_its_note_stays_inside_the_room_left() {
+        let out = fit_tool_text("あ".repeat(100), 30, 10);
+        assert!(out.ends_with(TOOL_RESULT_TRUNCATION_NOTE), "{out}");
+        assert_eq!(estimate_tokens(&out), 20);
     }
 
     #[test]
