@@ -3,8 +3,8 @@
 
 use crate::db::{LlmMessageRow, LlmSourceRow};
 use crate::llm::context::{
-    estimate_tokens, message_is_replayed, reply_headroom_tokens, summary_stub_line,
-    summary_stubs_for_tool, turn_tokens, ChatTurn, SUMMARY_TURN_ID,
+    message_is_replayed, reply_headroom_tokens, summary_stub_line, summary_stubs_for_tool,
+    turn_tokens, ChatTurn, SUMMARY_TURN_ID,
 };
 
 pub const SUMMARY_PREFIX: &str = "【ここまでの要約】";
@@ -577,11 +577,11 @@ pub fn fold_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::context::tokens_to_chars;
     use crate::db::LLM_MESSAGE_NOTICE;
     use crate::llm::context::{
         assemble_turns, context_budget, estimate_tokens, meter_denominator, meter_usage_tokens,
-        reply_headroom_tokens, summary_trigger_reached, turn_tokens, SUMMARY_TRIGGER_RATIO,
+        reply_headroom_tokens, summary_trigger_reached, tokens_to_chars, turn_tokens,
+        SUMMARY_TRIGGER_RATIO,
     };
     use crate::llm::tools::TOOL_READ_NOTE;
 
