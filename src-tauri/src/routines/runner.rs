@@ -15,8 +15,8 @@ use crate::db::{RoutineRow, RoutineRunRow, Settings};
 use crate::llm::calibration::Calibration;
 use crate::llm::commands::{stamps_granted_for_write, ThisSendRead};
 use crate::llm::context::{
-    fit_followup_request, followup_ceiling, tool_schema_tokens, turn_tokens,
-    ChatTurn, STOP_TOOLS_HINT,
+    cap_chars, fit_followup_request, followup_ceiling, tool_schema_tokens, turn_tokens, ChatTurn,
+    REASONING_CARRY_CAP, STOP_TOOLS_HINT,
 };
 use crate::llm::harness_metrics::{self, TurnMetrics};
 use crate::llm::tools;
@@ -478,11 +478,8 @@ async fn execute_prompt<R: tauri::Runtime>(
             name: None,
             tool_call_id: None,
             tool_calls: Some(tool_calls_json.clone()),
-            reasoning: if out.reasoning.trim().is_empty() {
-                None
-            } else {
-                Some(out.reasoning.clone())
-            },
+            reasoning: Some(cap_chars(out.reasoning.trim(), REASONING_CARRY_CAP))
+                .filter(|text| !text.is_empty()),
             images: Vec::new(),
         });
         let _ = state.db.insert_llm_message_full(

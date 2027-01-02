@@ -15,8 +15,8 @@ use crate::db::{LlmEndpoint, Settings};
 use crate::llm::calibration::Calibration;
 use crate::llm::commands::{self, LlmChatDelta, ThisSendRead};
 use crate::llm::context::{
-    fit_followup_request, followup_ceiling, tool_schema_tokens, turn_tokens, ChatTurn,
-    STOP_TOOLS_HINT,
+    cap_chars, fit_followup_request, followup_ceiling, tool_schema_tokens, turn_tokens, ChatTurn,
+    REASONING_CARRY_CAP, STOP_TOOLS_HINT,
 };
 use crate::llm::harness_metrics;
 use crate::llm::tools::{self, ToolExec};
@@ -1197,11 +1197,8 @@ async fn run_child<R: Runtime>(
             name: None,
             tool_call_id: None,
             tool_calls: Some(tool_calls_json),
-            reasoning: if out.reasoning.trim().is_empty() {
-                None
-            } else {
-                Some(out.reasoning.clone())
-            },
+            reasoning: Some(cap_chars(out.reasoning.trim(), REASONING_CARRY_CAP))
+                .filter(|text| !text.is_empty()),
             images: Vec::new(),
         });
 
